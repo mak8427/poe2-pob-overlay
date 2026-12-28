@@ -3355,6 +3355,192 @@ pub fn build_trade_web_url(league: &str, query_id: Option<&str>) -> String {
     }
 }
 
+/// Encodes a full Trade2 JSON payload (`{"query": ..., "sort": {"price": "asc"}}`) into a
+/// direct `?q=` browser URL so PoE 2 Trade loads the exact filters, status, collapse, and sort
+/// order even when GGG's stateless `H4sI...` token omits `sort` or when offline/rate-limited.
+pub fn build_trade_query_web_url(
+    league: &str,
+    payload: &Value,
+    fallback_query_id: Option<&str>,
+) -> String {
+    let clean_league = if league.trim().is_empty() {
+        "Standard"
+    } else {
+        league.trim()
+    };
+    let enc_league = percent_encode_component(clean_league);
+    if let Ok(compact) = serde_json::to_string(payload) {
+        let enc_q = percent_encode_component(&compact);
+        let url = format!("{TRADE_WEB_BASE}/{enc_league}?q={enc_q}");
+        if url.len() <= 16_000 {
+            return url;
+        }
+    }
+    build_trade_web_url(clean_league, fallback_query_id)
+}
+
+/// Builds a direct `?q=` PoE 2 Trade search URL from an item header, features, filters, and
+/// query options without issuing any HTTP request (used for offline/rate-limited fallbacks and
+/// live draft edits in the Price tab's `Trade` button).
+pub fn build_trade_item_search_url(
+    hdr: &ItemHeader,
+    features: &ItemFeatures,
+    filters: &[PriceFilterSpec],
+    opts: &PriceQueryOptions,
+    league: &str,
+) -> String {
+    let payload = build_trade_query(hdr, features, filters, opts, 0);
+    build_trade_query_web_url(league, &payload, None)
+}
+
+/// Builds a direct `?q=` PoE 2 Trade search URL for an economy-priced item (Unique, Currency,
+/// Rune, Soul Core, Essence, Omen, Fragment, Gem, Tablet) so `Trade` opens that item directly
+/// instead of a blank search page.
+pub fn build_trade_economy_item_url(
+    league: &str,
+    item_name: &str,
+    base_name: &str,
+    is_unique: bool,
+) -> String {
+    let mut query_obj = Map::new();
+    query_obj.insert("status".to_string(), json!({ "option": "available" }));
+    if is_unique {
+        let name = item_name.trim();
+        let base = strip_item_base_prefixes(base_name.trim());
+        if !name.is_empty() && !name.eq_ignore_ascii_case(base) {
+            query_obj.insert("name".to_string(), json!(name));
+        }
+        if !base.is_empty() {
+            query_obj.insert("type".to_string(), json!(base));
+        }
+        query_obj.insert(
+            "filters".to_string(),
+            json!({
+                "type_filters": {
+                    "filters": {
+                        "rarity": { "option": "unique" }
+                    }
+                }
+            }),
+        );
+    } else {
+        let target = if !item_name.trim().is_empty() {
+            item_name.trim()
+        } else {
+            base_name.trim()
+        };
+        let clean = strip_item_base_prefixes(target);
+        if !clean.is_empty() {
+            query_obj.insert("type".to_string(), json!(clean));
+        }
+    }
+    query_obj.insert("stats".to_string(), json!([{ "type": "and", "filters": [] }]));
+    let payload = json!({
+        "query": Value::Object(query_obj),
+        "sort": { "price": "asc" }
+    });
+    build_trade_query_web_url(league, &payload, None)
+}
+
+fn is_official_trade2_price_option(currency: &str) -> bool {
+    matches!(
+        currency,
+        "aug"
+            | "transmute"
+            | "exalted"
+            | "regal"
+            | "chaos"
+            | "vaal"
+            | "alch"
+            | "divine"
+            | "annul"
+            | "mirror"
+    )
+}
+
+/// Builds a targeted `?q=` PoE 2 Trade URL that isolates a single comparable listing by seller
+/// account, exact base type (plus Unique name when unique), item level, corruption state, and
+/// listed price so clicking `↗` opens that exact item on the Trade site.
+#[allow(clippy::too_many_arguments)]
+pub fn build_trade_listing_web_url(
+    league: &str,
+    account_name: &str,
+    base_type: &str,
+    unique_name: Option<&str>,
+    ilvl: i64,
+    corrupted: bool,
+    price_amount: f64,
+    price_currency: &str,
+) -> Option<String> {
+    let acct = account_name.trim();
+    if acct.is_empty() || league.trim().is_empty() {
+        return None;
+    }
+    let mut query_obj = Map::new();
+    // Use `status: "any"` so the user can still inspect the listing even if the seller went AFK/offline.
+    query_obj.insert("status".to_string(), json!({ "option": "any" }));
+
+    let clean_base = strip_item_base_prefixes(base_type.trim());
+    if let Some(uname) = unique_name.map(str::trim).filter(|s| !s.is_empty())
+        && !uname.eq_ignore_ascii_case(clean_base)
+    {
+        query_obj.insert("name".to_string(), json!(uname));
+    }
+    if !clean_base.is_empty() {
+        query_obj.insert("type".to_string(), json!(clean_base));
+    }
+
+    let mut trade_f = Map::new();
+    trade_f.insert("account".to_string(), json!({ "input": acct }));
+    if is_official_trade2_price_option(price_currency)
+        && price_amount.is_finite()
+        && price_amount > 0.0
+    {
+        let rounded = if (price_amount - price_amount.round()).abs() < 1e-6 {
+            json!(price_amount.round() as i64)
+        } else {
+            json!((price_amount * 100.0).round() / 100.0)
+        };
+        trade_f.insert(
+            "price".to_string(),
+            json!({
+                "option": price_currency,
+                "min": rounded,
+                "max": rounded
+            }),
+        );
+    }
+
+    let mut filters_obj = Map::new();
+    filters_obj.insert("trade_filters".to_string(), json!({ "filters": trade_f }));
+    if ilvl > 0 {
+        filters_obj.insert(
+            "type_filters".to_string(),
+            json!({
+                "filters": {
+                    "ilvl": { "min": ilvl, "max": ilvl }
+                }
+            }),
+        );
+    }
+    filters_obj.insert(
+        "misc_filters".to_string(),
+        json!({
+            "filters": {
+                "corrupted": { "option": if corrupted { "true" } else { "false" } }
+            }
+        }),
+    );
+
+    query_obj.insert("filters".to_string(), Value::Object(filters_obj));
+    query_obj.insert("stats".to_string(), json!([{ "type": "and", "filters": [] }]));
+    let payload = json!({
+        "query": Value::Object(query_obj),
+        "sort": { "price": "asc" }
+    });
+    Some(build_trade_query_web_url(league, &payload, None))
+}
+
 // =============================================================================
 // Strict Per-(Scope, Period) Sliding-Window Rate Limiter (`search`, `fetch`, `static`)
 // =============================================================================
@@ -4106,6 +4292,7 @@ pub(crate) fn fetch_live_comps_with_prefilters(
     let search_url = format!("{TRADE_API_BASE}/search/poe2/{enc_league}");
 
     let payload_0 = build_trade_query(hdr, target_features, &active_filters, opts, 0);
+    let mut final_payload = payload_0.clone();
     let payload_0_str = serde_json::to_string(&payload_0)
         .map_err(|e| format!("Failed to build GGG Trade query: {e}"))?;
 
@@ -4196,11 +4383,12 @@ pub(crate) fn fetch_live_comps_with_prefilters(
             ));
             active_filters = step_filters;
             ids = ids_r;
+            final_payload = payload_rel;
         }
     }
 
     validate_trade_search_query_id(total_matches, &query_id)?;
-    let trade_url = build_trade_web_url(ctx.league, Some(&query_id));
+    let trade_url = build_trade_query_web_url(ctx.league, &final_payload, Some(&query_id));
     if ids.is_empty() || query_id.is_empty() {
         return Ok(LiveTradeComps {
             total_matches,
@@ -4257,31 +4445,38 @@ pub(crate) fn fetch_live_comps_with_prefilters(
     };
 
     let mut listings: Vec<MarketListing> = Vec::with_capacity(20);
-    for (batch_idx, res) in responses.into_iter().enumerate() {
+    let mut any_ok = false;
+    let mut first_err: Option<String> = None;
+    for res in responses {
         match res {
             Ok(resp) if resp.status == 200 => {
-                parse_trade_fetch_body_into(
+                any_ok = true;
+                parse_trade_fetch_body_into_in_league(
                     &resp.body,
                     &target_features.category,
                     ctx.rates_in_ex,
                     ctx.divine_ex,
                     now_epoch,
+                    Some(ctx.league),
                     &mut listings,
                 );
             }
             Ok(resp) => {
-                if batch_idx == 0 {
-                    return Err(format!("GGG Trade fetch failed (HTTP {})", resp.status));
+                if first_err.is_none() {
+                    first_err = Some(format!("GGG Trade fetch failed (HTTP {})", resp.status));
                 }
             }
             Err(e) => {
-                // If batch 2 hits rate limit after batch 1 already succeeded, return batch 1 gracefully!
-                if batch_idx == 0 {
-                    return Err(e);
+                if first_err.is_none() {
+                    first_err = Some(e);
                 }
-                break;
             }
         }
+    }
+    if !any_ok
+        && let Some(err) = first_err
+    {
+        return Err(err);
     }
 
     Ok(LiveTradeComps {
@@ -4424,6 +4619,7 @@ fn parse_trade_fetch_entry_dto(
     rates_in_ex: &HashMap<String, f64>,
     divine_ex: f64,
     now_epoch_secs: i64,
+    league: Option<&str>,
 ) -> Option<MarketListing> {
     let listing = entry.listing.as_ref()?;
     let item = entry.item.as_ref()?;
@@ -4490,6 +4686,28 @@ fn parse_trade_fetch_entry_dto(
 
     let features = ItemFeatures::from_trade_item_dto(item, fallback_category);
     let summary = features.summarize();
+    let unique_name = if features.is_unique {
+        item.name.as_deref()
+    } else {
+        None
+    };
+    let raw_base = item
+        .base_type
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&features.base_type);
+    let listing_url = league.and_then(|lg| {
+        build_trade_listing_web_url(
+            lg,
+            account_name,
+            raw_base,
+            unique_name,
+            features.ilvl,
+            features.corrupted,
+            amount,
+            currency,
+        )
+    });
 
     Some(MarketListing {
         price_ex,
@@ -4502,15 +4720,37 @@ fn parse_trade_fetch_entry_dto(
         age_label,
         features,
         summary,
+        listing_url,
     })
 }
 
+#[cfg(test)]
 pub(crate) fn parse_trade_fetch_body_into(
     body: &str,
     fallback_category: &str,
     rates_in_ex: &HashMap<String, f64>,
     divine_ex: f64,
     now_epoch_secs: i64,
+    out: &mut Vec<MarketListing>,
+) {
+    parse_trade_fetch_body_into_in_league(
+        body,
+        fallback_category,
+        rates_in_ex,
+        divine_ex,
+        now_epoch_secs,
+        None,
+        out,
+    );
+}
+
+pub(crate) fn parse_trade_fetch_body_into_in_league(
+    body: &str,
+    fallback_category: &str,
+    rates_in_ex: &HashMap<String, f64>,
+    divine_ex: f64,
+    now_epoch_secs: i64,
+    league: Option<&str>,
     out: &mut Vec<MarketListing>,
 ) {
     if let Ok(dto) = serde_json::from_str::<TradeFetchResponseDto>(body) {
@@ -4521,6 +4761,7 @@ pub(crate) fn parse_trade_fetch_body_into(
                 rates_in_ex,
                 divine_ex,
                 now_epoch_secs,
+                league,
             ) {
                 out.push(m);
             }
@@ -4529,12 +4770,13 @@ pub(crate) fn parse_trade_fetch_body_into(
         && let Some(arr) = v.get("result").and_then(Value::as_array)
     {
         for entry in arr {
-            if let Some(m) = parse_trade_listing(
+            if let Some(m) = parse_trade_listing_in_league(
                 entry,
                 fallback_category,
                 rates_in_ex,
                 divine_ex,
                 now_epoch_secs,
+                league,
             ) {
                 out.push(m);
             }
@@ -4570,6 +4812,24 @@ pub fn parse_trade_listing(
     rates_in_ex: &HashMap<String, f64>,
     divine_ex: f64,
     now_epoch_secs: i64,
+) -> Option<MarketListing> {
+    parse_trade_listing_in_league(
+        entry,
+        fallback_category,
+        rates_in_ex,
+        divine_ex,
+        now_epoch_secs,
+        None,
+    )
+}
+
+fn parse_trade_listing_in_league(
+    entry: &Value,
+    fallback_category: &str,
+    rates_in_ex: &HashMap<String, f64>,
+    divine_ex: f64,
+    now_epoch_secs: i64,
+    league: Option<&str>,
 ) -> Option<MarketListing> {
     let listing = entry.get("listing")?;
     let item = entry.get("item")?;
@@ -4649,6 +4909,28 @@ pub fn parse_trade_listing(
 
     let features = ItemFeatures::from_trade_json(item, fallback_category);
     let summary = features.summarize();
+    let unique_name = if features.is_unique {
+        item.get("name").and_then(Value::as_str)
+    } else {
+        None
+    };
+    let raw_base = item
+        .get("baseType")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&features.base_type);
+    let listing_url = league.and_then(|lg| {
+        build_trade_listing_web_url(
+            lg,
+            account_name,
+            raw_base,
+            unique_name,
+            features.ilvl,
+            features.corrupted,
+            amount,
+            currency,
+        )
+    });
 
     Some(MarketListing {
         price_ex,
@@ -4661,6 +4943,7 @@ pub fn parse_trade_listing(
         age_label,
         features,
         summary,
+        listing_url,
     })
 }
 
@@ -7097,5 +7380,80 @@ Item Level: 82
             hits_after_b1, 2,
             "Batch 1 arriving out-of-order after Batch 2 must preserve win.hits.len() == 2"
         );
+    }
+
+    #[test]
+    fn trade_query_and_listing_urls_encode_exact_search_and_seller() {
+        let payload = json!({
+            "query": {
+                "status": { "option": "available" },
+                "stats": [{ "type": "and", "filters": [] }]
+            },
+            "sort": { "price": "asc" }
+        });
+        let q_url = build_trade_query_web_url("Conquerors of Wraeclast", &payload, Some("H4sIabc="));
+        assert!(
+            q_url.starts_with("https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast?q=%7B"),
+            "expected ?q= JSON URL, got {q_url}"
+        );
+        assert!(crate::cli::is_safe_open_url(&q_url));
+
+        // Rare listing URL omits `name` (only Unique names are accepted by GGG Trade2) and locks seller+type+ilvl+price
+        let rare_url = build_trade_listing_web_url(
+            "Conquerors of Wraeclast",
+            "ExileSeller#1234",
+            "Superior Waxed Jacket",
+            None,
+            32,
+            true,
+            1.0,
+            "divine",
+        )
+        .expect("rare listing URL");
+        assert!(crate::cli::is_safe_open_url(&rare_url));
+        let (_, q_enc) = rare_url.split_once("?q=").unwrap();
+        let mut dec_bytes = Vec::with_capacity(q_enc.len());
+        let qb = q_enc.as_bytes();
+        let mut qi = 0;
+        while qi < qb.len() {
+            if qb[qi] == b'%' && qi + 2 < qb.len() {
+                let hex = std::str::from_utf8(&qb[qi + 1..qi + 3]).unwrap();
+                dec_bytes.push(u8::from_str_radix(hex, 16).unwrap());
+                qi += 3;
+            } else {
+                dec_bytes.push(qb[qi]);
+                qi += 1;
+            }
+        }
+        let decoded = String::from_utf8(dec_bytes).unwrap();
+        let parsed: Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(parsed["query"]["status"]["option"], "any");
+        assert_eq!(parsed["query"]["type"], "Waxed Jacket");
+        assert!(parsed["query"].get("name").is_none());
+        assert_eq!(parsed["query"]["filters"]["trade_filters"]["filters"]["account"]["input"], "ExileSeller#1234");
+        assert_eq!(parsed["query"]["filters"]["trade_filters"]["filters"]["price"]["option"], "divine");
+        assert_eq!(parsed["query"]["filters"]["trade_filters"]["filters"]["price"]["min"], 1);
+        assert_eq!(parsed["query"]["filters"]["type_filters"]["filters"]["ilvl"]["min"], 32);
+        assert_eq!(parsed["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"], "true");
+
+        // Unique listing URL preserves Unique `name` + `type`
+        let uniq_url = build_trade_listing_web_url(
+            "Standard",
+            "Seller#9",
+            "Heavy Belt",
+            Some("Headhunter"),
+            80,
+            false,
+            50.0,
+            "divine",
+        )
+        .expect("unique listing URL");
+        assert!(crate::cli::is_safe_open_url(&uniq_url));
+        assert!(uniq_url.contains("Headhunter"));
+
+        // `H4sI...=` padded query IDs pass is_safe_open_url too
+        assert!(crate::cli::is_safe_open_url(
+            "https://www.pathofexile.com/trade2/search/poe2/Standard/H4sIAAAAAAAAA3WPwYrDMA=="
+        ));
     }
 }

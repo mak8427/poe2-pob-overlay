@@ -1972,6 +1972,8 @@ pub struct MarketListing {
     pub age_label: String,
     pub features: ItemFeatures,
     pub summary: String,
+    #[serde(default)]
+    pub listing_url: Option<String>,
 }
 
 /// Tunable parameters for the 5-stage SOTA robust market valuation pipeline.
@@ -3048,6 +3050,7 @@ pub fn estimate_market_price(
             base_type: l.features.base_type.clone(),
             summary,
             rejected_reason: e.rejected_reason.map(str::to_string),
+            listing_url: l.listing_url.clone(),
         };
 
         if e.rejected_reason.is_some() {
@@ -4765,6 +4768,7 @@ mod tests {
             age_label: format_age_hours(age_hours),
             summary: features.summarize(),
             features,
+            listing_url: None,
         }
     }
 

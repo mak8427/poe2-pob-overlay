@@ -450,6 +450,32 @@ pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyRepor
                 badge_label: "Volatile Market",
             };
         }
+        if conf_upper == "LOW" || (p.confidence_pct > 0 && p.confidence_pct < 50) {
+            return PriceCertaintyReport {
+                level: PriceCertainty::Weak,
+                liquidity: MarketLiquidity::LeagueIndex,
+                iqr_ratio,
+                instant_share: None,
+                avg_similarity_pct: None,
+                median_age_hours: None,
+                afk_share: None,
+                needs_tilde: true,
+                badge_label: "Low Index Certainty",
+            };
+        }
+        if conf_upper == "MEDIUM" || (p.confidence_pct > 0 && p.confidence_pct < 70) {
+            return PriceCertaintyReport {
+                level: PriceCertainty::Moderate,
+                liquidity: MarketLiquidity::LeagueIndex,
+                iqr_ratio,
+                instant_share: None,
+                avg_similarity_pct: None,
+                median_age_hours: None,
+                afk_share: None,
+                needs_tilde: true,
+                badge_label: "Thin Index",
+            };
+        }
         return PriceCertaintyReport {
             level: PriceCertainty::High,
             liquidity: MarketLiquidity::LeagueIndex,

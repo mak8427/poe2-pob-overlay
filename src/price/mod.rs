@@ -32,9 +32,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use trade_api::{
     STATS_CACHE_TTL_SECS, TradeRateLimiter, TradeSearchContext, TradeStatsIndex,
-    build_default_filters, build_trade_web_url, fetch_live_comps_with_prefilters,
-    fetch_or_load_trade_stats, load_cached_trade_stats_with_age, sha256_digest, sha256_hex,
-    trade_stats_cache_age, validate_live_trade_target,
+    build_default_filters, build_trade_economy_item_url, build_trade_item_search_url,
+    build_trade_web_url, fetch_live_comps_with_prefilters, fetch_or_load_trade_stats,
+    load_cached_trade_stats_with_age, sha256_digest, sha256_hex, trade_stats_cache_age,
+    validate_live_trade_target,
 };
 
 const LIVE_CACHE_TTL_SECS: u64 = 10 * 60;
@@ -616,6 +617,12 @@ impl PriceService {
             None
         };
 
+        let trade_url = Some(build_trade_economy_item_url(
+            effective_league,
+            item_name,
+            &base_name,
+            hit.is_unique,
+        ));
         let mut estimate = PriceEstimate {
             ok: true,
             loading: false,
@@ -639,7 +646,7 @@ impl PriceService {
             fixer_warning: None,
             trend_7d_pct: hit.trend_7d_pct,
             stack_size: hit.stack_size,
-            trade_url: Some(build_trade_web_url(effective_league, None)),
+            trade_url,
             relaxation_note: None,
             error: None,
             histogram: Vec::new(),
@@ -1501,7 +1508,13 @@ impl PriceService {
         } else {
             hdr.name.clone()
         };
-        let trade_url = Some(build_trade_web_url(&effective_league, None));
+        let trade_url = Some(build_trade_item_search_url(
+            &hdr,
+            &features,
+            &active_filters,
+            &clean_opts,
+            &effective_league,
+        ));
 
         if let Some(off) = Self::try_offline_model_estimate(raw_text, &hdr, &features, &rates) {
             return Self::build_offline_estimate(
@@ -1567,8 +1580,9 @@ impl PriceService {
         err_msg: String,
         active_filters: Vec<PriceFilterSpec>,
         options: PriceQueryOptions,
+        trade_url: Option<String>,
     ) -> PriceEstimate {
-        let trade_url = Some(build_trade_web_url(&league, None));
+        let trade_url = trade_url.or_else(|| Some(build_trade_web_url(&league, None)));
         PriceEstimate {
             ok: false,
             loading: false,
@@ -1632,6 +1646,7 @@ impl PriceService {
                 "Clipboard text is not a recognized PoE 2 item".to_string(),
                 Vec::new(),
                 opts,
+                None,
             );
         }
         let effective_league = self.resolve_league(league, true);
@@ -1697,6 +1712,12 @@ impl PriceService {
         // Inscribed Ultimatums, or unmapped non-equipment items missing from `poe.ninja` NEVER
         // fire a server-wide nameless wildcard Trade2 search.
         if let Err(err_msg) = validate_live_trade_target(&hdr, &target_features) {
+            let item_url = Some(build_trade_economy_item_url(
+                &effective_league,
+                &hdr.name,
+                &base_name,
+                target_features.is_unique,
+            ));
             return Self::build_error_estimate(
                 effective_league,
                 hdr,
@@ -1706,6 +1727,7 @@ impl PriceService {
                 err_msg,
                 Vec::new(),
                 opts,
+                item_url,
             );
         }
 
@@ -1869,13 +1891,19 @@ impl PriceService {
                         build_default_filters(raw_text, &hdr, &target_features, &stats_idx, &opts)
                     }),
                 };
+                let fallback_trade_url = Some(build_trade_item_search_url(
+                    &hdr,
+                    &target_features,
+                    &active_filters,
+                    &opts,
+                    &effective_league,
+                ));
                 if let Some(off) = Self::try_offline_model_estimate(
                     raw_text,
                     &hdr,
                     &target_features,
                     &offline_rates,
                 ) {
-                    let trade_url = Some(build_trade_web_url(&effective_league, None));
                     Self::build_offline_estimate(
                         raw_text,
                         &target_features,
@@ -1885,7 +1913,7 @@ impl PriceService {
                         &offline_rates,
                         off,
                         false,
-                        trade_url,
+                        fallback_trade_url,
                         None,
                         Some(format!(
                             "{} · Showing offline estimate",
@@ -1904,6 +1932,7 @@ impl PriceService {
                         err_msg,
                         active_filters,
                         opts,
+                        fallback_trade_url,
                     )
                 }
             }

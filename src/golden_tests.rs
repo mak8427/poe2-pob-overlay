@@ -49,6 +49,7 @@ fn mk_listing(
         age_label: format!("{age_hours:.0}h"),
         features,
         summary: String::new(),
+        listing_url: None,
     }
 }
 

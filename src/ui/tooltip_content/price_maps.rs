@@ -362,7 +362,7 @@ pub(crate) fn explain_price_filter_row(spec: &PriceFilterSpec, slot_hint: Option
         let mut tip = RichTooltip::new(
             "Max Required Character Level",
             "pricing",
-            "Limits Trade2 comparables to items equipable at or below this character level.",
+            "Limits Trade2 comparables to items equippable at or below this character level.",
         )
         .badge(format!("Req Lv ≤ {cap_txt}"))
         .section("Trade Search Filter", state)
@@ -398,6 +398,7 @@ pub(crate) fn explain_price_filter_row(spec: &PriceFilterSpec, slot_hint: Option
 pub(crate) fn explain_histogram_bucket(
     bucket: &PriceBucket,
     is_fair_bucket: bool,
+    is_exact_fair: bool,
 ) -> RichTooltip {
     let single_price = (bucket.max_ex - bucket.min_ex).abs() <= 1e-6 * bucket.max_ex.max(1.0);
     let title = if single_price {
@@ -413,8 +414,10 @@ pub(crate) fn explain_histogram_bucket(
             bucket.count, bucket.instant_count
         ),
     )
-    .badge(if is_fair_bucket {
+    .badge(if is_fair_bucket && is_exact_fair {
         "★ Fair Value Bucket"
+    } else if is_fair_bucket {
+        "★ Nearest to Fair Value"
     } else {
         "Market Bucket"
     })
@@ -428,7 +431,11 @@ pub(crate) fn explain_histogram_bucket(
     )
     .keywords(&["histogram", "fair_value", "instant_buyout", "price_fixer"]);
     if is_fair_bucket {
-        tip = tip.note("★ This highlighted bar holds the item's anti-fixer Fair Value.");
+        tip = tip.note(if is_exact_fair {
+            "★ This highlighted bar holds the item's anti-fixer Fair Value."
+        } else {
+            "★ Nearest populated market bar to the item's Fair Value."
+        });
     }
     tip
 }
@@ -839,7 +846,11 @@ pub(crate) fn explain_price_pill(res: &ComparisonResult, is_sell: bool) -> RichT
                 "Real tradeable item with moderate uncertainty: check the [[price_spread|IQR range]] and market signals below before listing."
             }
             PriceCertainty::Weak => {
-                "Stalled, dominated, or noisy asking floor: listing at asking price will sit unsold unless you undercut toward Fast-Clear."
+                if sell_info.is_some_and(|s| s.sell_prob_24h < 0.20) {
+                    "Stalled or dominated asking floor: listing at asking price will sit unsold unless you undercut toward Fast-Clear."
+                } else {
+                    "High-uncertainty price signal (wide spread, heavy fixer bait, AFK sellers, or low index confidence): verify live Trade comps before listing."
+                }
             }
             PriceCertainty::Dead => {
                 "Barren or unsellable market: almost zero active clearing demand makes this unreliable or not worth listing."

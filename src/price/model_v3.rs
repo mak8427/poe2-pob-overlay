@@ -6459,6 +6459,8 @@ pub(crate) struct TradeFetchExtendedDto {
 
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct TradeFetchItemDto {
+    #[serde(default)]
+    pub(crate) name: Option<String>,
     #[serde(default, rename = "baseType")]
     pub(crate) base_type: Option<String>,
     #[serde(default, rename = "typeLine")]

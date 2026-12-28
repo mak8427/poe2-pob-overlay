@@ -581,8 +581,14 @@ pub(crate) fn build_summary_body(
         && is_sell_callout_threshold(false, sell_decision, p, sell_threshold_ex)
     {
         sell_callout_shown = true;
-        let fair = format_price_ex(p.fair_ex, p.divine_ex_rate);
-        let alt = format_price_alt(p.fair_ex, p.divine_ex_rate);
+        let stalled_clear = p
+            .sellability
+            .as_ref()
+            .filter(|s| s.sell_prob_24h < 0.25 && s.clear_price_ex.is_finite() && s.clear_price_ex > 0.0)
+            .map(|s| s.clear_price_ex.min(p.fair_ex));
+        let display_ex = stalled_clear.unwrap_or(p.fair_ex);
+        let fair = format_price_ex(display_ex, p.divine_ex_rate);
+        let alt = format_price_alt(display_ex, p.divine_ex_rate);
         let val_str = if alt.is_empty() {
             format!("~{fair}")
         } else {
@@ -615,7 +621,7 @@ pub(crate) fn build_summary_body(
         sell_left.set_hexpand(true);
         tips.attach(&sell_left, sell_tip);
 
-        let orb = currency_orb_widget(p.fair_ex, p.divine_ex_rate, scale_px(20, scale, 14));
+        let orb = currency_orb_widget(display_ex, p.divine_ex_rate, scale_px(20, scale, 14));
         orb.set_valign(Align::Center);
         sell_left.append(&orb);
         if has_warn {
@@ -626,6 +632,8 @@ pub(crate) fn build_summary_body(
 
         let sl_txt = if is_offline_estimate(p) {
             format!("SELL! Est. {val_str} (offline est · check Trade)")
+        } else if stalled_clear.is_some() {
+            format!("SELL! Fast-Clear {val_str} · list on Trade")
         } else {
             format!("SELL! Worth {val_str} · list on Trade")
         };

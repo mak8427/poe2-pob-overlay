@@ -2174,12 +2174,9 @@ impl OverlayUi {
                 let mut loading_est = res_mut.price.clone().unwrap_or_default();
                 loading_est.loading = true;
                 loading_est.error = None;
-                if let Some(ref opts) = options {
-                    loading_est.options = opts.clone();
-                    if let Some(cf) = &opts.custom_filters {
-                        loading_est.active_filters = cf.clone();
-                    }
-                }
+                // Do NOT overwrite `loading_est.options` or `loading_est.active_filters` before
+                // the live re-price commits; otherwise cancelling leaves old comps paired with
+                // unexecuted filter edits when stepping back in history.
                 res_mut.price = Some(loading_est);
                 if let Some(slot_h) = st.history.get_mut(h_idx) {
                     *slot_h = Rc::clone(res_rc);

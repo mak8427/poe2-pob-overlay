@@ -259,8 +259,15 @@ pub(super) fn apply_roll_ratio_to_draft(draft: &mut PriceDraft, ratio: f64) -> V
     draft.filters_edited = true;
     let mut updates = Vec::new();
     for (fi, spec) in draft.filters.iter_mut().enumerate() {
-        // Keep Item Level and Character Level Cap intact when adjusting stat roll floor tolerance
+        // Keep Item Level, Character Level Cap, and small integer +Skills/Charm Slot anchors
+        // intact when adjusting stat roll floor tolerance (so 75% never floors +2 Skills to +1).
         if matches!(spec.id.as_str(), "type.ilvl" | "misc.ilvl" | "req.lvl_max") {
+            continue;
+        }
+        let lbl_low = spec.label.to_ascii_lowercase();
+        if spec.item_value <= 2.0
+            && (lbl_low.contains("level of") || lbl_low.contains("charm slot"))
+        {
             continue;
         }
         if spec.min_value.is_some() && spec.item_value.is_finite() && spec.item_value > 0.0 {
@@ -654,6 +661,7 @@ fn build_comps_section(
     container: &GtkBox,
     comps: &[ComparableListing],
     rate: f64,
+    ui: &OverlayUi,
     tips: &TooltipManager,
     scale: f64,
 ) {
@@ -735,6 +743,31 @@ fn build_comps_section(
         age_lbl.set_hexpand(true);
         age_lbl.set_xalign(1.0);
         top.append(&age_lbl);
+
+        if let Some(url) = comp
+            .listing_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            let open_btn = Button::with_label("↗");
+            open_btn.add_css_class("comp-open-btn");
+            open_btn.set_valign(Align::Center);
+            open_btn.set_focusable(false);
+            tips.attach(
+                &open_btn,
+                RichTooltip::new(
+                    "Inspect Exact Listing on Trade",
+                    "control",
+                    "Opens this specific seller's listing on the official PoE 2 Trade site so you can view its full mods, rolls, sockets, and buyout.",
+                )
+                .keywords(&["instant_buyout", "fair_value"]),
+            );
+            let url_owned = url.to_string();
+            let ui_open = ui.clone();
+            open_btn.connect_clicked(move |_| ui_open.request_open_url(url_owned.clone()));
+            top.append(&open_btn);
+        }
 
         row.append(&top);
 
@@ -1279,36 +1312,20 @@ pub(crate) fn build_price_body(
         nl.set_xalign(0.0);
         nl.set_wrap(true);
         nl.set_max_width_chars(62);
-        let is_tightened = note.starts_with("Auto-tightened");
         tips.attach(
             &nl,
-            if is_tightened {
-                RichTooltip::new(
-                    "Automatic Search Tightening",
-                    "pricing",
-                    "Enabled extra strong item stats because the first strict search still returned 250+ broad listings.",
-                )
-                .section(
-                    "Applied Change",
-                    format!(
-                        "✓ {note}\n• Keeps comparables tightly matched to your item's full stat profile.\n• Click **Edit all** below to adjust any filter manually."
-                    ),
-                )
-                .keywords(&["roll_floor", "confidence"])
-            } else {
-                RichTooltip::new(
-                    "Automatic Iterative Relaxation",
-                    "pricing",
-                    "Started strict (matching every checked mod via AND) and stepped down only until enough live listings matched.",
-                )
-                .section(
-                    "Applied Change",
-                    format!(
-                        "◈ {note}\n• Edit any [[roll_floor|Roll Floor]] or filter below to lock a strict custom search.\n⚠ Fewer strict matches can lower [[confidence]]."
-                    ),
-                )
-                .keywords(&["roll_floor", "confidence"])
-            },
+            RichTooltip::new(
+                "Automatic Iterative Relaxation",
+                "pricing",
+                "Started strict (matching every checked mod via AND) and stepped down only until enough live listings matched.",
+            )
+            .section(
+                "Applied Change",
+                format!(
+                    "◈ {note}\n• Edit any [[roll_floor|Roll Floor]] or filter below to lock a strict custom search.\n⚠ Fewer strict matches can lower [[confidence]]."
+                ),
+            )
+            .keywords(&["roll_floor", "confidence"]),
         );
         inner.append(&nl);
     }
@@ -1376,13 +1393,19 @@ pub(crate) fn build_price_body(
             .max(1);
         let hbox = GtkBox::new(Orientation::Vertical, 3);
         hbox.add_css_class("hist-card");
+        let exact_fair_idx = if p.ok {
+            fair_histogram_bucket_index(&p.histogram, p.fair_ex)
+        } else {
+            None
+        };
         let fair_idx = if p.ok {
-            highlight_histogram_bucket_index(&p.histogram, p.fair_ex)
+            exact_fair_idx.or_else(|| highlight_histogram_bucket_index(&p.histogram, p.fair_ex))
         } else {
             None
         };
         for (i, bucket) in p.histogram.iter().enumerate() {
             let is_fair = fair_idx == Some(i);
+            let is_exact_fair = exact_fair_idx == Some(i);
             let row = GtkBox::new(Orientation::Horizontal, 8);
             row.add_css_class("hist-row");
             if is_fair {
@@ -1426,7 +1449,9 @@ pub(crate) fn build_price_body(
             row.append(&cnt);
 
             let bucket_owned = bucket.clone();
-            tips.attach_dynamic(&row, move || Some(explain_histogram_bucket(&bucket_owned, is_fair)));
+            tips.attach_dynamic(&row, move || {
+                Some(explain_histogram_bucket(&bucket_owned, is_fair, is_exact_fair))
+            });
             hbox.append(&row);
         }
         inner.append(&hbox);
@@ -1774,7 +1799,7 @@ pub(crate) fn build_price_body(
                             &draft_c,
                             &fallback_snap,
                             &entries_c,
-                            show_editor,
+                            false,
                         );
                     });
                 }
@@ -1986,7 +2011,7 @@ pub(crate) fn build_price_body(
                 &draft_c,
                 &fallback_snap,
                 &entries_c,
-                show_editor,
+                false,
             );
         });
     }
@@ -2005,8 +2030,40 @@ pub(crate) fn build_price_body(
         trade_btn.set_valign(Align::Center);
         tips.attach(&trade_btn, explain_control("act_open_trade", None));
         let url_owned = url.to_string();
+        let raw_open = res.candidate_raw.clone();
+        let league_open = p.league.clone();
+        let orig_opts = p.options.clone();
+        let draft_open = Rc::clone(&draft_store);
         let ui_open = ui.clone();
-        trade_btn.connect_clicked(move |_| ui_open.request_open_url(url_owned.clone()));
+        trade_btn.connect_clicked(move |_| {
+            // If the user tweaked Search Criteria filters/toggles without hitting Re-price yet,
+            // build the exact live `?q=` Trade2 URL from the current draft so Trade matches screen.
+            let target_url = {
+                let guard = draft_open.borrow();
+                if let Some((stored_raw, d)) = guard.as_ref()
+                    && *stored_raw == raw_open
+                    && !d.filters.is_empty()
+                    && (d.filters_edited
+                        || d.same_base != orig_opts.same_base
+                        || d.instant_only != orig_opts.instant_only
+                        || d.match_corrupted != orig_opts.match_corrupted)
+                {
+                    let hdr = crate::pob::parse_item_header(raw_open.trim_start_matches('\u{feff}'));
+                    let feat = crate::price::ItemFeatures::from_clipboard_light(&raw_open);
+                    let opts = build_reprice_options(d);
+                    crate::price::trade_api::build_trade_item_search_url(
+                        &hdr,
+                        &feat,
+                        &d.filters,
+                        &opts,
+                        &league_open,
+                    )
+                } else {
+                    url_owned.clone()
+                }
+            };
+            ui_open.request_open_url(target_url);
+        });
         act_row.append(&trade_btn);
     }
 
@@ -2042,14 +2099,15 @@ pub(crate) fn build_price_body(
             &strict_btn,
             explain_control("act_sell_strict", res.sell_hint.as_deref()),
         );
-        strict_btn.connect_clicked(move |_| ui.request_cycle_sell_strictness());
+        let ui_s = ui.clone();
+        strict_btn.connect_clicked(move |_| ui_s.request_cycle_sell_strictness());
         act_row.append(&strict_btn);
     }
     inner.append(&act_row);
 
     // 7. Top Comparable Listings Table
     if !compact && !p.comps.is_empty() {
-        build_comps_section(&inner, &p.comps, rate, tips, scale);
+        build_comps_section(&inner, &p.comps, rate, &ui, tips, scale);
     }
 
     if compact {

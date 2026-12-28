@@ -730,6 +730,8 @@ pub struct ComparableListing {
     pub summary: String,
     #[serde(default)]
     pub rejected_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

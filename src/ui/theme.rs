@@ -2414,6 +2414,23 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     font-feature-settings: "tnum";
     color: {muted};
 }}
+button.comp-open-btn {{
+    min-height: 15px;
+    min-width: 17px;
+    padding: 0 3px;
+    margin: 0 0 0 2px;
+    border-radius: 3px;
+    border: 1px solid rgba(226, 228, 233, 0.14);
+    background-color: rgba(255, 255, 255, 0.04);
+    color: {soft};
+    font-size: 10px;
+    font-weight: 700;
+}}
+button.comp-open-btn:hover {{
+    background-color: rgba(226, 228, 233, 0.14);
+    border-color: rgba(226, 228, 233, 0.32);
+    color: {text};
+}}
 .comp-summary {{
     font-size: 10px;
     color: {soft};

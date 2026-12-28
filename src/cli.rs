@@ -102,8 +102,19 @@ pub(crate) fn is_safe_trade_url(url: &str) -> bool {
     if rest.is_empty() || url.len() > MAX_TRADE_PATH_URL_LEN {
         return false;
     }
-    rest.split('/')
-        .all(|seg| validate_and_decode_rfc3986_component(seg, true).is_some())
+    rest.split('/').enumerate().all(|(idx, seg)| {
+        // GGG PoE 2 stateless `H4sI...=` query-ID path segments may carry base64 `=` padding.
+        if idx >= 3
+            && !seg.is_empty()
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+        {
+            true
+        } else {
+            validate_and_decode_rfc3986_component(seg, true).is_some()
+        }
+    })
 }
 
 /// Validates PoB Weighted-Sum Trade2 search URLs (`.../trade2/search/poe2/<league>?q=%7B...%7D`).

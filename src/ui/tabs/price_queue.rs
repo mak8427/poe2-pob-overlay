@@ -327,16 +327,17 @@ fn extract_price_fields(price: Option<&PriceEstimate>) -> (f64, f64, f64, bool, 
     } else {
         100.0
     };
+    let stack_mult = p.stack_size.filter(|&s| s > 1).map_or(1.0, |s| s as f64);
     let fair_ex = if p.fair_ex.is_finite() && p.fair_ex > 0.0 {
-        p.fair_ex
+        p.fair_ex * stack_mult
     } else {
         0.0
     };
-    let (safe_floor_ex, is_sleeper, sleeper_tag) = if let Some(ange) = &p.ange_safety {
+    let (mut safe_floor_ex, is_sleeper, sleeper_tag) = if let Some(ange) = &p.ange_safety {
         let floor = if ange.safe_floor_ex.is_finite() && ange.safe_floor_ex > 0.0 {
-            ange.safe_floor_ex
+            ange.safe_floor_ex * stack_mult
         } else if p.quick_sell_ex.is_finite() && p.quick_sell_ex > 0.0 {
-            p.quick_sell_ex
+            p.quick_sell_ex * stack_mult
         } else {
             fair_ex
         };
@@ -349,12 +350,20 @@ fn extract_price_fields(price: Option<&PriceEstimate>) -> (f64, f64, f64, bool, 
         (floor, ange.is_meta_sleeper, tag)
     } else {
         let floor = if p.quick_sell_ex.is_finite() && p.quick_sell_ex > 0.0 {
-            p.quick_sell_ex
+            p.quick_sell_ex * stack_mult
         } else {
             fair_ex
         };
         (floor, false, None)
     };
+    // Suppress copyable asking floor for below-trade-friction vendor-trash rares unless sleeper-flagged.
+    if !is_sleeper
+        && p.sellability
+            .as_ref()
+            .is_some_and(|s| s.below_trade_friction)
+    {
+        safe_floor_ex = 0.0;
+    }
     (safe_floor_ex, fair_ex, div_rate, is_sleeper, sleeper_tag)
 }
 
@@ -565,17 +574,17 @@ pub(super) fn build_ange_safety_strip(
     let top = GtkBox::new(Orientation::Horizontal, 6);
     let main_txt = if floor_ex > 0.0 {
         format!(
-            "Safe Ange: {} · Patient: {}",
+            "Safe Floor: {} · Patient: {}",
             format_price_ex(floor_ex, div_rate),
             format_price_ex(patient_ex, div_rate),
         )
     } else if patient_ex > 0.0 {
         format!(
-            "Safe Ange: Verify on Trade · Patient: {}",
+            "Safe Floor: Verify on Trade · Patient: {}",
             format_price_ex(patient_ex, div_rate),
         )
     } else {
-        "Safe Ange: Verify on Trade".to_string()
+        "Safe Floor: Verify on Trade".to_string()
     };
     let main_l = Label::new(Some(&main_txt));
     main_l.set_xalign(0.0);
@@ -666,9 +675,9 @@ pub(super) fn build_price_queue_view(
         btn.set_valign(Align::Center);
         let sort_tip = match mode {
             DumpQueueSort::SafePrice => RichTooltip::new(
-                "Sort by Safe Ange Price",
+                "Sort by Safe Floor Price",
                 "control",
-                "Sort queued items highest-first by [[ange_safe_floor|Safe Ange Floor]] price.",
+                "Sort queued items highest-first by [[ange_safe_floor|Safe Floor]] price (Ange Merchant Tab).",
             )
             .section(
                 "Best For",
@@ -757,7 +766,7 @@ pub(super) fn build_price_queue_view(
         let empty_box = GtkBox::new(Orientation::Vertical, 2);
         empty_box.add_css_class("drawer-card");
         let el = Label::new(Some(
-            "No items queued yet. Press Ctrl+C on rares in your dump tab to log Safe Ange prices, Meta Sleepers, and Craft Bases.",
+            "No items queued yet. Press Ctrl+C on rares in your dump tab to log Safe Floor prices, Meta Sleepers, and Craft Bases.",
         ));
         el.set_xalign(0.0);
         el.set_wrap(true);
@@ -789,7 +798,7 @@ pub(super) fn build_price_queue_view(
     sg_sig.add_widget(&h_sig);
     hdr.append(&h_sig);
 
-    let h_price = Label::new(Some("SAFE ANGE"));
+    let h_price = Label::new(Some("SAFE FLOOR"));
     h_price.add_css_class("tbl-hdr");
     h_price.set_xalign(1.0);
     h_price.set_width_chars(9);
@@ -982,9 +991,9 @@ pub(super) fn build_price_queue_view(
                         p_txt.clone()
                     };
                     RichTooltip::new(
-                        format!("Safe Ange Floor: {p_txt}"),
+                        format!("Safe Floor: {p_txt}"),
                         "pricing",
-                        "Do-not-undercut [[ange_safe_floor|Safe Ange]] floor for Merchant Tab instant buyouts.",
+                        "Do-not-undercut [[ange_safe_floor|Safe Floor]] for Ange Merchant Tab instant buyouts.",
                     )
                     .section(
                         "Pricing Guide",

@@ -1133,8 +1133,15 @@ impl OverlayUi {
             }
             if p.ok && p.fair_ex.is_finite() && p.fair_ex > 0.0 {
                 set_currency_orb(&st.price_pill_icon, p.fair_ex, p.divine_ex_rate);
+                // While refreshing live comps, never keep a stale Green checkmark from a prior
+                // quote: cap the preliminary pill indicator at Yellow/Orange/Red.
                 let cert = classify_price_certainty(p);
-                set_icon(&st.price_pill_warn, cert_icon(cert.level));
+                let loading_level = if cert.level == PriceCertainty::High {
+                    PriceCertainty::Moderate
+                } else {
+                    cert.level
+                };
+                set_icon(&st.price_pill_warn, cert_icon(loading_level));
                 st.price_pill_warn.set_visible(true);
             } else {
                 set_icon(&st.price_pill_icon, ICON_PRICE);
