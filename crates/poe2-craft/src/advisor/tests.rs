@@ -2010,10 +2010,12 @@ fn r03_01_r03_07_r03_10_r03_12_r03_17_advisor_p1_regressions() {
         budget_ex: None,
         ..WalletState::default()
     };
+    let mut post_removal_cache: [Option<Vec<PreparedMod<'_>>>; 8] = Default::default();
     evaluate_whittling_chaos(
         &rich,
         &ambig_rare,
         &prep_refs,
+        &mut post_removal_cache,
         &ex_vals,
         82,
         false,
@@ -2320,5 +2322,36 @@ fn re_eval_03_magic_essence_deep_tier_floor_and_3tier_rarity_ordering() {
             .iter()
             .map(|m| (&m.action_label, m.ev_score))
             .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn r7_7_catalyst_matching_tags_covers_life_and_mana_necrotic_elemental_resistance_critical() {
+    assert_eq!(
+        catalyst_matching_tags("Life and Mana Modifiers"),
+        &["life", "mana"]
+    );
+    assert_eq!(catalyst_matching_tags("Life Modifiers"), &["life"]);
+    assert_eq!(catalyst_matching_tags("Mana Modifiers"), &["mana"]);
+    assert_eq!(catalyst_matching_tags("Necrotic Modifiers"), &["minion"]);
+    assert_eq!(catalyst_matching_tags("Minion Modifiers"), &["minion"]);
+    assert_eq!(
+        catalyst_matching_tags("Elemental Modifiers"),
+        &["elemental", "fire", "cold", "lightning"]
+    );
+    assert_eq!(
+        catalyst_matching_tags("Resistance Modifiers"),
+        &[
+            "resistance",
+            "elemental_resistance",
+            "fire_resistance",
+            "cold_resistance",
+            "lightning_resistance",
+            "chaos_resistance",
+        ]
+    );
+    assert_eq!(
+        catalyst_matching_tags("Critical Modifiers"),
+        &["critical", "caster_critical"]
     );
 }

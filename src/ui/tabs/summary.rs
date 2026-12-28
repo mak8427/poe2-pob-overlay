@@ -18,7 +18,7 @@ use crate::ui::assets::{
 use crate::ui::format::{
     clean_zero, drops_res_cap, fmt_diff, fmt_num, fmt_pct, format_price_alt, format_price_ex,
     is_offline_estimate, is_sell_callout_threshold, key_changes, make_kpi, section_header_with_tip,
-    wrap_scroll_scaled,
+    sync_exclusive_css_class, wrap_scroll_scaled,
 };
 use crate::ui::maps_drawer::build_tablet_relic_scanner_card;
 use crate::ui::scaling::scale_px;
@@ -32,6 +32,222 @@ use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Grid, Label, Orientation};
 use std::rc::Rc;
 
+/// Persistent Hero KPI slot created once in `OverlayUi::build` and mutated in-place on
+/// equipment renders (eliminating widget teardown and `SlotEvaluation` deep clones on `Ctrl+C`).
+pub(crate) struct HeroKpiSlot {
+    pub(crate) root: GtkBox,
+    pub(crate) label: Label,
+    pub(crate) value: Label,
+    pub(crate) sub: Label,
+}
+
+impl HeroKpiSlot {
+    fn new(first: bool) -> Self {
+        let root = GtkBox::new(Orientation::Vertical, 0);
+        root.add_css_class("kpi");
+        root.add_css_class(if first { "first" } else { "sep" });
+        let label = Label::new(None);
+        label.set_xalign(0.0);
+        label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        label.add_css_class("kpi-label");
+        let value = Label::new(None);
+        value.set_xalign(0.0);
+        value.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        value.add_css_class("kpi-val");
+        let sub = Label::new(None);
+        sub.set_xalign(0.0);
+        sub.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        sub.add_css_class("kpi-sub");
+        root.append(&label);
+        root.append(&value);
+        root.append(&sub);
+        Self {
+            root,
+            label,
+            value,
+            sub,
+        }
+    }
+
+    fn update(&self, lbl: &str, val: &str, sub: &str, tone: &str) {
+        if self.label.text().as_str() != lbl {
+            self.label.set_text(lbl);
+        }
+        if self.value.text().as_str() != val {
+            self.value.set_text(val);
+        }
+        let active_tone = (!tone.is_empty()).then_some(tone);
+        sync_exclusive_css_class(&self.value, &["pos", "neg", "warn"], active_tone);
+        if self.sub.text().as_str() != sub {
+            self.sub.set_text(sub);
+        }
+        let show_sub = !sub.is_empty();
+        if self.sub.is_visible() != show_sub {
+            self.sub.set_visible(show_sub);
+        }
+    }
+}
+
+pub(crate) fn new_hero_kpi_slots() -> [HeroKpiSlot; 4] {
+    [
+        HeroKpiSlot::new(true),
+        HeroKpiSlot::new(false),
+        HeroKpiSlot::new(false),
+        HeroKpiSlot::new(false),
+    ]
+}
+
+pub(crate) fn update_hero_kpi_slots(slots: &[HeroKpiSlot; 4], eval: &SlotEvaluation) {
+    let d = &eval.deltas;
+    // 1. Offense KPI (Combo if multi-skill else Main DPS)
+    let (dps_lbl, dps_pct, old_v, new_v) = if eval.skills.len() > 1 && d.rotation_old_dps > 0.0 {
+        (
+            "COMBO DPS",
+            d.rotation_dps_pct,
+            d.rotation_old_dps,
+            d.rotation_new_dps,
+        )
+    } else {
+        ("DPS", d.dps_pct, d.old_dps, d.new_dps)
+    };
+    let disabled = old_v > 0.0 && new_v <= 0.0;
+    let dps_tone = if disabled {
+        "neg"
+    } else if dps_pct > 0.5 {
+        "pos"
+    } else if dps_pct < -0.5 {
+        "neg"
+    } else {
+        ""
+    };
+    let dps_val = if disabled {
+        "OFF".to_string()
+    } else {
+        fmt_pct(dps_pct)
+    };
+    slots[0].update(
+        dps_lbl,
+        &dps_val,
+        &format!("{} → {}", fmt_num(old_v), fmt_num(new_v)),
+        dps_tone,
+    );
+
+    // 2. EHP KPI (supports ∞ EHP)
+    let (ehp_val, ehp_sub, ehp_tone) = if d.new_ehp_inf && !d.old_ehp_inf {
+        (
+            "∞".to_string(),
+            format!("{} → ∞", fmt_num(d.old_ehp)),
+            "pos",
+        )
+    } else if d.old_ehp_inf && !d.new_ehp_inf {
+        (
+            "-∞".to_string(),
+            format!("∞ → {}", fmt_num(d.new_ehp)),
+            "neg",
+        )
+    } else if d.old_ehp_inf && d.new_ehp_inf {
+        ("∞".to_string(), "∞ → ∞".to_string(), "")
+    } else {
+        let tone = if d.ehp_pct > 1.0 {
+            "pos"
+        } else if d.ehp_pct < -1.0 {
+            "neg"
+        } else {
+            ""
+        };
+        (
+            fmt_pct(d.ehp_pct),
+            format!("{} → {}", fmt_num(d.old_ehp), fmt_num(d.new_ehp)),
+            tone,
+        )
+    };
+    slots[1].update("EFF. HP", &ehp_val, &ehp_sub, ehp_tone);
+
+    // 3. Worst Max Hit KPI
+    let wm_diff = d.new_worst_max_hit - d.old_worst_max_hit;
+    let wm_tone = if wm_diff > 10.0 {
+        "pos"
+    } else if wm_diff < -10.0 {
+        "neg"
+    } else {
+        ""
+    };
+    slots[2].update(
+        "MAX HIT",
+        &fmt_diff(wm_diff, "", None),
+        &format!(
+            "{} → {}",
+            fmt_num(d.old_worst_max_hit),
+            fmt_num(d.new_worst_max_hit)
+        ),
+        wm_tone,
+    );
+
+    // 4. Resists / Spirit KPI (accurate old_cap vs new_cap resist uncap check)
+    let res_sum = d.fire_res + d.cold_res + d.light_res + d.chaos_res;
+    let drops_cap = drops_res_cap(
+        d.old_fire_res,
+        d.fire_res_max_old,
+        d.new_fire_res,
+        d.fire_res_max_new,
+    ) || drops_res_cap(
+        d.old_cold_res,
+        d.cold_res_max_old,
+        d.new_cold_res,
+        d.cold_res_max_new,
+    ) || drops_res_cap(
+        d.old_light_res,
+        d.light_res_max_old,
+        d.new_light_res,
+        d.light_res_max_new,
+    );
+    let spirit_break = d.old_spirit_unreserved >= 0.0 && d.new_spirit_unreserved < 0.0;
+    let (r_lbl, r_val, r_sub, r_tone) = if spirit_break {
+        (
+            "SPIRIT ⚠",
+            fmt_diff(d.spirit, "", None),
+            format!("free {:.0}", clean_zero(d.new_spirit_unreserved, 0.5)),
+            "neg",
+        )
+    } else if drops_cap {
+        (
+            "RESISTS ⚠",
+            "UNCAP".to_string(),
+            format!(
+                "F{:.0} C{:.0} L{:.0}",
+                d.new_fire_res, d.new_cold_res, d.new_light_res
+            ),
+            "warn",
+        )
+    } else if d.spirit.abs() >= 1.0 && res_sum.abs() < 5.0 {
+        (
+            "SPIRIT",
+            fmt_diff(d.spirit, "", None),
+            format!("{:.0} → {:.0}", d.old_spirit, d.new_spirit),
+            if d.spirit > 0.0 { "pos" } else { "neg" },
+        )
+    } else {
+        let tone = if res_sum >= 5.0 {
+            "pos"
+        } else if res_sum <= -5.0 {
+            "neg"
+        } else {
+            ""
+        };
+        (
+            "RESISTS",
+            fmt_diff(res_sum, "%", None),
+            format!(
+                "F{:.0} C{:.0} L{:.0}",
+                d.new_fire_res, d.new_cold_res, d.new_light_res
+            ),
+            tone,
+        )
+    };
+    slots[3].update(r_lbl, &r_val, &r_sub, r_tone);
+}
+
+#[allow(dead_code)]
 pub(crate) fn build_hero_kpis(container: &GtkBox, eval: &SlotEvaluation, tips: &TooltipManager) {
     let d = &eval.deltas;
     let eval_rc = Rc::new(eval.clone());

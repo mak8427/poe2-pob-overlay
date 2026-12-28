@@ -88,7 +88,6 @@ impl FileLock {
 
     /// Attempts to acquire an exclusive advisory lock on `<target>.lock` without blocking.
     /// Returns `Ok(None)` when another open file description currently holds the lock.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn try_acquire(target: &Path) -> io::Result<Option<Self>> {
         let file = Self::open_lock_file(target)?;
         #[cfg(unix)]

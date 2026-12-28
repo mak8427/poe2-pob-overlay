@@ -1,13 +1,14 @@
 use crate::config::{AppConfig, ScoringWeights};
+use crate::daemon::sync_shared_economy_into;
 use crate::pob::{PobEngine, is_poe_item};
 use crate::price::PriceService;
-use crate::runtime::{DaemonRuntime, PermitCounter, PermitGuard};
+use crate::runtime::{DaemonRuntime, LazyWorkerPool, PermitCounter, PermitGuard};
 use crate::types::{
     ComparisonResult, ItemRarity, SlotDecision, SlotEvaluation, SlotVerdict, WaystoneSeverity,
 };
 use crate::{
     PriceDispatcher, UiEvent, attach_sell_policy, default_price_options, lock_engine,
-    reload_config_and_notify_ui, resolve_active_league, resolve_league_with_hint,
+    reload_config_and_notify_ui, resolve_active_league_no_reload, resolve_league_with_hint,
     spawn_background_guide_fetch,
 };
 use poe2_core::text::{contains_ascii_ci, round1, round2, starts_with_ascii_ci};
@@ -17,7 +18,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, IoSlice, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -57,7 +58,7 @@ const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEADER_COUNT: usize = 64;
 const MAX_CONCURRENT_CONNS: usize = 16;
 const MAX_BATCH_ITEMS: usize = 100;
-const ENGINE_LOCK_CHUNK_SIZE: usize = 16;
+const ENGINE_LOCK_CHUNK_SIZE: usize = 8;
 const REQUEST_DEADLINE_SECS: u64 = 10;
 const MAX_RANK_CLIENTS: usize = 64;
 
@@ -450,6 +451,13 @@ pub(crate) fn spawn_trade_http_server(
                 }
             };
             println!("poe2-pob-overlay trade ranker listening on http://{addr}/");
+            let worker_pool = LazyWorkerPool::new(
+                "trade-http-req",
+                512 * 1024,
+                MAX_CONCURRENT_CONNS,
+                Duration::from_secs(30),
+                rt.shutdown.clone(),
+            );
             loop {
                 if rt.shutdown.is_requested() {
                     break;
@@ -487,15 +495,11 @@ pub(crate) fn spawn_trade_http_server(
                 let pdisp = price_dispatcher.clone();
                 let conn_state = http_state.clone();
                 let conn_rt = rt.clone();
-                let spawned = thread::Builder::new()
-                    .name("trade-http-req".to_string())
-                    .stack_size(512 * 1024)
-                    .spawn(move || {
-                        let _permit = permit;
-                        handle_connection(stream, eng, psvc, pdisp, conn_state, conn_rt, port);
-                    });
-                if let Err(e) = spawned {
-                    eprintln!("trade_http: failed to spawn request thread: {e}");
+                if let Err(e) = worker_pool.execute(move || {
+                    let _permit = permit;
+                    handle_connection(stream, eng, psvc, pdisp, conn_state, conn_rt, port);
+                }) {
+                    eprintln!("trade_http: failed to dispatch request worker: {e}");
                 }
             }
         });
@@ -663,10 +667,10 @@ fn handle_connection(
     match (hdrs.method.as_str(), clean_path) {
         ("GET", "/") | ("GET", "/setup") => {
             let (summary, div_fb, chaos_fb, league, pending_guide) = {
-                let mut eng = lock_engine(&engine);
+                let mut eng = rt.lock_engine_foreground(&engine);
                 reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
                 let summary = eng.build_summary_for_trade();
-                let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt);
+                let league = resolve_active_league_no_reload(&mut eng, Some(price_svc.as_ref()));
                 let pending = eng.pending_remote_guide_source();
                 (
                     summary,
@@ -694,10 +698,10 @@ fn handle_connection(
         }
         ("GET", "/status") => {
             let (mut summary, div_fb, chaos_fb, league, pending_guide) = {
-                let mut eng = lock_engine(&engine);
+                let mut eng = rt.lock_engine_foreground(&engine);
                 reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
                 let summary = eng.build_summary_for_trade();
-                let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt);
+                let league = resolve_active_league_no_reload(&mut eng, Some(price_svc.as_ref()));
                 let pending = eng.pending_remote_guide_source();
                 (
                     summary,
@@ -850,14 +854,25 @@ fn handle_connection(
                 return;
             }
             let (mut res, price_cfg, league, pending_guide) = {
-                let mut eng = lock_engine(&engine);
+                let mut eng = rt.lock_engine_foreground(&engine);
                 reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
+                let pre_league =
+                    resolve_league_with_hint(&eng.config.price, eng.cached_character_league());
+                sync_shared_economy_into(&mut eng, price_svc.as_ref(), &pre_league);
                 let res = eng.compare(&parsed.raw_text);
                 let price_cfg = eng.config.price.clone();
                 let league = if !res.character.last_league.trim().is_empty() {
-                    resolve_league_with_hint(&price_cfg, &res.character.last_league)
+                    let lg = resolve_league_with_hint(&price_cfg, &res.character.last_league);
+                    if !lg.eq_ignore_ascii_case(&pre_league) {
+                        sync_shared_economy_into(&mut eng, price_svc.as_ref(), &lg);
+                    }
+                    lg
                 } else {
-                    resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt)
+                    let lg = resolve_active_league_no_reload(&mut eng, None);
+                    if !lg.eq_ignore_ascii_case(&pre_league) {
+                        sync_shared_economy_into(&mut eng, price_svc.as_ref(), &lg);
+                    }
+                    lg
                 };
                 let pending = eng.pending_remote_guide_source();
                 (res, price_cfg, league, pending)
@@ -1153,7 +1168,7 @@ fn read_http_body_from<R: BufRead>(
     if hdrs.expect_continue && len > 0 {
         on_continue(reader);
     }
-    let mut body = Vec::with_capacity(len.min(64 * 1024));
+    let mut body = Vec::with_capacity(len.min(512 * 1024));
     let mut remaining = len;
     while remaining > 0 {
         let now = Instant::now();
@@ -1191,6 +1206,35 @@ fn write_http_response(
     write_http_response_to(stream, status, reason, content_type, allowed_origin, body);
 }
 
+fn write_all_vectored_pair<W: Write>(w: &mut W, mut head: &[u8], mut tail: &[u8]) {
+    while !head.is_empty() || !tail.is_empty() {
+        let res = if !head.is_empty() && !tail.is_empty() {
+            let bufs = [IoSlice::new(head), IoSlice::new(tail)];
+            w.write_vectored(&bufs)
+        } else if !head.is_empty() {
+            let bufs = [IoSlice::new(head)];
+            w.write_vectored(&bufs)
+        } else {
+            let bufs = [IoSlice::new(tail)];
+            w.write_vectored(&bufs)
+        };
+        match res {
+            Ok(0) => break,
+            Ok(n) => {
+                if n >= head.len() {
+                    let rem = n - head.len();
+                    head = &[];
+                    tail = &tail[rem.min(tail.len())..];
+                } else {
+                    head = &head[n..];
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
 fn write_http_response_to<W: Write>(
     stream: &mut W,
     status: u16,
@@ -1201,18 +1245,18 @@ fn write_http_response_to<W: Write>(
 ) {
     use std::io::Write as _;
     let include_body = status != 204 && !body.is_empty();
-    let mut buf = Vec::with_capacity(384 + if include_body { body.len() } else { 0 });
-    let _ = write!(buf, "HTTP/1.1 {status} {reason}\r\n");
+    let mut hdr = Vec::with_capacity(384);
+    let _ = write!(hdr, "HTTP/1.1 {status} {reason}\r\n");
     if status != 204 {
         let _ = write!(
-            buf,
+            hdr,
             "Content-Type: {content_type}\r\nContent-Length: {}\r\n",
             body.len()
         );
     }
     if let Some(o) = allowed_origin {
         let _ = write!(
-            buf,
+            hdr,
             "Access-Control-Allow-Origin: {o}\r\n\
              Vary: Origin\r\n\
              Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
@@ -1220,23 +1264,20 @@ fn write_http_response_to<W: Write>(
              Access-Control-Allow-Private-Network: true\r\n"
         );
         if status == 204 {
-            buf.extend_from_slice(b"Access-Control-Max-Age: 600\r\n");
+            hdr.extend_from_slice(b"Access-Control-Max-Age: 600\r\n");
         }
     }
-    buf.extend_from_slice(
+    hdr.extend_from_slice(
         b"X-Content-Type-Options: nosniff\r\n\
          X-Frame-Options: DENY\r\n\
          Content-Security-Policy: frame-ancestors 'none'\r\n",
     );
     if !(status == 204 && allowed_origin.is_some()) {
-        buf.extend_from_slice(b"Cache-Control: no-store\r\n");
+        hdr.extend_from_slice(b"Cache-Control: no-store\r\n");
     }
-    buf.extend_from_slice(b"Connection: close\r\n\r\n");
-    if include_body {
-        buf.extend_from_slice(body);
-    }
-    // Coalesce header + body into a single syscall so TCP Nagle + Delayed-ACK never stall 40 ms.
-    let _ = stream.write_all(&buf);
+    hdr.extend_from_slice(b"Connection: close\r\n\r\n");
+    // Send headers + body via zero-copy `write_vectored` (`writev(2)`) in a single syscall.
+    write_all_vectored_pair(stream, &hdr, if include_body { body } else { &[] });
     let _ = stream.flush();
 }
 
@@ -1252,14 +1293,12 @@ struct BatchBuildSnap {
 
 fn capture_batch_build_snap(eng: &PobEngine) -> BatchBuildSnap {
     let weights = eng.active_profile_weights();
-    let guide_stage = eng
-        .current_guide_progress()
-        .map(|g| g.active_stage_index)
-        .or(eng.active_profile().guide_stage);
+    let profile = eng.active_profile();
+    let guide_stage = eng.current_guide_stage_index().or(profile.guide_stage);
     BatchBuildSnap {
         loaded_path: eng.loaded_path().map(Path::to_path_buf),
         loaded_mtime: eng.loaded_mtime(),
-        preset_name: eng.active_profile().preset,
+        preset_name: profile.preset,
         weight_bits: (
             weights.dps.max(0.1).to_bits(),
             weights.ehp.max(0.1).to_bits(),
@@ -1420,7 +1459,7 @@ fn handle_rank_batch(
         }
         reload_config_and_notify_ui(&mut eng, Some(price_svc), rt);
         let _ = eng.ensure_build_fresh();
-        let league = resolve_active_league(&mut eng, Some(price_svc), rt);
+        let league = resolve_active_league_no_reload(&mut eng, Some(price_svc));
         let pending = eng.pending_remote_guide_source();
         let weights = eng.active_profile_weights();
         let snap = capture_batch_build_snap(&eng);
@@ -1447,7 +1486,7 @@ fn handle_rank_batch(
     } else {
         for (chunk_idx, chunk) in raw_texts.chunks(ENGINE_LOCK_CHUNK_SIZE).enumerate() {
             if chunk_idx > 0 {
-                thread::yield_now();
+                rt.wait_for_foreground_engine_waiters();
             }
             if !http_state.is_rank_gen_current(&client_key, my_gen) {
                 return RankResponse::Cancelled {
@@ -1465,9 +1504,13 @@ fn handle_rank_batch(
                         reason: None,
                     };
                 }
+                let mut pre_league = String::new();
                 if chunk_idx == 0 {
                     reload_config_and_notify_ui(&mut eng, Some(price_svc), rt);
                     let _ = eng.ensure_build_fresh();
+                    pre_league =
+                        resolve_league_with_hint(&eng.config.price, eng.cached_character_league());
+                    sync_shared_economy_into(&mut eng, price_svc, &pre_league);
                 }
                 let pre_snap = capture_batch_build_snap(&eng);
                 if let Some(ref expected) = batch_build_snap
@@ -1498,9 +1541,17 @@ fn handle_rank_batch(
                         (!l.is_empty()).then_some(l)
                     });
                     let league = if let Some(cl) = char_league {
-                        resolve_league_with_hint(&eng.config.price, cl)
+                        let lg = resolve_league_with_hint(&eng.config.price, cl);
+                        if !lg.eq_ignore_ascii_case(&pre_league) {
+                            sync_shared_economy_into(&mut eng, price_svc, &lg);
+                        }
+                        lg
                     } else {
-                        resolve_active_league(&mut eng, Some(price_svc), rt)
+                        let lg = resolve_active_league_no_reload(&mut eng, None);
+                        if !lg.eq_ignore_ascii_case(&pre_league) {
+                            sync_shared_economy_into(&mut eng, price_svc, &lg);
+                        }
+                        lg
                     };
                     let pending_g = eng.pending_remote_guide_source();
                     let weights = eng.active_profile_weights();
@@ -2287,7 +2338,7 @@ fn score_waystone_trade_item(
     } else {
         (warn_count as f64) * 6.0
     };
-    let juice_score = (ws.item_rarity_pct as f64) * 0.20
+    let pre_penalty_juice = (ws.item_rarity_pct as f64) * 0.20
         + (ws.pack_size_pct as f64) * 0.55
         + (ws.waystone_drop_pct as f64) * 0.08
         + (ws.tier.max(0) as f64) * 1.2
@@ -2295,8 +2346,8 @@ fn score_waystone_trade_item(
             15.0
         } else {
             0.0
-        }
-        - blocker_penalty;
+        };
+    let juice_score = pre_penalty_juice - blocker_penalty;
     let score = if unusable {
         -1000.0
     } else {
@@ -2372,7 +2423,7 @@ fn score_waystone_trade_item(
             ehp_inf: false,
             max_hit_pct: 0.0,
             res_bonus: 0.0,
-            qol_bonus: round2(juice_score),
+            qol_bonus: round2(pre_penalty_juice),
             guide_bonus: 0.0,
             fresh_bonus: round2(fresh_bonus),
             blocker_penalty: round2(blocker_penalty),
@@ -2884,7 +2935,7 @@ fn parse_age_hours_static(age_text: &str, online_status: &str) -> (Option<f64>, 
     (hours, tag)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn parse_age_hours(age_text: &str, online_status: &str) -> (Option<f64>, String) {
     let (h, tag) = parse_age_hours_static(age_text, online_status);
     (h, tag.to_string())
@@ -4752,6 +4803,15 @@ mod tests {
                 self.buf.extend_from_slice(data);
                 Ok(data.len())
             }
+            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+                self.writes += 1;
+                let mut total = 0usize;
+                for b in bufs {
+                    self.buf.extend_from_slice(b);
+                    total += b.len();
+                }
+                Ok(total)
+            }
             fn flush(&mut self) -> std::io::Result<()> {
                 Ok(())
             }
@@ -4771,7 +4831,7 @@ mod tests {
         );
         assert_eq!(
             w.writes, 1,
-            "header + body must be coalesced into a single write to prevent Nagle delays"
+            "header + body must be coalesced into a single vectored write to prevent Nagle delays"
         );
         let out = String::from_utf8(w.buf).unwrap();
         assert!(out.starts_with("HTTP/1.1 200 OK\r\n"));
@@ -4785,5 +4845,86 @@ mod tests {
         let h3 = http_state.cached_bookmarklet_href_escaped(47621, 200.0);
         assert!(!Arc::ptr_eq(&h1, &h3));
         assert!(h3.starts_with("javascript:"));
+    }
+
+    #[test]
+    fn waystone_qol_bonus_does_not_double_subtract_blocker_penalty() {
+        let ws_cmp = ComparisonResult {
+            ok: true,
+            item_meta: crate::types::ItemMeta {
+                item_name: "Waystone (Tier 15)".into(),
+                base_name: "Waystone (Tier 15)".into(),
+                rarity: ItemRarity::Rare,
+                ..Default::default()
+            },
+            waystone: Some(crate::types::WaystoneReport {
+                name: "Waystone (Tier 15)".into(),
+                tier: 15,
+                area_level: 79,
+                item_rarity_pct: 100,
+                pack_size_pct: 40,
+                waystone_drop_pct: 200,
+                decision: SlotDecision::Analyze,
+                verdict: crate::types::WaystoneVerdict::Caution,
+                summary: "2 warning mods".into(),
+                mods: vec![
+                    crate::types::WaystoneModRisk {
+                        text: "Monsters deal 30% extra Fire Damage".into(),
+                        severity: WaystoneSeverity::Warn,
+                        reason: "High elemental burst".into(),
+                    },
+                    crate::types::WaystoneModRisk {
+                        text: "Players have -12% to all Maximum Resistances".into(),
+                        severity: WaystoneSeverity::Warn,
+                        reason: "Max res reduction".into(),
+                    },
+                ],
+            }),
+            ..Default::default()
+        };
+        let ws_item = TradeItemInput {
+            id: "ws_warn".into(),
+            name: "Waystone (Tier 15)".into(),
+            base: "Waystone (Tier 15)".into(),
+            price_text: "5 exalted".into(),
+            seller: "Exile".into(),
+            age_text: "5 minutes ago".into(),
+            online_status: "online".into(),
+            raw_text: String::new(),
+        };
+        let w_bal = ScoringWeights::for_preset("balanced");
+        let w_snap = ScoreWeightsSnap {
+            dps: 1.2,
+            ehp: 0.95,
+            max_hit: 0.65,
+        };
+        let rctx = RankContext {
+            focus_skill: None,
+            sort_by: "overall",
+            weights: &w_bal,
+            div_rate: 100.0,
+            chaos_rate: 3.0,
+        };
+        let ranked = score_waystone_trade_item(
+            ws_item,
+            &ws_cmp,
+            ws_cmp.waystone.as_ref().unwrap(),
+            &w_snap,
+            &rctx,
+        );
+        // 2 Warn mods -> blocker_penalty = 12.0; pre_penalty_juice = 100*0.2 + 40*0.55 + 200*0.08 + 15*1.2 = 76.0
+        assert!((ranked.base_score_parts.blocker_penalty - 12.0).abs() < 1e-6);
+        assert!((ranked.base_score_parts.qol_bonus - 76.0).abs() < 1e-6);
+        // Client-side JS computes qol_bonus - blocker_penalty == score (no double subtraction!)
+        let recomputed =
+            round1(ranked.base_score_parts.qol_bonus - ranked.base_score_parts.blocker_penalty);
+        assert!(
+            (recomputed - ranked.score).abs() < 1e-6,
+            "qol_bonus ({}) - blocker_penalty ({}) = {} must equal score ({})",
+            ranked.base_score_parts.qol_bonus,
+            ranked.base_score_parts.blocker_penalty,
+            recomputed,
+            ranked.score
+        );
     }
 }

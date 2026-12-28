@@ -217,15 +217,15 @@ impl<'de> Deserialize<'de> for CategorySubVal {
             ) -> Result<Self::Value, A::Error> {
                 let mut first = None;
                 while let Some(elem) = seq.next_element::<OptLossyString>()? {
-                    if first.is_none()
-                        && let Some(s) = elem.0
-                    {
+                    if let Some(s) = elem.0 {
                         let t = s.trim();
                         if !t.is_empty() {
                             first = Some(t.to_string());
+                            break;
                         }
                     }
                 }
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
                 Ok(CategorySubVal(first))
             }
             fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
@@ -485,13 +485,45 @@ impl<'de> Deserialize<'de> for TradeFetchSocketDto {
                 self,
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
+                enum SockField {
+                    Type,
+                    Attr,
+                    SColour,
+                    Ignore,
+                }
+                impl<'de> Deserialize<'de> for SockField {
+                    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                        struct FieldVis;
+                        impl<'de> serde::de::Visitor<'de> for FieldVis {
+                            type Value = SockField;
+                            fn expecting(
+                                &self,
+                                f: &mut std::fmt::Formatter<'_>,
+                            ) -> std::fmt::Result {
+                                f.write_str("a socket field key")
+                            }
+                            fn visit_str<E: serde::de::Error>(
+                                self,
+                                v: &str,
+                            ) -> Result<Self::Value, E> {
+                                Ok(match v {
+                                    "type" => SockField::Type,
+                                    "attr" => SockField::Attr,
+                                    "sColour" => SockField::SColour,
+                                    _ => SockField::Ignore,
+                                })
+                            }
+                        }
+                        d.deserialize_identifier(FieldVis)
+                    }
+                }
                 let mut out = TradeFetchSocketDto::default();
-                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
-                    match k.as_ref() {
-                        "type" => out.sock_type = map.next_value::<OptLossyString>()?.0,
-                        "attr" => out.attr = map.next_value::<OptLossyString>()?.0,
-                        "sColour" => out.s_colour = map.next_value::<OptLossyString>()?.0,
-                        _ => {
+                while let Some(k) = map.next_key::<SockField>()? {
+                    match k {
+                        SockField::Type => out.sock_type = map.next_value::<OptLossyString>()?.0,
+                        SockField::Attr => out.attr = map.next_value::<OptLossyString>()?.0,
+                        SockField::SColour => out.s_colour = map.next_value::<OptLossyString>()?.0,
+                        SockField::Ignore => {
                             let _ = map.next_value::<serde::de::IgnoredAny>()?;
                         }
                     }
@@ -531,23 +563,88 @@ impl<'de> Deserialize<'de> for TradeFetchGrantedSkillDto {
                 self,
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut vals: Option<Vec<TradeFetchPropVal>> = None;
-                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
-                    if k.as_ref() == "values" {
-                        vals = map.next_value()?;
-                    } else {
-                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                enum GsField {
+                    Values,
+                    Ignore,
+                }
+                impl<'de> Deserialize<'de> for GsField {
+                    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                        struct FieldVis;
+                        impl<'de> serde::de::Visitor<'de> for FieldVis {
+                            type Value = GsField;
+                            fn expecting(
+                                &self,
+                                f: &mut std::fmt::Formatter<'_>,
+                            ) -> std::fmt::Result {
+                                f.write_str("a granted skill field key")
+                            }
+                            fn visit_str<E: serde::de::Error>(
+                                self,
+                                v: &str,
+                            ) -> Result<Self::Value, E> {
+                                Ok(if v == "values" {
+                                    GsField::Values
+                                } else {
+                                    GsField::Ignore
+                                })
+                            }
+                        }
+                        d.deserialize_identifier(FieldVis)
                     }
                 }
-                let first = vals
-                    .and_then(|mut v| {
-                        if v.is_empty() {
-                            None
-                        } else {
-                            Some(v.swap_remove(0).0)
+                struct FirstPropVal(Option<String>);
+                impl<'de> Deserialize<'de> for FirstPropVal {
+                    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                        struct Vis;
+                        impl<'de> serde::de::Visitor<'de> for Vis {
+                            type Value = FirstPropVal;
+                            fn expecting(
+                                &self,
+                                f: &mut std::fmt::Formatter<'_>,
+                            ) -> std::fmt::Result {
+                                f.write_str("a sequence of property values or null")
+                            }
+                            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                                Ok(FirstPropVal(None))
+                            }
+                            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                                Ok(FirstPropVal(None))
+                            }
+                            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                                self,
+                                mut seq: A,
+                            ) -> Result<Self::Value, A::Error> {
+                                let first = seq
+                                    .next_element::<Option<TradeFetchPropVal>>()?
+                                    .flatten()
+                                    .map(|v| v.0)
+                                    .filter(|s| !s.is_empty());
+                                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                                Ok(FirstPropVal(first))
+                            }
+                            fn visit_map<A: serde::de::MapAccess<'de>>(
+                                self,
+                                mut map: A,
+                            ) -> Result<Self::Value, A::Error> {
+                                while map
+                                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                                    .is_some()
+                                {}
+                                Ok(FirstPropVal(None))
+                            }
                         }
-                    })
-                    .filter(|s| !s.is_empty());
+                        d.deserialize_any(Vis)
+                    }
+                }
+                let mut first: Option<String> = None;
+                while let Some(k) = map.next_key::<GsField>()? {
+                    match k {
+                        GsField::Values => first = map.next_value::<FirstPropVal>()?.0,
+                        GsField::Ignore => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
                 Ok(TradeFetchGrantedSkillDto(first))
             }
             fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
@@ -622,17 +719,51 @@ impl<'de> Deserialize<'de> for TradeFetchModDto {
                 self,
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
+                enum ModField {
+                    Description,
+                    Text,
+                    Domain,
+                    Flags,
+                    Ignore,
+                }
+                impl<'de> Deserialize<'de> for ModField {
+                    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                        struct FieldVis;
+                        impl<'de> serde::de::Visitor<'de> for FieldVis {
+                            type Value = ModField;
+                            fn expecting(
+                                &self,
+                                f: &mut std::fmt::Formatter<'_>,
+                            ) -> std::fmt::Result {
+                                f.write_str("a mod object field key")
+                            }
+                            fn visit_str<E: serde::de::Error>(
+                                self,
+                                v: &str,
+                            ) -> Result<Self::Value, E> {
+                                Ok(match v {
+                                    "description" => ModField::Description,
+                                    "text" => ModField::Text,
+                                    "domain" => ModField::Domain,
+                                    "flags" => ModField::Flags,
+                                    _ => ModField::Ignore,
+                                })
+                            }
+                        }
+                        d.deserialize_identifier(FieldVis)
+                    }
+                }
                 let mut desc: Option<String> = None;
                 let mut text: Option<String> = None;
                 let mut domain: Option<String> = None;
                 let mut flags: Option<TradeFetchModFlagsDto> = None;
-                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
-                    match k.as_ref() {
-                        "description" => desc = map.next_value::<OptLossyString>()?.0,
-                        "text" => text = map.next_value::<OptLossyString>()?.0,
-                        "domain" => domain = map.next_value::<OptLossyString>()?.0,
-                        "flags" => flags = map.next_value::<OptModFlags>()?.0,
-                        _ => {
+                while let Some(k) = map.next_key::<ModField>()? {
+                    match k {
+                        ModField::Description => desc = map.next_value::<OptLossyString>()?.0,
+                        ModField::Text => text = map.next_value::<OptLossyString>()?.0,
+                        ModField::Domain => domain = map.next_value::<OptLossyString>()?.0,
+                        ModField::Flags => flags = map.next_value::<OptModFlags>()?.0,
+                        ModField::Ignore => {
                             let _ = map.next_value::<serde::de::IgnoredAny>()?;
                         }
                     }

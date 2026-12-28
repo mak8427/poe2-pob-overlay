@@ -1,5 +1,5 @@
 use poe2_core::config::cache_dir;
-pub use poe2_core::item_text::parse_stack_size;
+use poe2_core::item_text::parse_stack_size;
 use poe2_core::platform::time::now_epoch_secs;
 use poe2_core::platform::{AtomicWriteOptions, atomic_write_file_with};
 use poe2_core::text::contains_ascii_ci;
@@ -12,7 +12,7 @@ use std::fmt::{self, Write as _};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 #[cfg(test)]
 use std::time::UNIX_EPOCH;
 use std::time::{Duration, SystemTime};
@@ -24,7 +24,10 @@ pub enum EconomyError {
         path: PathBuf,
         source: std::io::Error,
     },
-    Json(serde_json::Error),
+    Json {
+        context: String,
+        source: serde_json::Error,
+    },
     Http {
         status: Option<u16>,
         detail: String,
@@ -39,7 +42,13 @@ impl fmt::Display for EconomyError {
             Self::Io { path, source } => {
                 write!(f, "economy I/O error at {}: {source}", path.display())
             }
-            Self::Json(source) => write!(f, "invalid economy JSON: {source}"),
+            Self::Json { context, source } => {
+                if context.is_empty() {
+                    write!(f, "invalid economy JSON: {source}")
+                } else {
+                    write!(f, "invalid economy JSON from {context}: {source}")
+                }
+            }
             Self::Http {
                 status: Some(code),
                 detail,
@@ -60,7 +69,7 @@ impl std::error::Error for EconomyError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::Json(source) => Some(source),
+            Self::Json { source, .. } => Some(source),
             Self::CurlSpawn(source) => Some(source),
             Self::Http { .. } | Self::InvalidData(_) => None,
         }
@@ -69,7 +78,10 @@ impl std::error::Error for EconomyError {
 
 impl From<serde_json::Error> for EconomyError {
     fn from(source: serde_json::Error) -> Self {
-        Self::Json(source)
+        Self::Json {
+            context: String::new(),
+            source,
+        }
     }
 }
 
@@ -216,7 +228,6 @@ impl UniqueMap {
         Self(HashMap::new())
     }
 
-    #[allow(dead_code)]
     pub fn insert(
         &mut self,
         key: String,
@@ -243,25 +254,21 @@ impl UniqueMap {
         self.0.get(key)
     }
 
-    #[allow(dead_code)]
     #[inline]
     pub fn contains_key(&self, key: &str) -> bool {
         self.0.contains_key(key)
     }
 
-    #[allow(dead_code)]
     #[inline]
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
-    #[allow(dead_code)]
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    #[allow(dead_code)]
     pub fn clear(&mut self) {
         self.0.clear();
     }
@@ -274,7 +281,6 @@ impl UniqueMap {
         self.0.shrink_to_fit();
     }
 
-    #[allow(dead_code)]
     pub fn iter(&self) -> impl Iterator<Item = (&String, &[UniqueItemEntry])> {
         self.0.iter().map(|(k, b)| (k, b.as_slice()))
     }
@@ -423,6 +429,43 @@ fn with_lowercase<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
 
 #[inline]
 fn is_non_gear_item_class(item_class: &str) -> bool {
+    if matches!(
+        item_class.trim(),
+        "Rings"
+            | "Amulets"
+            | "Belts"
+            | "Boots"
+            | "Gloves"
+            | "Helmets"
+            | "Body Armours"
+            | "Shields"
+            | "Bucklers"
+            | "Foci"
+            | "Quivers"
+            | "Wands"
+            | "Sceptres"
+            | "Staves"
+            | "Quarterstaves"
+            | "Bows"
+            | "Crossbows"
+            | "Spears"
+            | "Flails"
+            | "Claws"
+            | "Daggers"
+            | "One Hand Swords"
+            | "Two Hand Swords"
+            | "One Hand Axes"
+            | "Two Hand Axes"
+            | "One Hand Maces"
+            | "Two Hand Maces"
+            | "Talismans"
+            | "Jewels"
+            | "Life Flasks"
+            | "Mana Flasks"
+            | "Charms"
+    ) {
+        return false;
+    }
     contains_ascii_ci(item_class, "currency")
         || contains_ascii_ci(item_class, "gem")
         || contains_ascii_ci(item_class, "fragment")
@@ -532,6 +575,22 @@ impl EconomySnapshot {
         self.exchange_items.shrink_to_fit();
         self.uniques.shrink_to_fit();
         self.currency_icons.shrink_to_fit();
+    }
+
+    /// Returns a small currency-rate override map with `"divine"` pinned to `divine_ex`
+    /// whenever `!self.currency_rates_live`, so cold/outage fallback `100.0` entries inside
+    /// `rates_in_ex` never override the caller's live/reference Divine-to-Exalt rate.
+    pub(crate) fn fallback_rates_override(&self, divine_ex: f64) -> Option<HashMap<String, f64>> {
+        if self.currency_rates_live || !divine_ex.is_finite() || divine_ex <= 0.0 {
+            return None;
+        }
+        let mut m = self.rates_in_ex.clone();
+        m.insert("exalted".to_string(), 1.0);
+        m.insert("divine".to_string(), divine_ex);
+        if self.chaos_ex_rate.is_finite() && self.chaos_ex_rate > 0.0 {
+            m.entry("chaos".to_string()).or_insert(self.chaos_ex_rate);
+        }
+        Some(m)
     }
 
     /// `<1 ms` case-insensitive item lookup in the cached economy snapshot (zero heap allocations
@@ -682,10 +741,11 @@ impl EconomySnapshot {
         if trimmed.is_empty() || self.exchange_items.is_empty() {
             return None;
         }
-        let low = trimmed.to_ascii_lowercase();
 
-        // Resolve (input_entry, output_entry) from already-cached `exchange_items`
-        let (input_entry, output_entry) = self.resolve_reforge_pair(&low)?;
+        // Resolve (input_entry, output_entry) from already-cached `exchange_items` without
+        // heap-allocating for ASCII names <= 128 bytes.
+        let (input_entry, output_entry) =
+            with_lowercase(trimmed, |low| self.resolve_reforge_pair(low))?;
         let input_ex = input_entry.price_ex;
         let output_ex = output_entry.price_ex;
         if !input_ex.is_finite() || input_ex <= 0.0 || !output_ex.is_finite() || output_ex <= 0.0 {
@@ -774,11 +834,19 @@ impl EconomySnapshot {
             if low.starts_with("greater ") || low.starts_with("perfect ") {
                 return None;
             }
-            let next_key = format!("greater {low}");
-            return Some((
-                self.exchange_items.get(low)?,
-                self.exchange_items.get(&next_key)?,
-            ));
+            let inp = self.exchange_items.get(low)?;
+            const PREFIX: &[u8] = b"greater ";
+            let out = if PREFIX.len() + low.len() <= 128 {
+                let mut buf = [0u8; 128];
+                buf[..PREFIX.len()].copy_from_slice(PREFIX);
+                buf[PREFIX.len()..PREFIX.len() + low.len()].copy_from_slice(low.as_bytes());
+                let next_key = std::str::from_utf8(&buf[..PREFIX.len() + low.len()]).unwrap_or("");
+                self.exchange_items.get(next_key)?
+            } else {
+                let next_key = format!("greater {low}");
+                self.exchange_items.get(&next_key)?
+            };
+            return Some((inp, out));
         }
 
         // 4. Waystones ladder: Waystone (Tier N) -> Waystone (Tier N+1) for N = 1..=15
@@ -788,11 +856,23 @@ impl EconomySnapshot {
             && let Ok(tier) = inner.trim().parse::<u8>()
             && (1..=15).contains(&tier)
         {
-            let next_key = format!("waystone (tier {})", tier + 1);
-            return Some((
-                self.exchange_items.get(low)?,
-                self.exchange_items.get(&next_key)?,
-            ));
+            let inp = self.exchange_items.get(low)?;
+            let mut buf = [0u8; 32];
+            let mut cur = std::io::Cursor::new(&mut buf[..]);
+            let out = if std::io::Write::write_fmt(
+                &mut cur,
+                format_args!("waystone (tier {})", tier + 1),
+            )
+            .is_ok()
+            {
+                let written = cur.position() as usize;
+                let next_key = std::str::from_utf8(&buf[..written]).unwrap_or("");
+                self.exchange_items.get(next_key)?
+            } else {
+                let next_key = format!("waystone (tier {})", tier + 1);
+                self.exchange_items.get(&next_key)?
+            };
+            return Some((inp, out));
         }
 
         None
@@ -1075,12 +1155,18 @@ fn save_cached_economy(snap: &EconomySnapshot) {
     }
 }
 
+const MAX_ECONOMY_HTTP_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_ECONOMY_STDERR_BYTES: u64 = 64 * 1024;
+
 fn curl_get_bytes(url: &str) -> Result<Vec<u8>, EconomyError> {
-    let out = Command::new("curl")
+    let mut child = Command::new("curl")
         .args([
+            "-q",
             "-sS",
             "-g",
             "-L",
+            "--max-redirs",
+            "3",
             "--proto",
             "=https",
             "--proto-redir",
@@ -1096,27 +1182,62 @@ fn curl_get_bytes(url: &str) -> Result<Vec<u8>, EconomyError> {
             "--",
             url,
         ])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(EconomyError::CurlSpawn)?;
 
-    if !out.status.success() {
+    let max_stdout = MAX_ECONOMY_HTTP_BYTES.saturating_add(32);
+    let child_out = child.stdout.take();
+    let child_err = child.stderr.take();
+
+    let (status_res, stdout, stderr, stdout_exceeded) = std::thread::scope(|scope| {
+        let err_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(r) = child_err {
+                let _ = r.take(MAX_ECONOMY_STDERR_BYTES + 1).read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let mut out_buf = Vec::new();
+        if let Some(r) = child_out {
+            let _ = r.take(max_stdout + 1).read_to_end(&mut out_buf);
+        }
+        let exceeded = (out_buf.len() as u64) > max_stdout;
+        if exceeded {
+            let _ = child.kill();
+        }
+        let st_res = child.wait();
+        let err_buf = err_handle.join().unwrap_or_default();
+        (st_res, out_buf, err_buf, exceeded)
+    });
+
+    if stdout_exceeded {
+        return Err(EconomyError::Http {
+            status: None,
+            detail: format!("response exceeded {MAX_ECONOMY_HTTP_BYTES} byte limit for {url}"),
+        });
+    }
+    let status = status_res.map_err(EconomyError::CurlSpawn)?;
+    if !status.success() {
         return Err(EconomyError::Http {
             status: None,
             detail: format!(
                 "curl error for {url}: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                String::from_utf8_lossy(&stderr).trim()
             ),
         });
     }
-    let split_pos = out
-        .stdout
+    let split_pos = stdout
         .iter()
         .rposition(|&b| b == b'\n')
         .ok_or_else(|| EconomyError::Http {
             status: None,
             detail: format!("unexpected curl output for {url}"),
         })?;
-    let code_str = std::str::from_utf8(&out.stdout[split_pos + 1..])
+    let code_str = std::str::from_utf8(&stdout[split_pos + 1..])
         .unwrap_or("")
         .trim();
     let code: u16 = code_str.parse().unwrap_or(0);
@@ -1126,14 +1247,17 @@ fn curl_get_bytes(url: &str) -> Result<Vec<u8>, EconomyError> {
             detail: url.to_string(),
         });
     }
-    let mut body = out.stdout;
+    let mut body = stdout;
     body.truncate(split_pos);
     Ok(body)
 }
 
 fn curl_get_json(url: &str) -> Result<Value, EconomyError> {
     let body = curl_get_bytes(url)?;
-    Ok(serde_json::from_slice::<Value>(&body)?)
+    serde_json::from_slice::<Value>(&body).map_err(|source| EconomyError::Json {
+        context: url.to_string(),
+        source,
+    })
 }
 
 /// Reads the last auto-detected current PoE 2 league from disk cache without network I/O.
@@ -1251,7 +1375,6 @@ pub fn pick_current_league_from_json(val: &Value) -> Option<String> {
 
 /// Parses a single `poe.ninja` PoE 2 exchange overview payload, handling `core.primary` being
 /// `"exalted"`, `"divine"`, or `"chaos"`.
-#[allow(dead_code)]
 pub fn parse_poe_ninja_overview(val: &Value, category: &str, snap: &mut EconomySnapshot) -> usize {
     let core = val.get("core");
     let primary = core
@@ -1447,7 +1570,6 @@ pub fn parse_poe_ninja_overview(val: &Value, category: &str, snap: &mut EconomyS
 }
 
 /// Parses a `poe2scout` `/Uniques/ByCategory` response page into `snap.uniques`.
-#[allow(dead_code)]
 pub fn parse_poe2scout_uniques(val: &Value, snap: &mut EconomySnapshot) -> (usize, u64) {
     let pages = val.get("Pages").and_then(Value::as_u64).unwrap_or(1);
     let mut added = 0usize;
@@ -1501,7 +1623,6 @@ pub fn parse_poe2scout_uniques(val: &Value, snap: &mut EconomySnapshot) -> (usiz
     (added, pages)
 }
 
-#[allow(dead_code)]
 fn compute_price_log_trend(logs: Option<&Value>) -> Option<f64> {
     let arr = logs?.as_array()?;
     let mut pts: Vec<(&str, usize, f64)> = Vec::with_capacity(arr.len());
@@ -1596,6 +1717,8 @@ struct NinjaOverviewDto {
 struct ScoutPriceLogDto {
     #[serde(default, rename = "Price")]
     price: Option<f64>,
+    #[serde(default, rename = "Time", alias = "time")]
+    time: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1831,25 +1954,29 @@ fn ingest_scout_dto(dto: &ScoutUniquesDto, snap: &mut EconomySnapshot) -> (usize
             .to_string();
         let quantity = item.current_quantity.unwrap_or(0);
         let trend_7d_pct = item.price_logs.as_deref().and_then(|arr| {
-            let mut newest: Option<f64> = None;
-            let mut oldest = 0.0f64;
-            let mut count = 0usize;
-            for log in arr.iter().flatten() {
+            let mut pts: Vec<(&str, usize, f64)> = Vec::with_capacity(arr.len());
+            for (idx, log) in arr.iter().flatten().enumerate() {
                 if let Some(p) = log.price
                     && p.is_finite()
                     && p > 0.0
                 {
-                    if newest.is_none() {
-                        newest = Some(p);
-                    }
-                    oldest = p;
-                    count += 1;
+                    let ts = log.time.as_deref().unwrap_or("");
+                    pts.push((ts, idx, p));
                 }
             }
-            if count < 2 || oldest <= 0.0 {
+            if pts.len() < 2 {
                 return None;
             }
-            let pct = ((newest? - oldest) / oldest) * 100.0;
+            let (oldest, newest) = if pts.iter().all(|(ts, _, _)| !ts.is_empty()) {
+                pts.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+                (pts.first()?.2, pts.last()?.2)
+            } else {
+                (pts.last()?.2, pts.first()?.2)
+            };
+            if oldest <= 0.0 {
+                return None;
+            }
+            let pct = ((newest - oldest) / oldest) * 100.0;
             pct.is_finite().then(|| (pct * 10.0).round() / 10.0)
         });
         let entry = UniqueItemEntry {
@@ -1928,12 +2055,18 @@ pub fn fetch_or_load_economy(
                                 FetchKind::Ninja(_) => {
                                     serde_json::from_slice::<NinjaOverviewDto>(&bytes)
                                         .map(FetchedPayload::Ninja)
-                                        .map_err(EconomyError::Json)
+                                        .map_err(|source| EconomyError::Json {
+                                            context: url.clone(),
+                                            source,
+                                        })
                                 }
                                 FetchKind::ScoutUnique(_) => {
                                     serde_json::from_slice::<ScoutUniquesDto>(&bytes)
                                         .map(FetchedPayload::Scout)
-                                        .map_err(EconomyError::Json)
+                                        .map_err(|source| EconomyError::Json {
+                                            context: url.clone(),
+                                            source,
+                                        })
                                 }
                             });
                             (*kind, parsed)
@@ -2030,7 +2163,12 @@ pub fn fetch_or_load_economy(
                             .iter()
                             .map(|url| {
                                 let bytes = curl_get_bytes(url)?;
-                                Ok(serde_json::from_slice::<ScoutUniquesDto>(&bytes)?)
+                                serde_json::from_slice::<ScoutUniquesDto>(&bytes).map_err(
+                                    |source| EconomyError::Json {
+                                        context: url.clone(),
+                                        source,
+                                    },
+                                )
                             })
                             .collect::<Vec<_>>()
                     }));
@@ -2068,7 +2206,7 @@ pub fn fetch_or_load_economy(
 
     // Merge partial upstream outages with stale_fallback per data source so a poe.ninja
     // or poe2scout hiccup never wipes the healthy cached table, and finalize rate liveness.
-    finalize_snapshot_rates_and_merge(
+    let should_persist = finalize_snapshot_rates_and_merge(
         &mut snap,
         stale_fallback.as_ref(),
         currency_loaded,
@@ -2078,12 +2216,10 @@ pub fn fetch_or_load_economy(
         scout_failures,
     );
 
-    if !snap.currency_rates_live || snap.exchange_items.is_empty() {
-        snap.fetched_epoch = 0;
-    }
-
     snap.shrink_to_fit();
-    save_cached_economy(&snap);
+    if should_persist {
+        save_cached_economy(&snap);
+    }
     Ok(snap)
 }
 
@@ -2123,7 +2259,7 @@ fn finalize_snapshot_rates_and_merge(
     refreshed_ninja_cats: &std::collections::HashSet<&'static str>,
     scout_loaded: usize,
     scout_failures: usize,
-) {
+) -> bool {
     if let Some(stale) = stale_fallback {
         merge_partial_stale_fallback(
             snap,
@@ -2158,6 +2294,17 @@ fn finalize_snapshot_rates_and_merge(
     snap.rates_in_ex
         .entry("chaos".to_string())
         .or_insert(snap.chaos_ex_rate);
+
+    if !snap.currency_rates_live || snap.exchange_items.is_empty() {
+        snap.fetched_epoch = 0;
+        false
+    } else if !currency_loaded || ninja_loaded == 0 {
+        // Never re-stamp days-old fallback currency rates as fresh during a poe.ninja outage.
+        snap.fetched_epoch = stale_fallback.map_or(0, |s| s.fetched_epoch);
+        false
+    } else {
+        true
+    }
 }
 
 fn merge_partial_stale_fallback(
@@ -2199,10 +2346,11 @@ fn merge_partial_stale_fallback(
         snap.currency_icons = stale.currency_icons.clone();
     } else {
         for (k, entry) in &stale.exchange_items {
-            if !refreshed_ninja_cats
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case(&entry.category))
-            {
+            let already_refreshed = refreshed_ninja_cats.contains(entry.category.as_str())
+                || refreshed_ninja_cats
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(&entry.category));
+            if !already_refreshed {
                 snap.exchange_items
                     .entry(k.clone())
                     .or_insert_with(|| entry.clone());
@@ -3241,5 +3389,182 @@ mod tests {
         assert!(ok_snap.rates_in_ex.contains_key("exalted"));
         assert!(!ok_snap.rates_in_ex.contains_key("zero_bad"));
         assert!(!ok_snap.rates_in_ex.contains_key("neg_bad"));
+    }
+
+    #[test]
+    fn r5_6_outage_preserves_stale_epoch_and_skips_re_stamping() {
+        let now = now_epoch_secs();
+        let days_old_epoch = now.saturating_sub(3 * 86_400);
+        let mut stale = EconomySnapshot {
+            league: "Standard".into(),
+            fetched_epoch: days_old_epoch,
+            divine_ex_rate: 310.0,
+            chaos_ex_rate: 10.5,
+            currency_rates_live: true,
+            ..Default::default()
+        };
+        stale.exchange_items.insert(
+            "divine orb".into(),
+            ExchangeItemEntry {
+                name: "Divine Orb".into(),
+                price_ex: 310.0,
+                trend_7d_pct: None,
+                volume: 800.0,
+                category: "Currency".into(),
+                image_url: None,
+            },
+        );
+
+        // poe.ninja outage (currency_loaded=false, ninja_loaded=0) while poe2scout succeeded:
+        // must preserve days-old fetched_epoch and return should_persist=false so old rates
+        // are NEVER re-stamped as fresh!
+        let mut snap_outage = EconomySnapshot {
+            league: "Standard".into(),
+            fetched_epoch: now,
+            divine_ex_rate: 0.0,
+            chaos_ex_rate: 0.0,
+            currency_rates_live: false,
+            rates_in_ex: HashMap::from([("exalted".into(), 1.0)]),
+            ..Default::default()
+        };
+        let empty = std::collections::HashSet::new();
+        let should_persist = finalize_snapshot_rates_and_merge(
+            &mut snap_outage,
+            Some(&stale),
+            false,
+            0,
+            &empty,
+            42,
+            0,
+        );
+        assert!(
+            !should_persist,
+            "poe.ninja outage must skip save_cached_economy"
+        );
+        assert_eq!(
+            snap_outage.fetched_epoch, days_old_epoch,
+            "outage must preserve stale_fallback.fetched_epoch instead of stamping now"
+        );
+        assert!(!snap_outage.is_fresh());
+        assert!(snap_outage.currency_rates_live);
+        assert!((snap_outage.divine_ex_rate - 310.0).abs() < 1e-9);
+
+        // When Currency + ninja DO succeed, fetched_epoch stays fresh and should_persist=true
+        let mut snap_live = EconomySnapshot {
+            league: "Standard".into(),
+            fetched_epoch: now,
+            divine_ex_rate: 330.0,
+            chaos_ex_rate: 11.0,
+            currency_rates_live: false,
+            rates_in_ex: HashMap::from([("exalted".into(), 1.0)]),
+            ..Default::default()
+        };
+        snap_live.exchange_items.insert(
+            "divine orb".into(),
+            ExchangeItemEntry {
+                name: "Divine Orb".into(),
+                price_ex: 330.0,
+                trend_7d_pct: None,
+                volume: 900.0,
+                category: "Currency".into(),
+                image_url: None,
+            },
+        );
+        let refreshed = std::collections::HashSet::from(["Currency"]);
+        let should_persist_live = finalize_snapshot_rates_and_merge(
+            &mut snap_live,
+            Some(&stale),
+            true,
+            1,
+            &refreshed,
+            42,
+            0,
+        );
+        assert!(should_persist_live);
+        assert_eq!(snap_live.fetched_epoch, now);
+        assert!(snap_live.is_fresh());
+    }
+
+    #[test]
+    fn r5_10_ingest_scout_dto_sorts_price_logs_chronologically_matching_value_parser() {
+        // Deliberately unsorted timestamps (oldest in the middle, newest at the end) + lowercase alias
+        let payload = json!({
+            "Pages": 1,
+            "Items": [
+                {
+                    "Name": "Astramentis",
+                    "Type": "Stellar Amulet",
+                    "CurrentPrice": 1500.0,
+                    "CurrentQuantity": 12,
+                    "PriceLogs": [
+                        { "Price": 1200.0, "Time": "2026-04-12T00:00:00Z" },
+                        { "Price": 1000.0, "Time": "2026-04-10T00:00:00Z" },
+                        { "Price": 1500.0, "time": "2026-04-16T00:00:00Z" }
+                    ]
+                },
+                {
+                    "Name": "Timeless Ring",
+                    "Type": "Gold Ring",
+                    "CurrentPrice": 80.0,
+                    "CurrentQuantity": 5,
+                    "PriceLogs": [
+                        { "Price": 80.0 },
+                        { "Price": 100.0 }
+                    ]
+                }
+            ]
+        });
+
+        let mut snap_val = EconomySnapshot::default();
+        parse_poe2scout_uniques(&payload, &mut snap_val);
+
+        let dto: ScoutUniquesDto =
+            serde_json::from_str(&serde_json::to_string(&payload).unwrap()).unwrap();
+        let mut snap_dto = EconomySnapshot::default();
+        ingest_scout_dto(&dto, &mut snap_dto);
+
+        // Oldest is 1000.0 (2026-04-10), newest is 1500.0 (2026-04-16) => +50.0%
+        assert_eq!(snap_dto.uniques["astramentis"][0].trend_7d_pct, Some(50.0));
+        assert_eq!(
+            snap_dto.uniques["astramentis"][0].trend_7d_pct,
+            snap_val.uniques["astramentis"][0].trend_7d_pct
+        );
+        // Without timestamps, preserves newest-first fallback: (80 - 100) / 100 = -20.0%
+        assert_eq!(
+            snap_dto.uniques["timeless ring"][0].trend_7d_pct,
+            Some(-20.0)
+        );
+        assert_eq!(
+            snap_dto.uniques["timeless ring"][0].trend_7d_pct,
+            snap_val.uniques["timeless ring"][0].trend_7d_pct
+        );
+    }
+
+    #[test]
+    fn r4_8c_and_r5_2_error_context_source_and_fallback_rates_override() {
+        let src_err = serde_json::from_str::<Value>("{bad json").unwrap_err();
+        let err = EconomyError::Json {
+            context: "https://poe.ninja/poe2/api/test".to_string(),
+            source: src_err,
+        };
+        assert!(err.to_string().contains("https://poe.ninja/poe2/api/test"));
+        assert!(std::error::Error::source(&err).is_some());
+
+        let cold = EconomySnapshot::default();
+        assert!(!cold.currency_rates_live);
+        let ov = cold
+            .fallback_rates_override(340.0)
+            .expect("non-live snap should return divine override map");
+        assert!((ov["divine"] - 340.0).abs() < 1e-9);
+        assert!((ov["exalted"] - 1.0).abs() < 1e-9);
+
+        let live = EconomySnapshot {
+            currency_rates_live: true,
+            ..Default::default()
+        };
+        assert!(
+            live.fallback_rates_override(340.0).is_none(),
+            "live snap should not allocate an override map"
+        );
     }
 }

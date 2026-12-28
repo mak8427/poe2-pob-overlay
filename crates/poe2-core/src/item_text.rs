@@ -142,7 +142,7 @@ pub fn slot_to_trade2_category_with_subtype(slot: &str, sub_type: Option<&str>) 
         let s_low = slot.trim().to_ascii_lowercase();
         let st_low = st.to_ascii_lowercase();
         if (s_low == "staff" || s_low == "staves" || s_low == "weapon.staff")
-            && (st_low.contains("warstaff") || st_low.contains("quarterstaff"))
+            && (st_low.contains("warsta") || st_low.contains("quartersta"))
         {
             return "weapon.warstaff";
         }
@@ -184,7 +184,8 @@ pub fn slot_to_trade2_category(slot: &str) -> &'static str {
         | "weapon.quarterstaff"
         | "Quarterstaff"
         | "Quarterstaves"
-        | "Warstaff" => {
+        | "Warstaff"
+        | "Warstaves" => {
             return "weapon.warstaff";
         }
         "weapon.sceptre" | "Sceptre" | "Sceptres" => return "weapon.sceptre",
@@ -200,7 +201,7 @@ pub fn slot_to_trade2_category(slot: &str) -> &'static str {
     let low = s.to_ascii_lowercase();
     if low.starts_with("armour.") || low.starts_with("accessory.") || low.starts_with("weapon.") {
         // Unlisted explicit category slug fallback
-        if low.contains("quarterstaff") {
+        if low.contains("quartersta") || low.contains("warsta") {
             return "weapon.warstaff";
         }
     }
@@ -230,7 +231,7 @@ pub fn slot_to_trade2_category(slot: &str) -> &'static str {
         "weapon.crossbow"
     } else if low.contains("bow") {
         "weapon.bow"
-    } else if low.contains("quarterstaff") || low.contains("warstaff") {
+    } else if low.contains("quartersta") || low.contains("warsta") {
         "weapon.warstaff"
     } else if low.contains("staff") || low.contains("stave") {
         "weapon.staff"
@@ -296,7 +297,7 @@ pub fn map_item_class_to_category(item_class: &str) -> &'static str {
         "One Hand Swords" => return "weapon.onesword",
         "Crossbows" => return "weapon.crossbow",
         "Bows" => return "weapon.bow",
-        "Quarterstaves" => return "weapon.warstaff",
+        "Quarterstaves" | "Warstaves" => return "weapon.warstaff",
         "Wands" => return "weapon.wand",
         "Sceptres" => return "weapon.sceptre",
         "Staves" => return "weapon.staff",
@@ -642,16 +643,350 @@ pub fn clean_mod_line(line: &str) -> String {
     .to_string()
 }
 
-/// Cleans a potentially multi-line PoE 2 mod string for the `v3` feature extractor:
-/// collapses whitespace, strips bracket markup, removes trailing `MOD_TAG_SUFFIXES`,
-/// and strips `Alt+Ctrl+C` inline numeric roll ranges `(lo-hi)` / fixed single-number
-/// annotations `(N)` immediately following a digit.
-/// (Intentionally preserves prose parentheticals and non-digit-adjacent parens to remain
-/// 100% bit-identical to `train_pricing_v3.py` on plain `Ctrl+C` and Trade2 JSON lines.)
-pub fn clean_mod_multiline(raw: &str) -> String {
-    let collapsed = collapse_ws(raw);
-    let owned = strip_bracket_markup(&collapsed);
-    let mut s: &str = owned.trim();
+/// Strips `Alt+Ctrl+C` parenthesized numeric ranges and fixed numeric annotations
+/// (e.g. `(10-20)`, `(-15--5)`, `(3)`) from `line` in a UTF-8-safe pass, leaving prose
+/// parentheticals intact.
+pub fn strip_numeric_ranges(line: &str) -> String {
+    if !line.as_bytes().contains(&b'(') {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'('
+            && let Some(rel_end) = line[i + 1..].find(')')
+        {
+            let inner = line[i + 1..i + 1 + rel_end].trim();
+            if is_numeric_paren_annotation(inner) {
+                i += rel_end + 2;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Checks if `line` ends with `tag` (e.g. `"(implicit)"`, `"(rune)"`, `"(enchant)"`),
+/// stripping trailing neutral modifier tags like `(unscalable)` or `(augmented)` first.
+pub fn has_trailing_source_tag(line: &str, tag: &str) -> bool {
+    let mut s = line.trim();
+    loop {
+        if crate::text::ends_with_ascii_ci(s, tag) {
+            return true;
+        }
+        let mut stripped = false;
+        for neutral in [
+            "(unscalable)",
+            "(augmented)",
+            "(unmet)",
+            "(scourged)",
+            "(mutated)",
+        ] {
+            if let Some(prefix) = strip_ascii_suffix_ci(s, neutral) {
+                s = prefix.trim_end();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            return false;
+        }
+    }
+}
+
+fn extract_xml_attr_raw<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let prev_i = i;
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/' || bytes[i] == b'<') {
+            i += 1;
+        }
+        let name_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'=' | b'>' | b'/')
+        {
+            i += 1;
+        }
+        let name = &tag[name_start..i];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < len && bytes[i] == b'=' {
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < len && bytes[i] != quote {
+                    i += 1;
+                }
+                if i < len {
+                    let val = &tag[val_start..i];
+                    i += 1;
+                    if name == attr {
+                        return Some(val);
+                    }
+                }
+            }
+        } else if i < len && bytes[i] == b'>' {
+            i += 1;
+        }
+        if i == prev_i {
+            i += tag[i..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    None
+}
+
+fn parse_weapon_set_from_tag_attrs(attrs: &str) -> Option<u8> {
+    if let Some(ws) = extract_xml_attr_raw(attrs, "weaponSet") {
+        match ws.trim() {
+            "2" => return Some(2),
+            "3" => return Some(3),
+            "1" => return Some(1),
+            _ => {}
+        }
+    }
+    if let Some(use_second) = extract_xml_attr_raw(attrs, "useSecondWeaponSet") {
+        let trimmed = use_second.trim();
+        if trimmed.eq_ignore_ascii_case("true") {
+            return Some(2);
+        }
+        if trimmed.eq_ignore_ascii_case("false") {
+            return Some(1);
+        }
+    }
+    None
+}
+
+/// Resolves the active PoB 2 weapon set (`1`, `2`, or `3`) from `<ItemSet>` and `<Items>`
+/// attribute slices, honoring an explicit `weaponSet` or `useSecondWeaponSet` on the active
+/// `<ItemSet>` before falling back to `<Items>` (default `1`).
+pub fn parse_active_weapon_set_attrs(item_set_attrs: Option<&str>, items_attrs: &str) -> u8 {
+    item_set_attrs
+        .and_then(parse_weapon_set_from_tag_attrs)
+        .or_else(|| parse_weapon_set_from_tag_attrs(items_attrs))
+        .unwrap_or(1)
+}
+
+fn find_open_tag_header<'a>(xml: &'a str, tag_name: &str) -> Option<(&'a str, usize)> {
+    let mut offset = 0usize;
+    let needle_len = tag_name.len();
+    while let Some(rel) = xml[offset..].find('<') {
+        let start = offset + rel + 1;
+        let rest = &xml[start..];
+        if rest.len() >= needle_len
+            && rest.is_char_boundary(needle_len)
+            && &rest[..needle_len] == tag_name
+        {
+            let next_byte = rest.as_bytes().get(needle_len).copied();
+            if next_byte.is_none_or(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/') {
+                let after_name = &rest[needle_len..];
+                if let Some(gt) = after_name.find('>') {
+                    let hdr = &after_name[..gt];
+                    return Some((hdr, start + needle_len + gt + 1));
+                }
+            }
+        }
+        offset = start;
+    }
+    None
+}
+
+/// Parses the active PoB 2 weapon set (`1`, `2`, or `3`) from either a PoB XML snippet/document
+/// containing `<Items>` / `<ItemSet>` tags or a raw tag attribute string.
+///
+/// Honors an explicit `weaponSet` or `useSecondWeaponSet` on the active `<ItemSet>` (matching
+/// `activeItemSet` on `<Items>`, or the first `<ItemSet>` when unset) before falling back to
+/// `<Items>` attributes and finally defaulting to `1`.
+pub fn parse_active_weapon_set(xml: &str) -> u8 {
+    if let Some((items_hdr, body_start)) = find_open_tag_header(xml, "Items") {
+        let active_id = extract_xml_attr_raw(items_hdr, "activeItemSet")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let scope = xml[body_start..]
+            .find("</Items>")
+            .map_or(&xml[body_start..], |end| &xml[body_start..body_start + end]);
+
+        let mut first_set: Option<&str> = None;
+        let mut active_set: Option<&str> = None;
+        let mut pos = 0usize;
+        while let Some((set_hdr, next_pos)) = find_open_tag_header(&scope[pos..], "ItemSet") {
+            if first_set.is_none() {
+                first_set = Some(set_hdr);
+            }
+            if let Some(want_id) = active_id
+                && extract_xml_attr_raw(set_hdr, "id").is_some_and(|id| id.trim() == want_id)
+            {
+                active_set = Some(set_hdr);
+                break;
+            }
+            pos += next_pos;
+        }
+        return parse_active_weapon_set_attrs(active_set.or(first_set), items_hdr);
+    }
+    if let Some((set_hdr, _)) = find_open_tag_header(xml, "ItemSet") {
+        return parse_weapon_set_from_tag_attrs(set_hdr).unwrap_or(1);
+    }
+    parse_weapon_set_from_tag_attrs(xml).unwrap_or(1)
+}
+
+struct ModNumericSpan {
+    start: usize,
+    end: usize,
+    val: f64,
+    had_plus: bool,
+    was_neg: bool,
+    is_float: bool,
+}
+
+fn extract_mod_numeric_spans(s: &str) -> Vec<ModNumericSpan> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        let is_signed = (b == b'+' || b == b'-')
+            && i + 1 < len
+            && bytes[i + 1].is_ascii_digit()
+            && (i == 0 || !bytes[i - 1].is_ascii_digit());
+        if b.is_ascii_digit() || is_signed {
+            let start = i;
+            let had_plus = b == b'+';
+            let was_neg = b == b'-';
+            if had_plus || was_neg {
+                i += 1;
+            }
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let mut is_float = false;
+            if i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                is_float = true;
+                i += 1;
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if let Ok(val) = s[start..i].parse::<f64>()
+                && val.is_finite()
+            {
+                spans.push(ModNumericSpan {
+                    start,
+                    end: i,
+                    val,
+                    had_plus,
+                    was_neg,
+                    is_float,
+                });
+            }
+        } else {
+            i += 1;
+        }
+    }
+    spans
+}
+
+/// UTF-8-safe arithmetic merge/subtraction of two same-skeleton PoE 2 modifier lines
+/// (`a + sign * b` for each numeric span).
+///
+/// Returns `None` if the lines have no numbers or different numeric span counts.
+/// When `sign < 0.0` and every resulting value cancels to ~0 (`|v| <= 0.05`), returns
+/// `Some(String::new())` to signal full removal of the modifier line.
+pub fn add_same_skeleton_mod_lines(a: &str, b: &str, sign: f64) -> Option<String> {
+    use std::fmt::Write as _;
+
+    if !sign.is_finite() {
+        return None;
+    }
+    let sa = extract_mod_numeric_spans(a);
+    let sb = extract_mod_numeric_spans(b);
+    if sa.is_empty() || sa.len() != sb.len() {
+        return None;
+    }
+
+    let mut out = String::with_capacity(a.len() + 8);
+    let mut cursor = 0usize;
+    let mut any_nonzero = false;
+
+    for (pa, pb) in sa.iter().zip(sb.iter()) {
+        out.push_str(&a[cursor..pa.start]);
+        let raw_val = pa.val + sign * pb.val;
+        let val = if pa.was_neg || pa.val < 0.0 || pb.val < 0.0 {
+            raw_val
+        } else {
+            raw_val.max(0.0)
+        };
+        if val.abs() > 0.05 {
+            any_nonzero = true;
+        }
+        let clean_val = if val.abs() < 1e-9 { 0.0 } else { val };
+        if (pa.had_plus || pb.had_plus) && clean_val >= 0.0 {
+            out.push('+');
+        }
+        if !pa.is_float && !pb.is_float && (clean_val - clean_val.round()).abs() < 1e-6 {
+            let _ = write!(out, "{}", clean_val.round() as i64);
+        } else {
+            let formatted = format!("{clean_val:.2}");
+            let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+            if trimmed == "-0" {
+                out.push('0');
+            } else {
+                out.push_str(trimmed);
+            }
+        }
+        cursor = pa.end;
+    }
+    out.push_str(&a[cursor..]);
+
+    if sign < 0.0 && !any_nonzero {
+        return Some(String::new());
+    }
+    Some(out)
+}
+
+/// Zero-allocation (once `scratch_a`/`scratch_b` have capacity) multi-line PoE 2 mod cleaner
+/// matching [`clean_mod_multiline`] bit-for-bit.
+pub fn clean_mod_multiline_into<'a>(
+    raw: &'a str,
+    scratch_a: &'a mut String,
+    scratch_b: &'a mut String,
+) -> &'a str {
+    scratch_a.clear();
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                scratch_a.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            scratch_a.push(ch);
+            prev_ws = false;
+        }
+    }
+    if scratch_a.ends_with(' ') {
+        scratch_a.pop();
+    }
+
+    let (src, dst): (&str, &mut String) = if scratch_a.contains('[') {
+        strip_bracket_markup_into(scratch_a, scratch_b);
+        (scratch_b.as_str(), scratch_a)
+    } else {
+        (scratch_a.as_str(), scratch_b)
+    };
+
+    let mut s = src.trim();
     if s.ends_with(')') {
         loop {
             let mut stripped = false;
@@ -668,10 +1003,11 @@ pub fn clean_mod_multiline(raw: &str) -> String {
         }
     }
     if !s.contains('(') {
-        return s.to_string();
+        return s;
     }
+
+    dst.clear();
     let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'('
@@ -686,18 +1022,29 @@ pub fn clean_mod_multiline(raw: &str) -> String {
             }
         }
         let ch = s[i..].chars().next().unwrap_or(' ');
-        out.push(ch);
+        dst.push(ch);
         i += ch.len_utf8();
     }
-    out.trim().to_string()
+    dst.trim()
 }
 
-/// Normalizes a cleaned modifier string into its lowercase `#`-placeholder skeleton
-/// (exact mirror of `tests/pricing_common.py::normalize_mod_skeleton`).
-pub fn normalize_mod_skeleton(cleaned: &str) -> String {
-    let low = cleaned.to_lowercase();
+/// Cleans a potentially multi-line PoE 2 mod string for the `v3` feature extractor:
+/// collapses whitespace, strips bracket markup, removes trailing `MOD_TAG_SUFFIXES`,
+/// and strips `Alt+Ctrl+C` inline numeric roll ranges `(lo-hi)` / fixed single-number
+/// annotations `(N)` immediately following a digit.
+/// (Intentionally preserves prose parentheticals and non-digit-adjacent parens to remain
+/// 100% bit-identical to `train_pricing_v3.py` on plain `Ctrl+C` and Trade2 JSON lines.)
+pub fn clean_mod_multiline(raw: &str) -> String {
+    let mut scratch_a = String::with_capacity(raw.len());
+    let mut scratch_b = String::new();
+    clean_mod_multiline_into(raw, &mut scratch_a, &mut scratch_b).to_string()
+}
+
+/// Normalizes an already-lowercased modifier string into its `#`-placeholder skeleton
+/// inside `out` with zero heap allocations once `out` has capacity.
+pub fn normalize_mod_skeleton_from_low_into(low: &str, out: &mut String) {
+    out.clear();
     let bytes = low.as_bytes();
-    let mut out = String::with_capacity(low.len());
     let mut i = 0usize;
     let mut prev_ws = true;
     while i < bytes.len() {
@@ -735,6 +1082,14 @@ pub fn normalize_mod_skeleton(cleaned: &str) -> String {
     if out.ends_with(' ') {
         out.pop();
     }
+}
+
+/// Normalizes a cleaned modifier string into its lowercase `#`-placeholder skeleton
+/// (exact mirror of `tests/pricing_common.py::normalize_mod_skeleton`).
+pub fn normalize_mod_skeleton(cleaned: &str) -> String {
+    let low = cleaned.to_lowercase();
+    let mut out = String::with_capacity(low.len());
+    normalize_mod_skeleton_from_low_into(&low, &mut out);
     out
 }
 
@@ -902,5 +1257,113 @@ mod tests {
         assert_eq!(first_signed_num("no numbers here"), None);
         assert!((parse_range_avg("Adds 10 to 20 Fire Damage") - 15.0).abs() < 1e-9);
         assert!((parse_range_avg("10-20, 30-50") - 55.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn warstaves_and_quarterstaves_map_to_weapon_warstaff() {
+        for input in [
+            "Warstaves",
+            "Warstaff",
+            "warstaves",
+            "Quarterstaves",
+            "Quarterstaff",
+            "Expert Warstaves",
+            "weapon.warstaves",
+            "weapon.quarterstaves",
+        ] {
+            assert_eq!(
+                slot_to_trade2_category(input),
+                "weapon.warstaff",
+                "slot_to_trade2_category({input:?})"
+            );
+        }
+        assert_eq!(
+            slot_to_trade2_category_with_subtype("Staves", Some("Warstaves")),
+            "weapon.warstaff"
+        );
+        assert_eq!(slot_to_trade2_category("Staves"), "weapon.staff");
+        assert_eq!(slot_to_trade2_category("Staff"), "weapon.staff");
+        assert_eq!(map_item_class_to_category("Warstaves"), "weapon.warstaff");
+    }
+
+    #[test]
+    fn shared_utf8_mod_helpers_and_weapon_set_parser() {
+        // strip_numeric_ranges preserves UTF-8 and prose parentheticals
+        assert_eq!(
+            strip_numeric_ranges("+75(70-80) to maximum Life — Über (if you've Killed Recently)"),
+            "+75 to maximum Life — Über (if you've Killed Recently)"
+        );
+
+        // has_trailing_source_tag strips neutral markers first
+        assert!(has_trailing_source_tag(
+            "+30 to maximum Life (implicit) (unscalable) (augmented)",
+            "(implicit)"
+        ));
+        assert!(has_trailing_source_tag(
+            "+12% to Fire Resistance (rune) (mutated)",
+            "(rune)"
+        ));
+        assert!(!has_trailing_source_tag(
+            "+30 to maximum Life (fractured)",
+            "(implicit)"
+        ));
+
+        // parse_active_weapon_set honors active ItemSet override over Items parent
+        let xml_override = r#"<PathOfBuilding>
+  <Items activeItemSet="1" useSecondWeaponSet="true">
+    <ItemSet id="1" useSecondWeaponSet="false"/>
+  </Items>
+</PathOfBuilding>"#;
+        assert_eq!(parse_active_weapon_set(xml_override), 1);
+
+        let xml_set2 = r#"<Items activeItemSet="2" useSecondWeaponSet="false">
+    <ItemSet id="1" weaponSet="1"/>
+    <ItemSet id="2" weaponSet="2"/>
+</Items>"#;
+        assert_eq!(parse_active_weapon_set(xml_set2), 2);
+        assert_eq!(parse_active_weapon_set(r#"useSecondWeaponSet="true""#), 2);
+
+        // add_same_skeleton_mod_lines is 100% UTF-8 safe (em-dash, multiplication sign, accented chars)
+        assert_eq!(
+            add_same_skeleton_mod_lines(
+                "+45 to maximum Life — Über ×2",
+                "+30 to maximum Life — Über ×1",
+                1.0,
+            ),
+            Some("+75 to maximum Life — Über ×3".to_string())
+        );
+        assert_eq!(
+            add_same_skeleton_mod_lines(
+                "Adds 10 to 20 Fire Damage",
+                "Adds 5 to 15 Fire Damage",
+                1.0
+            ),
+            Some("Adds 15 to 35 Fire Damage".to_string())
+        );
+        assert_eq!(
+            add_same_skeleton_mod_lines("+50 to maximum Life — é", "+50 to maximum Life — é", -1.0),
+            Some(String::new())
+        );
+        assert_eq!(
+            add_same_skeleton_mod_lines("No numbers", "Still none", 1.0),
+            None
+        );
+
+        // Zero-alloc clean_mod_multiline_into + normalize_mod_skeleton_from_low_into parity
+        let mut a = String::new();
+        let mut b = String::new();
+        let mut skel = String::new();
+        for raw in [
+            "  +45% to [Resistances|Fire Resistance]\n (fractured) ",
+            "+75(70-80) to maximum Life (forgemarked)",
+            "15% increased Attack Speed (if you've Killed Recently)",
+        ] {
+            let expected_clean = clean_mod_multiline(raw);
+            let got_clean = clean_mod_multiline_into(raw, &mut a, &mut b);
+            assert_eq!(got_clean, expected_clean);
+            let low = got_clean.to_lowercase();
+            normalize_mod_skeleton_from_low_into(&low, &mut skel);
+            assert_eq!(skel, normalize_mod_skeleton(&expected_clean));
+        }
     }
 }

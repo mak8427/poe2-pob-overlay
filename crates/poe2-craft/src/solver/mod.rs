@@ -38,7 +38,7 @@ use crate::item_state::{CraftItemState, ItemRarity, ResolvedCraftMod};
 use crate::rules::AbyssalBoneTier;
 use crate::sim::{McVerificationReport, verify_policy_mc};
 use crate::wallet::{BudgetMode, WalletState, WalletValuationMode};
-use crate::weights::{ALPHA_HI, ALPHA_LO, WeightProvenance, WeightTable, tier_decay_prior};
+use crate::weights::{WeightProvenance, WeightTable};
 use poe2_core::item_text::slot_to_trade2_category_with_subtype;
 use poe2_core::url::{TRADE2_SEARCH_BASE, percent_encode_component};
 use poe2_price::economy::EconomySnapshot;
@@ -1343,13 +1343,4 @@ fn infer_trade2_subtype_from_base(base_name: Option<&str>) -> Option<&'static st
     } else {
         None
     }
-}
-
-// Suppress unused import warnings for sensitivity helpers used in tests / extensions.
-#[allow(dead_code)]
-fn _keep_alpha_bounds_referenced() -> (f64, f64) {
-    (
-        tier_decay_prior(1, 5, ALPHA_LO),
-        tier_decay_prior(1, 5, ALPHA_HI),
-    )
 }

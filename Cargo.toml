@@ -86,8 +86,10 @@ gtk4.workspace = true
 gtk4-layer-shell.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-toml.workspace = true
 anyhow.workspace = true
+
+[dev-dependencies]
+toml.workspace = true
 
 [lints]
 workspace = true
@@ -102,11 +104,17 @@ opt-level = 2
 opt-level = 2
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "thin"
 codegen-units = 16
 panic = "unwind"
 strip = true
+
+[profile.release.package.poe2-price]
+opt-level = 3
+
+[profile.release.package.poe2-craft]
+opt-level = 3
 
 # Optional maximum-optimization profile for official distribution tarballs.
 [profile.release-dist]

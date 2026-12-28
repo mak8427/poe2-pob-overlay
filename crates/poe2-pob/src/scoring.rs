@@ -90,14 +90,40 @@ pub(crate) struct RotationContext<'a> {
 }
 
 impl RotationContext<'_> {
+    #[inline]
+    fn with_lower_trimmed<R>(skill_name: &str, f: impl FnOnce(&str) -> R) -> R {
+        let trimmed = skill_name.trim();
+        if trimmed.is_ascii() {
+            if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+                return f(trimmed);
+            }
+            if trimmed.len() <= 128 {
+                let mut buf = [0u8; 128];
+                for (dst, &src) in buf.iter_mut().zip(trimmed.as_bytes()) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                let lower = std::str::from_utf8(&buf[..trimmed.len()]).unwrap_or(trimmed);
+                return f(lower);
+            }
+        }
+        let owned = trimmed.to_ascii_lowercase();
+        f(&owned)
+    }
+
     pub(crate) fn user_override(&self, skill_name: &str) -> Option<bool> {
-        let key = skill_name.trim().to_ascii_lowercase();
-        self.user_overrides.get(&key).copied()
+        if self.user_overrides.is_empty() {
+            return None;
+        }
+        Self::with_lower_trimmed(skill_name, |key| self.user_overrides.get(key).copied())
     }
 
     fn skill_types(&self, skill_name: &str) -> Option<&[String]> {
-        let key = skill_name.trim().to_ascii_lowercase();
-        self.skill_types_by_name.get(&key).map(Vec::as_slice)
+        if self.skill_types_by_name.is_empty() {
+            return None;
+        }
+        Self::with_lower_trimmed(skill_name, |key| {
+            self.skill_types_by_name.get(key).map(Vec::as_slice)
+        })
     }
 }
 
@@ -154,12 +180,8 @@ pub(crate) fn is_dps_rotation_skill_with_context(
     sk.base_speed > 0.0 || sk.base_dot_dps > 0.0
 }
 
-#[allow(dead_code)]
-fn is_dps_rotation_skill(sk: &SkillDelta) -> bool {
-    is_dps_rotation_skill_with_context(sk, None)
-}
-
-#[allow(dead_code, clippy::too_many_arguments)]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_slot(
     character: &CharacterInfo,
     item_meta: &ItemMeta,
@@ -201,8 +223,41 @@ pub(crate) fn evaluate_slot_with_rotation(
     unequips_offhand: Option<String>,
     old: &HashMap<String, f64>,
     new: HashMap<String, f64>,
+    skills: Vec<SkillDelta>,
+    rotation: Option<&RotationContext<'_>>,
+) -> SlotEvaluation {
+    evaluate_slot_with_rotation_opts(
+        character,
+        item_meta,
+        weights,
+        guide_match,
+        ranked_affixes,
+        slot,
+        equipped_name,
+        unequips_offhand,
+        old,
+        new,
+        skills,
+        rotation,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_slot_with_rotation_opts(
+    character: &CharacterInfo,
+    item_meta: &ItemMeta,
+    weights: &poe2_core::config::ScoringWeights,
+    guide_match: Option<GuideItemMatch>,
+    ranked_affixes: Vec<RankedAffix>,
+    slot: String,
+    equipped_name: String,
+    unequips_offhand: Option<String>,
+    old: &HashMap<String, f64>,
+    new: HashMap<String, f64>,
     mut skills: Vec<SkillDelta>,
     rotation: Option<&RotationContext<'_>>,
+    include_advice: bool,
 ) -> SlotEvaluation {
     // Compare `new_dps` using the EXACT same metric key as `old_dps` when `old_dps > 0.0`!
     let (dps_key, old_dps) = pick_dps(old);
@@ -589,19 +644,23 @@ pub(crate) fn evaluate_slot_with_rotation(
         (SlotVerdict::MixedDown, "▼ TRADE-OFF DOWN")
     };
 
-    let advice = build_advice(
-        character,
-        item_meta,
-        guide_match.as_ref(),
-        &slot,
-        &equipped_name,
-        unequips_offhand.as_deref(),
-        &d,
-        (fire_cap_old, cold_cap_old, light_cap_old),
-        &skills,
-        verdict,
-        ignore_attr_reqs,
-    );
+    let advice = if include_advice {
+        build_advice(
+            character,
+            item_meta,
+            guide_match.as_ref(),
+            &slot,
+            &equipped_name,
+            unequips_offhand.as_deref(),
+            &d,
+            (fire_cap_old, cold_cap_old, light_cap_old),
+            &skills,
+            verdict,
+            ignore_attr_reqs,
+        )
+    } else {
+        Vec::new()
+    };
 
     let (decision, badge, blockers) = classify_decision(
         character,

@@ -63,87 +63,6 @@ pub(super) fn detect_hybrid_ambiguity(
 
     // 1. Pool-backed overflow check: aggregate across ALL overflowing non-Desecrated,
     //    non-Essence-only mods (unscaling Catalyst-boosted rolls before checking ranges!).
-    if let Some(p) = pool {
-        let tag_refs: HashSet<&str> = effective_tags.iter().map(String::as_str).collect();
-        for m in mods {
-            if m.is_unrevealed_desecrated
-                || m.is_desecrated
-                || m.is_fractured
-                || m.line.contains('\n')
-                || m.mod_id
-                    .as_deref()
-                    .is_some_and(|id| id.starts_with("Essence"))
-            {
-                continue;
-            }
-            let nums = extract_rolled_numbers(&m.line);
-            if nums.is_empty() {
-                continue;
-            }
-            let skel = normalize_stat_skeleton(&m.line);
-            let Some((_, cand_idxs, _)) = p.stat_skeleton_lookup(&skel) else {
-                continue;
-            };
-            let mut saw_elig = false;
-            let mut any_contained = false;
-            for &idx in cand_idxs {
-                let c = &p.mods[idx as usize];
-                if c.pool != ModPoolKind::Item {
-                    continue;
-                }
-                let fits_single_line = if c.stats.len() == 1 {
-                    mod_stat_ranges_contain_scaled(Some(p), c, &nums, catalyst)
-                } else {
-                    // For multi-line hybrids sharing this stat line, check ONLY the matching stat's
-                    // range so an unmerged 2nd line of a hybrid (e.g. `+55 Acc` fitting `41-60`)
-                    // is NOT falsely flagged as overflowing!
-                    nums.first().is_some_and(|&v| {
-                        c.stats.iter().enumerate().any(|(si, st)| {
-                            normalize_stat_skeleton(st) == skel
-                                && first_stat_range_of_scaled(p, c, si, catalyst)
-                                    .is_some_and(|r| range_contains(r, v))
-                        })
-                    })
-                };
-                let is_essence_only = !p.mod_has_positive_weight(c)
-                    && (c.id.starts_with("Essence")
-                        || c.name.eq_ignore_ascii_case("of the Essence")
-                        || c.name.eq_ignore_ascii_case("Essence"));
-                if is_essence_only {
-                    if fits_single_line {
-                        any_contained = true;
-                        break;
-                    }
-                    continue;
-                }
-                if p.is_mod_eligible(c, &tag_refs) && (ilvl == 0 || c.level <= ilvl) {
-                    saw_elig = true;
-                    if fits_single_line {
-                        any_contained = true;
-                        break;
-                    }
-                }
-            }
-            if saw_elig && !any_contained {
-                let (min_lvl, slot) = estimate_overflow_bounds(
-                    p,
-                    mods,
-                    m,
-                    &tag_refs,
-                    ilvl,
-                    rare_max_prefixes,
-                    rare_max_suffixes,
-                    catalyst,
-                );
-                merge_ambig(min_lvl, slot, &[m.index]);
-            }
-        }
-    }
-
-    // 2. Hybrid pair decomposition: dynamically derived from multi-line eligible pool mods when
-    //    `pool` is loaded (covering all PoE 2 hybrids including `dex_int_armour`, Flat+% defence,
-    //    Sceptre `% Spirit + Mana`, `+Acc + Light Radius`, `% Mana Regen + Light Radius`, and
-    //    `% Armour/Eva/ES + Stun Threshold`), with expanded heuristic pairs when `pool` is `None`.
     let Some(p) = pool else {
         let classic_pairs = find_classic_hybrid_pairs(mods);
         if classic_pairs.is_empty() {
@@ -175,13 +94,136 @@ pub(super) fn detect_hybrid_ambiguity(
         );
     };
 
+    // Precompute `tag_refs`, flattened `item_sublines`, and `entry_sids` ONCE per call!
     let tag_refs: HashSet<&str> = effective_tags.iter().map(String::as_str).collect();
-    let candidate_pairs = find_pool_hybrid_pairs(p, mods, &tag_refs, ilvl);
+    let mut item_sublines: Vec<ItemSubline> = Vec::with_capacity(mods.len() * 2);
+    for m in mods {
+        if m.is_unrevealed_desecrated || m.is_desecrated || m.is_fractured {
+            continue;
+        }
+        for sub in m.line.lines() {
+            let t = sub.trim();
+            if !t.is_empty() {
+                let skel = normalize_stat_skeleton(t);
+                let sid = p.stat_skeleton_id(&skel);
+                let first_num = extract_rolled_numbers(t).first().copied();
+                item_sublines.push(ItemSubline {
+                    mod_index: m.index,
+                    slot: m.slot,
+                    skel,
+                    sid,
+                    first_num,
+                });
+            }
+        }
+    }
+    let entry_sids: Vec<Option<u32>> = item_sublines.iter().map(|e| e.sid).collect();
+
+    for m in mods {
+        if m.is_unrevealed_desecrated
+            || m.is_desecrated
+            || m.is_fractured
+            || m.line.contains('\n')
+            || m.mod_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("Essence"))
+        {
+            continue;
+        }
+        let nums = extract_rolled_numbers(&m.line);
+        if nums.is_empty() {
+            continue;
+        }
+        let skel = item_sublines
+            .iter()
+            .find(|e| e.mod_index == m.index)
+            .map(|e| e.skel.as_str());
+        let owned_skel;
+        let skel_ref = match skel {
+            Some(s) => s,
+            None => {
+                owned_skel = normalize_stat_skeleton(&m.line);
+                &owned_skel
+            }
+        };
+        let Some((my_sid, cand_idxs, _)) = p.stat_skeleton_lookup(skel_ref) else {
+            continue;
+        };
+        let mut saw_elig = false;
+        let mut any_contained = false;
+        for &idx in cand_idxs {
+            let c = &p.mods[idx as usize];
+            if c.pool != ModPoolKind::Item {
+                continue;
+            }
+            let fits_single_line = if c.stats.len() == 1 {
+                mod_stat_ranges_contain_scaled(Some(p), c, &nums, catalyst)
+            } else {
+                // For multi-line hybrids sharing this stat line, check ONLY the matching stat's
+                // range using interned `mod_stat_skel_ids` (zero per-stat skeleton allocations!).
+                nums.first().is_some_and(|&v| {
+                    if let Some(m_sids) = p.mod_stat_skel_ids(c) {
+                        m_sids.iter().enumerate().any(|(si, &sid)| {
+                            sid == my_sid
+                                && first_stat_range_of_scaled(p, c, si, catalyst)
+                                    .is_some_and(|r| range_contains(r, v))
+                        })
+                    } else {
+                        c.stats.iter().enumerate().any(|(si, st)| {
+                            normalize_stat_skeleton(st) == skel_ref
+                                && first_stat_range_of_scaled(p, c, si, catalyst)
+                                    .is_some_and(|r| range_contains(r, v))
+                        })
+                    }
+                })
+            };
+            let is_essence_only = !p.mod_has_positive_weight(c)
+                && (c.id.starts_with("Essence")
+                    || c.name.eq_ignore_ascii_case("of the Essence")
+                    || c.name.eq_ignore_ascii_case("Essence"));
+            if is_essence_only {
+                if fits_single_line {
+                    any_contained = true;
+                    break;
+                }
+                continue;
+            }
+            if p.is_mod_eligible(c, &tag_refs) && (ilvl == 0 || c.level <= ilvl) {
+                saw_elig = true;
+                if fits_single_line {
+                    any_contained = true;
+                    break;
+                }
+            }
+        }
+        if saw_elig && !any_contained {
+            let (min_lvl, slot) = estimate_overflow_bounds(
+                p,
+                m,
+                skel_ref,
+                &item_sublines,
+                &tag_refs,
+                ilvl,
+                rare_max_prefixes,
+                rare_max_suffixes,
+                catalyst,
+            );
+            merge_ambig(min_lvl, slot, &[m.index]);
+        }
+    }
+
+    // 2. Hybrid pair decomposition: dynamically derived from multi-line eligible pool mods
+    //    (covering all PoE 2 hybrids including `dex_int_armour`, Flat+% defence,
+    //    Sceptre `% Spirit + Mana`, `+Acc + Light Radius`, `% Mana Regen + Light Radius`, and
+    //    `% Armour/Eva/ES + Stun Threshold`).
+    let candidate_pairs = find_pool_hybrid_pairs(p, &item_sublines, &entry_sids, &tag_refs, ilvl);
     for pair in candidate_pairs {
         if let Some((pair_min_ilvl, pair_slot)) = solve_hybrid_pair_ambiguity(
             p,
             mods,
             &pair,
+            &item_sublines,
+            &entry_sids,
             &tag_refs,
             ilvl,
             rare_max_prefixes,
@@ -219,13 +261,22 @@ pub(super) fn detect_hybrid_ambiguity(
     }
 }
 
+pub(super) struct ItemSubline {
+    pub(super) mod_index: usize,
+    pub(super) slot: AffixSlot,
+    pub(super) skel: String,
+    pub(super) sid: Option<u32>,
+    pub(super) first_num: Option<f64>,
+}
+
 pub(super) struct HybridPairRef {
     /// Index of the mod carrying stat A.
     pub(super) idx_a: usize,
     /// Index of the mod carrying stat B (`== idx_a` if already merged into one 2-line mod).
     pub(super) idx_b: usize,
-    pub(super) line_a: String,
-    pub(super) line_b: String,
+    /// Precomputed subline indices in `item_sublines` (or `None` in pool-less fallback).
+    pub(super) entry_a: Option<usize>,
+    pub(super) entry_b: Option<usize>,
     /// Conservative slot hint used only when `CraftPool` is unavailable (`None`).
     fallback_slot: Option<AffixSlot>,
 }
@@ -281,34 +332,19 @@ pub(super) fn all_other_sids_present(
 /// that all sibling stat skeletons of 3-stat hybrids also exist on the item).
 fn find_pool_hybrid_pairs(
     pool: &CraftPool,
-    mods: &[ResolvedCraftMod],
+    entries: &[ItemSubline],
+    entry_sids: &[Option<u32>],
     tag_refs: &HashSet<&str>,
     ilvl: u8,
 ) -> Vec<HybridPairRef> {
-    let mut entries: Vec<(usize, String, Option<u32>)> = Vec::new();
-    for m in mods {
-        if m.is_unrevealed_desecrated || m.is_desecrated || m.is_fractured {
-            continue;
-        }
-        for sub in m.line.lines() {
-            let t = sub.trim();
-            if !t.is_empty() {
-                let sid = pool.stat_skeleton_id(&normalize_stat_skeleton(t));
-                entries.push((m.index, t.to_string(), sid));
-            }
-        }
-    }
-    let entry_sids: Vec<Option<u32>> = entries.iter().map(|e| e.2).collect();
-
     let mut pairs = Vec::new();
     let mut seen: HashSet<(usize, usize)> = HashSet::new();
     for i in 0..entries.len() {
-        let (mi_a, ref raw_a, sid_a_opt) = entries[i];
-        let Some(sid_a) = sid_a_opt else {
+        let entry_a = &entries[i];
+        let Some(sid_a) = entry_a.sid else {
             continue;
         };
-        let skel_a = normalize_stat_skeleton(raw_a);
-        let Some((_, idxs, true)) = pool.stat_skeleton_lookup(&skel_a) else {
+        let Some((_, idxs, true)) = pool.stat_skeleton_lookup(&entry_a.skel) else {
             continue;
         };
         for &midx in idxs {
@@ -329,7 +365,7 @@ fn find_pool_hybrid_pairs(
             let Some(pos_a) = m_sids.iter().position(|&s| s == sid_a) else {
                 continue;
             };
-            if !all_other_sids_present(m_sids, &[pos_a], &[i], &entry_sids) {
+            if !all_other_sids_present(m_sids, &[pos_a], &[i], entry_sids) {
                 continue;
             }
             for (k, &other_sid) in m_sids.iter().enumerate() {
@@ -337,12 +373,12 @@ fn find_pool_hybrid_pairs(
                     continue;
                 }
                 for (j, entry_b) in entries.iter().enumerate().skip(i + 1) {
-                    if entry_b.2 == Some(other_sid) && seen.insert((i, j)) {
+                    if entry_b.sid == Some(other_sid) && seen.insert((i, j)) {
                         pairs.push(HybridPairRef {
-                            idx_a: mi_a,
-                            idx_b: entry_b.0,
-                            line_a: raw_a.clone(),
-                            line_b: entry_b.1.clone(),
+                            idx_a: entry_a.mod_index,
+                            idx_b: entry_b.mod_index,
+                            entry_a: Some(i),
+                            entry_b: Some(j),
                             fallback_slot: None,
                         });
                     }
@@ -422,11 +458,12 @@ fn find_classic_hybrid_pairs(mods: &[ResolvedCraftMod]) -> Vec<HybridPairRef> {
             };
             let key = (i.min(j), i.max(j));
             if matches_b && seen.insert(key) {
+                let _ = (raw_a, raw_b);
                 pairs.push(HybridPairRef {
                     idx_a: *mi_a,
                     idx_b: *mi_b,
-                    line_a: raw_a.clone(),
-                    line_b: raw_b.clone(),
+                    entry_a: None,
+                    entry_b: None,
                     fallback_slot: slot_hint,
                 });
             }
@@ -486,8 +523,9 @@ pub(super) fn fits_slots(slots: &[AffixSlot], avail_p: u8, avail_s: u8) -> bool 
 #[allow(clippy::too_many_arguments)]
 fn estimate_overflow_bounds(
     pool: &CraftPool,
-    mods: &[ResolvedCraftMod],
     overflow_mod: &ResolvedCraftMod,
+    skel: &str,
+    item_sublines: &[ItemSubline],
     tag_refs: &HashSet<&str>,
     ilvl: u8,
     rare_max_prefixes: u8,
@@ -499,11 +537,14 @@ fn estimate_overflow_bounds(
     } else {
         None
     };
-    let nums = extract_rolled_numbers(&overflow_mod.line);
-    let Some(&overflow_val) = nums.first() else {
+    let Some(overflow_val) = item_sublines
+        .iter()
+        .find(|e| e.mod_index == overflow_mod.index)
+        .and_then(|e| e.first_num)
+        .or_else(|| extract_rolled_numbers(&overflow_mod.line).first().copied())
+    else {
         return (None, fallback_slot);
     };
-    let skel = normalize_stat_skeleton(&overflow_mod.line);
 
     struct OverflowHybridCandidate {
         my_range: (f64, f64),
@@ -519,27 +560,12 @@ fn estimate_overflow_bounds(
     let mut hybrids: Vec<OverflowHybridCandidate> = Vec::new();
     let mut contributing_families: HashSet<HybridFamilyKey<'_>> = HashSet::new();
 
-    if let Some((my_sid, idxs, _)) = pool.stat_skeleton_lookup(&skel) {
-        // Keep each partner mod's parsed `(index, slot)` so cross-slot partner consumption
-        // (e.g. Prefix hybrid consuming a line parsed as Suffix `+Stun Threshold`) is detected!
-        let partner_entries: Vec<(usize, AffixSlot, Option<u32>, Option<f64>)> = mods
+    if let Some((my_sid, idxs, _)) = pool.stat_skeleton_lookup(skel) {
+        // Reuse precomputed `item_sublines` for partner mods (zero redundant skeleton/number parses!).
+        let partner_entries: Vec<(usize, AffixSlot, Option<u32>, Option<f64>)> = item_sublines
             .iter()
-            .filter(|m| m.index != overflow_mod.index && !m.is_fractured && !m.is_desecrated)
-            .flat_map(|m| {
-                m.line.lines().filter_map(move |sub| {
-                    let t = sub.trim();
-                    if t.is_empty() {
-                        return None;
-                    }
-                    let sid = pool.stat_skeleton_id(&normalize_stat_skeleton(t));
-                    Some((
-                        m.index,
-                        m.slot,
-                        sid,
-                        extract_rolled_numbers(t).first().copied(),
-                    ))
-                })
-            })
+            .filter(|e| e.mod_index != overflow_mod.index)
+            .map(|e| (e.mod_index, e.slot, e.sid, e.first_num))
             .collect();
         let partner_sids: Vec<Option<u32>> = partner_entries.iter().map(|e| e.2).collect();
 

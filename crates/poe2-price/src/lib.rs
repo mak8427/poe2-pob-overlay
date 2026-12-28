@@ -10,7 +10,6 @@ pub use estimator::{
     estimate_market_price, estimate_offline_price,
 };
 pub use trade_api::TradeApiError;
-#[allow(unused_imports)]
 pub use wealth::{
     CharacterWealth, SellDecision, SellStrictness, format_sell_threshold_hint,
     is_sell_callout_threshold,
@@ -126,19 +125,22 @@ impl EconomyStore {
 
 #[inline]
 fn with_lowercase_key<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
-    if s.is_ascii() && s.len() <= 64 {
-        let mut buf = [0u8; 64];
-        let bytes = s.as_bytes();
-        let len = bytes.len();
-        for i in 0..len {
-            buf[i] = bytes[i].to_ascii_lowercase();
+    if s.is_ascii() {
+        if s.bytes().all(|b| !b.is_ascii_uppercase()) {
+            return f(s);
         }
-        let low = std::str::from_utf8(&buf[..len]).unwrap_or("");
-        f(low)
-    } else {
-        let low = s.to_lowercase();
-        f(&low)
+        if s.len() <= 128 {
+            let mut buf = [0u8; 128];
+            let bytes = s.as_bytes();
+            for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+                *dst = src.to_ascii_lowercase();
+            }
+            let low = std::str::from_utf8(&buf[..bytes.len()]).unwrap_or("");
+            return f(low);
+        }
     }
+    let low = s.to_lowercase();
+    f(&low)
 }
 
 struct LeagueDetectGuard {
@@ -308,10 +310,6 @@ impl PriceService {
                 let effective_league = svc.resolve_league(&league, true);
                 let _ = svc.ensure_economy_snapshot(&effective_league);
                 svc.warm_trade_stats_from_disk();
-                // Pre-warm offline ML models (`POE2M4` + learned metric) off the UI thread so the
-                // first Rare hover never stalls 30–70 ms loading binary model tables.
-                let _ = crate::model_v3::model_v3();
-                crate::estimator::warm_learned_metric_model();
                 poe2_core::platform::trim_process_heap();
             });
     }
@@ -379,8 +377,8 @@ impl PriceService {
     /// economy rate has been fetched/cached yet, preventing a 3–4× downward distortion from the
     /// legacy `100.0` fallback during offline or cold-start assessments.
     fn offline_model_ref_divine_ex() -> f64 {
-        crate::model_v3::model_v3()
-            .map(|m| m.ref_divine_ex as f64)
+        crate::model_v3::model_ref_divine_ex()
+            .map(f64::from)
             .filter(|&d| d.is_finite() && d > 1.0)
             .unwrap_or(100.0)
     }
@@ -677,7 +675,7 @@ impl PriceService {
             opts.custom_filters.as_deref(),
         );
         let mut cached = self.get_live_cache(&cache_key)?;
-        if cached.ok && cached.source != PriceSource::OfflineModel {
+        if cached.ok && !cached.source.is_offline() {
             cached.loading = false;
             cached.source = PriceSource::Cache;
             Some(cached)
@@ -726,6 +724,23 @@ impl PriceService {
         probe: &ProfitVerifyProbe,
         league: &str,
     ) -> TradeProbeOutcome {
+        self.verify_craft_probe_live_cancellable(probe, league, &|| false)
+    }
+
+    /// Cooperative cancellable variant of [`Self::verify_craft_probe_live`]: checks `is_cancelled()`
+    /// before each pipeline stage / network call (including relaxed fallback) and forwards the
+    /// callback into [`TradeSearchContext`].
+    pub fn verify_craft_probe_live_cancellable(
+        &self,
+        probe: &ProfitVerifyProbe,
+        league: &str,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> TradeProbeOutcome {
+        if is_cancelled() {
+            return TradeProbeOutcome::Inconclusive {
+                note: "Live Trade verification cancelled.".to_string(),
+            };
+        }
         let raw_text = probe.post_clipboard.as_str();
         if !Self::is_priceable_clipboard(raw_text) {
             return TradeProbeOutcome::Inconclusive {
@@ -736,15 +751,25 @@ impl PriceService {
         // Trade rate-limit headroom is already tight (saves CPU and protects foreground Price tab).
         let effective_league = self.resolve_league(league, false);
         let hdr = parse_item_header(raw_text.trim_start_matches('\u{feff}'));
-        // Use lightweight feature extraction here (no 8-model ML run needed just to build probe filters).
-        let target_features = ItemFeatures::from_clipboard_light(raw_text);
+        // Use lightweight feature extraction here; v3_pred is populated lazily only if live Trade2 succeeds.
+        let mut target_features = ItemFeatures::from_clipboard_light(raw_text);
         if validate_live_trade_target(&hdr, &target_features).is_err() {
             return TradeProbeOutcome::Inconclusive {
                 note: "This item type cannot be checked with live Trade comparables.".to_string(),
             };
         }
+        if is_cancelled() {
+            return TradeProbeOutcome::Inconclusive {
+                note: "Live Trade verification cancelled.".to_string(),
+            };
+        }
 
         let stats_idx = self.ensure_trade_stats();
+        if is_cancelled() {
+            return TradeProbeOutcome::Inconclusive {
+                note: "Live Trade verification cancelled.".to_string(),
+            };
+        }
         let is_fractured_probe =
             raw_text.contains("(fractured)") || raw_text.contains("Fractured Item");
         let is_high_craftable = probe.ilvl >= 75
@@ -821,6 +846,19 @@ impl PriceService {
             }
         }
 
+        // R8-7: Never query Trade2 without the crafted mod when forced_mod_lines failed to resolve!
+        let forced_stat_cnt = forced_ids
+            .iter()
+            .filter(|id| {
+                !id.starts_with("misc.") && !id.starts_with("type.") && !id.ends_with("#max")
+            })
+            .count();
+        if !probe.forced_mod_lines.is_empty() && forced_stat_cnt == 0 {
+            return TradeProbeOutcome::Inconclusive {
+                note: "Could not map the crafted modifier(s) to Trade2 stat filters.".to_string(),
+            };
+        }
+
         // Preserve fractured_item status when probing a Fractured base/outcome!
         if is_fractured_probe && !filters.iter().any(|f| f.id == "misc.fractured_item") {
             filters.push(PriceFilterSpec {
@@ -892,12 +930,6 @@ impl PriceService {
         if !forced_ids.is_empty() {
             // Keep all forced crafted mod filters + remaining budget up to 3 total stat filters
             // (never forcing a 4th strict filter when forced_ids already has >= 3!).
-            let forced_stat_cnt = forced_ids
-                .iter()
-                .filter(|id| {
-                    !id.starts_with("misc.") && !id.starts_with("type.") && !id.ends_with("#max")
-                })
-                .count();
             let max_extra = 3usize.saturating_sub(forced_stat_cnt);
             let mut extra_kept = 0usize;
             for f in &mut filters {
@@ -930,7 +962,7 @@ impl PriceService {
         let probe_league_key = format!("__craft_probe__:{effective_league}");
         let cache_key = build_live_cache_key(&probe_league_key, raw_text, &opts);
         if let Some(cached) = self.get_live_cache(&cache_key) {
-            if cached.ok && cached.source != PriceSource::OfflineModel && cached.comp_count >= 2 {
+            if cached.ok && !cached.source.is_offline() && cached.comp_count >= 2 {
                 return TradeProbeOutcome::Verified {
                     fair_ex: cached.fair_ex,
                     q25_ex: cached.quick_sell_ex,
@@ -960,7 +992,17 @@ impl PriceService {
             return TradeProbeOutcome::RateLimited { wait_secs, note };
         }
 
+        if is_cancelled() {
+            return TradeProbeOutcome::Inconclusive {
+                note: "Live Trade verification cancelled.".to_string(),
+            };
+        }
         let snap = self.ensure_economy_snapshot(&effective_league);
+        if is_cancelled() {
+            return TradeProbeOutcome::Inconclusive {
+                note: "Live Trade verification cancelled.".to_string(),
+            };
+        }
         let rates = CurrencyRates {
             divine_ex: if snap.currency_rates_live {
                 snap.divine_ex_rate
@@ -969,13 +1011,14 @@ impl PriceService {
             },
             chaos_ex: snap.chaos_ex_rate,
         };
+        let fallback_rates = snap.fallback_rates_override(rates.divine_ex);
         let search_ctx = TradeSearchContext {
             league: &effective_league,
-            rates_in_ex: &snap.rates_in_ex,
+            rates_in_ex: fallback_rates.as_ref().unwrap_or(&snap.rates_in_ex),
             divine_ex: rates.divine_ex,
             stats_idx: &stats_idx,
             limiter: &self.rate_limiter,
-            is_cancelled: None,
+            is_cancelled: Some(is_cancelled),
         };
 
         let mut used_opts = opts;
@@ -991,7 +1034,8 @@ impl PriceService {
         // 1-step fallback when strict custom AND filters returned < 2 listings: drop optional
         // extra filters and query only the forced crafted mod(s) (+ type.ilvl if >= 75) so
         // endgame multi-mod probes don't falsely fail as TradeInconclusive!
-        if let Ok(ref live) = live_res
+        if !is_cancelled()
+            && let Ok(ref live) = live_res
             && live.listings.len() < 2
             && had_extra_filters
             && !forced_ids.is_empty()
@@ -1007,22 +1051,44 @@ impl PriceService {
                 custom_filters: Some(relaxed_filters),
                 ..base_opts
             };
-            if let Ok(relaxed_live) = fetch_live_comps_with_prefilters(
+            match fetch_live_comps_with_prefilters(
                 raw_text,
                 &hdr,
                 &target_features,
                 &relaxed_opts,
                 &search_ctx,
                 None,
-            ) && relaxed_live.listings.len() > live.listings.len()
-            {
-                used_opts = relaxed_opts;
-                live_res = Ok(relaxed_live);
+            ) {
+                Ok(relaxed_live) if relaxed_live.listings.len() > live.listings.len() => {
+                    used_opts = relaxed_opts;
+                    live_res = Ok(relaxed_live);
+                }
+                Err(TradeApiError::Cancelled) => {
+                    return TradeProbeOutcome::Inconclusive {
+                        note: "Live Trade verification cancelled.".to_string(),
+                    };
+                }
+                _ => {}
             }
+        }
+
+        if is_cancelled() {
+            return TradeProbeOutcome::Inconclusive {
+                note: "Live Trade verification cancelled.".to_string(),
+            };
         }
 
         match live_res {
             Ok(live) => {
+                if !target_features.unidentified && target_features.v3_pred.is_none() {
+                    target_features.v3_pred = crate::model_v3::evaluate_v3_from_clipboard(
+                        raw_text,
+                        &target_features.category,
+                        hdr.rarity.as_str(),
+                        &hdr.name,
+                        &hdr.base,
+                    );
+                }
                 let est_params = EstimatorParams {
                     query_total: Some(live.total_matches),
                     ..EstimatorParams::default()
@@ -1194,8 +1260,30 @@ impl PriceService {
                     }
                 }
             }
-            Err(err @ TradeApiError::RateLimited { .. })
-            | Err(err @ TradeApiError::HttpStatus { status: 429, .. }) => {
+            Err(err) => self.map_craft_probe_error(err),
+        }
+    }
+
+    fn map_craft_probe_error(&self, err: TradeApiError) -> TradeProbeOutcome {
+        match err {
+            TradeApiError::Cancelled => TradeProbeOutcome::Inconclusive {
+                note: "Live Trade verification cancelled.".to_string(),
+            },
+            TradeApiError::RateLimited { retry_after_secs } => {
+                let wait_secs = self
+                    .remaining_search_cooldown_secs()
+                    .or(Some(retry_after_secs));
+                let note = if let Some(s) = wait_secs {
+                    format!(
+                        "GGG Trade rate-limited (retry in {}, or use Open on Trade).",
+                        format_wait_short(s)
+                    )
+                } else {
+                    TradeApiError::RateLimited { retry_after_secs }.to_string()
+                };
+                TradeProbeOutcome::RateLimited { wait_secs, note }
+            }
+            err @ TradeApiError::HttpStatus { status: 429, .. } => {
                 let wait_secs = self.remaining_search_cooldown_secs();
                 let note = if let Some(s) = wait_secs {
                     format!(
@@ -1207,8 +1295,8 @@ impl PriceService {
                 };
                 TradeProbeOutcome::RateLimited { wait_secs, note }
             }
-            Err(err) => TradeProbeOutcome::Inconclusive {
-                note: format!("Live Trade check skipped: {err}"),
+            other => TradeProbeOutcome::Inconclusive {
+                note: format!("Live Trade check skipped: {other}"),
             },
         }
     }
@@ -1549,7 +1637,7 @@ impl PriceService {
         // 1. Check 10-minute in-memory live result cache (up to 128 entries)
         let cache_key = build_live_cache_key(&effective_league, raw_text, &opts);
         if let Some(mut cached) = self.get_live_cache(&cache_key) {
-            if cached.source != PriceSource::OfflineModel {
+            if !cached.source.is_offline() {
                 cached.source = PriceSource::Cache;
             }
             return Some(cached);
@@ -1642,9 +1730,10 @@ impl PriceService {
         };
 
         // 4. Fetch live comps from GGG Trade2 API
+        let fallback_rates = snap.fallback_rates_override(rates.divine_ex);
         let search_ctx = TradeSearchContext {
             league: &effective_league,
-            rates_in_ex: &snap.rates_in_ex,
+            rates_in_ex: fallback_rates.as_ref().unwrap_or(&snap.rates_in_ex),
             divine_ex: rates.divine_ex,
             stats_idx: &stats_idx,
             limiter: &self.rate_limiter,
@@ -1666,8 +1755,12 @@ impl PriceService {
                     query_total: Some(live.total_matches),
                     ..EstimatorParams::default()
                 };
-                let est =
-                    estimate_market_price(&target_features, &live.listings, &rates, &est_params);
+                let est = estimator::estimate_market_price_owned(
+                    &target_features,
+                    live.listings,
+                    &rates,
+                    &est_params,
+                );
                 if est.ok {
                     // When live comps contributed `< 15%` weight (`live_weight < 0.15`), keep
                     // `source = SOURCE_OFFLINE_MODEL` so conservative Q25 `SELL!` guards and
@@ -1871,11 +1964,18 @@ impl PriceService {
             allow_network_detect,
             detect_current_league,
             true,
+            Duration::from_millis(LEAGUE_DETECT_INFLIGHT_WAIT_MS),
         ))
     }
 
     fn resolve_league(&self, requested: &str, allow_network_detect: bool) -> String {
-        self.resolve_league_inner(requested, allow_network_detect, detect_current_league, true)
+        self.resolve_league_inner(
+            requested,
+            allow_network_detect,
+            detect_current_league,
+            true,
+            Duration::from_millis(LEAGUE_DETECT_INFLIGHT_WAIT_MS),
+        )
     }
 
     fn resolve_league_inner<F>(
@@ -1884,6 +1984,7 @@ impl PriceService {
         allow_network_detect: bool,
         detect_fn: F,
         spawn_bg_detect: bool,
+        inflight_wait: Duration,
     ) -> String
     where
         F: FnOnce() -> Result<String, EconomyError>,
@@ -1929,8 +2030,7 @@ impl PriceService {
             let should_detect = {
                 let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
                 if store.detecting_league {
-                    let deadline =
-                        Instant::now() + Duration::from_millis(LEAGUE_DETECT_INFLIGHT_WAIT_MS);
+                    let deadline = Instant::now() + inflight_wait;
                     while store.detecting_league {
                         let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                             break;
@@ -2206,10 +2306,19 @@ impl PriceService {
     }
 
     fn ensure_economy_snapshot(&self, league: &str) -> Arc<EconomySnapshot> {
-        self.ensure_economy_snapshot_with(league, |l| fetch_or_load_economy(l, false))
+        self.ensure_economy_snapshot_with(
+            league,
+            |l| fetch_or_load_economy(l, false),
+            Duration::from_millis(ECONOMY_INFLIGHT_WAIT_MS),
+        )
     }
 
-    fn ensure_economy_snapshot_with<F>(&self, league: &str, fetch_fn: F) -> Arc<EconomySnapshot>
+    fn ensure_economy_snapshot_with<F>(
+        &self,
+        league: &str,
+        fetch_fn: F,
+        inflight_wait: Duration,
+    ) -> Arc<EconomySnapshot>
     where
         F: FnOnce(&str) -> Result<EconomySnapshot, EconomyError>,
     {
@@ -2249,7 +2358,7 @@ impl PriceService {
         let should_fetch = {
             let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
             if store.refreshing.contains(&key) {
-                let deadline = Instant::now() + Duration::from_millis(ECONOMY_INFLIGHT_WAIT_MS);
+                let deadline = Instant::now() + inflight_wait;
                 while store.refreshing.contains(&key) {
                     let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                         break;
@@ -2532,42 +2641,44 @@ fn build_live_cache_key_parts(
     min_roll_ratio: f64,
     custom_filters: Option<&[PriceFilterSpec]>,
 ) -> String {
-    let league_lc = league.trim().to_ascii_lowercase();
     let ratio_bits = min_roll_ratio.to_bits();
-    // Fast zero-intermediate-alloc stack buffer path for standard queries (no custom filters).
-    if custom_filters.is_none() && league_lc.len() + raw_text.len() + 48 <= 2048 {
-        let mut stack = [0u8; 2048];
-        let mut cur = Cursor::new(&mut stack[..]);
-        if write!(
-            cur,
-            "{league_lc}\n{}:{}:{}:{ratio_bits:016x}\n{raw_text}",
+    with_lowercase_key(league.trim(), |league_lc| {
+        // Fast zero-intermediate-alloc stack buffer path for standard queries (no custom filters).
+        if custom_filters.is_none() && league_lc.len() + raw_text.len() + 48 <= 2048 {
+            let mut stack = [0u8; 2048];
+            let mut cur = Cursor::new(&mut stack[..]);
+            if write!(
+                cur,
+                "{league_lc}\n{}:{}:{}:{ratio_bits:016x}\n{raw_text}",
+                u8::from(same_base),
+                u8::from(instant_only),
+                u8::from(match_corrupted),
+            )
+            .is_ok()
+            {
+                let written = cur.position() as usize;
+                return sha256_hex(&stack[..written]);
+            }
+        }
+
+        let est_cap =
+            league_lc.len() + raw_text.len() + 64 + custom_filters.map_or(0, |f| f.len() * 64);
+        let mut buf = Vec::with_capacity(est_cap);
+        let _ = write!(
+            buf,
+            "{league_lc}\n{}:{}:{}:{ratio_bits:016x}",
             u8::from(same_base),
             u8::from(instant_only),
             u8::from(match_corrupted),
-        )
-        .is_ok()
-        {
-            let written = cur.position() as usize;
-            return sha256_hex(&stack[..written]);
+        );
+        if let Some(filters) = custom_filters {
+            buf.push(b':');
+            let _ = serde_json::to_writer(&mut buf, filters);
         }
-    }
-
-    let est_cap = league.len() + raw_text.len() + 64 + custom_filters.map_or(0, |f| f.len() * 64);
-    let mut buf = Vec::with_capacity(est_cap);
-    let _ = write!(
-        buf,
-        "{league}\n{}:{}:{}:{ratio_bits:016x}",
-        u8::from(same_base),
-        u8::from(instant_only),
-        u8::from(match_corrupted),
-    );
-    if let Some(filters) = custom_filters {
-        buf.push(b':');
-        let _ = serde_json::to_writer(&mut buf, filters);
-    }
-    buf.push(b'\n');
-    buf.extend_from_slice(raw_text.as_bytes());
-    sha256_hex(&buf)
+        buf.push(b'\n');
+        buf.extend_from_slice(raw_text.as_bytes());
+        sha256_hex(&buf)
+    })
 }
 
 fn build_live_cache_key(league: &str, raw_text: &str, opts: &PriceQueryOptions) -> String {
@@ -3212,12 +3323,19 @@ pub fn estimate_from_json_snapshot(input_json: &str) -> Result<String, EconomyEr
     let parsed: SnapshotBenchmarkInput = serde_json::from_str(input_json)?;
 
     let mut outputs = Vec::with_capacity(parsed.cases.len());
-    for case in &parsed.cases {
+    let mut scratch = estimator::EstScratch::new();
+    for case in parsed.cases {
         let rates = CurrencyRates {
             divine_ex: case.divine_ex,
             chaos_ex: case.chaos_ex,
         };
-        let out = estimate_market_price(&case.target, &case.listings, &rates, &parsed.params);
+        let out = estimator::estimate_market_price_owned_with_scratch(
+            &case.target,
+            case.listings,
+            &rates,
+            &parsed.params,
+            &mut scratch,
+        );
         outputs.push(SnapshotBenchmarkOutput {
             ok: out.ok,
             quick_sell_ex: out.quick_sell_ex,
@@ -3595,16 +3713,34 @@ Item Level: 80
             store.detected_league = Some(("Stale Last League".to_string(), Instant::now(), false));
         }
         assert_eq!(
-            svc.resolve_league_inner("", false, || panic!("must not call sync detect"), false),
+            svc.resolve_league_inner(
+                "",
+                false,
+                || panic!("must not call sync detect"),
+                false,
+                Duration::from_millis(5),
+            ),
             "Stale Last League"
         );
         assert_eq!(
-            svc.resolve_league_inner("", true, || Ok("Live New League".to_string()), false),
+            svc.resolve_league_inner(
+                "",
+                true,
+                || Ok("Live New League".to_string()),
+                false,
+                Duration::from_millis(5),
+            ),
             "Live New League"
         );
         // Once verified live, fresh TTL short-circuits without calling detect again
         assert_eq!(
-            svc.resolve_league_inner("", true, || panic!("fresh live league should cache"), false),
+            svc.resolve_league_inner(
+                "",
+                true,
+                || panic!("fresh live league should cache"),
+                false,
+                Duration::from_millis(5),
+            ),
             "Live New League"
         );
         assert_eq!(svc.effective_league(""), "Live New League");
@@ -3623,6 +3759,7 @@ Item Level: 80
             true,
             || Err(EconomyError::InvalidData("offline at boot".to_string())),
             false,
+            Duration::from_millis(5),
         );
         {
             let store = svc.economy.lock().unwrap();
@@ -3650,11 +3787,11 @@ Item Level: 80
             false
         ));
         // Poll briefly for deterministic mock closure to complete (no network I/O)
-        for _ in 0..50 {
+        for _ in 0..250 {
             if svc.effective_league("") == "Recovered Live League" {
                 break;
             }
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(svc.effective_league(""), "Recovered Live League");
     }
@@ -3748,6 +3885,7 @@ Item Level: 80
         let svc = PriceService::new(&PriceConfig::default());
 
         // 1. Synchronous `resolve_league_inner(..., true, ..., false)` honors 60s retry cooldown
+        let test_wait = Duration::from_millis(5);
         let mut league_calls = 0usize;
         let _ = svc.resolve_league_inner(
             "",
@@ -3757,6 +3895,7 @@ Item Level: 80
                 Err(EconomyError::InvalidData("upstream timeout".to_string()))
             },
             false,
+            test_wait,
         );
         assert_eq!(league_calls, 1);
 
@@ -3769,6 +3908,7 @@ Item Level: 80
                 Ok("Should Not Run Yet".to_string())
             },
             false,
+            test_wait,
         );
         assert_eq!(
             league_calls, 1,
@@ -3790,6 +3930,7 @@ Item Level: 80
                 Ok("Should Not Run While In Flight".to_string())
             },
             false,
+            test_wait,
         );
         assert_eq!(
             league_calls, 1,
@@ -3809,6 +3950,7 @@ Item Level: 80
                 Ok("Recovered Sync League".to_string())
             },
             false,
+            test_wait,
         );
         assert_eq!(league_calls, 2);
         assert_eq!(recovered, "Recovered Sync League");
@@ -3818,22 +3960,30 @@ Item Level: 80
         let test_key = test_league.to_lowercase();
         let mut econ_calls = 0usize;
 
-        let snap1 = svc.ensure_economy_snapshot_with(test_league, |_| {
-            econ_calls += 1;
-            Err(EconomyError::InvalidData(
-                "poe.ninja + poe2scout down".to_string(),
-            ))
-        });
+        let snap1 = svc.ensure_economy_snapshot_with(
+            test_league,
+            |_| {
+                econ_calls += 1;
+                Err(EconomyError::InvalidData(
+                    "poe.ninja + poe2scout down".to_string(),
+                ))
+            },
+            test_wait,
+        );
         assert_eq!(econ_calls, 1);
         assert_eq!(snap1.fetched_epoch, 0);
 
         // Immediate second call within 60s MUST NOT re-invoke network fetch!
-        let _snap2 = svc.ensure_economy_snapshot_with(test_league, |_| {
-            econ_calls += 1;
-            Err(EconomyError::InvalidData(
-                "must not stall again".to_string(),
-            ))
-        });
+        let _snap2 = svc.ensure_economy_snapshot_with(
+            test_league,
+            |_| {
+                econ_calls += 1;
+                Err(EconomyError::InvalidData(
+                    "must not stall again".to_string(),
+                ))
+            },
+            test_wait,
+        );
         assert_eq!(
             econ_calls, 1,
             "ensure_economy_snapshot must honor 60s retry cooldown after outage"
@@ -3848,12 +3998,16 @@ Item Level: 80
             );
             store.refreshing.insert(test_key.clone());
         }
-        let _snap3 = svc.ensure_economy_snapshot_with(test_league, |_| {
-            econ_calls += 1;
-            Err(EconomyError::InvalidData(
-                "must not bypass refreshing single-flight".to_string(),
-            ))
-        });
+        let _snap3 = svc.ensure_economy_snapshot_with(
+            test_league,
+            |_| {
+                econ_calls += 1;
+                Err(EconomyError::InvalidData(
+                    "must not bypass refreshing single-flight".to_string(),
+                ))
+            },
+            test_wait,
+        );
         assert_eq!(
             econ_calls, 1,
             "ensure_economy_snapshot must honor refreshing single-flight guard"
@@ -3864,26 +4018,34 @@ Item Level: 80
             let mut store = svc.economy.lock().unwrap();
             store.refreshing.remove(&test_key);
         }
-        let stale_snap = svc.ensure_economy_snapshot_with(test_league, |l| {
-            econ_calls += 1;
-            Ok(EconomySnapshot {
-                league: l.to_string(),
-                fetched_epoch: 1, // stale!
-                divine_ex_rate: 250.0,
-                chaos_ex_rate: 8.0,
-                ..Default::default()
-            })
-        });
+        let stale_snap = svc.ensure_economy_snapshot_with(
+            test_league,
+            |l| {
+                econ_calls += 1;
+                Ok(EconomySnapshot {
+                    league: l.to_string(),
+                    fetched_epoch: 1, // stale!
+                    divine_ex_rate: 250.0,
+                    chaos_ex_rate: 8.0,
+                    ..Default::default()
+                })
+            },
+            test_wait,
+        );
         assert_eq!(econ_calls, 2);
         assert!((stale_snap.divine_ex_rate - 250.0).abs() < 1e-6);
 
         // Immediate call after stale fallback returns cached stale snapshot without re-fetching
-        let cached_stale = svc.ensure_economy_snapshot_with(test_league, |_| {
-            econ_calls += 1;
-            Err(EconomyError::InvalidData(
-                "must not re-fetch within 60s of stale fallback".to_string(),
-            ))
-        });
+        let cached_stale = svc.ensure_economy_snapshot_with(
+            test_league,
+            |_| {
+                econ_calls += 1;
+                Err(EconomyError::InvalidData(
+                    "must not re-fetch within 60s of stale fallback".to_string(),
+                ))
+            },
+            test_wait,
+        );
         assert_eq!(econ_calls, 2);
         assert!((cached_stale.divine_ex_rate - 250.0).abs() < 1e-6);
     }
@@ -4800,14 +4962,19 @@ Spirit: 250 ~price 1 divine";
         }
         let bg_svc = Arc::clone(&svc_cv);
         let t_league = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(60));
+            std::thread::sleep(Duration::from_millis(5));
             let mut store = bg_svc.economy.lock().unwrap();
             store.detected_league = Some(("Dawn of the Hunt".to_string(), Instant::now(), true));
             store.detecting_league = false;
             bg_svc.economy_cv.notify_all();
         });
-        let got_league =
-            svc_cv.resolve_league_inner("", true, || Ok("ShouldNotCall".into()), false);
+        let got_league = svc_cv.resolve_league_inner(
+            "",
+            true,
+            || Ok("ShouldNotCall".into()),
+            false,
+            Duration::from_millis(LEAGUE_DETECT_INFLIGHT_WAIT_MS),
+        );
         t_league.join().unwrap();
         assert_eq!(got_league, "Dawn of the Hunt");
 
@@ -4820,7 +4987,7 @@ Spirit: 250 ~price 1 divine";
         let bg_svc2 = Arc::clone(&svc_cv);
         let key_bg = key.clone();
         let t_econ = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(60));
+            std::thread::sleep(Duration::from_millis(5));
             let now = SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
@@ -4848,9 +5015,13 @@ Spirit: 250 ~price 1 divine";
             store.refreshing.remove(&key_bg);
             bg_svc2.economy_cv.notify_all();
         });
-        let got_snap = svc_cv.ensure_economy_snapshot_with("R05_01_CV_League", |_| {
-            panic!("must wait on in-flight refresh instead of running duplicate fetch");
-        });
+        let got_snap = svc_cv.ensure_economy_snapshot_with(
+            "R05_01_CV_League",
+            |_| {
+                panic!("must wait on in-flight refresh instead of running duplicate fetch");
+            },
+            Duration::from_millis(ECONOMY_INFLIGHT_WAIT_MS),
+        );
         t_econ.join().unwrap();
         assert!(got_snap.currency_rates_live);
         assert!((got_snap.divine_ex_rate - 345.0).abs() < 1e-9);
@@ -4900,7 +5071,7 @@ Spirit: 250 ~price 1 divine";
                     barrier.wait();
                     svc.ensure_trade_stats_with(t0, || {
                         calls.fetch_add(1, Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_millis(50));
+                        std::thread::sleep(Duration::from_millis(5));
                         api_stats
                     })
                 })
@@ -4986,5 +5157,159 @@ Item Level: 82
             "uncached offline estimate should use model ref_divine_ex ({expected_div}), got {}",
             est.divine_ex_rate
         );
+    }
+
+    #[test]
+    fn r5_11_live_cache_key_normalizes_league_on_both_fast_and_fallback_paths() {
+        let short_clip = "Item Class: Boots\nRarity: Rare\nA\nGreaves\n";
+        let long_clip = format!("{short_clip}{}", "x".repeat(2200));
+        let filters = vec![PriceFilterSpec {
+            id: "explicit.stat_1".into(),
+            label: "+# to maximum Life".into(),
+            item_value: 90.0,
+            min_value: Some(72.0),
+            enabled: true,
+            is_anchor: true,
+        }];
+
+        // Fast stack path (no custom filters, <= 2048 bytes)
+        let k_fast_a = build_live_cache_key_parts(
+            "  Dawn of the Hunt ",
+            short_clip,
+            false,
+            false,
+            false,
+            0.85,
+            None,
+        );
+        let k_fast_b = build_live_cache_key_parts(
+            "dawn of the hunt",
+            short_clip,
+            false,
+            false,
+            false,
+            0.85,
+            None,
+        );
+        assert_eq!(k_fast_a, k_fast_b);
+
+        // Fallback Vec path via custom_filters
+        let k_flt_a = build_live_cache_key_parts(
+            "  Dawn of the Hunt ",
+            short_clip,
+            false,
+            false,
+            false,
+            0.85,
+            Some(&filters),
+        );
+        let k_flt_b = build_live_cache_key_parts(
+            "dawn of the hunt",
+            short_clip,
+            false,
+            false,
+            false,
+            0.85,
+            Some(&filters),
+        );
+        assert_eq!(
+            k_flt_a, k_flt_b,
+            "fallback Vec path with custom_filters must normalize league casing/whitespace"
+        );
+
+        // Fallback Vec path via > 2048 bytes clipboard
+        let k_long_a =
+            build_live_cache_key_parts("  Standard ", &long_clip, true, false, false, 0.85, None);
+        let k_long_b =
+            build_live_cache_key_parts("standard", &long_clip, true, false, false, 0.85, None);
+        assert_eq!(
+            k_long_a, k_long_b,
+            "fallback Vec path for >2048B clipboard must normalize league casing/whitespace"
+        );
+    }
+
+    #[test]
+    fn r4_5_craft_probe_rate_limit_preserves_retry_after_secs() {
+        let svc = PriceService::new(&PriceConfig::default());
+        assert!(svc.remaining_search_cooldown_secs().is_none());
+
+        let outcome = svc.map_craft_probe_error(TradeApiError::RateLimited {
+            retry_after_secs: 42,
+        });
+        match outcome {
+            TradeProbeOutcome::RateLimited { wait_secs, note } => {
+                assert_eq!(wait_secs, Some(42));
+                assert!(note.contains("42s"), "note={note}");
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+
+        let cancelled = svc.map_craft_probe_error(TradeApiError::Cancelled);
+        assert!(matches!(cancelled, TradeProbeOutcome::Inconclusive { .. }));
+    }
+
+    #[test]
+    fn r8_6_and_r8_7_craft_probe_cancels_and_aborts_when_forced_mod_unmapped() {
+        let svc = PriceService::new(&PriceConfig::default());
+        // Pre-seed TradeStatsIndex so `ensure_trade_stats` does zero network I/O
+        let stats = TradeStatsIndex::from_stats_str(
+            r#"{"result":[{"id":"explicit","entries":[{"id":"explicit.stat_1","text":"+# to maximum Life"}]}]}"#,
+        )
+        .expect("api stats");
+        {
+            let mut guard = svc.trade_stats.lock().unwrap();
+            *guard = Some(CachedTradeStats {
+                index: stats,
+                next_refresh_after: Instant::now() + Duration::from_secs(3600),
+            });
+        }
+
+        let probe = ProfitVerifyProbe {
+            post_clipboard: "\
+Item Class: Boots
+Rarity: Rare
+Storm Stride
+Expert Silk Slippers
+--------
+Energy Shield: 150
+--------
+Item Level: 82
+--------
++95 to maximum Life
++1234 to Completely Nonexistent Crafted Mythic Stat"
+                .to_string(),
+            forced_mod_lines: vec![
+                "+1234 to Completely Nonexistent Crafted Mythic Stat".to_string(),
+            ],
+            is_anchor_ratio: false,
+            is_deterministic_mod: true,
+            ml_probe_price_ex: 100.0,
+            probe_stratum_prob: 1.0,
+            probe_label: "Unmapped Crafted Mod".to_string(),
+            category: "armour.boots".to_string(),
+            base_name: "Expert Silk Slippers".to_string(),
+            ilvl: 82,
+        };
+
+        // R8-6: cooperative cancellation returns Inconclusive immediately
+        let cancelled = svc.verify_craft_probe_live_cancellable(&probe, "Standard", &|| true);
+        match cancelled {
+            TradeProbeOutcome::Inconclusive { note } => {
+                assert!(note.to_ascii_lowercase().contains("cancel"), "note={note}");
+            }
+            other => panic!("expected cancelled Inconclusive, got {other:?}"),
+        }
+
+        // R8-7: unmapped forced_mod_lines returns Inconclusive immediately (no Trade2 query!)
+        let unmapped = svc.verify_craft_probe_live(&probe, "Standard");
+        match unmapped {
+            TradeProbeOutcome::Inconclusive { note } => {
+                assert!(
+                    note.contains("crafted modifier"),
+                    "expected unmapped crafted modifier note, got {note}"
+                );
+            }
+            other => panic!("expected Inconclusive for unmapped forced mod, got {other:?}"),
+        }
     }
 }

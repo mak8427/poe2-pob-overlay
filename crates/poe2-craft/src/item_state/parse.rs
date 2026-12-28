@@ -2,6 +2,7 @@
 
 use crate::data::{AffixSlot, CraftPool, parse_base_affix_caps_detailed};
 use poe2_core::text::starts_with_ascii_ci;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::hybrid::detect_hybrid_ambiguity;
@@ -20,7 +21,11 @@ use super::{CraftItemState, HYBRID_ALT_CTRL_C_MSG, ItemRarity};
 impl CraftItemState {
     /// Parses PoE 2 `Ctrl+C` or `Alt+Ctrl+C` clipboard text into a structured `CraftItemState`.
     pub fn parse(raw_text: &str, pool: Option<&CraftPool>) -> Self {
-        let normalized = raw_text.replace("\r\n", "\n");
+        let normalized: Cow<'_, str> = if raw_text.contains('\r') {
+            Cow::Owned(raw_text.replace("\r\n", "\n"))
+        } else {
+            Cow::Borrowed(raw_text)
+        };
         let sections: Vec<Vec<&str>> = normalized
             .split("--------")
             .map(|sec| {
@@ -357,11 +362,23 @@ impl CraftItemState {
                     effective_tags.insert(t.clone());
                 }
             }
-            if implicit_lines.is_empty() && !b.implicit.is_empty() {
+            if !corrupted && implicit_lines.is_empty() && !b.implicit.is_empty() {
                 for il in b.implicit.lines() {
-                    let il = il.trim();
-                    if !il.is_empty() && !il.starts_with('{') {
-                        implicit_lines.push(il.to_string());
+                    let mut rest = il.trim();
+                    let mut is_variant = false;
+                    while rest.starts_with('{') {
+                        let Some(close) = rest.find('}') else {
+                            break;
+                        };
+                        let tag = rest[1..close].trim();
+                        if starts_with_ascii_ci(tag, "variant:") {
+                            is_variant = true;
+                            break;
+                        }
+                        rest = rest[close + 1..].trim_start();
+                    }
+                    if !is_variant && !rest.is_empty() {
+                        implicit_lines.push(rest.to_string());
                     }
                 }
             }

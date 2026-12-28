@@ -622,6 +622,46 @@ pub(super) fn is_downside_mod_line(m: &str) -> bool {
 fn map_item_class_to_category(item_class: &str, base_name: &str) -> &'static str {
     let cls = item_class.trim();
     let base = base_name.trim();
+    // Exact-match fast-path for standard PoE 2 Item Class headers (0 substring scans)
+    match cls {
+        "Body Armours" | "Body Armour" => return "armour.chest",
+        "Helmets" | "Helmet" => return "armour.helmet",
+        "Gloves" => return "armour.gloves",
+        "Boots" => return "armour.boots",
+        "Bucklers" | "Buckler" => return "armour.buckler",
+        "Foci" | "Focus" => return "armour.focus",
+        "Shields" | "Shield" => {
+            return if contains_ascii_ci(base, "buckler") {
+                "armour.buckler"
+            } else {
+                "armour.shield"
+            };
+        }
+        "Quivers" | "Quiver" => return "armour.quiver",
+        "Rings" | "Ring" => return "accessory.ring",
+        "Amulets" | "Amulet" => return "accessory.amulet",
+        "Belts" | "Belt" => return "accessory.belt",
+        "Two Hand Maces" | "Two Hand Mace" => return "weapon.twomace",
+        "One Hand Maces" | "One Hand Mace" | "Maces" => return "weapon.onemace",
+        "Two Hand Swords" | "Two Hand Sword" => return "weapon.twosword",
+        "One Hand Swords" | "One Hand Sword" | "Swords" => return "weapon.onesword",
+        "Two Hand Axes" | "Two Hand Axe" => return "weapon.twoaxe",
+        "One Hand Axes" | "One Hand Axe" | "Axes" => return "weapon.oneaxe",
+        "Crossbows" | "Crossbow" => return "weapon.crossbow",
+        "Bows" | "Bow" => return "weapon.bow",
+        "Quarterstaves" | "Quarterstaff" | "Warstaves" | "Warstaff" => return "weapon.warstaff",
+        "Flails" | "Flail" => return "weapon.flail",
+        "Claws" | "Claw" => return "weapon.claw",
+        "Wands" | "Wand" => return "weapon.wand",
+        "Sceptres" | "Sceptre" => return "weapon.sceptre",
+        "Staves" | "Staff" => return "weapon.staff",
+        "Spears" | "Spear" => return "weapon.spear",
+        "Daggers" | "Dagger" => return "weapon.dagger",
+        "Talismans" | "Talisman" => return "weapon.talisman",
+        "Jewels" | "Jewel" => return "jewel",
+        _ => {}
+    }
+
     let src = if !cls.is_empty() { cls } else { base };
     if contains_ascii_ci(src, "body armour") {
         "armour.chest"
@@ -642,12 +682,8 @@ fn map_item_class_to_category(item_class: &str, base_name: &str) -> &'static str
         "armour.shield"
     } else if contains_ascii_ci(src, "quiver") {
         "armour.quiver"
-    } else if contains_ascii_ci(src, "ring") {
-        "accessory.ring"
-    } else if contains_ascii_ci(src, "amulet") {
-        "accessory.amulet"
-    } else if contains_ascii_ci(src, "belt") {
-        "accessory.belt"
+    } else if contains_ascii_ci(src, "ringmail") {
+        "armour.chest"
     } else if contains_ascii_ci(src, "two hand mace") {
         "weapon.twomace"
     } else if contains_ascii_ci(src, "one hand mace") || src.eq_ignore_ascii_case("maces") {
@@ -666,6 +702,10 @@ fn map_item_class_to_category(item_class: &str, base_name: &str) -> &'static str
         "weapon.bow"
     } else if contains_ascii_ci(src, "quartersta") || contains_ascii_ci(src, "warsta") {
         "weapon.warstaff"
+    } else if contains_ascii_ci(src, "flail") {
+        "weapon.flail"
+    } else if contains_ascii_ci(src, "claw") {
+        "weapon.claw"
     } else if contains_ascii_ci(src, "wand") {
         "weapon.wand"
     } else if contains_ascii_ci(src, "sceptre") {
@@ -678,6 +718,12 @@ fn map_item_class_to_category(item_class: &str, base_name: &str) -> &'static str
         "weapon.dagger"
     } else if contains_ascii_ci(src, "talisman") {
         "weapon.talisman"
+    } else if contains_ascii_ci(src, "ring") {
+        "accessory.ring"
+    } else if contains_ascii_ci(src, "amulet") {
+        "accessory.amulet"
+    } else if contains_ascii_ci(src, "belt") {
+        "accessory.belt"
     } else if contains_ascii_ci(src, "jewel") {
         "jewel"
     } else {

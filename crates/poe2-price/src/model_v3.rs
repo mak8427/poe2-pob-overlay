@@ -34,21 +34,18 @@ use std::sync::OnceLock;
 use format::ModelBackend;
 
 pub use extract_clipboard::{evaluate_v3_from_clipboard, extract_v3_from_clipboard};
-#[allow(unused_imports)]
-pub(crate) use extract_trade::evaluate_v3_from_trade_json;
+#[cfg(test)]
+use extract_trade::evaluate_v3_from_trade_json;
 pub(crate) use extract_trade::{evaluate_v3_from_trade_item_dto, evaluate_v3_from_trade_json_mode};
 pub use features_pass2::evaluate_v3_raw_mode;
 pub use format::fnv1a_32_salted;
 pub use parity_bench::run_v4_parity_500_bench;
-#[allow(unused_imports)]
 pub(crate) use trade_dto::{
-    OptLossyString, TradeFetchExtendedDto, TradeFetchGrantedSkillDto, TradeFetchItemDto,
-    TradeFetchModDto, TradeFetchModFlagsDto, TradeFetchPropDto, TradeFetchPropVal,
-    TradeFetchSocketDto, de_bool_or_null, de_opt_map_or_php_empty, de_vec_or_null,
-    normalize_trade_cat_root,
+    TradeFetchItemDto, TradeFetchSocketDto, de_bool_or_null, de_opt_map_or_php_empty,
+    de_vec_or_null, normalize_trade_cat_root,
 };
 
-const PRICE_MODEL_BYTES: &[u8] = include_bytes!(concat!(
+static PRICE_MODEL_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../assets/pricing/price_model_v4.bin"
 ));
@@ -374,6 +371,20 @@ pub struct V3RawExtract {
     pub ench_mods: Vec<String>,
     pub rune_mods: Vec<String>,
     pub granted_skills: Vec<String>,
+}
+
+/// Reads `ref_divine_ex` directly from the embedded `POE2M4`/`POE2M3` header without
+/// initializing `model_v3()` or paging in the 20 MiB model body.
+pub fn model_ref_divine_ex() -> Option<f32> {
+    let b = PRICE_MODEL_BYTES;
+    if b.len() < 20 {
+        return None;
+    }
+    if &b[0..8] != b"POE2M4\0\0" && &b[0..8] != b"POE2M3\0\0" {
+        return None;
+    }
+    let v = f32::from_le_bytes(b[16..20].try_into().ok()?);
+    (v.is_finite() && v > 1.0).then_some(v)
 }
 
 pub fn model_v3() -> Option<&'static Poe2M3Model> {

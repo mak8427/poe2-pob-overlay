@@ -13,7 +13,9 @@ use crate::maps::{
     TabletVerdict, compile_regex, default_selection_for_build, rules_for_mode,
 };
 use crate::ui::OverlayUi;
-use crate::ui::format::{clear_box, format_price_ex, rule, wrap_scroll_scaled};
+use crate::ui::format::{
+    clear_box, format_price_ex, rule, set_css_class, sync_exclusive_css_class, wrap_scroll_scaled,
+};
 use crate::ui::tooltip::TooltipManager;
 use crate::ui::tooltip_content::{
     RichTooltip, explain_maps_regex_budget, explain_maps_regex_chip, explain_maps_regex_mode,
@@ -214,6 +216,10 @@ pub(crate) fn build_tablet_relic_scanner_card(
     card.add_css_class("drawer-card");
     card.add_css_class("scanner");
 
+    // Header + item identity/summary wrapper: owns the card-level report tooltip as a
+    // non-overlapping sibling of the per-mod rows below (R10-4: no nested tooltip triggers).
+    let hdr_summary_box = GtkBox::new(Orientation::Vertical, 4);
+
     // Header row: Mechanic/Shape + Tier badge + Verdict badge
     let top = GtkBox::new(Orientation::Horizontal, 5);
     let kind_hdr = match rep.kind {
@@ -256,7 +262,7 @@ pub(crate) fn build_tablet_relic_scanner_card(
     verdict_l.add_css_class(v_cls);
     verdict_l.set_valign(Align::Center);
     top.append(&verdict_l);
-    card.append(&top);
+    hdr_summary_box.append(&top);
 
     // Item name + synergy / economy summary
     let mut sub_parts: Vec<String> = Vec::new();
@@ -272,7 +278,7 @@ pub(crate) fn build_tablet_relic_scanner_card(
         name_l.set_ellipsize(EllipsizeMode::End);
         name_l.set_max_width_chars(46);
         name_l.add_css_class("tbl-new");
-        card.append(&name_l);
+        hdr_summary_box.append(&name_l);
     }
 
     let syn_txt = if !rep.synergies.is_empty() {
@@ -286,8 +292,14 @@ pub(crate) fn build_tablet_relic_scanner_card(
         syn_l.set_wrap(true);
         syn_l.set_max_width_chars(48);
         syn_l.add_css_class("subtitle");
-        card.append(&syn_l);
+        hdr_summary_box.append(&syn_l);
     }
+
+    let rep_owned = rep.clone();
+    tips.attach_dynamic(&hdr_summary_box, move || {
+        Some(explain_tablet_relic_report(&rep_owned, div_rate))
+    });
+    card.append(&hdr_summary_box);
 
     // Up to 3 scored mods
     for m in rep.mods.iter().take(3) {
@@ -313,10 +325,6 @@ pub(crate) fn build_tablet_relic_scanner_card(
         card.append(&row);
     }
 
-    let rep_owned = rep.clone();
-    tips.attach_dynamic(&card, move || {
-        Some(explain_tablet_relic_report(&rep_owned, div_rate))
-    });
     container.append(&card);
 }
 
@@ -472,16 +480,8 @@ impl MapsDrawerHandles {
                 if btn.label().as_deref() != Some(chip_lbl.as_str()) {
                     btn.set_label(&chip_lbl);
                 }
-                if is_on {
-                    btn.add_css_class("active");
-                } else {
-                    btn.remove_css_class("active");
-                }
-                if is_drop {
-                    btn.add_css_class("dropped");
-                } else {
-                    btn.remove_css_class("dropped");
-                }
+                set_css_class(&btn, "active", is_on);
+                set_css_class(&btn, "dropped", is_drop);
             }
         }
         if let Some(cnt_l) = self.incl_count_lbl.as_ref().and_then(|w| w.upgrade()) {
@@ -493,18 +493,16 @@ impl MapsDrawerHandles {
         let is_over = compiled.byte_len > MAX_POE2_REGEX_LEN || has_dropped;
         let is_warn = !is_over && compiled.byte_len >= 210;
 
-        count_l.set_text(&format!("{} / {} ch", compiled.byte_len, compiled.max_len));
-        count_l.remove_css_class("over");
-        count_l.remove_css_class("warn");
-        bar.remove_css_class("over");
-        bar.remove_css_class("warn");
-        if is_over {
-            count_l.add_css_class("over");
-            bar.add_css_class("over");
+        let budget_state = if is_over {
+            Some("over")
         } else if is_warn {
-            count_l.add_css_class("warn");
-            bar.add_css_class("warn");
-        }
+            Some("warn")
+        } else {
+            None
+        };
+        count_l.set_text(&format!("{} / {} ch", compiled.byte_len, compiled.max_len));
+        sync_exclusive_css_class(&count_l, &["over", "warn"], budget_state);
+        sync_exclusive_css_class(&bar, &["over", "warn"], budget_state);
         let frac = if compiled.max_len > 0 {
             (compiled.byte_len as f64 / compiled.max_len as f64).clamp(0.0, 1.0)
         } else {
@@ -513,12 +511,18 @@ impl MapsDrawerHandles {
         bar.set_fraction(frac);
 
         if compiled.regex.is_empty() {
-            preview_lbl.remove_css_class("maps-regex-text");
-            preview_lbl.add_css_class("maps-regex-placeholder");
+            sync_exclusive_css_class(
+                &preview_lbl,
+                &["maps-regex-text", "maps-regex-placeholder"],
+                Some("maps-regex-placeholder"),
+            );
             preview_lbl.set_text("Select chips above to build a PoE 2 stash search…");
         } else {
-            preview_lbl.remove_css_class("maps-regex-placeholder");
-            preview_lbl.add_css_class("maps-regex-text");
+            sync_exclusive_css_class(
+                &preview_lbl,
+                &["maps-regex-text", "maps-regex-placeholder"],
+                Some("maps-regex-text"),
+            );
             preview_lbl.set_text(&format_display_regex(&compiled.regex));
         }
 
@@ -526,10 +530,11 @@ impl MapsDrawerHandles {
         clear_btn.set_sensitive(!compiled.regex.is_empty() || !selected_set.is_empty());
 
         let (status_txt, status_cls) = regex_status_parts(&compiled);
-        status_l.remove_css_class("subtitle");
-        status_l.remove_css_class("diff-warn");
-        status_l.remove_css_class("diff-pos");
-        status_l.add_css_class(status_cls);
+        sync_exclusive_css_class(
+            &status_l,
+            &["subtitle", "diff-warn", "diff-pos"],
+            Some(status_cls),
+        );
         status_l.set_text(&status_txt);
         true
     }
@@ -551,12 +556,11 @@ impl MapsDrawerHandles {
         let div_rate = effective_div_rate(sess.divine_exalt_rate);
 
         // 1. Live Zone Pill
-        zone_pill.set_text(&format_zone_pill_text(sess));
-        if sess.in_map {
-            zone_pill.add_css_class("in-map");
-        } else {
-            zone_pill.remove_css_class("in-map");
+        let pill_txt = format_zone_pill_text(sess);
+        if zone_pill.text().as_str() != pill_txt {
+            zone_pill.set_text(&pill_txt);
         }
+        set_css_class(&zone_pill, "in-map", sess.in_map);
 
         // 2. 4 Session KPIs
         let mhr_val = if sess.maps_per_hour > 0.05 {
@@ -734,12 +738,11 @@ fn update_kpi_labels(
         if v.text().as_str() != val {
             v.set_text(val);
         }
-        v.remove_css_class("pos");
-        v.remove_css_class("neg");
-        v.remove_css_class("warn");
-        if !tone.is_empty() {
-            v.add_css_class(tone);
-        }
+        sync_exclusive_css_class(
+            &v,
+            &["pos", "neg", "warn"],
+            (!tone.is_empty()).then_some(tone),
+        );
     }
     if let Some(s) = pair.1.upgrade()
         && s.text().as_str() != sub

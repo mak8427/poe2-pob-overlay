@@ -11,8 +11,8 @@ pub(crate) use guide::{GuideUiState, build_guide_body, format_preset_display_nam
 pub(crate) use price::{PriceDraft, build_price_body, build_price_kpis};
 pub(crate) use price_queue::{DumpQueueSort, PriceQueueUiState};
 pub(crate) use summary::{
-    build_hero_kpis, build_summary_body, build_tablet_relic_body, build_tablet_relic_kpis,
-    build_waystone_body, build_waystone_kpis,
+    HeroKpiSlot, build_summary_body, build_tablet_relic_body, build_tablet_relic_kpis,
+    build_waystone_body, build_waystone_kpis, new_hero_kpi_slots, update_hero_kpi_slots,
 };
 
 use crate::craft::BuildCraftWorth;

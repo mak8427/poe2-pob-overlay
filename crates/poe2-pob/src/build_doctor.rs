@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Live PoB 2 Build Doctor, Upgrade ROI Advisor & Liquid Emotion Amulet Instill Optimizer.
 //!
 //! Pure-Rust (`< 5 ms`, zero Lua calls). Consumes the live `PobEngine` snapshot,
@@ -146,17 +145,10 @@ fn price_liquid_emotion_lower(low: &str, economy: Option<&EconomySnapshot>) -> f
 
 /// Prices a single PoE 2 Liquid Emotion (or legacy Distilled Emotion name) live via
 /// `EconomySnapshot`, with realistic PoE 2 tier fallbacks when offline.
+#[cfg(test)]
 pub(crate) fn price_liquid_emotion(name: &str, economy: Option<&EconomySnapshot>) -> f64 {
     let low = name.trim().to_ascii_lowercase();
     price_liquid_emotion_lower(&low, economy)
-}
-
-fn price_anoint_recipe(recipe: &[String], economy: Option<&EconomySnapshot>) -> f64 {
-    let sum: f64 = recipe
-        .iter()
-        .map(|emo| price_liquid_emotion(emo, economy))
-        .sum();
-    round1(sum.max(0.1))
 }
 
 fn has_negative_number(s: &str) -> bool {

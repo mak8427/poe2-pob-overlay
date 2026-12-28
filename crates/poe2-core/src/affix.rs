@@ -68,8 +68,18 @@ fn is_balanced_parenthesized_reminder(s: &str) -> bool {
 /// `Armour: 89 (augmented)`, `Item Level: 70`, `Sockets: S S`, `Corrupted`, `Unidentified`).
 pub fn is_property_line(line: &str) -> bool {
     let l = line.trim();
-    if l.is_empty()
-        || l.starts_with("---")
+    let Some(&b0) = l.as_bytes().first() else {
+        return true;
+    };
+    // Zero-alloc byte-0 fast rejection for numeric/signed modifier lines (`+75 to maximum Life`,
+    // `15% increased Attack Speed`, `-20% to Fire Resistance`).
+    if (b0 == b'+' || b0.is_ascii_digit()) && !l.ends_with(':') {
+        return false;
+    }
+    if b0 == b'-' && !l.starts_with("---") && !l.contains(':') {
+        return false;
+    }
+    if l.starts_with("---")
         || l.starts_with("{ ")
         || (l.starts_with('{') && l.ends_with('}'))
         || is_balanced_parenthesized_reminder(l)
@@ -521,10 +531,34 @@ struct AdvancedModInfo {
     roll_pct: Option<u8>,
 }
 
-/// Strips `Alt+Ctrl+C` range annotations like `45(40-49)` -> `45` and trailing `(fractured)` / `(implicit)`,
-/// returning `(cleaned_lowercase_line, average_roll_pct)` in a single pass with minimal allocation.
-fn strip_ranges_and_compute_roll(line: &str) -> (String, Option<u8>) {
-    let mut norm = String::with_capacity(line.len());
+/// Returns `true` iff `s` contains an `Alt+Ctrl+C` parenthesized numeric roll range `(lo-hi)`
+/// (zero heap allocations). Used to avoid allocating lookup strings on plain `Ctrl+C` items that
+/// only contain tag parens like `(implicit)` or `(augmented)`.
+fn has_numeric_paren_range(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'('
+            && let Some(rel_end) = s[i + 1..].find(')')
+        {
+            let inner = &s[i + 1..i + 1 + rel_end];
+            if let Some((lo_s, hi_s)) = split_numeric_range(inner)
+                && lo_s.parse::<f64>().is_ok()
+                && hi_s.parse::<f64>().is_ok()
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Strips `Alt+Ctrl+C` range annotations like `45(40-49)` -> `45` and trailing `(fractured)` / `(implicit)`
+/// into `out` (zero heap allocations once `out` has capacity), returning `average_roll_pct`.
+fn strip_ranges_and_compute_roll_into(line: &str, out: &mut String) -> Option<u8> {
+    out.clear();
     let mut pct_sum = 0.0f64;
     let mut pct_count = 0u32;
 
@@ -540,7 +574,7 @@ fn strip_ranges_and_compute_roll(line: &str) -> (String, Option<u8>) {
             let inner = &line[i + 1..i + 1 + rel_end];
             if let Some((lo_s, hi_s)) = split_numeric_range(inner) {
                 if let (Ok(lo), Ok(hi)) = (lo_s.parse::<f64>(), hi_s.parse::<f64>()) {
-                    if let Some(val) = trailing_number(&norm) {
+                    if let Some(val) = trailing_number(out) {
                         if (hi - lo).abs() > f64::EPSILON {
                             let pct = ((val - lo) / (hi - lo) * 100.0).clamp(0.0, 100.0);
                             pct_sum += pct;
@@ -574,42 +608,41 @@ fn strip_ranges_and_compute_roll(line: &str) -> (String, Option<u8>) {
         let b = bytes[i];
         if b < 128 {
             if b.is_ascii_whitespace() {
-                if !norm.is_empty() {
+                if !out.is_empty() {
                     pending_space = true;
                 }
             } else {
                 if pending_space {
-                    norm.push(' ');
+                    out.push(' ');
                     pending_space = false;
                 }
-                norm.push(b.to_ascii_lowercase() as char);
+                out.push(b.to_ascii_lowercase() as char);
             }
             i += 1;
         } else {
             let ch = line[i..].chars().next().unwrap();
             if ch.is_whitespace() {
-                if !norm.is_empty() {
+                if !out.is_empty() {
                     pending_space = true;
                 }
             } else {
                 if pending_space {
-                    norm.push(' ');
+                    out.push(' ');
                     pending_space = false;
                 }
                 for lc in ch.to_lowercase() {
-                    norm.push(lc);
+                    out.push(lc);
                 }
             }
             i += ch.len_utf8();
         }
     }
 
-    let roll_pct = if pct_count > 0 {
+    if pct_count > 0 {
         Some((pct_sum / pct_count as f64).round().clamp(0.0, 100.0) as u8)
     } else {
         None
-    };
-    (norm, roll_pct)
+    }
 }
 
 fn split_numeric_range(inner: &str) -> Option<(&str, &str)> {
@@ -666,12 +699,15 @@ fn trailing_number(s: &str) -> Option<f64> {
 /// identical implicit/rune/enchant rows and non-explicit rows never carry `mod_tier`.
 fn parse_advanced_mod_info(candidate_raw: &str) -> HashMap<String, [Option<AdvancedModInfo>; 4]> {
     let mut map: HashMap<String, [Option<AdvancedModInfo>; 4]> = HashMap::new();
-    if candidate_raw.is_empty() || (!candidate_raw.contains('{') && !candidate_raw.contains('(')) {
+    if candidate_raw.is_empty()
+        || (!candidate_raw.contains('{') && !has_numeric_paren_range(candidate_raw))
+    {
         return map;
     }
     let mut cur_bucket = AdvKindBucket::Explicit;
     let mut cur_prefix: Option<bool> = None;
     let mut cur_tier: Option<u8> = None;
+    let mut scratch = String::new();
 
     for raw_line in candidate_raw.lines() {
         let l = raw_line.trim();
@@ -759,17 +795,23 @@ fn parse_advanced_mod_info(candidate_raw: &str) -> HashMap<String, [Option<Advan
             None
         };
 
-        if eff_prefix.is_some() || eff_tier.is_some() || l.contains('(') {
-            let (norm, roll_pct) = strip_ranges_and_compute_roll(l);
-            if !norm.is_empty()
+        if eff_prefix.is_some() || eff_tier.is_some() || has_numeric_paren_range(l) {
+            let roll_pct = strip_ranges_and_compute_roll_into(l, &mut scratch);
+            if !scratch.is_empty()
                 && (eff_prefix.is_some() || eff_tier.is_some() || roll_pct.is_some())
             {
-                let slots = map.entry(norm).or_insert([None, None, None, None]);
-                slots[line_bucket.as_index()] = Some(AdvancedModInfo {
+                let info = Some(AdvancedModInfo {
                     is_prefix: eff_prefix,
                     mod_tier: eff_tier,
                     roll_pct,
                 });
+                if let Some(slots) = map.get_mut(&scratch) {
+                    slots[line_bucket.as_index()] = info;
+                } else {
+                    let mut slots = [None, None, None, None];
+                    slots[line_bucket.as_index()] = info;
+                    map.insert(scratch.clone(), slots);
+                }
             }
         }
     }
@@ -782,8 +824,7 @@ fn normalize_lookup_key_into(line: &str, out: &mut String) {
         lowercase_into(line, out);
         return;
     }
-    let (norm, _) = strip_ranges_and_compute_roll(line);
-    out.push_str(&norm);
+    let _ = strip_ranges_and_compute_roll_into(line, out);
 }
 
 /// Counts `{ Prefix Modifier ... }` and `{ Suffix Modifier ... }` header blocks (plus plain
@@ -874,7 +915,8 @@ fn parse_affix_cap_mod_line(line: &str) -> Option<(i32, i32)> {
     let mag: i32 = trimmed[digit_start..i].parse().ok()?;
     let delta = sign.checked_mul(mag)?;
 
-    let (rest_norm, _) = strip_ranges_and_compute_roll(&trimmed[i..]);
+    let mut rest_norm = String::with_capacity(trimmed.len() - i);
+    let _ = strip_ranges_and_compute_roll_into(&trimmed[i..], &mut rest_norm);
     let rest = rest_norm.trim();
     if rest == "prefix modifier allowed"
         || rest == "prefix modifiers allowed"
@@ -1212,6 +1254,13 @@ pub fn rank_item_affixes(
     let guide_matched: &[String] = guide_match
         .map(|gm| gm.matched_affixes.as_slice())
         .unwrap_or(&[]);
+    let mut guide_kinds: Vec<GuideTagKind<'_>> = Vec::new();
+    if !guide_matched.is_empty() {
+        guide_kinds.reserve(guide_matched.len());
+        for ga in guide_matched {
+            guide_kinds.push(GuideTagKind::classify(ga));
+        }
+    }
 
     let adv_info = parse_advanced_mod_info(candidate_raw);
 
@@ -1592,13 +1641,13 @@ pub fn rank_item_affixes(
                 }
             }
 
-            // 3. Active Guide slot-goal boost (covers all humanized PoE 2 guide affix tags)
-            if !guide_matched.is_empty() {
+            // 3. Active Guide slot-goal boost (pre-classified once before the mod loop)
+            if !guide_kinds.is_empty() {
                 let is_ele_res_mod =
                     grants_all_ele_res || grants_fire_res || grants_cold_res || grants_light_res;
-                let hits_guide = guide_matched.iter().any(|ga| {
+                let hits_guide = guide_kinds.iter().any(|&gk| {
                     guide_affix_matches_mod(
-                        ga,
+                        gk,
                         m,
                         is_minion_line,
                         is_armour_break,
@@ -1653,9 +1702,167 @@ pub fn rank_item_affixes(
     ranked
 }
 
+#[derive(Clone, Copy)]
+enum GuideTagKind<'a> {
+    ArmourAppliesToEle,
+    Armour,
+    MaximumLife,
+    MaximumMana,
+    EnergyShield,
+    Evasion,
+    BlockChance,
+    Deflection,
+    MovementSpeed,
+    Spirit,
+    CharmSlots,
+    FireResistance,
+    ColdResistance,
+    LightningResistance,
+    ChaosResistance,
+    ElementalResistances,
+    AttackSpeed,
+    CastSpeed,
+    CooldownRecovery,
+    ProjectileSpeed,
+    CriticalChance,
+    CriticalDamage,
+    Accuracy,
+    PhysicalDamage,
+    ElementalDamage,
+    SpellDamage,
+    MinionDamage,
+    DamageOverTime,
+    GainExtraDamage,
+    MeleeSkillLevels,
+    SpellSkillLevels,
+    MinionSkillLevels,
+    ProjectileSkillLevels,
+    SkillLevels,
+    AllAttributes,
+    Strength,
+    Dexterity,
+    Intelligence,
+    LightRadius,
+    LifeRegen,
+    LifeLeech,
+    ManaRegen,
+    ManaLeech,
+    Recoup,
+    ItemRarity,
+    AreaOfEffect,
+    Thorns,
+    Stun,
+    Custom(&'a str),
+}
+
+impl<'a> GuideTagKind<'a> {
+    fn classify(guide_tag: &'a str) -> Self {
+        let g = guide_tag.trim();
+        if g.eq_ignore_ascii_case("Armour applies to Ele") {
+            Self::ArmourAppliesToEle
+        } else if g.eq_ignore_ascii_case("Armour") {
+            Self::Armour
+        } else if g.eq_ignore_ascii_case("Maximum Life") {
+            Self::MaximumLife
+        } else if g.eq_ignore_ascii_case("Maximum Mana") {
+            Self::MaximumMana
+        } else if g.eq_ignore_ascii_case("Energy Shield") {
+            Self::EnergyShield
+        } else if g.eq_ignore_ascii_case("Evasion") {
+            Self::Evasion
+        } else if g.eq_ignore_ascii_case("Block Chance") {
+            Self::BlockChance
+        } else if g.eq_ignore_ascii_case("Deflection") {
+            Self::Deflection
+        } else if g.eq_ignore_ascii_case("Movement Speed") {
+            Self::MovementSpeed
+        } else if g.eq_ignore_ascii_case("Spirit") {
+            Self::Spirit
+        } else if g.eq_ignore_ascii_case("Charm Slots") {
+            Self::CharmSlots
+        } else if g.eq_ignore_ascii_case("Fire Resistance") {
+            Self::FireResistance
+        } else if g.eq_ignore_ascii_case("Cold Resistance") {
+            Self::ColdResistance
+        } else if g.eq_ignore_ascii_case("Lightning Resistance") {
+            Self::LightningResistance
+        } else if g.eq_ignore_ascii_case("Chaos Resistance") {
+            Self::ChaosResistance
+        } else if g.eq_ignore_ascii_case("Elemental Resistances") {
+            Self::ElementalResistances
+        } else if g.eq_ignore_ascii_case("Attack Speed") {
+            Self::AttackSpeed
+        } else if g.eq_ignore_ascii_case("Cast Speed") {
+            Self::CastSpeed
+        } else if g.eq_ignore_ascii_case("Cooldown Recovery") {
+            Self::CooldownRecovery
+        } else if g.eq_ignore_ascii_case("Projectile Speed") {
+            Self::ProjectileSpeed
+        } else if g.eq_ignore_ascii_case("Critical Chance") {
+            Self::CriticalChance
+        } else if g.eq_ignore_ascii_case("Critical Damage") {
+            Self::CriticalDamage
+        } else if g.eq_ignore_ascii_case("Accuracy") {
+            Self::Accuracy
+        } else if g.eq_ignore_ascii_case("Physical Damage") {
+            Self::PhysicalDamage
+        } else if g.eq_ignore_ascii_case("Elemental Damage") {
+            Self::ElementalDamage
+        } else if g.eq_ignore_ascii_case("Spell Damage") {
+            Self::SpellDamage
+        } else if g.eq_ignore_ascii_case("Minion Damage") {
+            Self::MinionDamage
+        } else if g.eq_ignore_ascii_case("Damage over Time") {
+            Self::DamageOverTime
+        } else if g.eq_ignore_ascii_case("Gain Extra Damage") {
+            Self::GainExtraDamage
+        } else if g.eq_ignore_ascii_case("+Melee Skill Levels") {
+            Self::MeleeSkillLevels
+        } else if g.eq_ignore_ascii_case("+Spell Skill Levels") {
+            Self::SpellSkillLevels
+        } else if g.eq_ignore_ascii_case("+Minion Skill Levels") {
+            Self::MinionSkillLevels
+        } else if g.eq_ignore_ascii_case("+Projectile Skill Levels") {
+            Self::ProjectileSkillLevels
+        } else if g.eq_ignore_ascii_case("+Skill Levels") {
+            Self::SkillLevels
+        } else if g.eq_ignore_ascii_case("All Attributes") {
+            Self::AllAttributes
+        } else if g.eq_ignore_ascii_case("Strength") {
+            Self::Strength
+        } else if g.eq_ignore_ascii_case("Dexterity") {
+            Self::Dexterity
+        } else if g.eq_ignore_ascii_case("Intelligence") {
+            Self::Intelligence
+        } else if g.eq_ignore_ascii_case("Light Radius") {
+            Self::LightRadius
+        } else if g.eq_ignore_ascii_case("Life Regen") {
+            Self::LifeRegen
+        } else if g.eq_ignore_ascii_case("Life Leech") {
+            Self::LifeLeech
+        } else if g.eq_ignore_ascii_case("Mana Regen") {
+            Self::ManaRegen
+        } else if g.eq_ignore_ascii_case("Mana Leech") {
+            Self::ManaLeech
+        } else if g.eq_ignore_ascii_case("Recoup") {
+            Self::Recoup
+        } else if g.eq_ignore_ascii_case("Item Rarity") {
+            Self::ItemRarity
+        } else if g.eq_ignore_ascii_case("Area of Effect") {
+            Self::AreaOfEffect
+        } else if g.eq_ignore_ascii_case("Thorns") {
+            Self::Thorns
+        } else if g.eq_ignore_ascii_case("Stun") {
+            Self::Stun
+        } else {
+            Self::Custom(g)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn guide_affix_matches_mod(
-    guide_tag: &str,
+    kind: GuideTagKind<'_>,
     m: &str,
     is_minion_line: bool,
     is_armour_break: bool,
@@ -1668,186 +1875,127 @@ fn guide_affix_matches_mod(
     grants_chaos_res: bool,
     is_ele_res_mod: bool,
 ) -> bool {
-    let g = guide_tag.trim();
     if is_minion_line
-        && !g.eq_ignore_ascii_case("Minion Damage")
-        && !g.eq_ignore_ascii_case("+Minion Skill Levels")
-        && !g.eq_ignore_ascii_case("+Skill Levels")
+        && !matches!(
+            kind,
+            GuideTagKind::MinionDamage
+                | GuideTagKind::MinionSkillLevels
+                | GuideTagKind::SkillLevels
+        )
     {
         return false;
     }
-    if g.eq_ignore_ascii_case("Armour applies to Ele") {
-        return m.contains("armour") && m.contains("elemental") && !is_armour_break;
+    match kind {
+        GuideTagKind::ArmourAppliesToEle => {
+            m.contains("armour") && m.contains("elemental") && !is_armour_break
+        }
+        GuideTagKind::Armour => m.contains("armour") && !is_armour_break,
+        GuideTagKind::MaximumLife => m.contains("maximum life"),
+        GuideTagKind::MaximumMana => m.contains("maximum mana"),
+        GuideTagKind::EnergyShield => m.contains("energy shield"),
+        GuideTagKind::Evasion => m.contains("evasion"),
+        GuideTagKind::BlockChance => m.contains("block") && !is_block_recovery,
+        GuideTagKind::Deflection => m.contains("deflect"),
+        GuideTagKind::MovementSpeed => m.contains("movement speed"),
+        GuideTagKind::Spirit => m.contains("spirit"),
+        GuideTagKind::CharmSlots => m.contains("charm slot"),
+        GuideTagKind::FireResistance => grants_fire_res || grants_all_ele_res,
+        GuideTagKind::ColdResistance => grants_cold_res || grants_all_ele_res,
+        GuideTagKind::LightningResistance => grants_light_res || grants_all_ele_res,
+        GuideTagKind::ChaosResistance => grants_chaos_res,
+        GuideTagKind::ElementalResistances => is_ele_res_mod,
+        GuideTagKind::AttackSpeed => m.contains("attack speed") || m.contains("skill speed"),
+        GuideTagKind::CastSpeed => m.contains("cast speed") || m.contains("skill speed"),
+        GuideTagKind::CooldownRecovery => m.contains("cooldown recovery"),
+        GuideTagKind::ProjectileSpeed => m.contains("projectile speed"),
+        GuideTagKind::CriticalChance => {
+            (m.contains("critical hit chance")
+                || m.contains("critical strike chance")
+                || m.contains("critical spell chance"))
+                && !m.contains("enemies")
+                && !m.contains("enemy")
+        }
+        GuideTagKind::CriticalDamage => {
+            (m.contains("critical damage") || m.contains("critical strike multiplier"))
+                && !m.contains("damage from critical")
+                && !m.contains("enemies")
+                && !m.contains("enemy")
+        }
+        GuideTagKind::Accuracy => m.contains("accuracy"),
+        GuideTagKind::PhysicalDamage => m.contains("physical damage"),
+        GuideTagKind::ElementalDamage => {
+            m.contains("elemental damage")
+                || m.contains("fire damage")
+                || m.contains("cold damage")
+                || m.contains("lightning damage")
+        }
+        GuideTagKind::SpellDamage => m.contains("spell damage"),
+        GuideTagKind::MinionDamage => {
+            m.contains("minion") && (m.contains("damage") || m.contains("attack and cast speed"))
+        }
+        GuideTagKind::DamageOverTime => {
+            m.contains("damage over time")
+                || (m.contains("bleed") && m.contains("damage"))
+                || (m.contains("bleeding") && m.contains("damage"))
+                || (m.contains("poison") && m.contains("damage"))
+                || (m.contains("ignite") && m.contains("damage"))
+                || (m.contains("magnitude of")
+                    && (m.contains("bleed")
+                        || m.contains("poison")
+                        || m.contains("ignite")
+                        || m.contains("ailment")))
+        }
+        GuideTagKind::GainExtraDamage => {
+            m.contains("gain ") && m.contains("as extra ") && m.contains("damage")
+        }
+        GuideTagKind::MeleeSkillLevels => {
+            is_skill_level_mod
+                && (m.contains("melee") || m.contains("all skills") || m.contains("all skill gems"))
+        }
+        GuideTagKind::SpellSkillLevels => {
+            is_skill_level_mod
+                && (m.contains("spell") || m.contains("all skills") || m.contains("all skill gems"))
+        }
+        GuideTagKind::MinionSkillLevels => {
+            is_skill_level_mod
+                && (m.contains("minion")
+                    || m.contains("all skills")
+                    || m.contains("all skill gems"))
+        }
+        GuideTagKind::ProjectileSkillLevels => {
+            is_skill_level_mod
+                && (m.contains("projectile")
+                    || m.contains("all skills")
+                    || m.contains("all skill gems"))
+        }
+        GuideTagKind::SkillLevels => is_skill_level_mod,
+        GuideTagKind::AllAttributes => m.contains("all attributes"),
+        GuideTagKind::Strength => m.contains("strength") || m.contains("all attributes"),
+        GuideTagKind::Dexterity => m.contains("dexterity") || m.contains("all attributes"),
+        GuideTagKind::Intelligence => m.contains("intelligence") || m.contains("all attributes"),
+        GuideTagKind::LightRadius => m.contains("light radius"),
+        GuideTagKind::LifeRegen => {
+            (m.contains("regenerate") || m.contains("life regeneration")) && m.contains("life")
+        }
+        GuideTagKind::LifeLeech => m.contains("leech") && m.contains("life"),
+        GuideTagKind::ManaRegen => {
+            m.contains("mana regeneration") || (m.contains("regenerate") && m.contains("mana"))
+        }
+        GuideTagKind::ManaLeech => m.contains("leech") && m.contains("mana"),
+        GuideTagKind::Recoup => m.contains("recoup"),
+        GuideTagKind::ItemRarity => m.contains("rarity of items"),
+        GuideTagKind::AreaOfEffect => m.contains("area of effect"),
+        GuideTagKind::Thorns => m.contains("thorns"),
+        GuideTagKind::Stun => m.contains("stun") && !is_block_recovery,
+        GuideTagKind::Custom(g) => {
+            // Fallback substring matches for custom / legacy guide tags
+            (contains_ascii_ci(g, "life") && m.contains("maximum life"))
+                || (contains_ascii_ci(g, "armour") && m.contains("armour") && !is_armour_break)
+                || (contains_ascii_ci(g, "block") && m.contains("block") && !is_block_recovery)
+                || (contains_ascii_ci(g, "movement") && m.contains("movement speed"))
+                || (contains_ascii_ci(g, "skill") && is_skill_level_mod)
+        }
     }
-    if g.eq_ignore_ascii_case("Armour") {
-        return m.contains("armour") && !is_armour_break;
-    }
-    if g.eq_ignore_ascii_case("Maximum Life") {
-        return m.contains("maximum life");
-    }
-    if g.eq_ignore_ascii_case("Maximum Mana") {
-        return m.contains("maximum mana");
-    }
-    if g.eq_ignore_ascii_case("Energy Shield") {
-        return m.contains("energy shield");
-    }
-    if g.eq_ignore_ascii_case("Evasion") {
-        return m.contains("evasion");
-    }
-    if g.eq_ignore_ascii_case("Block Chance") {
-        return m.contains("block") && !is_block_recovery;
-    }
-    if g.eq_ignore_ascii_case("Deflection") {
-        return m.contains("deflect");
-    }
-    if g.eq_ignore_ascii_case("Movement Speed") {
-        return m.contains("movement speed");
-    }
-    if g.eq_ignore_ascii_case("Spirit") {
-        return m.contains("spirit");
-    }
-    if g.eq_ignore_ascii_case("Charm Slots") {
-        return m.contains("charm slot");
-    }
-    if g.eq_ignore_ascii_case("Fire Resistance") {
-        return grants_fire_res || grants_all_ele_res;
-    }
-    if g.eq_ignore_ascii_case("Cold Resistance") {
-        return grants_cold_res || grants_all_ele_res;
-    }
-    if g.eq_ignore_ascii_case("Lightning Resistance") {
-        return grants_light_res || grants_all_ele_res;
-    }
-    if g.eq_ignore_ascii_case("Chaos Resistance") {
-        return grants_chaos_res;
-    }
-    if g.eq_ignore_ascii_case("Elemental Resistances") {
-        return is_ele_res_mod;
-    }
-    if g.eq_ignore_ascii_case("Attack Speed") {
-        return m.contains("attack speed") || m.contains("skill speed");
-    }
-    if g.eq_ignore_ascii_case("Cast Speed") {
-        return m.contains("cast speed") || m.contains("skill speed");
-    }
-    if g.eq_ignore_ascii_case("Cooldown Recovery") {
-        return m.contains("cooldown recovery");
-    }
-    if g.eq_ignore_ascii_case("Projectile Speed") {
-        return m.contains("projectile speed");
-    }
-    if g.eq_ignore_ascii_case("Critical Chance") {
-        return (m.contains("critical hit chance")
-            || m.contains("critical strike chance")
-            || m.contains("critical spell chance"))
-            && !m.contains("enemies")
-            && !m.contains("enemy");
-    }
-    if g.eq_ignore_ascii_case("Critical Damage") {
-        return (m.contains("critical damage") || m.contains("critical strike multiplier"))
-            && !m.contains("damage from critical")
-            && !m.contains("enemies")
-            && !m.contains("enemy");
-    }
-    if g.eq_ignore_ascii_case("Accuracy") {
-        return m.contains("accuracy");
-    }
-    if g.eq_ignore_ascii_case("Physical Damage") {
-        return m.contains("physical damage");
-    }
-    if g.eq_ignore_ascii_case("Elemental Damage") {
-        return m.contains("elemental damage")
-            || m.contains("fire damage")
-            || m.contains("cold damage")
-            || m.contains("lightning damage");
-    }
-    if g.eq_ignore_ascii_case("Spell Damage") {
-        return m.contains("spell damage");
-    }
-    if g.eq_ignore_ascii_case("Minion Damage") {
-        return m.contains("minion")
-            && (m.contains("damage") || m.contains("attack and cast speed"));
-    }
-    if g.eq_ignore_ascii_case("Damage over Time") {
-        return m.contains("damage over time")
-            || (m.contains("bleed") && m.contains("damage"))
-            || (m.contains("bleeding") && m.contains("damage"))
-            || (m.contains("poison") && m.contains("damage"))
-            || (m.contains("ignite") && m.contains("damage"))
-            || (m.contains("magnitude of")
-                && (m.contains("bleed")
-                    || m.contains("poison")
-                    || m.contains("ignite")
-                    || m.contains("ailment")));
-    }
-    if g.eq_ignore_ascii_case("Gain Extra Damage") {
-        return m.contains("gain ") && m.contains("as extra ") && m.contains("damage");
-    }
-    let is_all_skills = m.contains("all skills") || m.contains("all skill gems");
-    if g.eq_ignore_ascii_case("+Melee Skill Levels") {
-        return is_skill_level_mod && (m.contains("melee") || is_all_skills);
-    }
-    if g.eq_ignore_ascii_case("+Spell Skill Levels") {
-        return is_skill_level_mod && (m.contains("spell") || is_all_skills);
-    }
-    if g.eq_ignore_ascii_case("+Minion Skill Levels") {
-        return is_skill_level_mod && (m.contains("minion") || is_all_skills);
-    }
-    if g.eq_ignore_ascii_case("+Projectile Skill Levels") {
-        return is_skill_level_mod && (m.contains("projectile") || is_all_skills);
-    }
-    if g.eq_ignore_ascii_case("+Skill Levels") {
-        return is_skill_level_mod;
-    }
-    if g.eq_ignore_ascii_case("All Attributes") {
-        return m.contains("all attributes");
-    }
-    if g.eq_ignore_ascii_case("Strength") {
-        return m.contains("strength") || m.contains("all attributes");
-    }
-    if g.eq_ignore_ascii_case("Dexterity") {
-        return m.contains("dexterity") || m.contains("all attributes");
-    }
-    if g.eq_ignore_ascii_case("Intelligence") {
-        return m.contains("intelligence") || m.contains("all attributes");
-    }
-    if g.eq_ignore_ascii_case("Light Radius") {
-        return m.contains("light radius");
-    }
-    if g.eq_ignore_ascii_case("Life Regen") {
-        return (m.contains("regenerate") || m.contains("life regeneration")) && m.contains("life");
-    }
-    if g.eq_ignore_ascii_case("Life Leech") {
-        return m.contains("leech") && m.contains("life");
-    }
-    if g.eq_ignore_ascii_case("Mana Regen") {
-        return m.contains("mana regeneration") || (m.contains("regenerate") && m.contains("mana"));
-    }
-    if g.eq_ignore_ascii_case("Mana Leech") {
-        return m.contains("leech") && m.contains("mana");
-    }
-    if g.eq_ignore_ascii_case("Recoup") {
-        return m.contains("recoup");
-    }
-    if g.eq_ignore_ascii_case("Item Rarity") {
-        return m.contains("rarity of items");
-    }
-    if g.eq_ignore_ascii_case("Area of Effect") {
-        return m.contains("area of effect");
-    }
-    if g.eq_ignore_ascii_case("Thorns") {
-        return m.contains("thorns");
-    }
-    if g.eq_ignore_ascii_case("Stun") {
-        return m.contains("stun") && !is_block_recovery;
-    }
-
-    // Fallback substring matches for custom / legacy guide tags
-    (contains_ascii_ci(g, "life") && m.contains("maximum life"))
-        || (contains_ascii_ci(g, "armour") && m.contains("armour") && !is_armour_break)
-        || (contains_ascii_ci(g, "block") && m.contains("block") && !is_block_recovery)
-        || (contains_ascii_ci(g, "movement") && m.contains("movement speed"))
-        || (contains_ascii_ci(g, "skill") && is_skill_level_mod)
 }
 
 #[cfg(test)]

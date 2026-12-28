@@ -1,8 +1,8 @@
 //! Cross-build item demand matching and universal slot affix-combo synthesis.
 
 use super::atlas::{
-    DEF_ARMOUR, DEF_CI, DEF_ES, DEF_LIFE, IndexedArchetype, SynthCombo, defense_layer_bit,
-    universal_category_slot,
+    DEF_ARMOUR, DEF_CI, DEF_ES, DEF_LIFE, DemandAffixKey, DenseAffixTable, IndexedArchetype,
+    SynthCombo, defense_layer_bit, universal_category_slot,
 };
 use super::{
     BuildArchetype, BuildArchetypeAtlas, ItemArchetypeDemand, ItemDemandFeatures, ItemDemandReport,
@@ -111,23 +111,24 @@ impl BuildArchetypeAtlas {
                 }
             }
         } else if !item.category.is_empty() {
+            let dense = DenseAffixTable::from_map(&item.affixes);
             let is_armour_base = matches!(
                 item.category.as_str(),
                 "armour.chest" | "armour.helmet" | "armour.boots" | "armour.gloves"
             );
             let item_def = if is_armour_base {
                 (
-                    item.affixes.get("es").copied().unwrap_or(0.0),
-                    item.affixes.get("armour").copied().unwrap_or(0.0),
-                    item.affixes.get("evasion").copied().unwrap_or(0.0),
-                    item.affixes.get("life").copied().unwrap_or(0.0),
+                    dense.get_exact(DemandAffixKey::Es),
+                    dense.get_exact(DemandAffixKey::Armour),
+                    dense.get_exact(DemandAffixKey::Evasion),
+                    dense.get_exact(DemandAffixKey::Life),
                 )
             } else {
                 (0.0, 0.0, 0.0, 0.0)
             };
             let univ_slot = universal_category_slot(&item.category);
             let item_ms = if item.category == "armour.boots" {
-                lookup_affix_strength(&item.affixes, "ms")
+                dense.lookup(DemandAffixKey::Ms)
             } else {
                 1.0
             };
@@ -148,7 +149,7 @@ impl BuildArchetypeAtlas {
                 }
 
                 if let Some((fit, role, matched_af, missing_af)) =
-                    score_rare_against_archetype_fast(item, arch, ie, univ_slot, item_ms)
+                    score_rare_against_archetype_fast(item, &dense, arch, ie, univ_slot, item_ms)
                 {
                     record_match(arch, fit, role, matched_af, missing_af);
                 }
@@ -204,6 +205,74 @@ impl BuildArchetypeAtlas {
 // =============================================================================
 // Rare / Magic / Jewel Cross-Build Combo Scoring
 // =============================================================================
+
+#[inline]
+fn eval_combo_fit_dense(
+    category: &str,
+    dense: &DenseAffixTable,
+    weight: f64,
+    req_affixes: &[DemandAffixKey],
+    item_ms: f64,
+) -> Option<f64> {
+    if req_affixes.is_empty() {
+        return None;
+    }
+    let mut matched_cnt = 0usize;
+    let mut strength_sum = 0.0f64;
+    let mut chase_anchor_hit = false;
+    let mut has_ms_req = false;
+
+    for &dk in req_affixes {
+        if dk == DemandAffixKey::Ms {
+            has_ms_req = true;
+        }
+        let val = dense.lookup(dk);
+        if val >= 0.25 {
+            matched_cnt += 1;
+            strength_sum += val.clamp(0.0, 1.35);
+            if !chase_anchor_hit && dk.is_chase_anchor() && val >= 0.65 {
+                chase_anchor_hit = true;
+            }
+        }
+    }
+
+    let min_hits = if category == "jewel" || req_affixes.len() <= 2 {
+        if chase_anchor_hit { 1 } else { 2 }
+    } else {
+        2
+    };
+    if matched_cnt < min_hits {
+        return None;
+    }
+
+    if category == "armour.boots" && has_ms_req && item_ms < 0.40 {
+        return None;
+    }
+
+    let coverage = matched_cnt as f64 / req_affixes.len() as f64;
+    let mean_str = (strength_sum / matched_cnt as f64).clamp(0.0, 1.25);
+    let mut fit = coverage.powf(1.15) * (0.55 + 0.45 * mean_str.min(1.0)) * weight;
+    if chase_anchor_hit && coverage >= 0.50 {
+        fit += 0.08 * (mean_str - 0.6).max(0.0);
+    }
+    Some(fit.clamp(0.0, 1.0))
+}
+
+fn materialize_combo_affixes_dense(
+    dense: &DenseAffixTable,
+    req_affixes: &[DemandAffixKey],
+) -> (Vec<String>, Vec<String>) {
+    let mut matched = Vec::with_capacity(req_affixes.len());
+    let mut missing = Vec::new();
+    for &dk in req_affixes {
+        if dense.lookup(dk) >= 0.25 {
+            matched.push(dk.as_str().to_string());
+        } else {
+            missing.push(dk.as_str().to_string());
+        }
+    }
+    (matched, missing)
+}
 
 #[inline]
 fn eval_combo_fit<S: AsRef<str>>(
@@ -279,11 +348,31 @@ fn materialize_combo_affixes<S: AsRef<str>>(
 
 fn score_rare_against_archetype_fast(
     item: &ParsedDemandItem,
+    dense: &DenseAffixTable,
     arch: &BuildArchetype,
     ie: Option<&IndexedArchetype>,
     univ_slot: Option<usize>,
     item_ms: f64,
 ) -> Option<(f64, String, Vec<String>, Vec<String>)> {
+    if let Some(indexed) = ie.and_then(|e| e.slot_combos.get(item.category.as_str())) {
+        let mut best: Option<(f64, usize)> = None;
+        for (ci, sc) in indexed.iter().enumerate() {
+            if let Some(fit) =
+                eval_combo_fit_dense(&item.category, dense, sc.weight, &sc.affixes, item_ms)
+                && best.is_none_or(|b| fit > b.0)
+            {
+                best = Some((fit, ci));
+            }
+        }
+        let (fit, best_ci) = best?;
+        if fit < 0.42 {
+            return None;
+        }
+        let sc = &indexed[best_ci];
+        let (matched, missing) = materialize_combo_affixes_dense(dense, &sc.affixes);
+        return Some((fit, sc.role.to_string(), matched, missing));
+    }
+
     if let Some(explicit) = arch.slot_affix_combos.get(&item.category) {
         let mut best: Option<(f64, usize)> = None;
         for (ci, sc) in explicit.iter().enumerate() {
@@ -307,11 +396,17 @@ fn score_rare_against_archetype_fast(
     } else {
         synthesize_universal_slot_combo(&item.category, arch)?
     };
-    let fit = eval_combo_fit(item, synth.weight, synth.affixes(), item_ms)?;
+    let fit = eval_combo_fit_dense(
+        &item.category,
+        dense,
+        synth.weight,
+        synth.affixes(),
+        item_ms,
+    )?;
     if fit < 0.42 {
         return None;
     }
-    let (matched, missing) = materialize_combo_affixes(&item.affixes, synth.affixes());
+    let (matched, missing) = materialize_combo_affixes_dense(dense, synth.affixes());
     Some((fit, synth.role.to_string(), matched, missing))
 }
 
@@ -351,17 +446,21 @@ pub(super) fn synthesize_universal_slot_combo(
     let has_mom = arch.defense_layer.iter().any(|d| d == "mom");
 
     let primary_def = if is_ci || (has_es && !has_arm && !has_eva) {
-        "es"
+        DemandAffixKey::Es
     } else if has_arm && !has_es {
-        "armour"
+        DemandAffixKey::Armour
     } else if has_eva && !has_es {
-        "evasion"
+        DemandAffixKey::Evasion
     } else if has_es {
-        "es"
+        DemandAffixKey::Es
     } else {
-        "life"
+        DemandAffixKey::Life
     };
-    let pool_key = if is_ci { "es" } else { "life" };
+    let pool_key = if is_ci {
+        DemandAffixKey::Es
+    } else {
+        DemandAffixKey::Life
+    };
 
     let st_top = arch.single_target_priorities.first().map(|p| p.key());
     let is_caster = arch
@@ -390,28 +489,33 @@ pub(super) fn synthesize_universal_slot_combo(
             let fourth = if primary_def != pool_key {
                 primary_def
             } else {
-                "chaos_res"
+                DemandAffixKey::ChaosRes
             };
             SynthCombo {
                 role: "clear",
                 weight: 0.80,
-                affixes: ["ms", pool_key, "ele_res", fourth],
+                affixes: [DemandAffixKey::Ms, pool_key, DemandAffixKey::EleRes, fourth],
                 len: 4,
             }
         }
         "armour.chest" => {
-            let mut affixes = [primary_def, "ele_res", "", ""];
+            let mut affixes = [
+                primary_def,
+                DemandAffixKey::EleRes,
+                DemandAffixKey::Life,
+                DemandAffixKey::Life,
+            ];
             let mut len = 2;
             if !is_ci {
-                affixes[len] = "life";
+                affixes[len] = DemandAffixKey::Life;
                 len += 1;
             }
             affixes[len] = if has_arm {
-                "armour_ele"
+                DemandAffixKey::ArmourEle
             } else if is_minion || is_caster {
-                "spirit"
+                DemandAffixKey::Spirit
             } else {
-                "chaos_res"
+                DemandAffixKey::ChaosRes
             };
             len += 1;
             SynthCombo {
@@ -423,16 +527,21 @@ pub(super) fn synthesize_universal_slot_combo(
         }
         "armour.helmet" => {
             let third = if is_minion {
-                "minion_lvls"
+                DemandAffixKey::MinionLvls
             } else if !is_ci {
-                "life"
+                DemandAffixKey::Life
             } else {
-                "rarity"
+                DemandAffixKey::Rarity
             };
-            let mut affixes = [primary_def, "ele_res", third, ""];
+            let mut affixes = [
+                primary_def,
+                DemandAffixKey::EleRes,
+                third,
+                DemandAffixKey::ArmourEle,
+            ];
             let mut len = 3;
             if has_arm {
-                affixes[len] = "armour_ele";
+                affixes[len] = DemandAffixKey::ArmourEle;
                 len += 1;
             }
             SynthCombo {
@@ -447,21 +556,36 @@ pub(super) fn synthesize_universal_slot_combo(
                 SynthCombo {
                     role: "boss",
                     weight: 0.78,
-                    affixes: ["melee_lvls", "atk_spd", "flat_atk", pool_key],
+                    affixes: [
+                        DemandAffixKey::MeleeLvls,
+                        DemandAffixKey::AtkSpd,
+                        DemandAffixKey::FlatAtk,
+                        pool_key,
+                    ],
                     len: 4,
                 }
             } else if is_proj {
                 SynthCombo {
                     role: "boss",
                     weight: 0.78,
-                    affixes: ["flat_atk", "atk_spd", "crit_dmg", pool_key],
+                    affixes: [
+                        DemandAffixKey::FlatAtk,
+                        DemandAffixKey::AtkSpd,
+                        DemandAffixKey::CritDmg,
+                        pool_key,
+                    ],
                     len: 4,
                 }
             } else {
                 SynthCombo {
                     role: "defense",
                     weight: 0.74,
-                    affixes: [primary_def, pool_key, "ele_res", "rarity"],
+                    affixes: [
+                        primary_def,
+                        pool_key,
+                        DemandAffixKey::EleRes,
+                        DemandAffixKey::Rarity,
+                    ],
                     len: 4,
                 }
             }
@@ -471,41 +595,61 @@ pub(super) fn synthesize_universal_slot_combo(
                 SynthCombo {
                     role: "boss",
                     weight: 0.76,
-                    affixes: ["cast_spd", "mana", "ele_res", pool_key],
+                    affixes: [
+                        DemandAffixKey::CastSpd,
+                        DemandAffixKey::Mana,
+                        DemandAffixKey::EleRes,
+                        pool_key,
+                    ],
                     len: 4,
                 }
             } else if is_melee || is_proj {
                 SynthCombo {
                     role: "boss",
                     weight: 0.78,
-                    affixes: ["flat_atk", "ele_res", pool_key, "rarity"],
+                    affixes: [
+                        DemandAffixKey::FlatAtk,
+                        DemandAffixKey::EleRes,
+                        pool_key,
+                        DemandAffixKey::Rarity,
+                    ],
                     len: 4,
                 }
             } else {
                 SynthCombo {
                     role: "defense",
                     weight: 0.74,
-                    affixes: [pool_key, "ele_res", "chaos_res", "rarity"],
+                    affixes: [
+                        pool_key,
+                        DemandAffixKey::EleRes,
+                        DemandAffixKey::ChaosRes,
+                        DemandAffixKey::Rarity,
+                    ],
                     len: 4,
                 }
             }
         }
         "accessory.amulet" => {
             let lvl_key = if is_minion {
-                "minion_lvls"
+                DemandAffixKey::MinionLvls
             } else if is_caster {
-                "spell_lvls"
+                DemandAffixKey::SpellLvls
             } else if is_melee {
-                "melee_lvls"
+                DemandAffixKey::MeleeLvls
             } else if is_proj {
-                "proj_lvls"
+                DemandAffixKey::ProjLvls
             } else {
-                "all_lvls"
+                DemandAffixKey::AllLvls
             };
             SynthCombo {
                 role: "boss",
                 weight: 0.80,
-                affixes: [lvl_key, "spirit", pool_key, "ele_res"],
+                affixes: [
+                    lvl_key,
+                    DemandAffixKey::Spirit,
+                    pool_key,
+                    DemandAffixKey::EleRes,
+                ],
                 len: 4,
             }
         }
@@ -513,32 +657,36 @@ pub(super) fn synthesize_universal_slot_combo(
             role: "defense",
             weight: 0.76,
             affixes: [
-                if !is_ci { "life" } else { "mana" },
-                "ele_res",
-                "chaos_res",
-                "charm_slot",
+                if !is_ci {
+                    DemandAffixKey::Life
+                } else {
+                    DemandAffixKey::Mana
+                },
+                DemandAffixKey::EleRes,
+                DemandAffixKey::ChaosRes,
+                DemandAffixKey::CharmSlot,
             ],
             len: 4,
         },
         "jewel" => {
             let second = match st_top {
-                Some("crit") => "crit",
-                Some("crit_dmg") => "crit_dmg",
-                Some("atk_spd") => "atk_spd",
-                Some("cast_spd") => "cast_spd",
-                Some("spell_dmg") => "spell_dmg",
-                Some("ailment") => "ailment",
-                Some("minion_dmg") => "minion_dmg",
-                Some("proj_spd") => "proj_spd",
-                Some("aoe") => "aoe",
-                _ if is_caster => "spell_dmg",
-                _ if is_minion => "minion_dmg",
-                _ => "atk_spd",
+                Some("crit") => DemandAffixKey::Crit,
+                Some("crit_dmg") => DemandAffixKey::CritDmg,
+                Some("atk_spd") => DemandAffixKey::AtkSpd,
+                Some("cast_spd") => DemandAffixKey::CastSpd,
+                Some("spell_dmg") => DemandAffixKey::SpellDmg,
+                Some("ailment") => DemandAffixKey::Ailment,
+                Some("minion_dmg") => DemandAffixKey::MinionDmg,
+                Some("proj_spd") => DemandAffixKey::ProjSpd,
+                Some("aoe") => DemandAffixKey::Aoe,
+                _ if is_caster => DemandAffixKey::SpellDmg,
+                _ if is_minion => DemandAffixKey::MinionDmg,
+                _ => DemandAffixKey::AtkSpd,
             };
             SynthCombo {
                 role: "boss",
                 weight: 0.74,
-                affixes: [primary_def, second, "", ""],
+                affixes: [primary_def, second, primary_def, primary_def],
                 len: 2,
             }
         }

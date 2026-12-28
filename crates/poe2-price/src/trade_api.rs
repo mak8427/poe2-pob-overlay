@@ -15,13 +15,12 @@ pub(crate) use http::fetch_live_comps_with_prefilters;
 pub use http::{LiveTradeComps, TradeSearchContext, fetch_live_comps, fetch_or_load_trade_stats};
 pub(crate) use listings::sha256_digest;
 pub use listings::{parse_iso8601_utc_epoch, parse_trade_listing, sha256_hex};
-pub use poe2_core::item_text::strip_bracket_markup;
 pub use query::{
     build_trade_economy_item_url, build_trade_item_search_url, build_trade_listing_web_url,
     build_trade_query, build_trade_query_web_url, build_trade_web_url,
 };
 pub use rate_limit::TradeRateLimiter;
-pub use stats_index::{TradeStatsIndex, load_cached_trade_stats, normalize_mod_template};
+pub use stats_index::{TradeStatsIndex, load_cached_trade_stats};
 pub(crate) use stats_index::{
     load_cached_trade_stats_with_age, trade_stats_cache_age, validate_live_trade_target,
 };

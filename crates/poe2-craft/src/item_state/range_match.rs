@@ -351,37 +351,52 @@ fn is_leading_negative_sign(bytes: &[u8], digit_idx: usize) -> bool {
         && (digit_idx == 1 || !bytes[digit_idx - 2].is_ascii_alphanumeric())
 }
 
+/// Zero-allocation ASCII case-insensitive substring check (`needle` must be lowercase ASCII).
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
 /// Returns `true` if `m` is boosted by a PoE 2 Catalyst of `cat_kind` (e.g., `"Life Modifiers"`,
 /// `"Fire Modifiers"`, `"Attack Modifiers"`, `"Defence Modifiers"`, `"Attribute Modifiers"`).
 pub(super) fn mod_matches_catalyst(pool: Option<&CraftPool>, m: &CraftMod, cat_kind: &str) -> bool {
     // Unscalable modifiers (e.g., `+N to Level of all ... Skills`) are never scaled by Catalysts.
     if m.stats.iter().any(|s| {
-        let low = s.to_ascii_lowercase();
-        low.contains("to level of") || low.contains("unscalable") || low.contains("cannot ")
+        contains_ascii_ci(s, "to level of")
+            || contains_ascii_ci(s, "unscalable")
+            || contains_ascii_ci(s, "cannot ")
     }) {
         return false;
     }
 
-    let ck = cat_kind.trim().to_ascii_lowercase();
-    let want_tags: &[&str] = if ck.contains("life and mana") {
+    let ck = cat_kind.trim();
+    let want_tags: &[&str] = if contains_ascii_ci(ck, "life and mana") {
         &["life", "mana"]
-    } else if ck.contains("life") {
+    } else if contains_ascii_ci(ck, "life") {
         &["life"]
-    } else if ck.contains("mana") {
+    } else if contains_ascii_ci(ck, "mana") {
         &["mana"]
-    } else if ck.contains("defence") || ck.contains("defense") {
+    } else if contains_ascii_ci(ck, "defence") || contains_ascii_ci(ck, "defense") {
         &["defences", "armour", "evasion", "energy_shield"]
-    } else if ck.contains("physical") {
+    } else if contains_ascii_ci(ck, "physical") {
         &["physical", "physical_damage"]
-    } else if ck.contains("fire") {
+    } else if contains_ascii_ci(ck, "fire") {
         &["fire", "fire_resistance"]
-    } else if ck.contains("cold") {
+    } else if contains_ascii_ci(ck, "cold") {
         &["cold", "cold_resistance"]
-    } else if ck.contains("lightning") {
+    } else if contains_ascii_ci(ck, "lightning") {
         &["lightning", "lightning_resistance"]
-    } else if ck.contains("chaos") {
+    } else if contains_ascii_ci(ck, "chaos") {
         &["chaos", "chaos_damage", "chaos_resistance"]
-    } else if ck.contains("elemental") {
+    } else if contains_ascii_ci(ck, "elemental") {
         &[
             "elemental",
             "fire",
@@ -393,7 +408,7 @@ pub(super) fn mod_matches_catalyst(pool: Option<&CraftPool>, m: &CraftMod, cat_k
             "cold_resistance",
             "lightning_resistance",
         ]
-    } else if ck.contains("resistance") {
+    } else if contains_ascii_ci(ck, "resistance") {
         &[
             "resistance",
             "elemental_resistance",
@@ -402,19 +417,19 @@ pub(super) fn mod_matches_catalyst(pool: Option<&CraftPool>, m: &CraftMod, cat_k
             "lightning_resistance",
             "chaos_resistance",
         ]
-    } else if ck.contains("attack") {
+    } else if contains_ascii_ci(ck, "attack") {
         &["attack"]
-    } else if ck.contains("caster") {
+    } else if contains_ascii_ci(ck, "caster") {
         &["caster", "caster_damage", "caster_speed", "caster_critical"]
-    } else if ck.contains("speed") {
+    } else if contains_ascii_ci(ck, "speed") {
         &["speed", "caster_speed"]
-    } else if ck.contains("attribute") {
+    } else if contains_ascii_ci(ck, "attribute") {
         &["attribute"]
-    } else if ck.contains("critical") {
+    } else if contains_ascii_ci(ck, "critical") {
         &["critical", "caster_critical"]
-    } else if ck.contains("minion") {
+    } else if contains_ascii_ci(ck, "minion") || contains_ascii_ci(ck, "necrotic") {
         &["minion", "minion_damage", "minion_speed"]
-    } else if ck.contains("gem") || ck.contains("skill") {
+    } else if contains_ascii_ci(ck, "gem") || contains_ascii_ci(ck, "skill") {
         &["gem"]
     } else {
         return false;
@@ -438,32 +453,32 @@ pub(super) fn mod_matches_catalyst(pool: Option<&CraftPool>, m: &CraftMod, cat_k
         return false;
     }
 
-    // Fallback for test/untagged mods: inspect stat text directly.
+    // Fallback for test/untagged mods: inspect stat text directly (zero heap allocations).
     m.stats.iter().any(|s| {
-        let low = s.to_ascii_lowercase();
-        (want_tags.contains(&"life") && low.contains("life"))
-            || (want_tags.contains(&"mana") && low.contains("mana"))
+        (want_tags.contains(&"life") && contains_ascii_ci(s, "life"))
+            || (want_tags.contains(&"mana") && contains_ascii_ci(s, "mana"))
             || (want_tags.contains(&"defences")
-                && (low.contains("armour")
-                    || low.contains("evasion")
-                    || low.contains("energy shield")))
-            || (want_tags.contains(&"physical") && low.contains("physical"))
-            || (want_tags.contains(&"fire") && low.contains("fire"))
-            || (want_tags.contains(&"cold") && low.contains("cold"))
-            || (want_tags.contains(&"lightning") && low.contains("lightning"))
-            || (want_tags.contains(&"chaos") && low.contains("chaos"))
-            || (want_tags.contains(&"resistance") && low.contains("resistance"))
+                && (contains_ascii_ci(s, "armour")
+                    || contains_ascii_ci(s, "evasion")
+                    || contains_ascii_ci(s, "energy shield")))
+            || (want_tags.contains(&"physical") && contains_ascii_ci(s, "physical"))
+            || (want_tags.contains(&"fire") && contains_ascii_ci(s, "fire"))
+            || (want_tags.contains(&"cold") && contains_ascii_ci(s, "cold"))
+            || (want_tags.contains(&"lightning") && contains_ascii_ci(s, "lightning"))
+            || (want_tags.contains(&"chaos") && contains_ascii_ci(s, "chaos"))
+            || (want_tags.contains(&"resistance") && contains_ascii_ci(s, "resistance"))
             || (want_tags.contains(&"attack")
-                && (low.contains("attack") || low.contains("accuracy")))
-            || (want_tags.contains(&"caster") && (low.contains("spell") || low.contains("cast")))
-            || (want_tags.contains(&"speed") && low.contains("speed"))
+                && (contains_ascii_ci(s, "attack") || contains_ascii_ci(s, "accuracy")))
+            || (want_tags.contains(&"caster")
+                && (contains_ascii_ci(s, "spell") || contains_ascii_ci(s, "cast")))
+            || (want_tags.contains(&"speed") && contains_ascii_ci(s, "speed"))
             || (want_tags.contains(&"attribute")
-                && (low.contains("strength")
-                    || low.contains("dexterity")
-                    || low.contains("intelligence")
-                    || low.contains("all attributes")))
-            || (want_tags.contains(&"critical") && low.contains("critical"))
-            || (want_tags.contains(&"minion") && low.contains("minion"))
+                && (contains_ascii_ci(s, "strength")
+                    || contains_ascii_ci(s, "dexterity")
+                    || contains_ascii_ci(s, "intelligence")
+                    || contains_ascii_ci(s, "all attributes")))
+            || (want_tags.contains(&"critical") && contains_ascii_ci(s, "critical"))
+            || (want_tags.contains(&"minion") && contains_ascii_ci(s, "minion"))
     })
 }
 

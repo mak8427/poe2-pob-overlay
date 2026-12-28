@@ -18,11 +18,17 @@ macro_rules! impl_display_from_as_str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModKind {
+    #[serde(alias = "IMPLICIT", alias = "Implicit")]
     Implicit,
+    #[serde(alias = "ENCHANT", alias = "Enchant")]
     Enchant,
+    #[serde(alias = "RUNE", alias = "Rune")]
     Rune,
+    #[serde(alias = "FRACTURED", alias = "Fractured")]
     Fractured,
+    #[serde(alias = "FORGEMARKED", alias = "Forgemarked")]
     Forgemarked,
+    #[serde(alias = "CRAFTED", alias = "Crafted")]
     Crafted,
     #[default]
     #[serde(other)]
@@ -411,11 +417,11 @@ impl UpgradeTierCode {
 /// Price estimate confidence bucket for `PriceEstimate.confidence`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum PriceConfidence {
-    #[serde(rename = "HIGH")]
+    #[serde(rename = "HIGH", alias = "high", alias = "High")]
     High,
-    #[serde(rename = "MEDIUM")]
+    #[serde(rename = "MEDIUM", alias = "medium", alias = "Medium")]
     Medium,
-    #[serde(rename = "LOW")]
+    #[serde(rename = "LOW", alias = "low", alias = "Low")]
     Low,
     #[default]
     #[serde(rename = "", other)]
@@ -466,6 +472,13 @@ impl PriceSource {
         }
     }
 
+    pub const fn is_live(self) -> bool {
+        matches!(
+            self,
+            Self::PoeNinja | Self::Poe2Scout | Self::Trade2Comps | Self::Cache
+        )
+    }
+
     pub const fn is_offline(self) -> bool {
         matches!(self, Self::OfflineModel | Self::LegacyV3Offline)
     }
@@ -475,7 +488,9 @@ impl PriceSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WaystoneSeverity {
+    #[serde(alias = "BRICK", alias = "Brick")]
     Brick,
+    #[serde(alias = "WARN", alias = "Warn")]
     Warn,
     #[default]
     #[serde(other)]
@@ -546,7 +561,9 @@ impl BreakageSeverity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DoctorSeverity {
+    #[serde(alias = "CRITICAL", alias = "Critical")]
     Critical,
+    #[serde(alias = "WARN", alias = "Warn")]
     Warn,
     #[default]
     #[serde(other)]
@@ -1453,13 +1470,14 @@ pub struct PriceEstimate {
 
 impl PriceEstimate {
     /// True when this estimate came from real live market data (`trade2-comps`, `cache`,
-    /// `poe.ninja`, `poe2scout`) rather than the offline `POE2M4` fallback (`"offline-model"`).
+    /// `poe.ninja`, `poe2scout`) rather than the offline `POE2M4` fallback (`"offline-model"`)
+    /// or an unknown source.
     pub fn is_live_market_price(&self) -> bool {
         self.ok
             && !self.loading
             && self.fair_ex.is_finite()
             && self.fair_ex > 0.0
-            && !self.source.is_offline()
+            && self.source.is_live()
     }
 }
 
@@ -1917,4 +1935,119 @@ pub enum TradeProbeOutcome {
         wait_secs: Option<u64>,
         note: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn price_source_is_live_and_unknown_rejected_as_live_market_price() {
+        for src in [
+            PriceSource::PoeNinja,
+            PriceSource::Poe2Scout,
+            PriceSource::Trade2Comps,
+            PriceSource::Cache,
+        ] {
+            assert!(src.is_live(), "{src:?} should be live");
+            assert!(!src.is_offline(), "{src:?} should not be offline");
+        }
+        for src in [PriceSource::OfflineModel, PriceSource::LegacyV3Offline] {
+            assert!(!src.is_live(), "{src:?} should not be live");
+            assert!(src.is_offline(), "{src:?} should be offline");
+        }
+        assert!(!PriceSource::Unknown.is_live());
+        assert!(!PriceSource::Unknown.is_offline());
+
+        let mut est = PriceEstimate {
+            ok: true,
+            loading: false,
+            fair_ex: 10.0,
+            source: PriceSource::Unknown,
+            ..Default::default()
+        };
+        assert!(
+            !est.is_live_market_price(),
+            "PriceSource::Unknown must not be accepted as a live market price"
+        );
+        est.source = PriceSource::Trade2Comps;
+        assert!(est.is_live_market_price());
+        est.source = PriceSource::LegacyV3Offline;
+        assert!(!est.is_live_market_price());
+        assert!(crate::fmt::is_offline_estimate(&est));
+        est.source = PriceSource::OfflineModel;
+        assert!(crate::fmt::is_offline_estimate(&est));
+        est.source = PriceSource::Unknown;
+        assert!(!crate::fmt::is_offline_estimate(&est));
+    }
+
+    #[test]
+    fn domain_enum_case_aliases_and_unknown_fallbacks() {
+        for (wire, expected) in [
+            ("IMPLICIT", ModKind::Implicit),
+            ("Implicit", ModKind::Implicit),
+            ("ENCHANT", ModKind::Enchant),
+            ("Enchant", ModKind::Enchant),
+            ("RUNE", ModKind::Rune),
+            ("Rune", ModKind::Rune),
+            ("FRACTURED", ModKind::Fractured),
+            ("Fractured", ModKind::Fractured),
+            ("FORGEMARKED", ModKind::Forgemarked),
+            ("Forgemarked", ModKind::Forgemarked),
+            ("CRAFTED", ModKind::Crafted),
+            ("Crafted", ModKind::Crafted),
+            ("EXPLICIT", ModKind::Explicit),
+            ("Explicit", ModKind::Explicit),
+            ("__unknown__", ModKind::Explicit),
+        ] {
+            let parsed: ModKind =
+                serde_json::from_value(serde_json::Value::String(wire.to_string())).unwrap();
+            assert_eq!(parsed, expected, "ModKind alias {wire:?}");
+        }
+
+        for (wire, expected) in [
+            ("HIGH", PriceConfidence::High),
+            ("high", PriceConfidence::High),
+            ("High", PriceConfidence::High),
+            ("MEDIUM", PriceConfidence::Medium),
+            ("medium", PriceConfidence::Medium),
+            ("Medium", PriceConfidence::Medium),
+            ("LOW", PriceConfidence::Low),
+            ("low", PriceConfidence::Low),
+            ("Low", PriceConfidence::Low),
+            ("__unknown__", PriceConfidence::None),
+        ] {
+            let parsed: PriceConfidence =
+                serde_json::from_value(serde_json::Value::String(wire.to_string())).unwrap();
+            assert_eq!(parsed, expected, "PriceConfidence alias {wire:?}");
+        }
+
+        for (wire, expected) in [
+            ("BRICK", WaystoneSeverity::Brick),
+            ("Brick", WaystoneSeverity::Brick),
+            ("WARN", WaystoneSeverity::Warn),
+            ("Warn", WaystoneSeverity::Warn),
+            ("SAFE", WaystoneSeverity::Safe),
+            ("Safe", WaystoneSeverity::Safe),
+            ("__unknown__", WaystoneSeverity::Safe),
+        ] {
+            let parsed: WaystoneSeverity =
+                serde_json::from_value(serde_json::Value::String(wire.to_string())).unwrap();
+            assert_eq!(parsed, expected, "WaystoneSeverity alias {wire:?}");
+        }
+
+        for (wire, expected) in [
+            ("CRITICAL", DoctorSeverity::Critical),
+            ("Critical", DoctorSeverity::Critical),
+            ("WARN", DoctorSeverity::Warn),
+            ("Warn", DoctorSeverity::Warn),
+            ("GOOD", DoctorSeverity::Good),
+            ("Good", DoctorSeverity::Good),
+            ("__unknown__", DoctorSeverity::Good),
+        ] {
+            let parsed: DoctorSeverity =
+                serde_json::from_value(serde_json::Value::String(wire.to_string())).unwrap();
+            assert_eq!(parsed, expected, "DoctorSeverity alias {wire:?}");
+        }
+    }
 }

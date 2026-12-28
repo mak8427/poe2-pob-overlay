@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! 1-Click PoB Weighted-Sum Trade2 Search URL Generator.
 //!
 //! Converts a character's live PoB 2 `StatSensitivity` probes and resistance deficits into a real,
@@ -71,7 +70,9 @@ fn resolve_stat_id(
                     continue;
                 }
                 if let Some(tag) = preferred_tag
-                    && m.weight_keys.iter().any(|k| k == tag)
+                    && pool
+                        .mod_weight_rules_iter(m)
+                        .any(|(k, pos)| pos && k != "default" && k == tag)
                     && let Some(&h) = m.trade_hashes.first().filter(|&&h| h > 0)
                 {
                     return format!("explicit.stat_{h}");

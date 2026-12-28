@@ -3,7 +3,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-pub(super) const METRIC_KNN_MODEL_JSON: &str = include_str!(concat!(
+pub(super) static METRIC_KNN_MODEL_JSON: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../assets/pricing/metric_knn_v051.json"
 ));
@@ -11,6 +11,46 @@ pub(super) const METRIC_KNN_MODEL_JSON: &str = include_str!(concat!(
 // =============================================================================
 // Zero-Dependency Embedded Learned-Huber-Metric k-NN + Split-CQR Model (v0.5.1)
 // =============================================================================
+
+pub(super) const N_CANONICAL_CATS: usize = 29;
+const BUCKLER_CAT_IDX: usize = 4;
+const SHIELD_CAT_IDX: usize = 10;
+
+#[inline]
+fn canonical_cat_index(key_lower: &str) -> Option<usize> {
+    match key_lower {
+        "accessory.amulet" => Some(0),
+        "accessory.belt" => Some(1),
+        "accessory.ring" => Some(2),
+        "armour.boots" => Some(3),
+        "armour.buckler" => Some(BUCKLER_CAT_IDX),
+        "armour.chest" => Some(5),
+        "armour.focus" => Some(6),
+        "armour.gloves" => Some(7),
+        "armour.helmet" => Some(8),
+        "armour.quiver" => Some(9),
+        "armour.shield" => Some(SHIELD_CAT_IDX),
+        "jewel" => Some(11),
+        "weapon.bow" => Some(12),
+        "weapon.crossbow" => Some(13),
+        "weapon.dagger" => Some(14),
+        "weapon.onemace" => Some(15),
+        "weapon.onesword" => Some(16),
+        "weapon.sceptre" => Some(17),
+        "weapon.spear" => Some(18),
+        "weapon.staff" => Some(19),
+        "weapon.talisman" => Some(20),
+        "weapon.twomace" => Some(21),
+        "weapon.twosword" => Some(22),
+        "weapon.wand" => Some(23),
+        "weapon.warstaff" | "weapon.quarterstaff" => Some(24),
+        "weapon.oneaxe" => Some(25),
+        "weapon.twoaxe" => Some(26),
+        "weapon.flail" => Some(27),
+        "weapon.claw" => Some(28),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct CompactCategoryPayload {
@@ -25,16 +65,8 @@ struct CompactCategoryPayload {
 
 #[derive(Debug, Deserialize)]
 struct CompactMetricModelPayload {
-    #[serde(default)]
-    v: u32,
-    #[serde(default)]
-    split: String,
     #[serde(default = "default_ref_divine_ex")]
     ref_divine_ex: f64,
-    #[serde(default)]
-    age_lambda: f64,
-    #[serde(default)]
-    beta_age: f64,
     p: Vec<f64>,
     sd: Vec<f64>,
     g: CompactCategoryPayload,
@@ -50,12 +82,12 @@ fn default_ref_divine_ex() -> f64 {
 pub(super) struct CategoryMetricModel {
     pub(super) intercept: f64,
     pub(super) beta_raw: [f64; N_NONLINEAR_FEATS],
-    pub(super) metric_raw: [f64; N_NONLINEAR_FEATS],
-    pub(super) metric_denom: f64,
+    pub(super) metric_norm: [f64; N_NONLINEAR_FEATS],
     pub(super) sigma_res: f64,
 }
 
 impl CategoryMetricModel {
+    #[inline]
     pub(super) fn score(&self, x: &[f64; N_NONLINEAR_FEATS]) -> f64 {
         let mut s = self.intercept;
         for (&xk, &bk) in x.iter().zip(self.beta_raw.iter()) {
@@ -64,31 +96,27 @@ impl CategoryMetricModel {
         s
     }
 
-    pub(super) fn mahal_d2(
+    #[inline]
+    pub(super) fn score_and_mahal_d2(
         &self,
-        a: &[f64; N_NONLINEAR_FEATS],
-        b: &[f64; N_NONLINEAR_FEATS],
-    ) -> f64 {
-        let mut acc = 0.0f64;
+        x_t: &[f64; N_NONLINEAR_FEATS],
+        x_c: &[f64; N_NONLINEAR_FEATS],
+    ) -> (f64, f64) {
+        let mut s = self.intercept;
+        let mut d2 = 0.0f64;
         for k in 0..N_NONLINEAR_FEATS {
-            let diff = a[k] - b[k];
-            acc += diff * diff * self.metric_raw[k];
+            let xc = x_c[k];
+            s += xc * self.beta_raw[k];
+            let diff = x_t[k] - xc;
+            d2 += diff * diff * self.metric_norm[k];
         }
-        acc / self.metric_denom
+        (s, d2)
     }
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct LearnedMetricModel {
-    #[allow(dead_code)]
-    version: u32,
-    #[allow(dead_code)]
-    split: String,
     pub(super) ref_divine_ex: f64,
-    #[allow(dead_code)]
-    age_lambda: f64,
-    #[allow(dead_code)]
-    beta_age: f64,
     pub(super) sim_sigma: f64,
     pub(super) prior_c: f64,
     pub(super) ts_shrink: f64,
@@ -96,7 +124,7 @@ pub(super) struct LearnedMetricModel {
     pub(super) cqr_margin: f64,
     pub(super) kappa_shift: f64,
     pub(super) global: CategoryMetricModel,
-    pub(super) categories: HashMap<String, CategoryMetricModel>,
+    pub(super) categories: [Option<CategoryMetricModel>; N_CANONICAL_CATS],
 }
 
 impl LearnedMetricModel {
@@ -118,11 +146,11 @@ impl LearnedMetricModel {
             }
         }
         let g_mask = payload.g.m.unwrap_or(all_feats_mask);
-        let mut g_metric = [0.0f64; N_NONLINEAR_FEATS];
+        let mut g_metric_raw = [0.0f64; N_NONLINEAR_FEATS];
         let mut g_denom_calc = 0.0f64;
         for k in 0..N_NONLINEAR_FEATS {
             if ((g_mask >> k) & 1) != 0 {
-                g_metric[k] = g_beta[k].abs() / g_std[k];
+                g_metric_raw[k] = g_beta[k].abs() / g_std[k];
                 g_denom_calc += g_beta[k].abs() * g_std[k];
             }
         }
@@ -133,6 +161,10 @@ impl LearnedMetricModel {
         } else {
             1.0
         };
+        let mut g_metric_norm = [0.0f64; N_NONLINEAR_FEATS];
+        for k in 0..N_NONLINEAR_FEATS {
+            g_metric_norm[k] = g_metric_raw[k] / g_metric_denom;
+        }
         let global = CategoryMetricModel {
             intercept: if payload.g.b.is_finite() {
                 payload.g.b
@@ -140,8 +172,7 @@ impl LearnedMetricModel {
                 0.0
             },
             beta_raw: g_beta,
-            metric_raw: g_metric,
-            metric_denom: g_metric_denom,
+            metric_norm: g_metric_norm,
             sigma_res: if payload.g.s.is_finite() && payload.g.s > 0.15 {
                 payload.g.s
             } else {
@@ -149,8 +180,13 @@ impl LearnedMetricModel {
             },
         };
 
-        let mut categories = HashMap::with_capacity(payload.c.len());
+        let mut categories: [Option<CategoryMetricModel>; N_CANONICAL_CATS] =
+            std::array::from_fn(|_| None);
         for (cat, cp) in payload.c {
+            let norm_key = normalize_category_key(&cat);
+            let Some(cat_idx) = canonical_cat_index(&norm_key) else {
+                continue;
+            };
             let mut c_beta = g_beta;
             for &(k, dv) in &cp.w {
                 if k < N_NONLINEAR_FEATS && dv.is_finite() {
@@ -158,37 +194,37 @@ impl LearnedMetricModel {
                 }
             }
             let c_mask = cp.m.unwrap_or(all_feats_mask);
-            let mut c_metric = [0.0f64; N_NONLINEAR_FEATS];
+            let mut c_metric_raw = [0.0f64; N_NONLINEAR_FEATS];
             let mut c_denom_calc = 0.0f64;
             for k in 0..N_NONLINEAR_FEATS {
                 if ((c_mask >> k) & 1) != 0 {
-                    c_metric[k] = c_beta[k].abs() / g_std[k];
+                    c_metric_raw[k] = c_beta[k].abs() / g_std[k];
                     c_denom_calc += c_beta[k].abs() * g_std[k];
                 }
             }
-            let (final_metric, final_denom) = if c_denom_calc.is_finite() && c_denom_calc > 1e-6 {
-                (c_metric, c_denom_calc)
+            let final_metric_norm = if c_denom_calc.is_finite() && c_denom_calc > 1e-6 {
+                let mut m_norm = [0.0f64; N_NONLINEAR_FEATS];
+                for k in 0..N_NONLINEAR_FEATS {
+                    m_norm[k] = c_metric_raw[k] / c_denom_calc;
+                }
+                m_norm
             } else {
-                (global.metric_raw, global.metric_denom)
+                global.metric_norm
             };
-            categories.insert(
-                normalize_category_key(&cat),
-                CategoryMetricModel {
-                    intercept: if cp.b.is_finite() {
-                        cp.b
-                    } else {
-                        global.intercept
-                    },
-                    beta_raw: c_beta,
-                    metric_raw: final_metric,
-                    metric_denom: final_denom,
-                    sigma_res: if cp.s.is_finite() && cp.s > 0.15 {
-                        cp.s
-                    } else {
-                        global.sigma_res
-                    },
+            categories[cat_idx] = Some(CategoryMetricModel {
+                intercept: if cp.b.is_finite() {
+                    cp.b
+                } else {
+                    global.intercept
                 },
-            );
+                beta_raw: c_beta,
+                metric_norm: final_metric_norm,
+                sigma_res: if cp.s.is_finite() && cp.s > 0.15 {
+                    cp.s
+                } else {
+                    global.sigma_res
+                },
+            });
         }
 
         let ref_divine_ex = if payload.ref_divine_ex.is_finite() && payload.ref_divine_ex > 1.0 {
@@ -204,11 +240,7 @@ impl LearnedMetricModel {
         let kappa_shift = payload.p.get(5).copied().unwrap_or(2.8).clamp(0.0, 12.0);
 
         Some(Self {
-            version: payload.v,
-            split: payload.split,
             ref_divine_ex,
-            age_lambda: payload.age_lambda,
-            beta_age: payload.beta_age,
             sim_sigma,
             prior_c,
             ts_shrink,
@@ -220,13 +252,19 @@ impl LearnedMetricModel {
         })
     }
 
+    #[inline]
     pub(super) fn category_model(&self, category: &str) -> &CategoryMetricModel {
         let trimmed = category.trim();
         if trimmed.is_empty() {
             return &self.global;
         }
-        // Zero-allocation lookup via stack ASCII lowercasing (all fitted category keys are ASCII <= 24 B).
-        if trimmed.is_ascii() && trimmed.len() <= 64 {
+        // Fast exact match for canonical lowercase slugs (zero copy, zero hash).
+        let idx = if let Some(idx) = canonical_cat_index(trimmed) {
+            Some(idx)
+        } else if trimmed.is_ascii()
+            && trimmed.len() <= 64
+            && trimmed.bytes().any(|b| b.is_ascii_uppercase())
+        {
             let mut buf = [0u8; 64];
             let bytes = trimmed.as_bytes();
             let len = bytes.len();
@@ -234,20 +272,19 @@ impl LearnedMetricModel {
                 buf[i] = bytes[i].to_ascii_lowercase();
             }
             let low = std::str::from_utf8(&buf[..len]).unwrap_or("");
-            let key = if low == "weapon.quarterstaff" {
-                "weapon.warstaff"
-            } else {
-                low
-            };
-            if let Some(m) = self.categories.get(key) {
+            canonical_cat_index(low)
+        } else {
+            None
+        };
+        if let Some(cat_idx) = idx {
+            if let Some(m) = self.categories[cat_idx].as_ref() {
                 return m;
             }
-            if key == "armour.buckler"
-                && let Some(m) = self.categories.get("armour.shield")
+            if cat_idx == BUCKLER_CAT_IDX
+                && let Some(m) = self.categories[SHIELD_CAT_IDX].as_ref()
             {
                 return m;
             }
-            return &self.global;
         }
         &self.global
     }
@@ -259,10 +296,6 @@ pub(super) fn normalize_category_key(category: &str) -> String {
         return "weapon.warstaff".to_string();
     }
     trimmed.to_lowercase()
-}
-
-pub(crate) fn warm_learned_metric_model() {
-    let _ = learned_metric_model();
 }
 
 pub(super) fn learned_metric_model() -> Option<&'static LearnedMetricModel> {

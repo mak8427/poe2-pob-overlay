@@ -2,15 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::probability::greater_exaltation_hit_prob_at_alpha_inner;
 use super::scorer::{BuildModScorer, friendly_group_name, tier_quality_factor};
 use crate::data::{AffixSlot, CraftMod, CraftPool, EligibleMod, ModPoolKind};
 use crate::rules::{
     SideOmen, filter_homogenising_pool_with_pool, unveil_3_without_replacement_prob,
 };
 use crate::weights::{
-    ALPHA_HI, ALPHA_LO, ALPHA_MID, ProbabilityEstimate, WeightProvenance, WeightTable,
-    ensure_unweighted_envelope, tier_decay_prior,
+    ALPHA_HI, ALPHA_LO, ALPHA_MID, GroupWeightCurve, ProbabilityEstimate, WeightProvenance,
+    WeightTable, ensure_unweighted_envelope, tier_decay_prior,
 };
 use poe2_core::text::clamp_prob;
 
@@ -30,6 +29,46 @@ pub(super) struct PreparedMod<'a> {
     pub(super) group_max_level_all: u8,
 }
 
+#[inline]
+fn cached_mod_weight<'a>(
+    em: &EligibleMod<'a>,
+    weights: &WeightTable,
+    bucket_lower: &str,
+    has_exact: bool,
+    curve_cache: &mut HashMap<(&'a str, bool), Option<GroupWeightCurve>>,
+) -> (f64, WeightProvenance) {
+    if has_exact
+        && let Some(w) = weights.exact_override_for_lower_bucket(&em.mod_entry.id, bucket_lower)
+    {
+        return (w, WeightProvenance::CalibratedEst);
+    }
+    let is_uncal_pool = matches!(
+        em.mod_entry.pool,
+        ModPoolKind::Veiled | ModPoolKind::Bloodmarked | ModPoolKind::Jewel
+    );
+    let group = em.mod_entry.group.as_str();
+    let curve = if group.is_empty() {
+        None
+    } else {
+        *curve_cache
+            .entry((group, is_uncal_pool))
+            .or_insert_with(|| {
+                weights.group_curve_for_lower_bucket(group, bucket_lower, is_uncal_pool)
+            })
+    };
+    if let Some(c) = curve {
+        (
+            c.weight_for_tier(em.tier_rank, em.total_tiers_for_base),
+            WeightProvenance::CalibratedEst,
+        )
+    } else {
+        (
+            tier_decay_prior(em.tier_rank, em.total_tiers_for_base, ALPHA_MID),
+            WeightProvenance::UnweightedRange,
+        )
+    }
+}
+
 pub(super) fn prepare_mods_with_threshold<'a>(
     eligible: &[EligibleMod<'a>],
     existing_groups: &HashSet<&str>,
@@ -38,9 +77,13 @@ pub(super) fn prepare_mods_with_threshold<'a>(
     base_bucket: &str,
     include_veiled: bool,
 ) -> (Vec<PreparedMod<'a>>, f64) {
-    // Cache score per distinct `(group, slot)` — all tiers of a single-stat group share the same
-    // stat identity (ignoring rolled magnitudes), giving high cache hit rate across tiers!
+    // Cache score per distinct `(group, slot)` AND weight curve per `(group, is_uncal_pool)` —
+    // all tiers of a group share the same curve and single-stat identity!
     let mut score_cache: HashMap<(&str, AffixSlot), f64> = HashMap::with_capacity(64);
+    let mut curve_cache: HashMap<(&'a str, bool), Option<GroupWeightCurve>> =
+        HashMap::with_capacity(64);
+    let bucket_lower = base_bucket.trim().to_ascii_lowercase();
+    let has_exact = weights.has_exact_overrides();
     let mut gmax_item: HashMap<(&str, AffixSlot), u8> = HashMap::with_capacity(64);
     let mut gmax_all: HashMap<(&str, AffixSlot), u8> = HashMap::with_capacity(64);
     let mut top_item_score = 0.0f64;
@@ -78,7 +121,8 @@ pub(super) fn prepare_mods_with_threshold<'a>(
             top_item_score = score;
         }
         let value = score * tier_quality_factor(em.tier_rank, em.total_tiers_for_base);
-        let (w_mid, prov) = weights.mod_weight(em, base_bucket, ALPHA_MID);
+        let (w_mid, prov) =
+            cached_mod_weight(em, weights, &bucket_lower, has_exact, &mut curve_cache);
         let (w_lo_sweep, w_hi_sweep) = if prov == WeightProvenance::UnweightedRange {
             (
                 tier_decay_prior(em.tier_rank, em.total_tiers_for_base, ALPHA_LO),
@@ -136,6 +180,10 @@ pub(super) fn prepare_mods<'a>(
     base_bucket: &str,
 ) -> Vec<PreparedMod<'a>> {
     let mut score_cache: HashMap<(&str, AffixSlot), f64> = HashMap::with_capacity(64);
+    let mut curve_cache: HashMap<(&'a str, bool), Option<GroupWeightCurve>> =
+        HashMap::with_capacity(64);
+    let bucket_lower = base_bucket.trim().to_ascii_lowercase();
+    let has_exact = weights.has_exact_overrides();
     let mut gmax: HashMap<(&str, AffixSlot), u8> = HashMap::with_capacity(64);
     for em in eligible {
         let e = gmax
@@ -159,7 +207,8 @@ pub(super) fn prepare_mods<'a>(
         let value = score * tier_quality_factor(em.tier_rank, em.total_tiers_for_base);
         let is_target =
             score >= target_threshold && (em.tier_rank <= 3 || em.total_tiers_for_base <= 3);
-        let (w_mid, prov) = weights.mod_weight(em, base_bucket, ALPHA_MID);
+        let (w_mid, prov) =
+            cached_mod_weight(em, weights, &bucket_lower, has_exact, &mut curve_cache);
         let (w_lo_sweep, w_hi_sweep) = if prov == WeightProvenance::UnweightedRange {
             (
                 tier_decay_prior(em.tier_rank, em.total_tiers_for_base, ALPHA_LO),
@@ -565,91 +614,315 @@ pub(super) fn greater_exalt_prob_prepared(
         };
     }
 
-    // General path (mixed 50/50 sides, side exhaustion, or dynamic added_tags)
-    let mut pool_mods = Vec::with_capacity(n);
-    let mut is_target = Vec::with_capacity(n);
-    let mut w_mid = Vec::with_capacity(n);
-    for pm in filtered {
-        pool_mods.push(pm.em.clone());
-        is_target.push(pm.is_target);
-        w_mid.push(pm.w_mid);
+    // General single-pass 3-curve path (mixed 50/50 sides, side exhaustion, or dynamic added_tags):
+    // computes `[mid, lo, hi]` in ONE pass over `filtered` and ONE `tag_set_cache` build!
+    let allow_p = open_prefixes > 0 && side != Some(SideOmen::Dextral);
+    let allow_s = open_suffixes > 0 && side != Some(SideOmen::Sinistral);
+    if !allow_p && !allow_s {
+        return ProbabilityEstimate::deterministic(0.0);
     }
-    let p_mid = greater_exaltation_hit_prob_at_alpha_inner(
-        Some(pool),
-        &pool_mods,
-        &is_target,
-        &w_mid,
-        open_prefixes,
-        open_suffixes,
-        side,
-        base_tags,
-    );
+
+    let curve_weights = |pm: &PreparedMod<'_>| -> [f64; 3] {
+        if calibrated {
+            [
+                pm.w_mid,
+                if pm.is_target {
+                    pm.w_mid * 0.85
+                } else {
+                    pm.w_mid * 1.15
+                },
+                if pm.is_target {
+                    pm.w_mid * 1.15
+                } else {
+                    pm.w_mid * 0.85
+                },
+            ]
+        } else {
+            [pm.w_mid, pm.w_lo_sweep, pm.w_hi_sweep]
+        }
+    };
+
+    let mut tot_p = [0.0f64; 3];
+    let mut tgt_p = [0.0f64; 3];
+    let mut tot_s = [0.0f64; 3];
+    let mut tgt_s = [0.0f64; 3];
+
+    for pm in filtered {
+        let ws = curve_weights(pm);
+        match pm.em.mod_entry.slot() {
+            AffixSlot::Prefix if allow_p => {
+                for k in 0..3 {
+                    if ws[k].is_finite() && ws[k] > 0.0 {
+                        tot_p[k] += ws[k];
+                        if pm.is_target {
+                            tgt_p[k] += ws[k];
+                        }
+                    }
+                }
+            }
+            AffixSlot::Suffix if allow_s => {
+                for k in 0..3 {
+                    if ws[k].is_finite() && ws[k] > 0.0 {
+                        tot_s[k] += ws[k];
+                        if pm.is_target {
+                            tgt_s[k] += ws[k];
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut w_side_p = [0.0f64; 3];
+    let mut w_side_s = [0.0f64; 3];
+    let mut p1_hit = [0.0f64; 3];
+    for k in 0..3 {
+        let (wp, ws) = match (allow_p && tot_p[k] > 0.0, allow_s && tot_s[k] > 0.0) {
+            (true, true) => (0.5, 0.5),
+            (true, false) => (1.0, 0.0),
+            (false, true) => (0.0, 1.0),
+            (false, false) => (0.0, 0.0),
+        };
+        w_side_p[k] = wp;
+        w_side_s[k] = ws;
+        let pp = if tot_p[k] > 0.0 {
+            tgt_p[k] / tot_p[k]
+        } else {
+            0.0
+        };
+        let ps = if tot_s[k] > 0.0 {
+            tgt_s[k] / tot_s[k]
+        } else {
+            0.0
+        };
+        p1_hit[k] = clamp_prob(wp * pp + ws * ps);
+    }
+
+    type GroupSlotTotalsMap<'a> = HashMap<(&'a str, AffixSlot), ([f64; 3], [f64; 3])>;
+    let mut group_slot_totals: GroupSlotTotalsMap<'_> = HashMap::with_capacity(48);
+    let mut miss_buckets: HashMap<(&str, AffixSlot, Option<usize>), [f64; 3]> =
+        HashMap::with_capacity(48);
+    let mut tag_set_to_sample: HashMap<Vec<&str>, usize> = HashMap::new();
+    let mut tag_buf: Vec<&str> = Vec::new();
+
+    for (i, pm) in filtered.iter().enumerate() {
+        let m = pm.em.mod_entry;
+        let slot = m.slot();
+        let (side_probs, side_tots) = match slot {
+            AffixSlot::Prefix if allow_p => (&w_side_p, &tot_p),
+            AffixSlot::Suffix if allow_s => (&w_side_s, &tot_s),
+            _ => continue,
+        };
+        let ws = curve_weights(pm);
+        let g = m.group.as_str();
+        let entry = group_slot_totals
+            .entry((g, slot))
+            .or_insert(([0.0; 3], [0.0; 3]));
+        for k in 0..3 {
+            if ws[k].is_finite() && ws[k] > 0.0 && side_probs[k] > 0.0 && side_tots[k] > 0.0 {
+                entry.0[k] += ws[k];
+                if pm.is_target {
+                    entry.1[k] += ws[k];
+                }
+            }
+        }
+        if !pm.is_target {
+            let tag_key = if any_added_tags && pool.mod_has_added_tags(m) {
+                tag_buf.clear();
+                tag_buf.extend(pool.mod_added_tags_iter(m));
+                tag_buf.sort_unstable();
+                let canon_sample = if let Some(&s_idx) = tag_set_to_sample.get(tag_buf.as_slice()) {
+                    s_idx
+                } else {
+                    tag_set_to_sample.insert(tag_buf.clone(), i);
+                    i
+                };
+                Some(canon_sample)
+            } else {
+                None
+            };
+            let mb = miss_buckets.entry((g, slot, tag_key)).or_insert([0.0; 3]);
+            for k in 0..3 {
+                if ws[k].is_finite() && ws[k] > 0.0 && side_probs[k] > 0.0 && side_tots[k] > 0.0 {
+                    mb[k] += side_probs[k] * (ws[k] / side_tots[k]);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    let mut tag_set_cache: HashMap<
+        usize,
+        (
+            [f64; 3],
+            [f64; 3],
+            [f64; 3],
+            [f64; 3],
+            HashMap<(&str, AffixSlot), ([f64; 3], [f64; 3])>,
+        ),
+    > = HashMap::with_capacity(tag_set_to_sample.len());
+    if !tag_set_to_sample.is_empty() {
+        let mut updated_tags: HashSet<&str> = HashSet::with_capacity(base_tags.len() + 8);
+        for &s_idx in tag_set_to_sample.values() {
+            updated_tags.clear();
+            updated_tags.extend(base_tags.iter().copied());
+            let sm = filtered[s_idx].em.mod_entry;
+            for t in pool.mod_added_tags_iter(sm) {
+                updated_tags.insert(t);
+            }
+            let mut u_tot_p = [0.0f64; 3];
+            let mut u_tgt_p = [0.0f64; 3];
+            let mut u_tot_s = [0.0f64; 3];
+            let mut u_tgt_s = [0.0f64; 3];
+            let mut u_group_totals: GroupSlotTotalsMap<'_> = HashMap::with_capacity(32);
+            for pm in filtered {
+                let m = pm.em.mod_entry;
+                if !pool.is_mod_eligible(m, &updated_tags) {
+                    continue;
+                }
+                let ws = curve_weights(pm);
+                let ms = m.slot();
+                match ms {
+                    AffixSlot::Prefix => {
+                        for k in 0..3 {
+                            if ws[k].is_finite() && ws[k] > 0.0 {
+                                u_tot_p[k] += ws[k];
+                                if pm.is_target {
+                                    u_tgt_p[k] += ws[k];
+                                }
+                            }
+                        }
+                    }
+                    AffixSlot::Suffix => {
+                        for k in 0..3 {
+                            if ws[k].is_finite() && ws[k] > 0.0 {
+                                u_tot_s[k] += ws[k];
+                                if pm.is_target {
+                                    u_tgt_s[k] += ws[k];
+                                }
+                            }
+                        }
+                    }
+                    _ => continue,
+                }
+                let mg = m.group.as_str();
+                if !mg.is_empty() {
+                    let ge = u_group_totals
+                        .entry((mg, ms))
+                        .or_insert(([0.0; 3], [0.0; 3]));
+                    for k in 0..3 {
+                        if ws[k].is_finite() && ws[k] > 0.0 {
+                            ge.0[k] += ws[k];
+                            if pm.is_target {
+                                ge.1[k] += ws[k];
+                            }
+                        }
+                    }
+                }
+            }
+            tag_set_cache.insert(s_idx, (u_tot_p, u_tgt_p, u_tot_s, u_tgt_s, u_group_totals));
+        }
+    }
+
+    let mut p2_acc = [0.0f64; 3];
+    for ((g, slot, tag_sample_idx), p_buckets) in miss_buckets {
+        let rem_p = if slot == AffixSlot::Prefix {
+            open_prefixes.saturating_sub(1)
+        } else {
+            open_prefixes
+        };
+        let rem_s = if slot == AffixSlot::Suffix {
+            open_suffixes.saturating_sub(1)
+        } else {
+            open_suffixes
+        };
+        let allow2_p = rem_p > 0 && side != Some(SideOmen::Dextral);
+        let allow2_s = rem_s > 0 && side != Some(SideOmen::Sinistral);
+        if !allow2_p && !allow2_s {
+            continue;
+        }
+
+        let (src_tot_p, src_tgt_p, src_tot_s, src_tgt_s, src_groups) = if let Some(s_idx) =
+            tag_sample_idx
+            && let Some((utp, utgp, uts, utgs, ug)) = tag_set_cache.get(&s_idx)
+        {
+            (utp, utgp, uts, utgs, ug)
+        } else {
+            (&tot_p, &tgt_p, &tot_s, &tgt_s, &group_slot_totals)
+        };
+
+        let (gp_w, gp_tw) = if !g.is_empty() {
+            src_groups
+                .get(&(g, AffixSlot::Prefix))
+                .copied()
+                .unwrap_or(([0.0; 3], [0.0; 3]))
+        } else {
+            ([0.0; 3], [0.0; 3])
+        };
+        let (gs_w, gs_tw) = if !g.is_empty() {
+            src_groups
+                .get(&(g, AffixSlot::Suffix))
+                .copied()
+                .unwrap_or(([0.0; 3], [0.0; 3]))
+        } else {
+            ([0.0; 3], [0.0; 3])
+        };
+
+        for k in 0..3 {
+            let pb = p_buckets[k];
+            if !pb.is_finite() || pb <= 0.0 {
+                continue;
+            }
+            let rem_p_tot = if allow2_p {
+                (src_tot_p[k] - gp_w[k]).max(0.0)
+            } else {
+                0.0
+            };
+            let rem_p_tgt = if allow2_p {
+                (src_tgt_p[k] - gp_tw[k]).max(0.0)
+            } else {
+                0.0
+            };
+            let rem_s_tot = if allow2_s {
+                (src_tot_s[k] - gs_w[k]).max(0.0)
+            } else {
+                0.0
+            };
+            let rem_s_tgt = if allow2_s {
+                (src_tgt_s[k] - gs_tw[k]).max(0.0)
+            } else {
+                0.0
+            };
+            let p2_hit = match (rem_p_tot > 0.0, rem_s_tot > 0.0) {
+                (true, true) => 0.5 * (rem_p_tgt / rem_p_tot) + 0.5 * (rem_s_tgt / rem_s_tot),
+                (true, false) => rem_p_tgt / rem_p_tot,
+                (false, true) => rem_s_tgt / rem_s_tot,
+                (false, false) => 0.0,
+            };
+            p2_acc[k] += pb * clamp_prob(p2_hit);
+        }
+    }
+
+    let ps = [
+        clamp_prob(p1_hit[0] + p2_acc[0]),
+        clamp_prob(p1_hit[1] + p2_acc[1]),
+        clamp_prob(p1_hit[2] + p2_acc[2]),
+    ];
     if calibrated {
-        let w_lo: Vec<f64> = w_mid
-            .iter()
-            .zip(is_target.iter())
-            .map(|(&w, &t)| if t { w * 0.85 } else { w * 1.15 })
-            .collect();
-        let w_hi: Vec<f64> = w_mid
-            .iter()
-            .zip(is_target.iter())
-            .map(|(&w, &t)| if t { w * 1.15 } else { w * 0.85 })
-            .collect();
-        let p_low = greater_exaltation_hit_prob_at_alpha_inner(
-            Some(pool),
-            &pool_mods,
-            &is_target,
-            &w_lo,
-            open_prefixes,
-            open_suffixes,
-            side,
-            base_tags,
-        );
-        let p_high = greater_exaltation_hit_prob_at_alpha_inner(
-            Some(pool),
-            &pool_mods,
-            &is_target,
-            &w_hi,
-            open_prefixes,
-            open_suffixes,
-            side,
-            base_tags,
-        );
         ProbabilityEstimate {
-            mid: p_mid,
-            low: p_low.min(p_mid),
-            high: p_high.max(p_mid),
+            mid: ps[0],
+            low: ps[1].min(ps[0]),
+            high: ps[2].max(ps[0]),
             provenance: WeightProvenance::CalibratedEst,
         }
     } else {
-        let w_lo: Vec<f64> = filtered.iter().map(|pm| pm.w_lo_sweep).collect();
-        let w_hi: Vec<f64> = filtered.iter().map(|pm| pm.w_hi_sweep).collect();
-        let p_lo = greater_exaltation_hit_prob_at_alpha_inner(
-            Some(pool),
-            &pool_mods,
-            &is_target,
-            &w_lo,
-            open_prefixes,
-            open_suffixes,
-            side,
-            base_tags,
-        );
-        let p_hi = greater_exaltation_hit_prob_at_alpha_inner(
-            Some(pool),
-            &pool_mods,
-            &is_target,
-            &w_hi,
-            open_prefixes,
-            open_suffixes,
-            side,
-            base_tags,
-        );
         let all_single_tier = filtered.iter().all(|pm| pm.em.total_tiers_for_base <= 1);
         ensure_unweighted_envelope(
             ProbabilityEstimate {
-                mid: p_mid,
-                low: p_lo.min(p_mid).min(p_hi),
-                high: p_lo.max(p_mid).max(p_hi),
+                mid: ps[0],
+                low: ps[1].min(ps[0]).min(ps[2]),
+                high: ps[1].max(ps[0]).max(ps[2]),
                 provenance: WeightProvenance::UnweightedRange,
             },
             all_single_tier,
@@ -679,7 +952,7 @@ impl<'a> BoneScratch<'a> {
     }
 }
 
-pub(super) fn unveil_3_hit_prob_scratch(
+pub(crate) fn unveil_3_hit_prob_scratch(
     group_weights: &[f64],
     group_target_tier_probs: &[f64],
     active: &mut Vec<(f64, f64)>,
@@ -736,30 +1009,34 @@ pub(super) fn unveil_3_hit_prob_scratch(
             acc
         }
         _ => {
+            // Upper-triangle O(m*(m-1)/2) exact Plackett-Luce combining (i,j) and (j,i).
+            let inv_total = 1.0 / total_w;
             let mut acc = 0.0;
             let wr_sum: f64 = active.iter().map(|(w, r)| w * r).sum();
-            for (i, &(wi, ri)) in active.iter().enumerate() {
+            for i in 0..m {
+                let (wi, ri) = active[i];
                 if ri <= 0.0 {
                     continue;
                 }
-                let p1 = (wi / total_w) * ri;
-                let rem1 = total_w - wi;
-                if rem1 <= 0.0 {
-                    continue;
-                }
-                for (j, &(wj, rj)) in active.iter().enumerate() {
-                    if j == i || rj <= 0.0 {
+                let wri = wi * ri;
+                let rem1_i = total_w - wi;
+                let inv_rem1_i = if rem1_i > 0.0 { 1.0 / rem1_i } else { 0.0 };
+                for &(wj, rj) in &active[(i + 1)..m] {
+                    if rj <= 0.0 {
                         continue;
                     }
-                    let rem2 = rem1 - wj;
+                    let rem2 = rem1_i - wj;
                     if rem2 <= 0.0 {
                         continue;
                     }
-                    let sum3 = (wr_sum - wi * ri - wj * rj).max(0.0);
-                    acc += p1 * (wj / rem1) * rj * (sum3 / rem2);
+                    let wrj = wj * rj;
+                    let rem1_j = total_w - wj;
+                    let inv_rem1_j = if rem1_j > 0.0 { 1.0 / rem1_j } else { 0.0 };
+                    let sum3 = (wr_sum - wri - wrj).max(0.0);
+                    acc += (wri * wrj) * (inv_rem1_i + inv_rem1_j) * (sum3 / rem2);
                 }
             }
-            acc
+            acc * inv_total
         }
     };
 

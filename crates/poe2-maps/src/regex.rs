@@ -121,7 +121,10 @@ impl DefenseProfile {
         let min_ele_overcap = fire_oc.min(cold_oc).min(light_oc);
         let chaos_res = get("ChaosResist");
 
-        let chaos_inoculation = life > 0.0 && life <= 1.5 && es >= 300.0;
+        let chaos_inoculation = get("ChaosInoculation") > 0.5
+            || get("ChaosMaximumHitTaken") >= 1e14
+            || chaos_res >= 99.5
+            || (life > 0.0 && life <= 5.0 && es > 100.0);
 
         Self {
             has_stats: true,
@@ -294,10 +297,10 @@ const RULES: &[RegexRule] = &[
         label: "Less Defences",
         mode: RegexMode::Waystones,
         category: RegexCategory::Brick,
-        pattern: "less def",
+        pattern: "less def|armour, ev",
         exclude: true,
         priority: 94,
-        plain_tip: "Blocks 'Players have less Defences'. Shreds Armour, Evasion, and Energy Shield together.",
+        plain_tip: "Blocks 'Players have less Defences' and 'Players have less Armour, Evasion and Energy Shield'. Shreds Armour, Evasion, and Energy Shield together.",
     },
     RegexRule {
         id: "ws_no_leech",
@@ -1703,7 +1706,9 @@ const MAX_NFA_STEPS: usize = 50_000_000;
 /// Uses a linear-time Thompson NFA (`O(|states| * |text|)`, zero backtracking) and fails closed
 /// (`false`) if a clause fails to parse, exceeds nesting/state caps, or exhausts step budget.
 pub fn matches_poe2_search_query(query: &str, item_text: &str) -> bool {
-    let tokens = tokenize_poe2_query(query);
+    let Some(tokens) = tokenize_poe2_query(query) else {
+        return false;
+    };
     if tokens.is_empty() {
         return true;
     }
@@ -1730,7 +1735,7 @@ pub fn matches_poe2_search_query(query: &str, item_text: &str) -> bool {
     true
 }
 
-fn tokenize_poe2_query(query: &str) -> Vec<(bool, &str)> {
+fn tokenize_poe2_query(query: &str) -> Option<Vec<(bool, &str)>> {
     let mut out = Vec::new();
     let bytes = query.as_bytes();
     let len = bytes.len();
@@ -1762,7 +1767,11 @@ fn tokenize_poe2_query(query: &str) -> Vec<(bool, &str)> {
                 negated = true;
                 inner = stripped;
             }
-            if !inner.is_empty() {
+            if inner.is_empty() {
+                if negated {
+                    return None;
+                }
+            } else {
                 out.push((negated, inner));
             }
         } else {
@@ -1771,12 +1780,36 @@ fn tokenize_poe2_query(query: &str) -> Vec<(bool, &str)> {
                 i += 1;
             }
             let tok = &query[start..i];
-            if !tok.is_empty() {
+            if tok.is_empty() {
+                if negated {
+                    return None;
+                }
+            } else {
                 out.push((negated, tok));
             }
         }
     }
-    out
+    Some(out)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CharClassItem {
+    Range(char, char),
+    Digit,
+    Word,
+    Space,
+}
+
+impl CharClassItem {
+    #[inline]
+    fn matches(self, ch: char) -> bool {
+        match self {
+            CharClassItem::Range(lo, hi) => ch >= lo && ch <= hi,
+            CharClassItem::Digit => ch.is_ascii_digit(),
+            CharClassItem::Word => ch.is_ascii_alphanumeric() || ch == '_',
+            CharClassItem::Space => ch.is_ascii_whitespace(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1788,7 +1821,7 @@ enum CharMatcher {
     Space,
     Class {
         negated: bool,
-        ranges: Vec<(char, char)>,
+        items: Vec<CharClassItem>,
     },
 }
 
@@ -1801,8 +1834,8 @@ impl CharMatcher {
             CharMatcher::Digit => ch.is_ascii_digit(),
             CharMatcher::Word => ch.is_ascii_alphanumeric() || ch == '_',
             CharMatcher::Space => ch.is_ascii_whitespace(),
-            CharMatcher::Class { negated, ranges } => {
-                let hit = ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+            CharMatcher::Class { negated, items } => {
+                let hit = items.iter().any(|item| item.matches(ch));
                 if *negated { !hit } else { hit }
             }
         }
@@ -1996,6 +2029,24 @@ impl<'a> RegexParser<'a> {
         }
     }
 
+    fn parse_char_class_atom(&mut self, ch: char) -> Option<CharClassItem> {
+        if ch == '\\' {
+            let esc = self.next()?;
+            match esc {
+                'd' => Some(CharClassItem::Digit),
+                'w' => Some(CharClassItem::Word),
+                's' => Some(CharClassItem::Space),
+                other => {
+                    let c = other.to_ascii_lowercase();
+                    Some(CharClassItem::Range(c, c))
+                }
+            }
+        } else {
+            let c = ch.to_ascii_lowercase();
+            Some(CharClassItem::Range(c, c))
+        }
+    }
+
     fn parse_char_class(&mut self) -> Option<RegexNode> {
         let negated = if self.peek() == Some('^') {
             self.next();
@@ -2003,34 +2054,31 @@ impl<'a> RegexParser<'a> {
         } else {
             false
         };
-        let mut ranges = Vec::new();
+        let mut items = Vec::new();
         while let Some(ch) = self.next() {
             if ch == ']' {
-                if ranges.is_empty() {
+                if items.is_empty() {
                     return None;
                 }
-                return Some(RegexNode::Atom(CharMatcher::Class { negated, ranges }));
+                return Some(RegexNode::Atom(CharMatcher::Class { negated, items }));
             }
-            let first = if ch == '\\' {
-                self.next()?.to_ascii_lowercase()
-            } else {
-                ch.to_ascii_lowercase()
-            };
+            let first = self.parse_char_class_atom(ch)?;
             if self.peek() == Some('-') && self.chars.get(self.pos + 1) != Some(&']') {
+                let CharClassItem::Range(lo, _) = first else {
+                    return None;
+                };
                 self.next();
                 let second_raw = self.next()?;
-                let second = if second_raw == '\\' {
-                    self.next()?.to_ascii_lowercase()
-                } else {
-                    second_raw.to_ascii_lowercase()
+                let CharClassItem::Range(hi, _) = self.parse_char_class_atom(second_raw)? else {
+                    return None;
                 };
-                if first <= second {
-                    ranges.push((first, second));
+                if lo <= hi {
+                    items.push(CharClassItem::Range(lo, hi));
                 } else {
-                    ranges.push((second, first));
+                    items.push(CharClassItem::Range(hi, lo));
                 }
             } else {
-                ranges.push((first, first));
+                items.push(first);
             }
         }
         None
@@ -2992,5 +3040,160 @@ Monsters take 35(30-40)% reduced Extra Damage from Critical Hits
             "expected dropped custom count in summary: {}",
             custom_overflow.plain_summary
         );
+    }
+
+    #[test]
+    fn r9_2_less_armour_evasion_and_es_blocked_for_pure_evasion_and_es_ci_builds() {
+        let brick_waystone = "\
+Item Class: Waystones
+Rarity: Rare
+Blighted Path
+Waystone (Tier 15)
+--------
+Players have 40% less Armour, Evasion and Energy Shield";
+        let legacy_brick = "Players have 30% less Defences";
+        let safe_waystone = "Monsters have 50% increased Armour";
+
+        // Pure Evasion build
+        let mut eva_stats = HashMap::new();
+        eva_stats.insert("Life".into(), 2200.0);
+        eva_stats.insert("Evasion".into(), 12000.0);
+        let eva_ctx = BuildRegexContext {
+            defense: DefenseProfile::from_base_stats(&eva_stats),
+            char_level: 90,
+            ..Default::default()
+        };
+        assert!(eva_ctx.defense.evasion);
+        assert!(!eva_ctx.defense.armour);
+        assert!(!eva_ctx.defense.energy_shield);
+        let eva_compiled =
+            compile_regex(&default_selection_for_build(RegexMode::Waystones, &eva_ctx));
+        assert!(eva_compiled.included_ids.contains(&"ws_less_defences"));
+        assert!(
+            !matches_poe2_search_query(&eva_compiled.regex, brick_waystone),
+            "pure Evasion regex must exclude PoE 2 1.0 'less Armour, Evasion and Energy Shield': {}",
+            eva_compiled.regex
+        );
+        assert!(!matches_poe2_search_query(
+            &eva_compiled.regex,
+            legacy_brick
+        ));
+        assert!(matches_poe2_search_query(
+            &eva_compiled.regex,
+            safe_waystone
+        ));
+
+        // Pure ES / CI build
+        let mut ci_stats = HashMap::new();
+        ci_stats.insert("ChaosInoculation".into(), 1.0);
+        ci_stats.insert("Life".into(), 1.0);
+        ci_stats.insert("EnergyShield".into(), 7500.0);
+        let ci_ctx = BuildRegexContext {
+            defense: DefenseProfile::from_base_stats(&ci_stats),
+            char_level: 92,
+            ..Default::default()
+        };
+        assert!(ci_ctx.defense.chaos_inoculation);
+        assert!(ci_ctx.defense.energy_shield);
+        assert!(!ci_ctx.defense.armour);
+        assert!(!ci_ctx.defense.evasion);
+        let ci_compiled =
+            compile_regex(&default_selection_for_build(RegexMode::Waystones, &ci_ctx));
+        assert!(ci_compiled.included_ids.contains(&"ws_less_defences"));
+        assert!(
+            !matches_poe2_search_query(&ci_compiled.regex, brick_waystone),
+            "pure ES/CI regex must exclude PoE 2 1.0 'less Armour, Evasion and Energy Shield': {}",
+            ci_compiled.regex
+        );
+        assert!(!matches_poe2_search_query(&ci_compiled.regex, legacy_brick));
+        assert!(matches_poe2_search_query(&ci_compiled.regex, safe_waystone));
+    }
+
+    #[test]
+    fn r9_7a_defense_profile_ci_detection_matches_waystone_rules() {
+        // Explicit ChaosInoculation flag (even without Life/ES thresholds)
+        let mut flag_stats = HashMap::new();
+        flag_stats.insert("ChaosInoculation".into(), 1.0);
+        flag_stats.insert("ChaosResist".into(), -60.0);
+        let prof = DefenseProfile::from_base_stats(&flag_stats);
+        assert!(prof.chaos_inoculation);
+        assert!(prof.energy_shield);
+        assert!(!prof.negative_chaos_res);
+
+        // ChaosMaximumHitTaken >= 1e14
+        let mut max_hit_stats = HashMap::new();
+        max_hit_stats.insert("ChaosMaximumHitTaken".into(), 1e15);
+        assert!(DefenseProfile::from_base_stats(&max_hit_stats).chaos_inoculation);
+
+        // ChaosResist >= 99.5
+        let mut res_stats = HashMap::new();
+        res_stats.insert("ChaosResist".into(), 100.0);
+        assert!(DefenseProfile::from_base_stats(&res_stats).chaos_inoculation);
+
+        // Low-level CI fallback: 0 < life <= 5.0 && es > 100.0
+        let mut low_es_ci = HashMap::new();
+        low_es_ci.insert("Life".into(), 1.0);
+        low_es_ci.insert("EnergyShield".into(), 150.0);
+        assert!(DefenseProfile::from_base_stats(&low_es_ci).chaos_inoculation);
+
+        // Normal life build is NOT CI
+        let mut life_stats = HashMap::new();
+        life_stats.insert("Life".into(), 2400.0);
+        life_stats.insert("EnergyShield".into(), 400.0);
+        life_stats.insert("ChaosResist".into(), -20.0);
+        let life_prof = DefenseProfile::from_base_stats(&life_stats);
+        assert!(!life_prof.chaos_inoculation);
+        assert!(life_prof.negative_chaos_res);
+    }
+
+    #[test]
+    fn r9_8_char_class_shorthands_range_bounds_and_empty_negated_tokens() {
+        // Shorthand classes inside [...] match character classes, not literal 'd'/'w'/'s'
+        assert!(validate_poe2_regex_fragment(r"[\d]+"));
+        assert!(matches_poe2_search_query(r"[\d]+", "tier 15"));
+        assert!(!matches_poe2_search_query(r"[\d]+", "ddd"));
+
+        assert!(validate_poe2_regex_fragment(r"[\w]+"));
+        assert!(matches_poe2_search_query(r"[\w]+", "abc_9"));
+        assert!(!matches_poe2_search_query(r"[\w]+", "---"));
+
+        assert!(validate_poe2_regex_fragment(r"[\s]+"));
+        assert!(matches_poe2_search_query(r"[\s]+", "a b"));
+        assert!(!matches_poe2_search_query(r"[\s]+", "sss"));
+
+        // Negated shorthand class & trailing literal hyphen
+        assert!(matches_poe2_search_query(r"[^\d]", "d"));
+        assert!(!matches_poe2_search_query(r"[^\d]", "12345"));
+        assert!(matches_poe2_search_query(r"[\d-]", "-"));
+        assert!(matches_poe2_search_query(r"[\d-]", "7"));
+        assert!(!matches_poe2_search_query(r"[\d-]", "d"));
+
+        // Shorthand classes as range bounds must be rejected and fail closed
+        for bad in [r"[a-\d]", r"[\d-z]", r"[a-\w]", r"[\s-z]", r"[\d-\w]"] {
+            assert!(
+                !validate_poe2_regex_fragment(bad),
+                "expected invalid range bound fragment: {bad}"
+            );
+            assert!(
+                !matches_poe2_search_query(bad, "a5z"),
+                "expected fail-closed match for {bad}"
+            );
+            assert!(
+                !matches_poe2_search_query(&format!("!{bad}"), "xyz"),
+                "expected fail-closed negated match for !{bad}"
+            );
+        }
+
+        // Empty negated tokens must fail closed (false) instead of failing open (true)
+        for empty_neg in ["!", "!\"\"", "\"!\"", "! waystone", "waystone !", "!\""] {
+            assert!(
+                !matches_poe2_search_query(empty_neg, "Waystone (Tier 15)"),
+                "empty negated query `{empty_neg}` must fail closed"
+            );
+        }
+
+        // Empty / whitespace-only query still matches everything
+        assert!(matches_poe2_search_query("", "Waystone (Tier 15)"));
+        assert!(matches_poe2_search_query("   ", "Waystone (Tier 15)"));
     }
 }

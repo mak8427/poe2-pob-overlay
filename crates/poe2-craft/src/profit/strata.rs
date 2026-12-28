@@ -2,7 +2,7 @@
 //! and stratified single/double roll & Alchemy EV evaluators.
 
 use super::orchestrator::{resolve_mats_cost, short_mod_snippet};
-use super::v3_mutate::apply_mod_to_v3_extract;
+use super::v3_mutate::{BaseMutateContext, apply_mod_to_v3_extract_with_ctx};
 use super::verify::{classify_profit_verdict, render_post_craft_clipboard, v3_pred_post_lcb};
 use super::{
     ProfitMoveRecommendation, ProfitVerificationState, ProfitVerifyProbe, format_ex_compact,
@@ -14,10 +14,81 @@ use crate::item_state::CraftItemState;
 use crate::rules::alchemy_affix_splits;
 use crate::sim::interpolate_stat_line;
 use crate::wallet::WalletState;
-use crate::weights::{ALPHA_MID, WeightProvenance, WeightTable};
+use crate::weights::{
+    ALPHA_MID, GroupWeightCurve, WeightProvenance, WeightTable, tier_decay_prior,
+};
 use poe2_price::economy::EconomySnapshot;
 use poe2_price::model_v3::{V3EvalMode, V3Prediction, V3RawExtract, evaluate_v3_raw_mode};
 use std::collections::HashMap;
+
+/// Evaluates a slice of `V3RawExtract` candidates under `V3EvalMode::RawPointOnly`, using scoped
+/// thread-level parallelism across `available_parallelism().min(4)` threads when `items.len() >= 6`.
+/// Results preserve exact input index order and are 100% bit-identical to sequential evaluation.
+pub(super) fn eval_v3_raw_point_batch(items: &[V3RawExtract]) -> Vec<Option<V3Prediction>> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let n_threads = if items.len() >= 6 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(4)
+            .min(items.len())
+    } else {
+        1
+    };
+    if n_threads <= 1 {
+        return items
+            .iter()
+            .map(|ext| evaluate_v3_raw_mode(ext, V3EvalMode::RawPointOnly))
+            .collect();
+    }
+    // Warm up the global model OnceLock on the calling thread before spawning workers.
+    let _ = poe2_price::model_v3::model_v3();
+    let chunk_size = items.len().div_ceil(n_threads);
+    let mut results: Vec<Option<V3Prediction>> = vec![None; items.len()];
+    std::thread::scope(|s| {
+        for (in_chunk, out_chunk) in items.chunks(chunk_size).zip(results.chunks_mut(chunk_size)) {
+            s.spawn(move || {
+                for (ext, slot) in in_chunk.iter().zip(out_chunk.iter_mut()) {
+                    *slot = evaluate_v3_raw_mode(ext, V3EvalMode::RawPointOnly);
+                }
+            });
+        }
+    });
+    results
+}
+
+#[derive(Clone)]
+pub(super) struct DeferredStratumProbe {
+    pub(super) sim_ext: V3RawExtract,
+    pub(super) forced_mod_lines: Vec<String>,
+    pub(super) ml_probe_price_ex: f64,
+    pub(super) probe_label: String,
+}
+
+impl DeferredStratumProbe {
+    /// Materializes the Trade2 verification probe (rendering clipboard text strictly on demand
+    /// for the winning stratum/move).
+    pub(super) fn materialize(
+        &self,
+        item: &CraftItemState,
+        probe_stratum_prob: f64,
+    ) -> ProfitVerifyProbe {
+        ProfitVerifyProbe {
+            post_clipboard: render_post_craft_clipboard(item, &self.sim_ext),
+            forced_mod_lines: self.forced_mod_lines.clone(),
+            is_anchor_ratio: true,
+            is_deterministic_mod: false,
+            ml_probe_price_ex: self.ml_probe_price_ex,
+            probe_stratum_prob,
+            probe_label: self.probe_label.clone(),
+            category: self.sim_ext.category.clone(),
+            base_name: item.base_name.clone(),
+            ilvl: self.sim_ext.ilvl.clamp(0, 100) as u8,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct MarketMod<'a> {
@@ -40,40 +111,93 @@ pub(super) struct SideStrata {
     pub(super) sigmas: [f64; 8],
     /// Per-item CDF IQR (`q75_ln - q25_ln`) per `(side, stratum)`.
     pub(super) iqrs: [f64; 8],
-    /// Synthesized Trade2 verification probe for each `(side, stratum)` representative.
-    pub(super) probes: [Option<ProfitVerifyProbe>; 8],
+    /// Deferred Trade2 verification probe data for each `(side, stratum)` representative.
+    /// Clipboard rendering is deferred strictly until a stratum wins a move!
+    pub(super) probes: [Option<DeferredStratumProbe>; 8],
 }
 
-pub(super) fn build_market_mod<'a>(
-    em: &'a EligibleMod<'a>,
+/// Builds `MarketMod` entries for an iterator of eligible mods while caching `(base_score,
+/// weight_curve)` per `(group, slot, is_uncalibrated_pool)` to avoid redundant lowercasing,
+/// stat-joining, and curve lookups across tiers of the same mod group.
+pub(super) fn build_market_mods<'a, I>(
+    eligible: I,
     weights: &WeightTable,
     item_type: &str,
     base_bucket: &str,
-) -> MarketMod<'a> {
-    let m = em.mod_entry;
-    let group_low = m.group.to_ascii_lowercase();
-    let stat_low = m.joined_stats().to_ascii_lowercase();
-    let base_score = universal_mod_score(&group_low, &stat_low, item_type, base_bucket);
-    let tier_mult = market_tier_factor(em.tier_rank, em.total_tiers_for_base);
-    let mkt_score = (base_score * tier_mult).clamp(0.0, 1.0);
-    let stratum = if mkt_score >= 0.72 {
-        0
-    } else if mkt_score >= 0.48 {
-        1
-    } else if mkt_score >= 0.26 {
-        2
-    } else {
-        3
-    };
-    let (w_mid, prov) = weights.mod_weight(em, base_bucket, ALPHA_MID);
-    MarketMod {
-        em,
-        slot: m.slot(),
-        mkt_score,
-        stratum,
-        w_mid,
-        prov,
+) -> Vec<MarketMod<'a>>
+where
+    I: IntoIterator<Item = &'a EligibleMod<'a>>,
+{
+    let bucket_lower = base_bucket.trim().to_ascii_lowercase();
+    let has_exact = weights.has_exact_overrides();
+    let mut cache: HashMap<(&'a str, AffixSlot, bool), (f64, Option<GroupWeightCurve>)> =
+        HashMap::with_capacity(64);
+    let iter = eligible.into_iter();
+    let (lo, _) = iter.size_hint();
+    let mut out = Vec::with_capacity(lo);
+
+    for em in iter {
+        let m = em.mod_entry;
+        let slot = m.slot();
+        let is_uncalibrated = matches!(
+            m.pool,
+            ModPoolKind::Veiled | ModPoolKind::Bloodmarked | ModPoolKind::Jewel
+        );
+        let (base_score, curve) = if !m.group.is_empty() {
+            *cache
+                .entry((m.group.as_str(), slot, is_uncalibrated))
+                .or_insert_with(|| {
+                    let group_low = m.group.to_ascii_lowercase();
+                    let stat_low = m.joined_stats().to_ascii_lowercase();
+                    let bs = universal_mod_score(&group_low, &stat_low, item_type, base_bucket);
+                    let cv = weights.group_curve_for_lower_bucket(
+                        &m.group,
+                        &bucket_lower,
+                        is_uncalibrated,
+                    );
+                    (bs, cv)
+                })
+        } else {
+            let stat_low = m.joined_stats().to_ascii_lowercase();
+            let bs = universal_mod_score("", &stat_low, item_type, base_bucket);
+            (bs, None)
+        };
+        let (w_mid, prov) = if has_exact
+            && let Some(w) = weights.exact_override_for_lower_bucket(&m.id, &bucket_lower)
+        {
+            (w, WeightProvenance::CalibratedEst)
+        } else if let Some(cv) = curve {
+            (
+                cv.weight_for_tier(em.tier_rank, em.total_tiers_for_base),
+                WeightProvenance::CalibratedEst,
+            )
+        } else {
+            (
+                tier_decay_prior(em.tier_rank, em.total_tiers_for_base, ALPHA_MID),
+                WeightProvenance::UnweightedRange,
+            )
+        };
+        let tier_mult = market_tier_factor(em.tier_rank, em.total_tiers_for_base);
+        let mkt_score = (base_score * tier_mult).clamp(0.0, 1.0);
+        let stratum = if mkt_score >= 0.72 {
+            0
+        } else if mkt_score >= 0.48 {
+            1
+        } else if mkt_score >= 0.26 {
+            2
+        } else {
+            3
+        };
+        out.push(MarketMod {
+            em,
+            slot,
+            mkt_score,
+            stratum,
+            w_mid,
+            prov,
+        });
     }
+    out
 }
 
 pub(super) fn market_tier_factor(tier_rank: u8, total_tiers: u8) -> f64 {
@@ -107,12 +231,137 @@ pub(super) fn compute_group_max_levels<'a>(mods: &[MarketMod<'a>]) -> GroupMaxLe
     map
 }
 
-/// Evaluates `v4` ONCE per `(side, stratum)` representative mod (<= 8 total calls, ~4 ms),
-/// applying Layer 1 epistemic LCB damping + live-price anchoring and synthesizing Trade2 probes.
+pub(super) struct SideStrataSpec<'a> {
+    pub(super) base_ext: &'a V3RawExtract,
+    pub(super) base_ctx: &'a BaseMutateContext,
+    pub(super) new_rarity: Option<&'a str>,
+    pub(super) only_side: Option<AffixSlot>,
+    pub(super) mods: &'a [MarketMod<'a>],
+    pub(super) as_desecrated: bool,
+}
+
+/// Evaluates a batch of `SideStrataSpec`s in a single parallel `eval_v3_raw_point_batch` pass,
+/// applying Layer 1 epistemic LCB damping + live-price anchoring and storing deferred probe data
+/// (deferring `render_post_craft_clipboard` strictly to winning probes).
+pub(super) fn build_side_strata_batch(
+    item: &CraftItemState,
+    specs: &[SideStrataSpec<'_>],
+    base_pred: V3Prediction,
+    base_cal_ln: f64,
+    live_div: f64,
+    price_cap: f64,
+) -> Vec<SideStrata> {
+    let mut out: Vec<SideStrata> = (0..specs.len())
+        .map(|_| SideStrata {
+            prices: [None; 8],
+            samples: std::array::from_fn(|_| None),
+            sigmas: [0.0; 8],
+            iqrs: [0.0; 8],
+            probes: std::array::from_fn(|_| None),
+        })
+        .collect();
+    if specs.is_empty() {
+        return out;
+    }
+
+    struct JobMeta<'a> {
+        spec_idx: usize,
+        slot_idx: usize,
+        rep: &'a MarketMod<'a>,
+    }
+
+    let mut metas: Vec<JobMeta<'_>> = Vec::with_capacity(specs.len() * 8);
+    let mut sim_exts: Vec<V3RawExtract> = Vec::with_capacity(specs.len() * 8);
+
+    for (spec_idx, spec) in specs.iter().enumerate() {
+        for side in [AffixSlot::Prefix, AffixSlot::Suffix] {
+            if let Some(req) = spec.only_side
+                && req != side
+            {
+                continue;
+            }
+            let side_off = if side == AffixSlot::Prefix { 0 } else { 4 };
+            for stratum in 0..4usize {
+                let mut bucket: Vec<&MarketMod<'_>> = spec
+                    .mods
+                    .iter()
+                    .filter(|mm| mm.slot == side && mm.stratum == stratum)
+                    .collect();
+                if bucket.is_empty() {
+                    continue;
+                }
+                bucket.sort_by(|a, b| a.mkt_score.total_cmp(&b.mkt_score));
+                // Pick weight-median mod in the stratum (unbiased representative, never cherry-picked!).
+                let tot_w: f64 = bucket.iter().map(|m| m.w_mid).sum();
+                let half = 0.5 * tot_w;
+                let mut acc = 0.0;
+                let mut rep = bucket[bucket.len() / 2];
+                for cand in &bucket {
+                    acc += cand.w_mid;
+                    if acc >= half {
+                        rep = cand;
+                        break;
+                    }
+                }
+                let sim_ext = apply_mod_to_v3_extract_with_ctx(
+                    spec.base_ext,
+                    spec.base_ctx,
+                    spec.new_rarity,
+                    rep.em.mod_entry,
+                    spec.as_desecrated,
+                );
+                metas.push(JobMeta {
+                    spec_idx,
+                    slot_idx: side_off + stratum,
+                    rep,
+                });
+                sim_exts.push(sim_ext);
+            }
+        }
+    }
+
+    let preds = eval_v3_raw_point_batch(&sim_exts);
+    for ((meta, sim_ext), pred_opt) in metas.into_iter().zip(sim_exts).zip(preds) {
+        let Some(pred) = pred_opt else {
+            continue;
+        };
+        let (fair, _, fam_sig, iqr) =
+            v3_pred_post_lcb(pred, base_pred, live_div, base_cal_ln, price_cap, item.ilvl);
+        if fair.is_finite() && fair > 0.0 {
+            let snippet = short_mod_snippet(&meta.rep.em.mod_entry.joined_stats());
+            let forced_lines: Vec<String> = meta
+                .rep
+                .em
+                .mod_entry
+                .stats
+                .iter()
+                .map(|s| interpolate_stat_line(s, 0.5))
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            let dst = &mut out[meta.spec_idx];
+            dst.prices[meta.slot_idx] = Some(fair);
+            dst.samples[meta.slot_idx] = Some(snippet.clone());
+            dst.sigmas[meta.slot_idx] = fam_sig;
+            dst.iqrs[meta.slot_idx] = iqr;
+            dst.probes[meta.slot_idx] = Some(DeferredStratumProbe {
+                sim_ext,
+                forced_mod_lines: forced_lines,
+                ml_probe_price_ex: fair,
+                probe_label: snippet,
+            });
+        }
+    }
+
+    out
+}
+
+/// Evaluates `v4` ONCE per `(side, stratum)` representative mod (<= 8 total calls),
+/// applying Layer 1 epistemic LCB damping + live-price anchoring.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_side_strata(
     item: &CraftItemState,
     base_ext: &V3RawExtract,
+    base_ctx: &BaseMutateContext,
     base_pred: V3Prediction,
     base_cal_ln: f64,
     new_rarity: Option<&str>,
@@ -122,84 +371,24 @@ pub(super) fn build_side_strata(
     live_div: f64,
     price_cap: f64,
 ) -> SideStrata {
-    let mut prices: [Option<f64>; 8] = [None; 8];
-    let mut samples: [Option<String>; 8] = std::array::from_fn(|_| None);
-    let mut sigmas: [f64; 8] = [0.0; 8];
-    let mut iqrs: [f64; 8] = [0.0; 8];
-    let mut probes: [Option<ProfitVerifyProbe>; 8] = std::array::from_fn(|_| None);
-
-    for side in [AffixSlot::Prefix, AffixSlot::Suffix] {
-        if let Some(req) = only_side
-            && req != side
-        {
-            continue;
-        }
-        let side_off = if side == AffixSlot::Prefix { 0 } else { 4 };
-        for stratum in 0..4usize {
-            let mut bucket: Vec<&MarketMod<'_>> = mods
-                .iter()
-                .filter(|mm| mm.slot == side && mm.stratum == stratum)
-                .collect();
-            if bucket.is_empty() {
-                continue;
-            }
-            bucket.sort_by(|a, b| a.mkt_score.total_cmp(&b.mkt_score));
-            // Pick weight-median mod in the stratum (unbiased representative, never cherry-picked!).
-            let tot_w: f64 = bucket.iter().map(|m| m.w_mid).sum();
-            let half = 0.5 * tot_w;
-            let mut acc = 0.0;
-            let mut rep = bucket[bucket.len() / 2];
-            for cand in &bucket {
-                acc += cand.w_mid;
-                if acc >= half {
-                    rep = cand;
-                    break;
-                }
-            }
-            let sim_ext =
-                apply_mod_to_v3_extract(base_ext, new_rarity, rep.em.mod_entry, as_desecrated);
-            if let Some(pred) = evaluate_v3_raw_mode(&sim_ext, V3EvalMode::RawPointOnly) {
-                let (fair, _, fam_sig, iqr) =
-                    v3_pred_post_lcb(pred, base_pred, live_div, base_cal_ln, price_cap, item.ilvl);
-                if fair.is_finite() && fair > 0.0 {
-                    let snippet = short_mod_snippet(&rep.em.mod_entry.joined_stats());
-                    let forced_lines: Vec<String> = rep
-                        .em
-                        .mod_entry
-                        .stats
-                        .iter()
-                        .map(|s| interpolate_stat_line(s, 0.5))
-                        .filter(|s| !s.trim().is_empty())
-                        .collect();
-                    let probe = ProfitVerifyProbe {
-                        post_clipboard: render_post_craft_clipboard(item, &sim_ext),
-                        forced_mod_lines: forced_lines,
-                        is_anchor_ratio: true,
-                        is_deterministic_mod: false,
-                        ml_probe_price_ex: fair,
-                        probe_stratum_prob: 0.0,
-                        probe_label: snippet.clone(),
-                        category: sim_ext.category.clone(),
-                        base_name: item.base_name.clone(),
-                        ilvl: sim_ext.ilvl.clamp(0, 100) as u8,
-                    };
-                    prices[side_off + stratum] = Some(fair);
-                    samples[side_off + stratum] = Some(snippet);
-                    sigmas[side_off + stratum] = fam_sig;
-                    iqrs[side_off + stratum] = iqr;
-                    probes[side_off + stratum] = Some(probe);
-                }
-            }
-        }
-    }
-
-    SideStrata {
-        prices,
-        samples,
-        sigmas,
-        iqrs,
-        probes,
-    }
+    let spec = SideStrataSpec {
+        base_ext,
+        base_ctx,
+        new_rarity,
+        only_side,
+        mods,
+        as_desecrated,
+    };
+    build_side_strata_batch(item, &[spec], base_pred, base_cal_ln, live_div, price_cap)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| SideStrata {
+            prices: [None; 8],
+            samples: std::array::from_fn(|_| None),
+            sigmas: [0.0; 8],
+            iqrs: [0.0; 8],
+            probes: std::array::from_fn(|_| None),
+        })
 }
 
 pub(super) struct StratumRollOut {
@@ -208,7 +397,7 @@ pub(super) struct StratumRollOut {
     pub(super) top_sample: Option<String>,
     pub(super) avg_sigma: f64,
     pub(super) avg_iqr: f64,
-    pub(super) top_probe: Option<ProfitVerifyProbe>,
+    pub(super) top_probe: Option<(f64, DeferredStratumProbe)>,
 }
 
 /// Computes exact probability distribution `[(prob, price_ex)]` over non-empty strata for an orb,
@@ -270,7 +459,7 @@ pub(super) fn stratum_distribution_for_roll(
     let both = side_tot[0] > 0.0 && side_tot[1] > 0.0;
     let mut dist: Vec<(f64, f64)> = Vec::with_capacity(8);
     let mut best_sample: Option<(f64, String)> = None;
-    let mut best_probe: Option<(f64, ProfitVerifyProbe)> = None;
+    let mut best_probe: Option<(f64, f64, DeferredStratumProbe)> = None;
     let mut avg_sigma = 0.0f64;
     let mut avg_iqr = 0.0f64;
     let mut p_tot = 0.0f64;
@@ -297,11 +486,9 @@ pub(super) fn stratum_distribution_for_roll(
                     best_sample = Some((px, samp.clone()));
                 }
                 if let Some(ref pr) = strata.probes[idx]
-                    && best_probe.as_ref().is_none_or(|(bp, _)| px > *bp)
+                    && best_probe.as_ref().is_none_or(|(bp, _, _)| px > *bp)
                 {
-                    let mut pr_with_p = pr.clone();
-                    pr_with_p.probe_stratum_prob = p;
-                    best_probe = Some((px, pr_with_p));
+                    best_probe = Some((px, p, pr.clone()));
                 }
             }
         }
@@ -317,12 +504,12 @@ pub(super) fn stratum_distribution_for_roll(
         top_sample: best_sample.map(|(_, s)| s),
         avg_sigma,
         avg_iqr,
-        top_probe: best_probe.map(|(_, pr)| pr),
+        top_probe: best_probe.map(|(_, p, pr)| (p, pr)),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn evaluate_stratified_single_roll(
+pub(super) fn evaluate_stratified_single_roll_deferred(
     action_label: &str,
     mats: &[(&str, u32)],
     mods: &[MarketMod<'_>],
@@ -335,7 +522,10 @@ pub(super) fn evaluate_stratified_single_roll(
     economy: Option<&EconomySnapshot>,
     live_div: f64,
     risk_note: &str,
-) -> Option<ProfitMoveRecommendation> {
+) -> Option<(
+    ProfitMoveRecommendation,
+    Option<(f64, DeferredStratumProbe)>,
+)> {
     let roll = stratum_distribution_for_roll(mods, group_max_lvl, strata, allowed_slots, floor);
     if roll.dist.is_empty() {
         return None;
@@ -372,31 +562,68 @@ pub(super) fn evaluate_stratified_single_roll(
         upside_hint,
     );
 
-    Some(ProfitMoveRecommendation {
-        action_label: action_label.to_string(),
-        expected_post_price_ex: exp_post,
-        expected_value_gain_ex: gain,
-        cost_ex,
-        cost_label,
-        net_profit_ex: net_profit,
-        profit_prob,
-        upside_price_ex: upside,
-        verdict,
-        owned_all,
-        missing_mats,
-        summary,
-        risk_note: risk_note.to_string(),
-        provenance: roll.prov,
-        verification: ProfitVerificationState::MlEstimate,
-        ood_reason: None,
-        ml_post_price_ex: exp_post,
-        post_family_sigma: roll.avg_sigma,
-        post_iqr_ln: roll.avg_iqr,
-        verified_comp_count: None,
-        verified_total_matches: None,
-        verified_trade_url: None,
-        verify_probe: roll.top_probe,
-    })
+    Some((
+        ProfitMoveRecommendation {
+            action_label: action_label.to_string(),
+            expected_post_price_ex: exp_post,
+            expected_value_gain_ex: gain,
+            cost_ex,
+            cost_label,
+            net_profit_ex: net_profit,
+            profit_prob,
+            upside_price_ex: upside,
+            verdict,
+            owned_all,
+            missing_mats,
+            summary,
+            risk_note: risk_note.to_string(),
+            provenance: roll.prov,
+            verification: ProfitVerificationState::MlEstimate,
+            ood_reason: None,
+            ml_post_price_ex: exp_post,
+            post_family_sigma: roll.avg_sigma,
+            post_iqr_ln: roll.avg_iqr,
+            verified_comp_count: None,
+            verified_total_matches: None,
+            verified_trade_url: None,
+            verify_probe: None,
+        },
+        roll.top_probe,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evaluate_stratified_single_roll(
+    item: &CraftItemState,
+    action_label: &str,
+    mats: &[(&str, u32)],
+    mods: &[MarketMod<'_>],
+    group_max_lvl: &GroupMaxLevels<'_>,
+    strata: &SideStrata,
+    allowed_slots: &[AffixSlot],
+    floor: Option<u8>,
+    current_price_ex: f64,
+    wallet: &WalletState,
+    economy: Option<&EconomySnapshot>,
+    live_div: f64,
+    risk_note: &str,
+) -> Option<ProfitMoveRecommendation> {
+    let (mut rec, deferred) = evaluate_stratified_single_roll_deferred(
+        action_label,
+        mats,
+        mods,
+        group_max_lvl,
+        strata,
+        allowed_slots,
+        floor,
+        current_price_ex,
+        wallet,
+        economy,
+        live_div,
+        risk_note,
+    )?;
+    rec.verify_probe = deferred.map(|(p, d)| d.materialize(item, p));
+    Some(rec)
 }
 
 /// Evaluates 2-mod Greater Exaltation rolls conservatively in log-Exalt space, honoring exact
@@ -404,6 +631,7 @@ pub(super) fn evaluate_stratified_single_roll(
 /// `2+P/1S` -> `0.25 PP + 0.75 PS`, `1P/2+S` -> `0.25 SS + 0.75 PS`, `2+P/2+S` -> `0.25/0.50/0.25`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate_stratified_double_roll(
+    item: &CraftItemState,
     action_label: &str,
     mats: &[(&str, u32)],
     mods: &[MarketMod<'_>],
@@ -550,7 +778,8 @@ pub(super) fn evaluate_stratified_double_roll(
             }
         }
         (a, b) => a.or(b),
-    };
+    }
+    .map(|(p, d)| d.materialize(item, p));
     let avg_sigma = sig_p.max(sig_s);
     let avg_iqr = iqr_p.max(iqr_s);
 
@@ -764,7 +993,8 @@ pub(super) fn evaluate_alchemy_profit(
             }
         }
         (a, b) => a.or(b),
-    };
+    }
+    .map(|(p, d)| d.materialize(item, p));
 
     let exp_post: f64 = dist_all.iter().map(|(p, px)| p * px).sum();
     let profit_prob: f64 = dist_all

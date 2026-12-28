@@ -1,7 +1,6 @@
 //! Binary format descriptors, little-endian readers, structural validators, hashing helpers,
 //! and zero-copy `POE2M4` / legacy `POE2M3` parser (`Poe2M3Model::parse`).
 
-#[cfg(any(debug_assertions, test))]
 use std::sync::OnceLock;
 
 use super::{
@@ -93,17 +92,27 @@ pub(super) struct OrdCbSub {
     pub(super) leaves_off: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LgbFastKind {
+    NumericLt,
+    NumericLeCat0,
+    Generic,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct OrdLgbSub {
     pub(super) init_score: f32,
     pub(super) n_trees: usize,
+    pub(super) n_splits: usize,
+    pub(super) n_leaves: usize,
+    pub(super) n_bitmasks: usize,
     pub(super) meta_off: usize,
     pub(super) splits_off: usize,
     pub(super) leaves_off: usize,
     pub(super) bitmasks_off: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) enum V4ModelKind {
     TabMHlCoral {
         d_num: usize,
@@ -137,10 +146,12 @@ pub(super) enum V4ModelKind {
         depth: usize,
         thresh_off: usize,
         subs: Vec<OrdCbSub>,
+        splits_ok: OnceLock<bool>,
     },
     OrdLgbm {
         thresh_off: usize,
         subs: Vec<OrdLgbSub>,
+        fast_kind: OnceLock<Option<LgbFastKind>>,
     },
 }
 
@@ -169,7 +180,7 @@ fn align4_checked(off: usize) -> Option<usize> {
     off.checked_add(3).map(|v| v & !3)
 }
 
-fn validate_oblivious_splits(
+pub(super) fn validate_oblivious_splits(
     blob: &[u8],
     n_trees: usize,
     depth: usize,
@@ -187,7 +198,7 @@ fn validate_oblivious_splits(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn validate_standard_trees(
+pub(super) fn validate_and_classify_standard_trees(
     blob: &[u8],
     n_trees: usize,
     n_splits: usize,
@@ -196,7 +207,9 @@ pub(super) fn validate_standard_trees(
     meta_off: usize,
     splits_off: usize,
     n_feats: usize,
-) -> Option<()> {
+) -> Option<LgbFastKind> {
+    let mut all_num_lt = true;
+    let mut all_num_le_cat0 = true;
     for t in 0..n_trees {
         let m_off = meta_off + t * 12;
         let sp_base = read_u32(blob, m_off) as usize;
@@ -221,8 +234,21 @@ pub(super) fn validate_standard_trees(
             let flags = blob[s_off + 2];
             let cw = blob[s_off + 3] as usize;
             let thr_u32 = read_u32(blob, s_off + 4);
-            if (flags & 1) != 0 && (thr_u32 as usize).checked_add(cw)? > n_bitmasks {
-                return None;
+            if (flags & 1) != 0 {
+                if (thr_u32 as usize).checked_add(cw)? > n_bitmasks {
+                    return None;
+                }
+                all_num_lt = false;
+                if feat != 0 || cw != 1 {
+                    all_num_le_cat0 = false;
+                }
+            } else {
+                if flags != 4 {
+                    all_num_lt = false;
+                }
+                if (flags & 4) != 0 {
+                    all_num_le_cat0 = false;
+                }
             }
             let lref = read_i32(blob, s_off + 8);
             let rref = read_i32(blob, s_off + 12);
@@ -245,7 +271,67 @@ pub(super) fn validate_standard_trees(
             }
         }
     }
-    Some(())
+    Some(if all_num_lt {
+        LgbFastKind::NumericLt
+    } else if all_num_le_cat0 {
+        LgbFastKind::NumericLeCat0
+    } else {
+        LgbFastKind::Generic
+    })
+}
+
+#[cfg(any(debug_assertions, test))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn validate_standard_trees(
+    blob: &[u8],
+    n_trees: usize,
+    n_splits: usize,
+    n_leaves: usize,
+    n_bitmasks: usize,
+    meta_off: usize,
+    splits_off: usize,
+    n_feats: usize,
+) -> Option<()> {
+    validate_and_classify_standard_trees(
+        blob, n_trees, n_splits, n_leaves, n_bitmasks, meta_off, splits_off, n_feats,
+    )
+    .map(|_| ())
+}
+
+pub(super) fn validate_ord_lgb_subs(blob: &[u8], subs: &[OrdLgbSub]) -> Option<LgbFastKind> {
+    let mut all_lt = true;
+    let mut all_le_cat0 = true;
+    for sub in subs {
+        let kind = validate_and_classify_standard_trees(
+            blob,
+            sub.n_trees,
+            sub.n_splits,
+            sub.n_leaves,
+            sub.n_bitmasks,
+            sub.meta_off,
+            sub.splits_off,
+            N_GBDT_V4,
+        )?;
+        match kind {
+            LgbFastKind::NumericLt => {
+                all_le_cat0 = false;
+            }
+            LgbFastKind::NumericLeCat0 => {
+                all_lt = false;
+            }
+            LgbFastKind::Generic => {
+                all_lt = false;
+                all_le_cat0 = false;
+            }
+        }
+    }
+    Some(if all_lt {
+        LgbFastKind::NumericLt
+    } else if all_le_cat0 {
+        LgbFastKind::NumericLeCat0
+    } else {
+        LgbFastKind::Generic
+    })
 }
 
 fn parse_be_layer_off(
@@ -331,24 +417,24 @@ fn parse_tabm_trunk_off(
     })
 }
 
-#[inline]
+#[inline(always)]
 pub(super) fn read_u16(b: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([b[off], b[off + 1]])
+    u16::from_le_bytes(b[off..off + 2].try_into().unwrap())
 }
 
-#[inline]
+#[inline(always)]
 pub(super) fn read_u32(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
 }
 
-#[inline]
+#[inline(always)]
 pub(super) fn read_i32(b: &[u8], off: usize) -> i32 {
-    i32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    i32::from_le_bytes(b[off..off + 4].try_into().unwrap())
 }
 
-#[inline]
+#[inline(always)]
 pub(super) fn read_f32(b: &[u8], off: usize) -> f32 {
-    f32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    f32::from_le_bytes(b[off..off + 4].try_into().unwrap())
 }
 
 #[cfg(any(debug_assertions, test))]
@@ -386,14 +472,20 @@ pub fn fnv1a_32_salted(s: &str, seed: u32) -> u32 {
     fnv1a_32_parts(&[s.as_bytes()], seed)
 }
 
+#[inline(always)]
+pub(super) fn fnv1a_32_continue(mut h: u32, part: &[u8]) -> u32 {
+    for &b in part {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
 #[inline]
 pub(super) fn fnv1a_32_parts(parts: &[&[u8]], seed: u32) -> u32 {
     let mut h: u32 = 0x811c_9dc5 ^ seed;
     for &part in parts {
-        for &b in part {
-            h ^= b as u32;
-            h = h.wrapping_mul(0x0100_0193);
-        }
+        h = fnv1a_32_continue(h, part);
     }
     h
 }
@@ -823,6 +915,7 @@ impl Poe2M3Model {
                             if off > end_off {
                                 return None;
                             }
+                            #[cfg(any(debug_assertions, test))]
                             validate_oblivious_splits(blob, n_trees, depth, splits_off, N_GBDT_V4)?;
                             subs.push(OrdCbSub {
                                 bias,
@@ -836,10 +929,14 @@ impl Poe2M3Model {
                         if off != end_off {
                             return None;
                         }
+                        let splits_ok = OnceLock::new();
+                        #[cfg(any(debug_assertions, test))]
+                        let _ = splits_ok.set(true);
                         models.push(V4ModelKind::OrdCatBoost {
                             depth,
                             thresh_off,
                             subs,
+                            splits_ok,
                         });
                     }
                     KIND_ORD_LGBM => {
@@ -886,13 +983,12 @@ impl Poe2M3Model {
                             if off > end_off {
                                 return None;
                             }
-                            validate_standard_trees(
-                                blob, n_trees, n_splits, n_leaves, n_bitmasks, meta_off,
-                                splits_off, N_GBDT_V4,
-                            )?;
                             subs.push(OrdLgbSub {
                                 init_score,
                                 n_trees,
+                                n_splits,
+                                n_leaves,
+                                n_bitmasks,
                                 meta_off,
                                 splits_off,
                                 leaves_off,
@@ -903,7 +999,17 @@ impl Poe2M3Model {
                         if off != end_off {
                             return None;
                         }
-                        models.push(V4ModelKind::OrdLgbm { thresh_off, subs });
+                        let fast_kind = OnceLock::new();
+                        #[cfg(any(debug_assertions, test))]
+                        {
+                            let kind = validate_ord_lgb_subs(blob, &subs)?;
+                            let _ = fast_kind.set(Some(kind));
+                        }
+                        models.push(V4ModelKind::OrdLgbm {
+                            thresh_off,
+                            subs,
+                            fast_kind,
+                        });
                     }
                     _ => return None,
                 }
@@ -955,6 +1061,7 @@ impl Poe2M3Model {
                         if off > total_bytes {
                             return None;
                         }
+                        #[cfg(any(debug_assertions, test))]
                         validate_standard_trees(
                             blob, n_trees, n_splits, n_leaves, n_bitmasks, meta_off, splits_off,
                             N_GBDT_V3,
@@ -987,6 +1094,7 @@ impl Poe2M3Model {
                         if off > total_bytes {
                             return None;
                         }
+                        #[cfg(any(debug_assertions, test))]
                         validate_oblivious_splits(blob, n_trees, depth, splits_off, N_GBDT_V3)?;
                         boosters.push(BoosterKind::Oblivious {
                             bias: init_score,

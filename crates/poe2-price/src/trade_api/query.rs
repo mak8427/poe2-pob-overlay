@@ -4,8 +4,94 @@ use crate::economy::percent_encode_component;
 use crate::estimator::ItemFeatures;
 use poe2_core::text::{contains_ascii_ci, strip_ascii_prefix_ci};
 use poe2_core::types::{ItemHeader, ItemRarity, PriceFilterSpec, PriceQueryOptions};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
+
+const MAX_TRADE_QUERY_URL_LEN: usize = 16_000;
+
+#[inline]
+fn append_percent_encoded(out: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+}
+
+/// Streaming `io::Write` adapter that RFC 3986 percent-encodes JSON directly into a URL buffer
+/// without intermediate `serde_json::to_string` or `percent_encode_component` allocations.
+struct PercentEncodeWriter<'a> {
+    out: &'a mut String,
+    max_len: usize,
+    overflowed: bool,
+}
+
+impl std::io::Write for PercentEncodeWriter<'_> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        if self.overflowed {
+            return Ok(buf.len());
+        }
+        for &b in buf {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                if self.out.len() + 1 > self.max_len {
+                    self.overflowed = true;
+                    return Ok(buf.len());
+                }
+                self.out.push(b as char);
+            } else {
+                if self.out.len() + 3 > self.max_len {
+                    self.overflowed = true;
+                    return Ok(buf.len());
+                }
+                self.out.push('%');
+                self.out.push(HEX[(b >> 4) as usize] as char);
+                self.out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn build_trade_serializable_web_url<T: Serialize>(
+    league: &str,
+    payload: &T,
+    fallback_query_id: Option<&str>,
+    init_cap: usize,
+) -> String {
+    let clean_league = if league.trim().is_empty() {
+        "Standard"
+    } else {
+        league.trim()
+    };
+    let mut url = String::with_capacity(init_cap);
+    url.push_str(TRADE_WEB_BASE);
+    url.push('/');
+    append_percent_encoded(&mut url, clean_league.as_bytes());
+    url.push_str("?q=");
+    let mut writer = PercentEncodeWriter {
+        out: &mut url,
+        max_len: MAX_TRADE_QUERY_URL_LEN,
+        overflowed: false,
+    };
+    if serde_json::to_writer(&mut writer, payload).is_ok() && !writer.overflowed {
+        return url;
+    }
+    build_trade_web_url(clean_league, fallback_query_id)
+}
 
 /// Strips PoE 2 base-type qualifier prefixes (`Superior`, `Exceptional`, `Synthesised`,
 /// `Corrupted`) from Normal or Unidentified Unique `query.type` strings.
@@ -553,6 +639,36 @@ pub fn build_trade_web_url(league: &str, query_id: Option<&str>) -> String {
     }
 }
 
+/// Encodes a pre-serialized compact Trade2 JSON payload into a direct `?q=` browser URL
+/// in a single allocation, falling back to the `query_id` path URL if it exceeds 16 KiB.
+pub(super) fn build_trade_query_web_url_from_json(
+    league: &str,
+    compact_json: &str,
+    fallback_query_id: Option<&str>,
+) -> String {
+    let clean_league = if league.trim().is_empty() {
+        "Standard"
+    } else {
+        league.trim()
+    };
+    let est = TRADE_WEB_BASE.len() + 4 + clean_league.len() + compact_json.len().saturating_mul(2);
+    let mut url = String::with_capacity(est.min(MAX_TRADE_QUERY_URL_LEN));
+    url.push_str(TRADE_WEB_BASE);
+    url.push('/');
+    append_percent_encoded(&mut url, clean_league.as_bytes());
+    url.push_str("?q=");
+    let mut writer = PercentEncodeWriter {
+        out: &mut url,
+        max_len: MAX_TRADE_QUERY_URL_LEN,
+        overflowed: false,
+    };
+    let _ = writer.write_all(compact_json.as_bytes());
+    if !writer.overflowed {
+        return url;
+    }
+    build_trade_web_url(clean_league, fallback_query_id)
+}
+
 /// Encodes a full Trade2 JSON payload (`{"query": ..., "sort": {"price": "asc"}}`) into a
 /// direct `?q=` browser URL so PoE 2 Trade loads the exact filters, status, collapse, and sort
 /// order even when GGG's stateless `H4sI...` token omits `sort` or when offline/rate-limited.
@@ -561,20 +677,7 @@ pub fn build_trade_query_web_url(
     payload: &Value,
     fallback_query_id: Option<&str>,
 ) -> String {
-    let clean_league = if league.trim().is_empty() {
-        "Standard"
-    } else {
-        league.trim()
-    };
-    let enc_league = percent_encode_component(clean_league);
-    if let Ok(compact) = serde_json::to_string(payload) {
-        let enc_q = percent_encode_component(&compact);
-        let url = format!("{TRADE_WEB_BASE}/{enc_league}?q={enc_q}");
-        if url.len() <= 16_000 {
-            return url;
-        }
-    }
-    build_trade_web_url(clean_league, fallback_query_id)
+    build_trade_serializable_web_url(league, payload, fallback_query_id, 512)
 }
 
 /// Builds a direct `?q=` PoE 2 Trade search URL from an item header, features, filters, and
@@ -591,6 +694,66 @@ pub fn build_trade_item_search_url(
     build_trade_query_web_url(league, &payload, None)
 }
 
+#[derive(Serialize)]
+struct OptionStr<'a> {
+    option: &'a str,
+}
+
+#[derive(Serialize)]
+struct InputStr<'a> {
+    input: &'a str,
+}
+
+#[derive(Serialize)]
+struct SortPrice<'a> {
+    price: &'a str,
+}
+
+#[derive(Serialize)]
+struct EmptyAndStatGroup {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    filters: [(); 0],
+}
+
+const EMPTY_AND_STATS: [EmptyAndStatGroup; 1] = [EmptyAndStatGroup {
+    kind: "and",
+    filters: [],
+}];
+
+#[derive(Serialize)]
+struct EconomyUniqueTypeInner<'a> {
+    rarity: OptionStr<'a>,
+}
+
+#[derive(Serialize)]
+struct FiltersWrap<T> {
+    filters: T,
+}
+
+#[derive(Serialize)]
+struct EconomyUniqueFilters<'a> {
+    type_filters: FiltersWrap<EconomyUniqueTypeInner<'a>>,
+}
+
+#[derive(Serialize)]
+struct EconomyQuery<'a> {
+    status: OptionStr<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    item_type: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    filters: Option<EconomyUniqueFilters<'a>>,
+    stats: &'static [EmptyAndStatGroup; 1],
+}
+
+#[derive(Serialize)]
+struct TradePayloadEnvelope<Q> {
+    query: Q,
+    sort: SortPrice<'static>,
+}
+
 /// Builds a direct `?q=` PoE 2 Trade search URL for an economy-priced item (Unique, Currency,
 /// Rune, Soul Core, Essence, Omen, Fragment, Gem, Tablet) so `Trade` opens that item directly
 /// instead of a blank search page.
@@ -600,27 +763,19 @@ pub fn build_trade_economy_item_url(
     base_name: &str,
     is_unique: bool,
 ) -> String {
-    let mut query_obj = Map::new();
-    query_obj.insert("status".to_string(), json!({ "option": "available" }));
-    if is_unique {
-        let name = item_name.trim();
+    let (name, item_type, filters) = if is_unique {
+        let name_t = item_name.trim();
         let base = strip_item_base_prefixes(base_name.trim());
-        if !name.is_empty() && !name.eq_ignore_ascii_case(base) {
-            query_obj.insert("name".to_string(), json!(name));
-        }
-        if !base.is_empty() {
-            query_obj.insert("type".to_string(), json!(base));
-        }
-        query_obj.insert(
-            "filters".to_string(),
-            json!({
-                "type_filters": {
-                    "filters": {
-                        "rarity": { "option": "unique" }
-                    }
-                }
-            }),
-        );
+        let name = (!name_t.is_empty() && !name_t.eq_ignore_ascii_case(base)).then_some(name_t);
+        let item_type = (!base.is_empty()).then_some(base);
+        let filters = Some(EconomyUniqueFilters {
+            type_filters: FiltersWrap {
+                filters: EconomyUniqueTypeInner {
+                    rarity: OptionStr { option: "unique" },
+                },
+            },
+        });
+        (name, item_type, filters)
     } else {
         let target = if !item_name.trim().is_empty() {
             item_name.trim()
@@ -628,19 +783,21 @@ pub fn build_trade_economy_item_url(
             base_name.trim()
         };
         let clean = strip_item_base_prefixes(target);
-        if !clean.is_empty() {
-            query_obj.insert("type".to_string(), json!(clean));
-        }
-    }
-    query_obj.insert(
-        "stats".to_string(),
-        json!([{ "type": "and", "filters": [] }]),
-    );
-    let payload = json!({
-        "query": Value::Object(query_obj),
-        "sort": { "price": "asc" }
-    });
-    build_trade_query_web_url(league, &payload, None)
+        (None, (!clean.is_empty()).then_some(clean), None)
+    };
+    let payload = TradePayloadEnvelope {
+        query: EconomyQuery {
+            status: OptionStr {
+                option: "available",
+            },
+            name,
+            item_type,
+            filters,
+            stats: &EMPTY_AND_STATS,
+        },
+        sort: SortPrice { price: "asc" },
+    };
+    build_trade_serializable_web_url(league, &payload, None, 384)
 }
 
 fn is_official_trade2_price_option(currency: &str) -> bool {
@@ -657,6 +814,70 @@ fn is_official_trade2_price_option(currency: &str) -> bool {
             | "annul"
             | "mirror"
     )
+}
+
+#[derive(Clone, Copy)]
+enum PriceBoundNum {
+    Int(i64),
+    Float(f64),
+}
+
+impl Serialize for PriceBoundNum {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Self::Int(v) => serializer.serialize_i64(v),
+            Self::Float(v) => serializer.serialize_f64(v),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ListingPriceFilter<'a> {
+    option: &'a str,
+    min: PriceBoundNum,
+    max: PriceBoundNum,
+}
+
+#[derive(Serialize)]
+struct ListingTradeInner<'a> {
+    account: InputStr<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    price: Option<ListingPriceFilter<'a>>,
+}
+
+#[derive(Serialize)]
+struct ListingIlvlBound {
+    min: i64,
+    max: i64,
+}
+
+#[derive(Serialize)]
+struct ListingTypeInner {
+    ilvl: ListingIlvlBound,
+}
+
+#[derive(Serialize)]
+struct ListingMiscInner {
+    corrupted: OptionStr<'static>,
+}
+
+#[derive(Serialize)]
+struct ListingFilters<'a> {
+    trade_filters: FiltersWrap<ListingTradeInner<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    type_filters: Option<FiltersWrap<ListingTypeInner>>,
+    misc_filters: FiltersWrap<ListingMiscInner>,
+}
+
+#[derive(Serialize)]
+struct ListingQuery<'a> {
+    status: OptionStr<'static>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    item_type: Option<&'a str>,
+    filters: ListingFilters<'a>,
+    stats: &'static [EmptyAndStatGroup; 1],
 }
 
 /// Builds a targeted `?q=` PoE 2 Trade URL that isolates a single comparable listing by seller
@@ -677,70 +898,66 @@ pub fn build_trade_listing_web_url(
     if acct.is_empty() || league.trim().is_empty() {
         return None;
     }
-    let mut query_obj = Map::new();
-    // Use `status: "any"` so the user can still inspect the listing even if the seller went AFK/offline.
-    query_obj.insert("status".to_string(), json!({ "option": "any" }));
 
     let clean_base = strip_item_base_prefixes(base_type.trim());
-    if let Some(uname) = unique_name.map(str::trim).filter(|s| !s.is_empty())
-        && !uname.eq_ignore_ascii_case(clean_base)
-    {
-        query_obj.insert("name".to_string(), json!(uname));
-    }
-    if !clean_base.is_empty() {
-        query_obj.insert("type".to_string(), json!(clean_base));
-    }
+    let name = unique_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(clean_base));
+    let item_type = (!clean_base.is_empty()).then_some(clean_base);
 
-    let mut trade_f = Map::new();
-    trade_f.insert("account".to_string(), json!({ "input": acct }));
-    if is_official_trade2_price_option(price_currency)
+    let price = if is_official_trade2_price_option(price_currency)
         && price_amount.is_finite()
         && price_amount > 0.0
     {
         let rounded = if (price_amount - price_amount.round()).abs() < 1e-6 {
-            json!(price_amount.round() as i64)
+            PriceBoundNum::Int(price_amount.round() as i64)
         } else {
-            json!((price_amount * 100.0).round() / 100.0)
+            PriceBoundNum::Float((price_amount * 100.0).round() / 100.0)
         };
-        trade_f.insert(
-            "price".to_string(),
-            json!({
-                "option": price_currency,
-                "min": rounded,
-                "max": rounded
-            }),
-        );
-    }
+        Some(ListingPriceFilter {
+            option: price_currency,
+            min: rounded,
+            max: rounded,
+        })
+    } else {
+        None
+    };
 
-    let mut filters_obj = Map::new();
-    filters_obj.insert("trade_filters".to_string(), json!({ "filters": trade_f }));
-    if ilvl > 0 {
-        filters_obj.insert(
-            "type_filters".to_string(),
-            json!({
-                "filters": {
-                    "ilvl": { "min": ilvl, "max": ilvl }
-                }
-            }),
-        );
-    }
-    filters_obj.insert(
-        "misc_filters".to_string(),
-        json!({
-            "filters": {
-                "corrupted": { "option": if corrupted { "true" } else { "false" } }
-            }
-        }),
-    );
-
-    query_obj.insert("filters".to_string(), Value::Object(filters_obj));
-    query_obj.insert(
-        "stats".to_string(),
-        json!([{ "type": "and", "filters": [] }]),
-    );
-    let payload = json!({
-        "query": Value::Object(query_obj),
-        "sort": { "price": "asc" }
+    let type_filters = (ilvl > 0).then_some(FiltersWrap {
+        filters: ListingTypeInner {
+            ilvl: ListingIlvlBound {
+                min: ilvl,
+                max: ilvl,
+            },
+        },
     });
-    Some(build_trade_query_web_url(league, &payload, None))
+
+    let payload = TradePayloadEnvelope {
+        query: ListingQuery {
+            status: OptionStr { option: "any" },
+            name,
+            item_type,
+            filters: ListingFilters {
+                trade_filters: FiltersWrap {
+                    filters: ListingTradeInner {
+                        account: InputStr { input: acct },
+                        price,
+                    },
+                },
+                type_filters,
+                misc_filters: FiltersWrap {
+                    filters: ListingMiscInner {
+                        corrupted: OptionStr {
+                            option: if corrupted { "true" } else { "false" },
+                        },
+                    },
+                },
+            },
+            stats: &EMPTY_AND_STATS,
+        },
+        sort: SortPrice { price: "asc" },
+    };
+    Some(build_trade_serializable_web_url(
+        league, &payload, None, 512,
+    ))
 }

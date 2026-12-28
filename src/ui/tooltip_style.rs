@@ -69,12 +69,51 @@ pub(crate) fn eu5_keyword_markup_colors(cfg: &UiConfig) -> (&'static str, &'stat
 
 /// Inline Pango markup foreground color for `**bold**` key numbers and mechanics inside tooltips.
 /// Contrasts softly against both calm body prose and underlined interactive `[[keyword]]` links.
+#[cfg(test)]
 pub(crate) fn eu5_bold_markup_color(cfg: &UiConfig) -> &'static str {
     match family(cfg) {
         Family::T3 => "#e3cfa0",
         Family::Poe2 => "#f5dfa4",
         Family::Obsidian => "#e0f4fe",
         Family::Noctalia => "#f0f3fb",
+    }
+}
+
+/// Pre-converted 16-bit RGB Pango attribute colors (`0..=65535`) for direct `pango::AttrList`
+/// construction in tooltips, avoiding hex parsing and GMarkup XML parsing on every hover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TooltipPangoColors {
+    pub kw_fg: (u16, u16, u16),
+    pub kw_ul: (u16, u16, u16),
+    pub bold_fg: (u16, u16, u16),
+}
+
+const fn rgb8_to_pango(r: u8, g: u8, b: u8) -> (u16, u16, u16) {
+    ((r as u16) * 257, (g as u16) * 257, (b as u16) * 257)
+}
+
+pub(crate) fn eu5_tooltip_pango_colors(cfg: &UiConfig) -> TooltipPangoColors {
+    match family(cfg) {
+        Family::T3 => TooltipPangoColors {
+            kw_fg: rgb8_to_pango(0x88, 0xb4, 0xe6),
+            kw_ul: rgb8_to_pango(0x4a, 0x6b, 0x94),
+            bold_fg: rgb8_to_pango(0xe3, 0xcf, 0xa0),
+        },
+        Family::Poe2 => TooltipPangoColors {
+            kw_fg: rgb8_to_pango(0xe6, 0xcc, 0x80),
+            kw_ul: rgb8_to_pango(0x8c, 0x68, 0x2b),
+            bold_fg: rgb8_to_pango(0xf5, 0xdf, 0xa4),
+        },
+        Family::Obsidian => TooltipPangoColors {
+            kw_fg: rgb8_to_pango(0x7d, 0xd3, 0xfc),
+            kw_ul: rgb8_to_pango(0x2b, 0x7d, 0xa3),
+            bold_fg: rgb8_to_pango(0xe0, 0xf4, 0xfe),
+        },
+        Family::Noctalia => TooltipPangoColors {
+            kw_fg: rgb8_to_pango(0xdf, 0xe4, 0xf5),
+            kw_ul: rgb8_to_pango(0x8d, 0x95, 0xad),
+            bold_fg: rgb8_to_pango(0xf0, 0xf3, 0xfb),
+        },
     }
 }
 
@@ -600,7 +639,6 @@ fn write_content_css(
         r#".eu5-breadcrumb {{
     font-size: 9px;
     font-weight: 600;
-    letter-spacing: 0.4px;
     color: {accent_dim};
     opacity: 0.9;
     margin-bottom: 3px;
@@ -633,7 +671,6 @@ fn write_content_css(
     font-variant-caps: {title_caps};
     font-size: {title_size};
     font-weight: 700;
-    letter-spacing: 0.4px;
     color: {title_color};
     text-shadow: {title_shadow};
 }}
@@ -692,7 +729,6 @@ fn write_content_css(
     font-variant-caps: {caps_variant};
     font-size: 9px;
     font-weight: 700;
-    letter-spacing: 1.1px;
     color: {accent_dim};
     margin-bottom: 3px;
 }}
@@ -1296,6 +1332,25 @@ mod tests {
                 gpu_blurred >= 8,
                 "{theme}: GPU mode should retain blurred shadows, got {gpu_blurred}"
             );
+        }
+    }
+
+    #[test]
+    fn wrapped_tooltip_labels_omit_letter_spacing() {
+        // R10-1: Pango wrapped labels with letter-spacing trigger GTK4 GtkBox measure() warnings.
+        for theme in THEMES {
+            let css = css_for(theme);
+            for (sel, body) in rules(&css) {
+                if matches!(
+                    sel.as_str(),
+                    ".eu5-breadcrumb" | ".eu5-tip-title" | ".eu5-tip-sec-hdr"
+                ) {
+                    assert!(
+                        !body.contains("letter-spacing"),
+                        "{theme}: wrapped label selector {sel} must not set letter-spacing: {body}"
+                    );
+                }
+            }
         }
     }
 }

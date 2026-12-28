@@ -1,20 +1,22 @@
 pub use crate::guide::HttpClientError;
+use crate::guide::run_curl_bounded;
 use poe2_core::platform::{AtomicWriteOptions, atomic_write_file_with};
 use poe2_core::url::curl_escape_cfg;
 use serde::Deserialize;
 #[cfg(test)]
 use serde_json::Value;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const GGG_UA: &str = "OAuth pob/0.27.0 (contact: pob@pathofbuilding.community)";
 const MAX_GGG_API_BYTES: &str = "2097152";
+const MAX_GGG_API_STDOUT_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_GGG_CURL_STDERR_BYTES: u64 = 64 * 1024;
 const MAX_BACKUP_XML_BYTES: u64 = 50 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -369,53 +371,42 @@ fn sanitize_oauth_error(code: u16, body: &str) -> String {
 /// and authenticated character API calls. Credentials are passed strictly via stdin
 /// (`-K -`) and never exposed in process arguments or redirected to third parties.
 fn ggg_curl_request(cfg_stdin: &str, op: &str) -> Result<(u16, String), HttpClientError> {
-    let mut child = Command::new("curl")
-        .args([
-            "-sS",
-            "--proto",
-            "=https",
-            "--max-redirs",
-            "0",
-            "--max-time",
-            "12",
-            "--max-filesize",
-            MAX_GGG_API_BYTES,
-            "-g",
-            "-w",
-            "\n%{http_code}",
-            "-K",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(HttpClientError::Spawn)?;
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-q",
+        "-sS",
+        "--proto",
+        "=https",
+        "--max-redirs",
+        "0",
+        "--max-time",
+        "12",
+        "--max-filesize",
+        MAX_GGG_API_BYTES,
+        "-g",
+        "-w",
+        "\n%{http_code}",
+        "-K",
+        "-",
+    ]);
 
-    let write_res = if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(cfg_stdin.as_bytes())
-    } else {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::BrokenPipe,
-            "curl stdin unavailable",
-        ))
-    };
-    if let Err(e) = write_res {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(HttpClientError::Io(e));
-    }
+    let (status, stdout, stderr) = run_curl_bounded(
+        &mut cmd,
+        Some(cfg_stdin.as_bytes()),
+        MAX_GGG_API_STDOUT_BYTES,
+        MAX_GGG_CURL_STDERR_BYTES,
+        op,
+    )?;
 
-    let out = child.wait_with_output().map_err(HttpClientError::Io)?;
-    if !out.status.success() {
-        let stderr = sanitize_error_snippet(&String::from_utf8_lossy(&out.stderr), 160);
+    if !status.success() {
+        let stderr_clean = sanitize_error_snippet(&String::from_utf8_lossy(&stderr), 160);
         return Err(HttpClientError::CurlFailed {
-            status: out.status.code(),
-            stderr: format!("{op}: {stderr}"),
+            status: status.code(),
+            stderr: format!("{op}: {stderr_clean}"),
         });
     }
 
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&stdout);
     let (body, code_str) = text
         .rsplit_once('\n')
         .ok_or(HttpClientError::MalformedResponse(
@@ -443,7 +434,12 @@ fn ggg_api_get(url: &str, access_token: &str) -> Result<(u16, String), HttpClien
 }
 
 fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<(), HttpClientError> {
-    atomic_write_file_with(path, content, AtomicWriteOptions::PRIVATE)?;
+    atomic_write_file_with(path, content, AtomicWriteOptions::PRIVATE).map_err(|source| {
+        HttpClientError::Io {
+            context: format!("Cannot write file at {path:?}"),
+            source,
+        }
+    })?;
     Ok(())
 }
 
@@ -456,7 +452,12 @@ pub fn backup_build_xml(xml_path: &Path) -> Result<Option<PathBuf>, HttpClientEr
     let meta = match fs::metadata(xml_path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(HttpClientError::Io(e)),
+        Err(source) => {
+            return Err(HttpClientError::Io {
+                context: format!("Cannot stat PoB 2 build XML at {xml_path:?}"),
+                source,
+            });
+        }
     };
     if !meta.is_file() {
         return Ok(None);
@@ -467,7 +468,10 @@ pub fn backup_build_xml(xml_path: &Path) -> Result<Option<PathBuf>, HttpClientEr
             meta.len()
         )));
     }
-    let bytes = fs::read(xml_path)?;
+    let bytes = fs::read(xml_path).map_err(|source| HttpClientError::Io {
+        context: format!("Cannot read PoB 2 build XML at {xml_path:?}"),
+        source,
+    })?;
     let mut bak_os = xml_path.as_os_str().to_os_string();
     bak_os.push(".bak");
     let bak_path = PathBuf::from(bak_os);
@@ -476,7 +480,10 @@ pub fn backup_build_xml(xml_path: &Path) -> Result<Option<PathBuf>, HttpClientEr
 }
 
 pub fn read_pob_tokens(settings_xml: &Path) -> Result<PobOAuthTokens, HttpClientError> {
-    let raw = fs::read_to_string(settings_xml)?;
+    let raw = fs::read_to_string(settings_xml).map_err(|source| HttpClientError::Io {
+        context: format!("Cannot read PoB 2 Settings.xml at {settings_xml:?}"),
+        source,
+    })?;
     let access_token = extract_attr(&raw, "lastToken").unwrap_or_default();
     let refresh_token = extract_attr(&raw, "lastRefreshToken").unwrap_or_default();
     if access_token.is_empty() && refresh_token.is_empty() {
@@ -704,9 +711,11 @@ fn resolve_character_name_with_token(
             detail: format!("GGG character list API returned HTTP {code}"),
         });
     }
-    let dto: CharacterListDto = serde_json::from_str(&body).map_err(|_| {
-        HttpClientError::Parse("GGG character list API returned invalid JSON".to_string())
-    })?;
+    let dto: CharacterListDto =
+        serde_json::from_str(&body).map_err(|source| HttpClientError::Json {
+            context: "GGG character list API returned invalid JSON",
+            source,
+        })?;
     let chars = dto
         .characters
         .ok_or_else(|| HttpClientError::Parse("No characters in GGG API response".to_string()))?;
@@ -892,67 +901,6 @@ pub fn drain_client_log_lines(
     trigger_reason
 }
 
-/// Watches PoE 2's Client.txt for zone changes and level-ups and invokes `on_trigger`
-/// with cooldown + settle delay so GGG's character API has flushed the latest gear/passives.
-#[allow(dead_code)]
-pub fn spawn_client_log_watcher<F>(
-    log_path: PathBuf,
-    cooldown_secs: u64,
-    settle_ms: u64,
-    mut on_trigger: F,
-) where
-    F: FnMut(&str) + Send + 'static,
-{
-    let stack_bytes = if cfg!(debug_assertions) {
-        512 * 1024
-    } else {
-        256 * 1024
-    };
-    let _ = thread::Builder::new()
-        .name("client-log-sync".to_string())
-        .stack_size(stack_bytes)
-        .spawn(move || {
-            let mut last_sync: Option<Instant> = None;
-            let mut pending_reason: Option<&'static str> = None;
-            let mut pos: u64 = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
-            let mut open_reader: Option<(u64, BufReader<File>)> = None;
-            let mut byte_buf: Vec<u8> = Vec::with_capacity(1024);
-
-            loop {
-                thread::sleep(Duration::from_millis(1500));
-                if let Some(reason) =
-                    drain_client_log_lines(&log_path, &mut pos, &mut open_reader, &mut byte_buf)
-                    && pending_reason != Some("level up")
-                {
-                    pending_reason = Some(reason);
-                }
-
-                if let Some(reason) = pending_reason {
-                    let cooldown_ok =
-                        last_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(cooldown_secs));
-                    if cooldown_ok {
-                        pending_reason = None;
-                        // Wait briefly for GGG backend to commit the character snapshot
-                        thread::sleep(Duration::from_millis(settle_ms));
-                        // Drain any follow-up zone-load lines emitted during settle_ms so a single
-                        // zone transition does not re-trigger another sync immediately after cooldown.
-                        let effective_reason = match drain_client_log_lines(
-                            &log_path,
-                            &mut pos,
-                            &mut open_reader,
-                            &mut byte_buf,
-                        ) {
-                            Some("level up") => "level up",
-                            _ => reason,
-                        };
-                        on_trigger(effective_reason);
-                        last_sync = Some(Instant::now());
-                    }
-                }
-            }
-        });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1128,5 +1076,31 @@ mod tests {
         let _ = fs::remove_file(&xml_path);
         let _ = fs::remove_file(&bak);
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn read_pob_tokens_missing_settings_xml_preserves_path_context_and_io_source() {
+        use std::error::Error as _;
+
+        let missing = std::env::temp_dir().join(format!(
+            "poe2_nonexistent_settings_{}.xml",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&missing);
+        let err = read_pob_tokens(&missing).expect_err("missing Settings.xml must error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Cannot read PoB 2 Settings.xml at"),
+            "missing Settings.xml context in: {msg}"
+        );
+        assert!(
+            msg.contains(&missing.to_string_lossy().to_string()),
+            "missing path in: {msg}"
+        );
+        let io_src = err
+            .source()
+            .and_then(|s| s.downcast_ref::<std::io::Error>())
+            .expect("HttpClientError::Io must expose std::io::Error via Error::source()");
+        assert_eq!(io_src.kind(), std::io::ErrorKind::NotFound);
     }
 }

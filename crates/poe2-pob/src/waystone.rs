@@ -1,11 +1,11 @@
 use crate::item_parse::{is_unidentified_item, parse_leading_f64};
 use crate::scoring::stat;
+use poe2_core::item_text::strip_numeric_ranges;
 use poe2_core::text::{ends_with_ascii_ci, lowercase_into, starts_with_ascii_ci};
 use poe2_core::types::{
     CharacterInfo, ComparisonResult, ItemHeader, ItemMeta, ItemProps, SlotDecision, SlotEvaluation,
     SyncInfo, WaystoneModRisk, WaystoneReport, WaystoneSeverity, WaystoneVerdict,
 };
-use std::borrow::Cow;
 use std::collections::HashMap;
 
 fn parse_first_number(s: &str) -> f64 {
@@ -101,36 +101,6 @@ fn strip_trailing_mod_tags(line: &str) -> &str {
         }
     }
     s
-}
-
-fn strip_numeric_ranges(line: &str) -> Cow<'_, str> {
-    if !line.as_bytes().contains(&b'(') {
-        return Cow::Borrowed(line);
-    }
-    let mut out = String::with_capacity(line.len());
-    let bytes = line.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    while i < len {
-        if bytes[i] == b'('
-            && let Some(rel_end) = line[i + 1..].find(')')
-        {
-            let inner = line[i + 1..i + 1 + rel_end].trim();
-            let is_num_or_range = !inner.is_empty()
-                && inner.chars().any(|c| c.is_ascii_digit())
-                && inner
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || c == '-' || c == '.' || c == ' ');
-            if is_num_or_range {
-                i += rel_end + 2;
-                continue;
-            }
-        }
-        let ch = line[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    Cow::Owned(out)
 }
 
 #[derive(Clone, Copy)]
@@ -547,6 +517,17 @@ fn classify_waystone_mod(
 
     // 3. Warn checks
     if m.contains("extra damage as chaos") || m.contains("as extra chaos") {
+        if has_stats && (is_ci || chaos_res >= 99.5) {
+            return WaystoneModRisk {
+                text: clean,
+                severity: WaystoneSeverity::Safe,
+                reason: if is_ci {
+                    "Immune via Chaos Inoculation".to_string()
+                } else {
+                    format!("Mitigated by {chaos_res:.0}% Chaos Res")
+                },
+            };
+        }
         if has_stats && chaos_res < 0.0 {
             return WaystoneModRisk {
                 text: clean,
@@ -1436,6 +1417,33 @@ Area has chained altars";
             rep.mods
                 .iter()
                 .any(|m| m.text.contains("chained altars") && m.severity == WaystoneSeverity::Safe)
+        );
+    }
+
+    #[test]
+    fn r9_7b_ci_build_ignores_extra_chaos_damage_even_when_chaos_res_is_zero() {
+        let mut ci_stats = HashMap::new();
+        ci_stats.insert("ChaosInoculation".to_string(), 1.0);
+        ci_stats.insert("Life".to_string(), 1.0);
+        ci_stats.insert("EnergyShield".to_string(), 6500.0);
+        ci_stats.insert("ChaosResist".to_string(), 0.0);
+
+        let ws = "\
+Item Class: Waystones
+Rarity: Rare
+Blighted Path
+Waystone (Tier 15)
+--------
+Waystone Tier: 15
+--------
+Monsters gain 25% of Damage as Extra Chaos Damage";
+        let rep = evaluate_waystone(ws, &parse_item_header(ws), &ci_stats, &[]);
+        assert_eq!(rep.mods.len(), 1);
+        assert_eq!(rep.mods[0].severity, WaystoneSeverity::Safe);
+        assert!(
+            rep.mods[0].reason.contains("Chaos Inoculation"),
+            "unexpected reason: {}",
+            rep.mods[0].reason
         );
     }
 }

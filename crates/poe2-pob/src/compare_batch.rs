@@ -1,22 +1,23 @@
-use crate::archetypes;
-use crate::breakage;
-use crate::bridge::{STAT_FIELDS, f64_map};
-use crate::cache::rehydrate_trimmed_new_stats_if_needed;
-use crate::compare::{now_epoch_f64, parse_comp_skills, resolve_lua_attr_reqs};
+use crate::bridge::f64_map;
+use crate::compare::{
+    now_epoch_f64, parse_comp_skills, parse_shared_base_skills, resolve_lua_attr_reqs,
+};
 use crate::guide::pick_stage_index;
 use crate::item_parse::{
     is_unidentified_item, normalize_item_potential_for_level, normalize_item_potential_with_runes,
     parse_clipboard_item_extras, parse_item_header,
 };
-use crate::scoring::evaluate_slot_with_rotation;
+use crate::scoring::evaluate_slot_with_rotation_opts;
 use crate::tiering;
 use crate::waystone::{build_waystone_comparison, evaluate_waystone};
 use crate::{PobEngine, PobError};
 use poe2_core::affix::contains_ascii_ci;
+use poe2_core::item_text::parse_item_header_slices;
 use poe2_core::types::{
     ComparisonResult, ItemMeta, ItemProps, ItemRarity, PotentialSummary, SlotEvaluation,
 };
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -50,24 +51,17 @@ impl PobEngine {
             }
         };
 
-        let loaded_mtime = self.loaded_mtime;
-        let profile = self.active_profile();
-        let weights = profile.effective_weights();
-        let guide_stage_idx = self.parsed_guide.as_ref().map(|g| {
-            pick_stage_index(
-                g,
-                self.character.level,
-                self.stage_override.or(profile.guide_stage),
-            )
-        });
-        let build_file = xml_path.to_string_lossy().to_string();
-        let build_name = self.active_build_name();
+        let mut xml_path = xml_path;
+        let mut loaded_mtime = self.loaded_mtime;
+        let mut profile = self.active_profile();
+        let mut build_file = xml_path.to_string_lossy().to_string();
+        let mut build_name = self.active_build_name();
         let sync_info = self.sync_info();
-        let guide_progress = self.current_guide_progress();
         let archetype_report = self.current_archetype_report();
 
         let mut results: Vec<Option<ComparisonResult>> = vec![None; items.len()];
-        let mut uncached: Vec<(usize, String)> = Vec::new();
+        let mut uncached: Vec<(usize, Cow<'_, str>)> = Vec::new();
+        let char_level = (self.character.level > 0).then_some(self.character.level as u32);
 
         for (idx, raw) in items.iter().enumerate() {
             if is_unidentified_item(raw) {
@@ -77,8 +71,9 @@ impl PobEngine {
                 ));
                 continue;
             }
-            let header = parse_item_header(raw);
-            if contains_ascii_ci(&header.item_class, "waystone") {
+            let (item_class, _, _, _) = parse_item_header_slices(raw);
+            if contains_ascii_ci(item_class, "waystone") {
+                let header = parse_item_header(raw);
                 let t0 = Instant::now();
                 let report = evaluate_waystone(
                     raw,
@@ -108,15 +103,16 @@ impl PobEngine {
                 continue;
             }
 
-            let char_level = (self.character.level > 0).then_some(self.character.level as u32);
-            let eval_text = if normalize_q20 {
+            let eval_text: Cow<'_, str> = if normalize_q20 {
                 normalize_item_potential_for_level(raw, char_level)
-                    .map(|(n, _)| n)
-                    .unwrap_or_else(|| raw.clone())
+                    .map(|(n, _)| Cow::Owned(n))
+                    .unwrap_or_else(|| Cow::Borrowed(raw.as_str()))
             } else {
-                raw.clone()
+                Cow::Borrowed(raw.as_str())
             };
 
+            // Slim batch cache hit: skip base_stats, guide_progress, archetype_report, item_demand,
+            // and new_stats rehydration since Trade Page Ranker does not consume them.
             if let Some(mt) = loaded_mtime
                 && let Some(arc_res) = self.cache_get(&xml_path, mt, &eval_text)
             {
@@ -125,22 +121,6 @@ impl PobEngine {
                 cached.elapsed_ms = 0.0;
                 cached.timestamp = now_epoch_f64();
                 cached.sync_info = sync_info.clone();
-                if cached.base_stats.is_empty() && !self.last_base_stats.is_empty() {
-                    cached.base_stats = self.last_base_stats.clone();
-                }
-                if cached.guide_progress.is_none() && guide_progress.is_some() {
-                    cached.guide_progress = guide_progress.clone();
-                }
-                if cached.archetype_report.is_none() && archetype_report.is_some() {
-                    cached.archetype_report = archetype_report.clone();
-                }
-                for slot in &mut cached.slots {
-                    rehydrate_trimmed_new_stats_if_needed(slot);
-                }
-                if cached.item_demand.is_none() {
-                    cached.item_demand =
-                        Some(archetypes::BuildArchetypeAtlas::embedded().match_clipboard_item(raw));
-                }
                 results[idx] = Some(cached);
                 continue;
             }
@@ -157,21 +137,47 @@ impl PobEngine {
             let mut fallback_sequential = !use_batch_rpc;
 
             if use_batch_rpc {
-                let texts: Vec<&str> = chunk.iter().map(|(_, t)| t.as_str()).collect();
+                let texts: Vec<&str> = chunk.iter().map(|(_, t)| t.as_ref()).collect();
+                let skip_base = !reloaded && !self.last_base_stats.is_empty();
+                let prev_lp = self.loaded_path.clone();
+                let prev_mt = self.loaded_mtime;
                 match self.rpc(
                     "compare_batch_raw",
                     json!({
                         "items": texts,
-                        "fields": STAT_FIELDS,
+                        "defaultFields": true,
+                        "skipBaseStats": skip_base,
                     }),
                 ) {
                     Ok(batch_val) => {
-                        let shared_base = batch_val.get("baseStats").map(f64_map);
-                        if let Some(ref sb) = shared_base
-                            && !sb.is_empty()
-                        {
+                        // Re-read build/profile/stage state AFTER rpc() in case recovery reloaded the build.
+                        let rpc_reloaded =
+                            self.loaded_path != prev_lp || self.loaded_mtime != prev_mt;
+                        if let Some(lp) = self.loaded_path.clone() {
+                            xml_path = lp;
+                        }
+                        loaded_mtime = self.loaded_mtime;
+                        profile = self.active_profile();
+                        let weights = profile.effective_weights();
+                        let guide_stage_idx = self.parsed_guide.as_ref().map(|g| {
+                            pick_stage_index(
+                                g,
+                                self.character.level,
+                                self.stage_override.or(profile.guide_stage),
+                            )
+                        });
+                        build_file = xml_path.to_string_lossy().to_string();
+                        build_name = self.active_build_name();
+
+                        let shared_base = batch_val
+                            .get("baseStats")
+                            .filter(|v| v.is_object())
+                            .map(f64_map)
+                            .filter(|m| !m.is_empty());
+                        if let Some(ref sb) = shared_base {
                             self.last_base_stats = sb.clone();
                         }
+                        let shared_base_skills = parse_shared_base_skills(&batch_val);
                         let entries = batch_val
                             .get("results")
                             .or_else(|| batch_val.get("items"))
@@ -193,24 +199,27 @@ impl PobEngine {
                                         Some(self.make_error_result(&items[*orig_idx], emsg));
                                     continue;
                                 }
-                                match self.build_comparison_from_raw(
-                                    eval_text,
+                                match self.build_comparison_from_raw_inner(
+                                    eval_text.as_ref(),
                                     raw_entry,
                                     shared_base.as_ref(),
+                                    shared_base_skills.as_deref(),
                                     &profile,
                                     &weights,
                                     guide_stage_idx,
                                     &build_file,
                                     &build_name,
-                                    reloaded && *orig_idx == 0,
+                                    (reloaded && *orig_idx == 0) || rpc_reloaded,
                                     per_item_ms,
+                                    true,
+                                    true,
                                 ) {
                                     Ok(res) => {
                                         if let Some(mt) = loaded_mtime {
                                             self.cache_insert(
                                                 &xml_path,
                                                 mt,
-                                                eval_text.clone(),
+                                                eval_text.as_ref().to_string(),
                                                 &res,
                                             );
                                         }
@@ -255,27 +264,59 @@ impl PobEngine {
                         break;
                     }
                     let t0 = Instant::now();
+                    let skip_base = !reloaded && !self.last_base_stats.is_empty();
+                    let prev_lp = self.loaded_path.clone();
+                    let prev_mt = self.loaded_mtime;
                     match self.rpc(
                         "compare_item_raw",
-                        json!({ "text": eval_text, "fields": STAT_FIELDS }),
+                        json!({
+                            "text": eval_text.as_ref(),
+                            "defaultFields": true,
+                            "skipBaseStats": skip_base,
+                        }),
                     ) {
                         Ok(raw_entry) => {
+                            let rpc_reloaded =
+                                self.loaded_path != prev_lp || self.loaded_mtime != prev_mt;
+                            if let Some(lp) = self.loaded_path.clone() {
+                                xml_path = lp;
+                            }
+                            loaded_mtime = self.loaded_mtime;
+                            profile = self.active_profile();
+                            let weights = profile.effective_weights();
+                            let guide_stage_idx = self.parsed_guide.as_ref().map(|g| {
+                                pick_stage_index(
+                                    g,
+                                    self.character.level,
+                                    self.stage_override.or(profile.guide_stage),
+                                )
+                            });
+                            build_file = xml_path.to_string_lossy().to_string();
+                            build_name = self.active_build_name();
                             let elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
-                            match self.build_comparison_from_raw(
-                                eval_text,
+                            match self.build_comparison_from_raw_inner(
+                                eval_text.as_ref(),
                                 &raw_entry,
+                                None,
                                 None,
                                 &profile,
                                 &weights,
                                 guide_stage_idx,
                                 &build_file,
                                 &build_name,
-                                reloaded && *orig_idx == 0,
+                                (reloaded && *orig_idx == 0) || rpc_reloaded,
                                 elapsed_ms,
+                                true,
+                                true,
                             ) {
                                 Ok(res) => {
                                     if let Some(mt) = loaded_mtime {
-                                        self.cache_insert(&xml_path, mt, eval_text.clone(), &res);
+                                        self.cache_insert(
+                                            &xml_path,
+                                            mt,
+                                            eval_text.as_ref().to_string(),
+                                            &res,
+                                        );
                                     }
                                     results[*orig_idx] = Some(res);
                                 }
@@ -366,7 +407,7 @@ impl PobEngine {
         let pinned_groups = self.pinned_rotation_groups();
         let mut rpc_params = json!({
             "text": norm_text,
-            "fields": STAT_FIELDS,
+            "defaultFields": true,
             "potentialMode": true,
             "skipBaseStats": skip_base,
         });
@@ -374,8 +415,14 @@ impl PobEngine {
             rpc_params["pinnedRotationGroups"] = json!(pinned_groups);
         }
         let raw = self.rpc("compare_item_raw", rpc_params)?;
+        self.evaluate_potential_from_raw(&raw, norm_text)
+    }
 
-        let breakage_econ = self.breakage_economy_snapshot();
+    pub(super) fn evaluate_potential_from_raw(
+        &self,
+        raw: &Value,
+        norm_text: &str,
+    ) -> Result<(Vec<SlotEvaluation>, f64, f64), PobError> {
         let owned_base_stats = raw
             .get("baseStats")
             .filter(|v| v.is_object())
@@ -534,7 +581,7 @@ impl PobEngine {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
 
-            let mut eval = evaluate_slot_with_rotation(
+            let mut eval = evaluate_slot_with_rotation_opts(
                 &self.character,
                 slot_meta,
                 &weights,
@@ -547,6 +594,7 @@ impl PobEngine {
                 new_stats,
                 skills,
                 Some(&rot_ctx),
+                false,
             );
             eval.simulated_socket = simulated_socket;
             eval.copied_anoint = copied_anoint;
@@ -571,12 +619,6 @@ impl PobEngine {
                 Some(slot_base_stats),
                 Some(&eval.new_stats),
             ));
-            eval.breakage = breakage::analyze_slot_breakage_with_meta(
-                &eval,
-                slot_meta,
-                slot_base_stats,
-                breakage_econ.as_deref(),
-            );
             if let Some(sb) = comp_base_stats_owned {
                 eval.slot_base_stats = sb;
             }
@@ -587,7 +629,7 @@ impl PobEngine {
     }
 }
 
-fn apply_potential_from_slots(
+pub(super) fn apply_potential_from_slots(
     pot_slots: &[SlotEvaluation],
     armour_new: f64,
     phys_dps_new: f64,

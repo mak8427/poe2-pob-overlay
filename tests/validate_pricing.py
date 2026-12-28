@@ -2134,6 +2134,111 @@ def _sota_stages_1_to_5(
     return logs_surv, weights, q_comps, q_target, raw_beta, fixer_detected, rejected_ids
 
 
+def _weighted_quantiles_sorted_pairs(
+    pairs: Sequence[Tuple[float, float]],
+    qs: Tuple[float, ...],
+) -> Tuple[float, ...]:
+    """Single-pass Hyndman-Fan type-5 linear-interpolated weighted quantiles over ascending (val, w) pairs."""
+    n = len(pairs)
+    k = len(qs)
+    if n == 0:
+        return (0.0,) * k
+    if n == 1:
+        v0 = float(pairs[0][0])
+        return (v0,) * k
+    total_w = 0.0
+    for _, w in pairs:
+        if w > 0.0:
+            total_w += w
+    if total_w <= 0.0:
+        vals = [v for v, _ in pairs]
+        res: List[float] = []
+        for q in qs:
+            idx = q * (n - 1)
+            lo = int(math.floor(idx))
+            hi = min(n - 1, lo + 1)
+            frac = idx - lo
+            res.append(vals[lo] * (1.0 - frac) + vals[hi] * frac)
+        return tuple(res)
+
+    out = [pairs[-1][0]] * k
+    qi = 0
+    target = qs[0] * total_w
+    cum = 0.0
+    prev_mid = 0.0
+    prev_val = pairs[0][0]
+    for i, (val, raw_w) in enumerate(pairs):
+        w = raw_w if raw_w > 0.0 else 0.0
+        mid = cum + 0.5 * w
+        if i == 0:
+            while qi < k and target <= mid:
+                out[qi] = val
+                qi += 1
+                if qi < k:
+                    target = qs[qi] * total_w
+        else:
+            while qi < k and target <= mid:
+                span = mid - prev_mid
+                if span <= 1e-15:
+                    out[qi] = val
+                else:
+                    t = (target - prev_mid) / span
+                    out[qi] = prev_val + t * (val - prev_val)
+                qi += 1
+                if qi < k:
+                    target = qs[qi] * total_w
+        if qi >= k:
+            break
+        prev_mid = mid
+        prev_val = val
+        cum += w
+    return tuple(out)
+
+
+def _weighted_median_presorted_ts(
+    slopes_sorted: Sequence[float],
+    ij_dq_sorted: Sequence[Tuple[int, int, float]],
+    weights: Sequence[float],
+) -> float:
+    """O(K) linear weighted median over pre-sorted Theil-Sen `(slope, i, j, abs_dq)` arrays."""
+    n = len(slopes_sorted)
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return float(slopes_sorted[0])
+    _sqrt = math.sqrt
+    sw = [_sqrt(w) for w in weights]
+    p_weights = [sw[i] * sw[j] * abs_dq for i, j, abs_dq in ij_dq_sorted]
+    total_w = sum(p_weights)
+    if total_w <= 0.0:
+        idx = 0.5 * (n - 1)
+        lo = int(idx)
+        hi = min(n - 1, lo + 1)
+        frac = idx - lo
+        return slopes_sorted[lo] * (1.0 - frac) + slopes_sorted[hi] * frac
+
+    target = 0.50 * total_w
+    w0 = p_weights[0]
+    mid0 = 0.5 * w0
+    if target <= mid0:
+        return slopes_sorted[0]
+    cum = w0
+    prev_mid = mid0
+    prev_val = slopes_sorted[0]
+    for val, w in itertools.islice(zip(slopes_sorted, p_weights), 1, None):
+        mid = cum + 0.5 * w
+        if target <= mid:
+            span = mid - prev_mid
+            if span <= 1e-15:
+                return val
+            t = (target - prev_mid) / span
+            return prev_val + t * (val - prev_val)
+        prev_mid = mid
+        prev_val = val
+        cum += w
+    return slopes_sorted[-1]
+
+
 def _sota_stage_6_quantiles(
     logs_surv: Sequence[float],
     weights: Sequence[float],
@@ -2157,11 +2262,10 @@ def _sota_stage_6_quantiles(
     else:
         adj_logs = list(logs_surv)
 
-    q10_l = weighted_quantile(adj_logs, weights, 0.10)
-    q25_l = weighted_quantile(adj_logs, weights, 0.25)
-    q50_l = weighted_quantile(adj_logs, weights, 0.50)
-    q75_l = weighted_quantile(adj_logs, weights, 0.75)
-    q90_l = weighted_quantile(adj_logs, weights, 0.90)
+    pairs = sorted(zip(adj_logs, weights), key=lambda x: x[0])
+    q10_l, q25_l, q50_l, q75_l, q90_l = _weighted_quantiles_sorted_pairs(
+        pairs, (0.10, 0.25, 0.50, 0.75, 0.90)
+    )
 
     # Finite-sample predictive variance inflation sqrt(1 + 1 / n_eff) around Q50
     sum_w = sum(weights)
@@ -2290,7 +2394,14 @@ def tune_hyperparameters_on_tune_split(
     tune_cases: Sequence[Tuple[MarketItem, List[MarketItem]]],
     fast: bool = False,
 ) -> Tuple[PricingParams, AccuracyMetrics, int]:
-    """Grid-search hyperparameters strictly on the 70% Tune split (ZERO Test visibility)."""
+    """Grid-search hyperparameters strictly on the 70% Tune split (ZERO Test visibility).
+
+    Cleanly nested by stage dependency (100% bit-exact acceleration):
+      (instant_age_decay) -> Stage 2
+        -> (mad_z_low) -> Stage 3 + pre-sorted Theil-Sen `(slope, i, j, abs_dq)`
+          -> (sim_sigma, in_person_weight) -> Stage 4 + O(N^2) linear weighted-median scan
+            -> (max_slope) -> single-sort multi-quantile Stage 6
+    """
     if fast:
         grid_sigma = [0.55, 0.80, 1.15]
         grid_decay = [0.03, 0.08]
@@ -2304,65 +2415,408 @@ def tune_hyperparameters_on_tune_split(
         grid_mad = [1.8, 2.2, 2.6]
         grid_slope = [0.0, 0.9, 1.7, 2.5]
 
-    # Precompute invariant distances, qualities, and Stage-1 dedup for Tune cases (100% exact acceleration)
+    from operator import itemgetter
+
+    _exp = math.exp
+    _log = math.log
+    _first = itemgetter(0)
+    _qs5 = (0.10, 0.25, 0.50, 0.75, 0.90)
+    n_slopes = len(grid_slope)
+    slope_floats = [float(ms) for ms in grid_slope]
+
+    # Precompute Stage-1 dedup and invariant per-item distances, qualities, log prices, and Stage-2
+    # instant/non-instant anchor components once across the entire grid.
     precomp = []
     for target, pool in tune_cases:
-        d_map = {c.item_id: feature_distance(target.features, c.features) for c in pool}
-        q_map = {c.item_id: feature_quality(c.features) for c in pool}
+        valid = [c for c in pool if c.price_ex > 0.0]
+        d_map = {c.item_id: feature_distance(target.features, c.features) for c in valid}
+        q_map = {c.item_id: feature_quality(c.features) for c in valid}
         tq = feature_quality(target.features)
-        dedup_res = _dedup_by_account(target, [c for c in pool if c.price_ex > 0.0], dists=d_map)
-        precomp.append((target, pool, d_map, q_map, tq, dedup_res))
+        dedup_pool, acct_counts, _ = _dedup_by_account(target, valid, dists=d_map)
+        log_map = {c.item_id: _log(c.price_ex) for c in dedup_pool}
 
-    tune_targets = [row[0] for row in precomp]
+        # Stage-2 decay-invariant pieces
+        s2_mode = 0  # 0 = passthrough (<4), 1 = inst_items>=3 (depends on decay), 2 = static
+        s2_inst_ages: List[float] = []
+        s2_inst_adj: List[float] = []
+        s2_bind_slope = 0.0
+        s2_static_pool = dedup_pool
+        if len(dedup_pool) >= 4:
+            inst_items = [c for c in dedup_pool if c.is_instant]
+            if len(inst_items) >= 3:
+                s2_mode = 1
+                inst_logs = [log_map[c.item_id] for c in inst_items]
+                inst_quals = [q_map[c.item_id] for c in inst_items]
+                s2_inst_ages = [min(c.age_hours, 72.0) for c in inst_items]
+                s2_bind_slope = _core_trimmed_theil_sen_slope(inst_logs, inst_quals, max_slope=2.2)
+                s2_inst_adj = [
+                    y + s2_bind_slope * max(-1.25, min(1.25, tq - q))
+                    for y, q in zip(inst_logs, inst_quals)
+                ]
+            else:
+                s2_mode = 2
+                fresh_online = [
+                    c for c in dedup_pool if c.is_online and not c.is_afk and c.age_hours < 2.0
+                ]
+                if len(fresh_online) >= 3:
+                    fo_logs = [log_map[c.item_id] for c in fresh_online]
+                    fo_quals = [q_map[c.item_id] for c in fresh_online]
+                    bs = _core_trimmed_theil_sen_slope(fo_logs, fo_quals, max_slope=2.0)
+                    a_log = plain_median(
+                        [y + bs * max(-1.25, min(1.25, tq - q)) for y, q in zip(fo_logs, fo_quals)]
+                    )
+                    a_q = tq
+                else:
+                    bs = 0.0
+                    a_log = unweighted_quantile([log_map[c.item_id] for c in dedup_pool], 0.60)
+                    a_q = plain_median([q_map[c.item_id] for c in dedup_pool])
+                surv: List[MarketItem] = []
+                for c in dedup_pool:
+                    y = log_map[c.item_id]
+                    expected_y = a_log + bs * max(-1.25, min(1.25, q_map[c.item_id] - a_q))
+                    delta = y - expected_y
+                    if not (
+                        (acct_counts.get(c.acct, 1) >= 3 and delta < -0.60)
+                        or (
+                            (not c.is_instant)
+                            and (c.is_afk or (not c.is_online) or c.age_hours >= 0.75)
+                            and delta < -0.75
+                        )
+                        or ((not c.is_instant) and delta < -1.05)
+                    ):
+                        surv.append(c)
+                s2_static_pool = surv if len(surv) >= 2 else dedup_pool
+
+        y_true = target.true_price_ex
+        log_y_true = _log(y_true) if y_true > 0.0 else 0.0
+        precomp.append(
+            (
+                y_true,
+                log_y_true,
+                d_map,
+                q_map,
+                log_map,
+                tq,
+                dedup_pool,
+                acct_counts,
+                s2_mode,
+                s2_inst_ages,
+                s2_inst_adj,
+                s2_bind_slope,
+                s2_static_pool,
+            )
+        )
+
+    grid_results: Dict[Tuple[int, int, int, int, int], Tuple[PricingParams, AccuracyMetrics]] = {}
+    evaluated = 0
+
+    for di, instant_age_decay in enumerate(grid_decay):
+        # Stage 2 + Stage 3 Pass-1 residual precomputation for this `instant_age_decay`
+        s2_cache = []
+        for (
+            y_true,
+            log_y_true,
+            d_map,
+            q_map,
+            log_map,
+            tq,
+            dedup_pool,
+            acct_counts,
+            s2_mode,
+            s2_inst_ages,
+            s2_inst_adj,
+            s2_bind_slope,
+            s2_static_pool,
+        ) in precomp:
+            if s2_mode == 1:
+                inst_w = [_exp(-instant_age_decay * a) for a in s2_inst_ages]
+                anchor_log = weighted_median(s2_inst_adj, inst_w)
+                surv = []
+                for c in dedup_pool:
+                    y = log_map[c.item_id]
+                    expected_y = anchor_log + s2_bind_slope * max(
+                        -1.25, min(1.25, q_map[c.item_id] - tq)
+                    )
+                    delta = y - expected_y
+                    if not (
+                        (acct_counts.get(c.acct, 1) >= 3 and delta < -0.60)
+                        or (
+                            (not c.is_instant)
+                            and (c.is_afk or (not c.is_online) or c.age_hours >= 0.75)
+                            and delta < -0.75
+                        )
+                        or ((not c.is_instant) and delta < -1.05)
+                    ):
+                        surv.append(c)
+                s2_pool = surv if len(surv) >= 2 else dedup_pool
+            else:
+                s2_pool = s2_static_pool
+
+            # Stage 3 Pass 1 residuals depend only on `s2_pool`, not `mad_z_low`
+            if len(s2_pool) >= 4:
+                logs1 = [log_map[c.item_id] for c in s2_pool]
+                quals1 = [q_map[c.item_id] for c in s2_pool]
+                beta_mad = _core_trimmed_theil_sen_slope(logs1, quals1, max_slope=2.5)
+                res1 = [y - beta_mad * (q - tq) for y, q in zip(logs1, quals1)]
+                med1 = plain_median(res1)
+                mad1 = plain_median([abs(r - med1) for r in res1])
+                sigma1 = max(1.4826 * mad1, 0.16)
+                z1 = [(r - med1) / sigma1 for r in res1]
+            else:
+                z1 = []
+            s2_cache.append((y_true, log_y_true, d_map, q_map, log_map, tq, s2_pool, z1))
+
+        for mi, mad_z_low in enumerate(grid_mad):
+            mad_z_low_f = max(1.0, float(mad_z_low))
+            mad_z_high_f = max(2.6, mad_z_low_f + 0.55)
+
+            # Stage 3 (Pass 1 + Pass 2) + pre-sorted Theil-Sen pairs `(slope, i, j, abs_dq)`
+            s3_cache = []
+            for y_true, log_y_true, d_map, q_map, log_map, tq, s2_pool, z1 in s2_cache:
+                pool = s2_pool
+                if len(pool) >= 4:
+                    pass1: List[MarketItem] = []
+                    n_rej_p1 = 0
+                    for c, z in zip(pool, z1):
+                        if z < -mad_z_low_f or z > mad_z_high_f:
+                            n_rej_p1 += 1
+                        else:
+                            pass1.append(c)
+                    if len(pass1) >= 2:
+                        pool = pass1
+
+                    if len(pool) >= 5:
+                        logs2 = [log_map[c.item_id] for c in pool]
+                        quals2 = [q_map[c.item_id] for c in pool]
+                        beta_mad2 = _core_trimmed_theil_sen_slope(logs2, quals2, max_slope=2.5)
+                        res2 = [y - beta_mad2 * (q - tq) for y, q in zip(logs2, quals2)]
+                        med2 = plain_median(res2)
+                        mad2 = plain_median([abs(r - med2) for r in res2])
+                        sigma2 = max(1.4826 * mad2, 0.16)
+                        z_low2 = mad_z_low_f + (0.0 if n_rej_p1 > 0 else 0.15)
+                        z_high2 = mad_z_high_f + (0.0 if n_rej_p1 > 0 else 0.25)
+                        pass2: List[MarketItem] = []
+                        for c, r in zip(pool, res2):
+                            z = (r - med2) / sigma2
+                            if not (z < -z_low2 or z > z_high2):
+                                pass2.append(c)
+                        if len(pass2) >= 3:
+                            pool = pass2
+
+                n_s = len(pool)
+                if n_s == 0:
+                    s3_cache.append((y_true, log_y_true, [], [], [], [], [], [], []))
+                    continue
+
+                logs_surv = [log_map[c.item_id] for c in pool]
+                q_comps = [q_map[c.item_id] for c in pool]
+                dq_clamped = [max(-1.25, min(1.25, tq - qc)) for qc in q_comps]
+                d2_comps = [d_map[c.item_id] ** 2 for c in pool]
+                bind_kinds: List[int] = []
+                w_survs: List[float] = []
+                for c in pool:
+                    if c.is_instant:
+                        bind_kinds.append(0)
+                        w_survs.append(max(0.06, _exp(-instant_age_decay * min(c.age_hours, 72.0))))
+                    else:
+                        if c.is_online and not c.is_afk:
+                            bind_kinds.append(1)
+                        elif c.is_afk:
+                            bind_kinds.append(2)
+                        else:
+                            bind_kinds.append(3)
+                        w_survs.append(
+                            max(0.08, _exp(-0.45 * instant_age_decay * min(c.age_hours, 96.0)))
+                        )
+
+                # Pre-sort Theil-Sen `(slope, i, j, abs_dq)` once (Timsort preserves `(i, j)` tie order!)
+                slopes_sorted: List[float] = []
+                ij_dq_sorted: List[Tuple[int, int, float]] = []
+                if n_s >= 5:
+                    ts_pairs: List[Tuple[float, int, int, float]] = []
+                    for i in range(n_s - 1):
+                        qi = q_comps[i]
+                        yi = logs_surv[i]
+                        for j in range(i + 1, n_s):
+                            dq = q_comps[j] - qi
+                            abs_dq = abs(dq)
+                            if abs_dq >= 0.08:
+                                ts_pairs.append(((logs_surv[j] - yi) / dq, i, j, abs_dq))
+                    if ts_pairs:
+                        ts_pairs.sort(key=lambda t: t[0])
+                        slopes_sorted = [t[0] for t in ts_pairs]
+                        ij_dq_sorted = [(t[1], t[2], t[3]) for t in ts_pairs]
+
+                s3_cache.append(
+                    (
+                        y_true,
+                        log_y_true,
+                        logs_surv,
+                        dq_clamped,
+                        d2_comps,
+                        bind_kinds,
+                        w_survs,
+                        slopes_sorted,
+                        ij_dq_sorted,
+                    )
+                )
+
+            for si, sim_sigma in enumerate(grid_sigma):
+                two_sig2 = 2.0 * max(sim_sigma, 0.15) ** 2
+                rbf_cache = [
+                    [_exp(-d2 / two_sig2) for d2 in row[4]] for row in s3_cache
+                ]
+
+                for ii, in_person_weight in enumerate(grid_ip):
+                    bind_table = (
+                        1.0,
+                        in_person_weight,
+                        0.45 * in_person_weight,
+                        0.30 * in_person_weight,
+                    )
+                    # Stage 4 weights + O(N^2) linear weighted-median Stage 5
+                    stage5_cache = []
+                    for row, rbf_arr in zip(s3_cache, rbf_cache):
+                        (
+                            y_true,
+                            log_y_true,
+                            logs_surv,
+                            dq_clamped,
+                            _,
+                            bind_kinds,
+                            w_survs,
+                            slopes_sorted,
+                            ij_dq_sorted,
+                        ) = row
+                        if not logs_surv:
+                            stage5_cache.append((y_true, log_y_true, logs_surv, dq_clamped, [], 0.0, 1.0))
+                            continue
+
+                        weights = [
+                            max((bind_table[bk] * ws) * rbf, 1e-9)
+                            for bk, ws, rbf in zip(bind_kinds, w_survs, rbf_arr)
+                        ]
+                        if len(weights) >= 6:
+                            for _ in range(3):
+                                tot_w = sum(weights)
+                                cap = 0.25 * tot_w
+                                if max(weights) <= cap * 1.001:
+                                    break
+                                weights = [w if w < cap else cap for w in weights]
+
+                        raw_beta = (
+                            _weighted_median_presorted_ts(slopes_sorted, ij_dq_sorted, weights)
+                            if slopes_sorted
+                            else 0.0
+                        )
+                        sum_w = sum(weights)
+                        sum_w2 = sum(w * w for w in weights)
+                        n_eff = (sum_w * sum_w) / max(sum_w2, 1e-18)
+                        infl = math.sqrt(1.0 + 1.0 / max(n_eff, 2.0))
+                        stage5_cache.append(
+                            (y_true, log_y_true, logs_surv, dq_clamped, weights, raw_beta, infl)
+                        )
+
+                    # Stage 6: single-sort multi-quantile evaluation across `grid_slope`,
+                    # reusing cached quantile outputs per case whenever `slope_used` is unchanged
+                    # across increasing `max_slope` caps (e.g. when `raw_beta <= max_slope`).
+                    apes_by_k: List[List[float]] = [[] for _ in range(n_slopes)]
+                    abs_le_by_k = [0.0] * n_slopes
+                    signed_le_by_k = [0.0] * n_slopes
+                    in50_by_k = [0] * n_slopes
+                    in80_by_k = [0] * n_slopes
+                    has_q80_by_k = [0] * n_slopes
+
+                    for y_true, log_y_true, logs_surv, dq_clamped, weights, raw_beta, infl in stage5_cache:
+                        if not logs_surv or y_true <= 0.0:
+                            continue
+                        last_slope = -1.0
+                        cached_res: Optional[Tuple[float, float, float, int, int]] = None
+                        for ki, max_slope_f in enumerate(slope_floats):
+                            slope_used = (
+                                max(0.0, min(max_slope_f, raw_beta)) if max_slope_f > 0.0 else 0.0
+                            )
+                            if slope_used != last_slope:
+                                last_slope = slope_used
+                                if slope_used > 1e-9:
+                                    pairs = [
+                                        (y + slope_used * dqc, w)
+                                        for y, dqc, w in zip(logs_surv, dq_clamped, weights)
+                                    ]
+                                else:
+                                    pairs = list(zip(logs_surv, weights))
+                                pairs.sort(key=_first)
+                                q10_l, q25_l, q50_l, q75_l, q90_l = _weighted_quantiles_sorted_pairs(
+                                    pairs, _qs5
+                                )
+                                q10_ex = _exp(q50_l - infl * (q50_l - q10_l))
+                                q25_ex = _exp(q50_l - infl * (q50_l - q25_l))
+                                q50_ex = _exp(q50_l)
+                                q75_ex = _exp(q50_l + infl * (q75_l - q50_l))
+                                q90_ex = _exp(q50_l + infl * (q90_l - q50_l))
+                                if q50_ex <= 0.0:
+                                    cached_res = None
+                                else:
+                                    le = _log(q50_ex) - log_y_true
+                                    cached_res = (
+                                        abs(q50_ex - y_true) / y_true * 100.0,
+                                        abs(le),
+                                        le,
+                                        1 if (q25_ex <= y_true <= q75_ex) else 0,
+                                        1 if (q10_ex <= y_true <= q90_ex) else 0,
+                                    )
+                            if cached_res is not None:
+                                ape_v, abs_le_v, le_v, h50, h80 = cached_res
+                                apes_by_k[ki].append(ape_v)
+                                abs_le_by_k[ki] += abs_le_v
+                                signed_le_by_k[ki] += le_v
+                                in50_by_k[ki] += h50
+                                in80_by_k[ki] += h80
+                                has_q80_by_k[ki] += 1
+
+                    for ki, max_slope in enumerate(grid_slope):
+                        apes = apes_by_k[ki]
+                        n_eval = len(apes)
+                        if n_eval == 0:
+                            metrics = AccuracyMetrics(0, 999.0, 999.0, 0.0, 0.0, None)
+                        else:
+                            metrics = AccuracyMetrics(
+                                n=n_eval,
+                                mdape_pct=plain_median(apes),
+                                log_mae=abs_le_by_k[ki] / n_eval,
+                                log_bias=signed_le_by_k[ki] / n_eval,
+                                cov50_pct=100.0 * in50_by_k[ki] / n_eval,
+                                cov80_pct=(100.0 * in80_by_k[ki] / has_q80_by_k[ki])
+                                if has_q80_by_k[ki] > 0
+                                else None,
+                            )
+                        evaluated += 1
+                        grid_results[(si, di, ii, mi, ki)] = (
+                            PricingParams(
+                                sim_sigma=sim_sigma,
+                                instant_age_decay=instant_age_decay,
+                                in_person_weight=in_person_weight,
+                                mad_z_low=mad_z_low,
+                                theil_sen_max_slope=max_slope,
+                            ),
+                            metrics,
+                        )
+
+    # Preserve exact tie-breaking order `(sim_sigma, instant_age_decay, in_person_weight, mad_z_low, max_slope)`.
     best_params = PricingParams()
     best_metrics = AccuracyMetrics(0, 999.0, 999.0, 0.0, 0.0, None)
     best_obj = float("inf")
-    evaluated = 0
-
-    for sim_sigma, instant_age_decay, in_person_weight, mad_z_low in itertools.product(
-        grid_sigma, grid_decay, grid_ip, grid_mad
-    ):
-        p_base = PricingParams(
-            sim_sigma=sim_sigma,
-            instant_age_decay=instant_age_decay,
-            in_person_weight=in_person_weight,
-            mad_z_low=mad_z_low,
-            theil_sen_max_slope=0.0,
-        )
-        # Run Stages 1-5 ONCE per (sim_sigma, decay, ip_weight, mad_z_low), then reuse across all max_slope values!
-        stage5_cache = [
-            _sota_stages_1_to_5(
-                target,
-                pool,
-                p_base,
-                precomputed_dists=d_map,
-                precomputed_quals=q_map,
-                precomputed_target_q=tq,
-                precomputed_dedup=dedup_res,
-            )
-            for target, pool, d_map, q_map, tq, dedup_res in precomp
-        ]
-
-        for max_slope in grid_slope:
-            preds = [
-                _sota_stage_6_quantiles(
-                    logs_surv, weights, q_comps, q_target, raw_beta, max_slope, fixer_det, rej_ids
-                )
-                for logs_surv, weights, q_comps, q_target, raw_beta, fixer_det, rej_ids in stage5_cache
-            ]
-            metrics = compute_accuracy(tune_targets, preds)
-            evaluated += 1
-            obj = metrics.tune_objective
-            if obj < best_obj - 1e-12:
-                best_obj = obj
-                best_params = PricingParams(
-                    sim_sigma=sim_sigma,
-                    instant_age_decay=instant_age_decay,
-                    in_person_weight=in_person_weight,
-                    mad_z_low=mad_z_low,
-                    theil_sen_max_slope=max_slope,
-                )
-                best_metrics = metrics
+    for si in range(len(grid_sigma)):
+        for di in range(len(grid_decay)):
+            for ii in range(len(grid_ip)):
+                for mi in range(len(grid_mad)):
+                    for ki in range(len(grid_slope)):
+                        cand_params, cand_metrics = grid_results[(si, di, ii, mi, ki)]
+                        obj = cand_metrics.tune_objective
+                        if obj < best_obj - 1e-12:
+                            best_obj = obj
+                            best_params = cand_params
+                            best_metrics = cand_metrics
 
     return best_params, best_metrics, evaluated
 

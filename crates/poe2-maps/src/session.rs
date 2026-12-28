@@ -29,8 +29,6 @@ pub enum MapSessionError {
         source: std::io::Error,
     },
     Json(serde_json::Error),
-    #[allow(dead_code)]
-    Invalid(String),
 }
 
 impl fmt::Display for MapSessionError {
@@ -44,7 +42,6 @@ impl fmt::Display for MapSessionError {
                 )
             }
             Self::Json(source) => write!(f, "failed to serialize map session JSON: {source}"),
-            Self::Invalid(msg) => f.write_str(msg),
         }
     }
 }
@@ -54,7 +51,6 @@ impl std::error::Error for MapSessionError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Json(source) => Some(source),
-            Self::Invalid(_) => None,
         }
     }
 }
@@ -545,12 +541,13 @@ impl SessionTracker {
                     bytes_read = bytes_read.saturating_add(n);
 
                     let line = String::from_utf8_lossy(&line_buf);
-                    let fallback_ts = if self.last_event_epoch > 0 {
+                    let ref_epoch = if self.last_event_epoch > 0 {
                         self.last_event_epoch
                     } else {
                         now_epoch_secs()
                     };
-                    if let Some(ev) = parse_client_log_line_local(&line, fallback_ts) {
+                    if let Some(ev) = parse_client_log_line_local_near(&line, ref_epoch, ref_epoch)
+                    {
                         self.apply_event(ev);
                         events_processed += 1;
                     }
@@ -592,7 +589,6 @@ impl SessionTracker {
     /// Zero-allocation change-detection key matching the HUD summary fields
     /// `(in_map, active_zone, maps_completed, deaths, drops_logged)` so periodic pollers
     /// can skip cloning full [`MapSessionSnapshot`] histories when state is unchanged.
-    #[allow(dead_code)]
     pub fn state_key(&self, now_epoch: u64) -> (bool, &str, usize, u32, usize) {
         let now = now_epoch.max(self.last_event_epoch);
         let stale_map = self.last_event_epoch > 0
@@ -1228,13 +1224,28 @@ pub fn classify_zone(zone: &str) -> ZoneKind {
 /// Rejects player chat lines (`@From`, `@To`, `#`, `$`, `%`, `&`) so chat messages
 /// containing `"You have entered ..."` or `"has been slain."` can never spoof events.
 pub fn parse_client_log_line(raw_line: &str, fallback_epoch: u64) -> Option<ClientLogEvent> {
-    parse_client_log_line_with_tz(raw_line, fallback_epoch, false)
+    parse_client_log_line_with_tz(raw_line, fallback_epoch, None)
 }
 
 /// Like [`parse_client_log_line`], converting PoE 2's OS-local wall-clock `Client.txt`
 /// timestamp into UTC Unix seconds so live timers match `SystemTime::now()` in every timezone.
 pub fn parse_client_log_line_local(raw_line: &str, fallback_epoch: u64) -> Option<ClientLogEvent> {
-    parse_client_log_line_with_tz(raw_line, fallback_epoch, true)
+    let ref_epoch = if fallback_epoch > 0 {
+        fallback_epoch
+    } else {
+        now_epoch_secs()
+    };
+    parse_client_log_line_local_near(raw_line, fallback_epoch, ref_epoch)
+}
+
+/// Like [`parse_client_log_line_local`], disambiguating DST fall-back repeated local hours
+/// against `ref_epoch` (`now_epoch_secs()` for live polling or `last_event_epoch` for replay).
+pub fn parse_client_log_line_local_near(
+    raw_line: &str,
+    fallback_epoch: u64,
+    ref_epoch: u64,
+) -> Option<ClientLogEvent> {
+    parse_client_log_line_with_tz(raw_line, fallback_epoch, Some(ref_epoch))
 }
 
 fn parse_generating_level_seed(payload: &str) -> Option<(String, u64)> {
@@ -1253,7 +1264,7 @@ fn parse_generating_level_seed(payload: &str) -> Option<(String, u64)> {
 fn parse_client_log_line_with_tz(
     raw_line: &str,
     fallback_epoch: u64,
-    use_local_tz: bool,
+    local_ref_epoch: Option<u64>,
 ) -> Option<ClientLogEvent> {
     let line = raw_line.trim_end_matches(['\r', '\n']).trim();
     if line.is_empty() {
@@ -1275,11 +1286,11 @@ fn parse_client_log_line_with_tz(
         return None;
     }
 
-    // Defer `parse_poe_log_timestamp_local` (`libc::mktime` / `stat("/etc/localtime")`)
+    // Defer `parse_poe_log_timestamp_local_near` (`libc::mktime` / `stat("/etc/localtime")`)
     // strictly until AFTER a session event pattern matches.
     let parse_ts = || {
-        if use_local_tz {
-            parse_poe_log_timestamp_local(line)
+        if let Some(ref_epoch) = local_ref_epoch {
+            parse_poe_log_timestamp_local_near(line, ref_epoch)
         } else {
             parse_poe_log_timestamp(line)
         }
@@ -1419,12 +1430,18 @@ pub fn parse_poe_log_timestamp(line: &str) -> Option<u64> {
 /// Parses a leading `YYYY/MM/DD HH:MM:SS` PoE 2 `Client.txt` timestamp written in OS local
 /// wall-clock time into true UTC Unix seconds matching `SystemTime::now()`.
 pub fn parse_poe_log_timestamp_local(line: &str) -> Option<u64> {
+    parse_poe_log_timestamp_local_near(line, now_epoch_secs())
+}
+
+/// Parses a leading `YYYY/MM/DD HH:MM:SS` PoE 2 `Client.txt` local wall-clock timestamp into
+/// UTC Unix seconds, disambiguating DST fall-back repeated hours closest to `ref_epoch`.
+pub fn parse_poe_log_timestamp_local_near(line: &str, ref_epoch: u64) -> Option<u64> {
     let (year, month, day, hour, min, sec) = parse_poe_log_civil(line)?;
-    local_civil_to_utc_epoch(year, month, day, hour, min, sec)
+    local_civil_to_utc_epoch_near(year, month, day, hour, min, sec, ref_epoch)
 }
 
 /// Converts a local civil wall-clock date/time (`YYYY-MM-DD HH:MM:SS`) into UTC Unix
-/// seconds via [`poe2_core::platform::time::local_civil_to_utc_epoch`].
+/// seconds via [`poe2_core::platform::local_civil_to_utc_epoch_near`] anchored to now.
 pub fn local_civil_to_utc_epoch(
     year: i64,
     month: u32,
@@ -1433,12 +1450,27 @@ pub fn local_civil_to_utc_epoch(
     min: u64,
     sec: u64,
 ) -> Option<u64> {
+    local_civil_to_utc_epoch_near(year, month, day, hour, min, sec, now_epoch_secs())
+}
+
+/// Converts a local civil wall-clock date/time (`YYYY-MM-DD HH:MM:SS`) into UTC Unix
+/// seconds via [`poe2_core::platform::local_civil_to_utc_epoch_near`], disambiguating DST
+/// fall-back repeated hours against `ref_epoch`.
+pub fn local_civil_to_utc_epoch_near(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u64,
+    min: u64,
+    sec: u64,
+    ref_epoch: u64,
+) -> Option<u64> {
     let year_i32 = i32::try_from(year).ok()?;
     let hour_u32 = u32::try_from(hour).ok()?;
     let min_u32 = u32::try_from(min).ok()?;
     let sec_u32 = u32::try_from(sec).ok()?;
-    poe2_core::platform::time::local_civil_to_utc_epoch(
-        year_i32, month, day, hour_u32, min_u32, sec_u32,
+    poe2_core::platform::local_civil_to_utc_epoch_near(
+        year_i32, month, day, hour_u32, min_u32, sec_u32, ref_epoch,
     )
 }
 
@@ -1973,6 +2005,83 @@ mod tests {
             assert_eq!(snap.active_map_secs, 15);
             assert_eq!(snap.total_map_secs, 15);
         }
+
+        let _ = fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn poll_client_log_disambiguates_dst_fallback_repeated_hour_monotonically() {
+        let fmt_stamp = |epoch: u64| -> String {
+            let (y, m, d, hh, mm, ss) = poe2_core::platform::time::utc_epoch_to_local_civil(epoch)
+                .expect("utc_epoch_to_local_civil");
+            format!("{y:04}/{m:02}/{d:02} {hh:02}:{mm:02}:{ss:02}")
+        };
+
+        // Search 2024 in 1-hour steps for an OS-local DST fall-back repeated hour
+        // (`civil(t) == civil(t + 3600)`). On non-DST zones (e.g. UTC), fall back to a
+        // deterministic mid-year epoch so the sequential replay progression test still runs.
+        let jan1_2024: u64 = 1_704_067_200;
+        let fallback_start = (0..8784u64)
+            .map(|h| jan1_2024 + h * 3600)
+            .find(|&t| {
+                poe2_core::platform::time::utc_epoch_to_local_civil(t)
+                    == poe2_core::platform::time::utc_epoch_to_local_civil(t + 3600)
+            })
+            .unwrap_or(jan1_2024 + 4000 * 3600);
+
+        // Simulate a real PoE 2 play session spanning across the DST fall-back boundary:
+        // t0 (before repeated hour, unambiguous) -> t1 (first pass, 01:15 DST) ->
+        // t2 (first pass, 01:50 DST) -> t3 (second pass, 01:10 STD — wall clock jumps back!) ->
+        // t4 (second pass, 01:25 STD) -> t5 (after repeated hour, unambiguous).
+        let t0 = fallback_start - 900; // -15m (unambiguous)
+        let t1 = fallback_start + 900; // +15m (first repeated hour)
+        let t2 = fallback_start + 3000; // +50m (first repeated hour)
+        let t3 = fallback_start + 4200; // +70m (second repeated hour: +20m after t2!)
+        let t4 = fallback_start + 5100; // +85m (second repeated hour: +15m after t3!)
+        let t5 = fallback_start + 7500; // +125m (unambiguous)
+
+        let log_contents = format!(
+            "{s0} 1 1 [INFO Client 1] : You have entered Limestone Hideout.\n\
+             {s1} 1 1 [INFO Client 1] : You have entered Blooming Field.\n\
+             {s2} 1 1 [INFO Client 1] : You have entered Limestone Hideout.\n\
+             {s3} 1 1 [INFO Client 1] : You have entered Savannah.\n\
+             {s4} 1 1 [INFO Client 1] : You have entered Limestone Hideout.\n\
+             {s5} 1 1 [INFO Client 1] : You have entered Willow.\n",
+            s0 = fmt_stamp(t0),
+            s1 = fmt_stamp(t1),
+            s2 = fmt_stamp(t2),
+            s3 = fmt_stamp(t3),
+            s4 = fmt_stamp(t4),
+            s5 = fmt_stamp(t5),
+        );
+
+        let log_path = temp_test_path("dst_fallback_replay");
+        fs::write(&log_path, &log_contents).unwrap();
+
+        let mut tracker = SessionTracker::new("Conquerors", 100.0);
+        assert_eq!(tracker.poll_client_log(&log_path), 6);
+        assert_eq!(
+            tracker.last_event_epoch, t5,
+            "last_event_epoch must track exact monotonic UTC epoch through DST fall-back"
+        );
+        // Map 1 (Blooming Field): t2 - t1 = 2100s; Map 2 (Savannah): t4 - t3 = 900s!
+        assert_eq!(tracker.completed_maps.len(), 2);
+        assert_eq!(tracker.completed_maps[0].zone, "Savannah");
+        assert_eq!(tracker.completed_maps[0].duration_secs, t4 - t3);
+        assert_eq!(tracker.completed_maps[1].zone, "Blooming Field");
+        assert_eq!(tracker.completed_maps[1].duration_secs, t2 - t1);
+
+        // Also verify direct `parse_poe_log_timestamp_local_near` resolves both sides of a repeated hour!
+        let repeated_line_first = format!("{} 1 1 [INFO Client 1] : a", fmt_stamp(t1));
+        let repeated_line_second = format!("{} 1 1 [INFO Client 1] : b", fmt_stamp(t1 + 3600));
+        assert_eq!(
+            parse_poe_log_timestamp_local_near(&repeated_line_first, t1 + 60),
+            Some(t1)
+        );
+        assert_eq!(
+            parse_poe_log_timestamp_local_near(&repeated_line_second, t1 + 3660),
+            Some(t1 + 3600)
+        );
 
         let _ = fs::remove_file(&log_path);
     }

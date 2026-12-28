@@ -1,6 +1,49 @@
 use super::TradeApiError;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
+
+enum StackBuf<T: Copy, const N: usize> {
+    Stack([T; N], usize),
+    Heap(Vec<T>),
+}
+
+impl<T: Copy + Default, const N: usize> StackBuf<T, N> {
+    #[inline]
+    fn new() -> Self {
+        Self::Stack([T::default(); N], 0)
+    }
+
+    #[inline]
+    fn push(&mut self, val: T) {
+        match self {
+            Self::Stack(arr, len) => {
+                if *len < N {
+                    arr[*len] = val;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(N * 2);
+                    v.extend_from_slice(&arr[..*len]);
+                    v.push(val);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(val),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Stack(arr, len) => &arr[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum RateScope {
@@ -89,20 +132,14 @@ impl Default for TradeRateLimiter {
 
 impl TradeRateLimiter {
     fn bucket_mut(&mut self, name: &str) -> &mut BucketState {
-        self.buckets
-            .entry(name.to_string())
-            .or_insert_with(|| BucketState::new(&[(5, 10), (15, 60)]))
+        if !self.buckets.contains_key(name) {
+            self.buckets
+                .insert(name.to_string(), BucketState::new(&[(5, 10), (15, 60)]));
+        }
+        self.buckets.get_mut(name).expect("bucket just inserted")
     }
 
-    /// Checks whether a request in `bucket` is permitted right now.
-    /// If blocked, immediately returns a friendly user-facing error WITHOUT making a request.
-    #[allow(dead_code)]
-    pub fn check_allowed(&mut self, bucket: &str) -> Result<(), TradeApiError> {
-        self.check_allowed_at(bucket, Instant::now())
-    }
-
-    pub fn check_allowed_at(&mut self, bucket: &str, now: Instant) -> Result<(), TradeApiError> {
-        let st = self.bucket_mut(bucket);
+    fn check_bucket_allowed(st: &mut BucketState, now: Instant) -> Result<(), TradeApiError> {
         st.prune(now);
 
         if let Some(until) = st.cooldown_until {
@@ -115,22 +152,25 @@ impl TradeRateLimiter {
             st.cooldown_until = None;
         }
 
-        // Check every per-(scope, period) sliding window with >= 2 tokens safety buffer
+        // Check every per-(scope, period) sliding window with >= 2 tokens safety buffer.
+        // Use the `(len - safe_limit)`-th hit as the pivot so when `hits.len() > safe_limit`
+        // we wait until enough hits expire to drop strictly below `safe_limit`.
         let mut max_wait: Option<Duration> = None;
         for win in st.windows.values() {
             let window = Duration::from_secs(win.period_secs);
             let safe_limit = win.max_hits.saturating_sub(2).max(1) as usize;
-            if win.hits.len() >= safe_limit
-                && let Some(&oldest) = win.hits.front()
-            {
-                let wait_dur = window
-                    .saturating_sub(now.saturating_duration_since(oldest))
-                    .max(Duration::from_secs(1))
-                    .min(Duration::from_secs(3600));
-                max_wait = Some(match max_wait {
-                    Some(prev) => prev.max(wait_dur),
-                    None => wait_dur,
-                });
+            if win.hits.len() >= safe_limit {
+                let pivot_idx = win.hits.len() - safe_limit;
+                if let Some(&pivot) = win.hits.get(pivot_idx) {
+                    let wait_dur = window
+                        .saturating_sub(now.saturating_duration_since(pivot))
+                        .max(Duration::from_secs(1))
+                        .min(Duration::from_secs(3600));
+                    max_wait = Some(match max_wait {
+                        Some(prev) => prev.max(wait_dur),
+                        None => wait_dur,
+                    });
+                }
             }
         }
 
@@ -147,6 +187,18 @@ impl TradeRateLimiter {
         Ok(())
     }
 
+    /// Checks whether a request in `bucket` is permitted right now.
+    /// If blocked, immediately returns a friendly user-facing error WITHOUT making a request.
+    #[allow(dead_code)]
+    pub fn check_allowed(&mut self, bucket: &str) -> Result<(), TradeApiError> {
+        self.check_allowed_at(bucket, Instant::now())
+    }
+
+    pub fn check_allowed_at(&mut self, bucket: &str, now: Instant) -> Result<(), TradeApiError> {
+        let st = self.bucket_mut(bucket);
+        Self::check_bucket_allowed(st, now)
+    }
+
     #[allow(dead_code)]
     pub fn record_request(&mut self, bucket: &str) {
         self.record_request_at(bucket, Instant::now());
@@ -160,9 +212,27 @@ impl TradeRateLimiter {
         }
     }
 
-    pub(crate) fn begin_in_flight_at(&mut self, bucket: &str, now: Instant) {
-        self.record_request_at(bucket, now);
+    pub(crate) fn try_begin_in_flight_at(
+        &mut self,
+        bucket: &str,
+        now: Instant,
+    ) -> Result<(), TradeApiError> {
         let st = self.bucket_mut(bucket);
+        Self::check_bucket_allowed(st, now)?;
+        for win in st.windows.values_mut() {
+            win.hits.push_back(now);
+        }
+        st.in_flight = st.in_flight.saturating_add(1);
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn begin_in_flight_at(&mut self, bucket: &str, now: Instant) {
+        let st = self.bucket_mut(bucket);
+        for win in st.windows.values_mut() {
+            win.hits.push_back(now);
+            win.prune(now);
+        }
         st.in_flight = st.in_flight.saturating_add(1);
     }
 
@@ -237,8 +307,6 @@ impl TradeRateLimiter {
 
         // Inspect X-Rate-Limit-Ip and X-Rate-Limit-Account rules & state completely independently
         // so long-window usage (e.g. 10/30 over 60s) never poisons short burst windows (1/10 over 5s).
-        type WindowTuple = (u32, u64, Option<u32>);
-        let mut scope_updates: Vec<(RateScope, Vec<WindowTuple>)> = Vec::new();
         let mut max_cooldown = Duration::ZERO;
 
         if status == 429 {
@@ -248,6 +316,8 @@ impl TradeRateLimiter {
             max_cooldown = max_cooldown.max(Duration::from_secs(ra.min(3600).saturating_add(1)));
         }
 
+        let st = self.bucket_mut(bucket);
+
         for (scope, rule_hdr_name, state_hdr_name) in [
             (RateScope::Ip, "x-rate-limit-ip", "x-rate-limit-ip-state"),
             (
@@ -256,14 +326,17 @@ impl TradeRateLimiter {
                 "x-rate-limit-account-state",
             ),
         ] {
-            let rules_hdr = find_header(rule_hdr_name)
-                .map(parse_rate_tuples)
-                .unwrap_or_default();
-            let state_hdr = find_header(state_hdr_name)
-                .map(parse_rate_tuples)
-                .unwrap_or_default();
+            let mut rules_hdr: StackBuf<(u32, u64, u64), 8> = StackBuf::new();
+            if let Some(raw) = find_header(rule_hdr_name) {
+                parse_rate_tuples_into(raw, &mut rules_hdr);
+            }
+            let mut state_hdr: StackBuf<(u32, u64, u64), 8> = StackBuf::new();
+            if let Some(raw) = find_header(state_hdr_name) {
+                parse_rate_tuples_into(raw, &mut state_hdr);
+            }
 
-            for &(_, _, active_penalty) in &state_hdr {
+            let state_slice = state_hdr.as_slice();
+            for &(_, _, active_penalty) in state_slice {
                 if active_penalty > 0 {
                     let pen = active_penalty.min(3600).saturating_add(1);
                     max_cooldown = max_cooldown.max(Duration::from_secs(pen));
@@ -274,16 +347,18 @@ impl TradeRateLimiter {
                 continue;
             }
 
-            let mut entries: Vec<(u32, u64, Option<u32>)> = Vec::with_capacity(rules_hdr.len());
-            for (idx, &(max_hits, raw_period, _penalty_secs)) in rules_hdr.iter().enumerate() {
+            let mut seen_periods: StackBuf<u64, 8> = StackBuf::new();
+            for (idx, &(max_hits, raw_period, _penalty_secs)) in
+                rules_hdr.as_slice().iter().enumerate()
+            {
                 let period_secs = raw_period.max(1);
                 // Match `state_hdr` strictly by `period_secs` (never fall back positionally
                 // across mismatched periods!).
-                let matched_state = state_hdr
+                let matched_state = state_slice
                     .get(idx)
                     .filter(|&&(_, sp, _)| sp.max(1) == period_secs)
                     .or_else(|| {
-                        state_hdr
+                        state_slice
                             .iter()
                             .find(|&&(_, sp, _)| sp.max(1) == period_secs)
                     });
@@ -298,16 +373,11 @@ impl TradeRateLimiter {
                     // pace accurately from the oldest tracked request's exact window expiry.
                     cur_hits
                 });
-                entries.push((max_hits, period_secs, cur_hits_opt));
-            }
-            scope_updates.push((scope, entries));
-        }
 
-        let st = self.bucket_mut(bucket);
-        for (scope, entries) in scope_updates {
-            let mut seen_periods: HashSet<u64> = HashSet::with_capacity(entries.len());
-            for (max_hits, period_secs, cur_hits_opt) in entries {
-                let first_in_pass = seen_periods.insert(period_secs);
+                let first_in_pass = !seen_periods.as_slice().contains(&period_secs);
+                if first_in_pass {
+                    seen_periods.push(period_secs);
+                }
                 let win = st
                     .windows
                     .entry((scope, period_secs))
@@ -361,8 +431,9 @@ impl TradeRateLimiter {
                     }
                 }
             }
+            let seen_slice = seen_periods.as_slice();
             st.windows
-                .retain(|_, w| w.scope != scope || seen_periods.contains(&w.period_secs));
+                .retain(|_, w| w.scope != scope || seen_slice.contains(&w.period_secs));
         }
         st.prune(now);
 
@@ -377,8 +448,7 @@ impl TradeRateLimiter {
     }
 }
 
-fn parse_rate_tuples(raw: &str) -> Vec<(u32, u64, u64)> {
-    let mut out = Vec::new();
+fn parse_rate_tuples_into(raw: &str, out: &mut StackBuf<(u32, u64, u64), 8>) {
     for part in raw.split(',') {
         let mut nums = part.trim().split(':');
         if let (Some(a), Some(b), Some(c)) = (nums.next(), nums.next(), nums.next())
@@ -392,5 +462,4 @@ fn parse_rate_tuples(raw: &str) -> Vec<(u32, u64, u64)> {
             out.push((hits, period, penalty));
         }
     }
-    out
 }

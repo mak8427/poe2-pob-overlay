@@ -12,6 +12,7 @@ use gtk4::pango::EllipsizeMode;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Label, Orientation, PolicyType, ScrolledWindow, SizeGroup, SizeGroupMode,
+    Widget,
 };
 pub(crate) use poe2_core::fmt::{
     format_age_hours, format_price_alt, format_price_ex, format_price_range, format_wait_hours,
@@ -1258,6 +1259,33 @@ pub(crate) fn clear_box(b: &GtkBox) {
     }
 }
 
+/// Toggles a single CSS class only when its current presence differs from `active`,
+/// preventing redundant GTK style recalculations on periodic updates.
+#[inline]
+pub(crate) fn set_css_class(w: &impl IsA<Widget>, cls: &str, active: bool) {
+    if active {
+        if !w.has_css_class(cls) {
+            w.add_css_class(cls);
+        }
+    } else if w.has_css_class(cls) {
+        w.remove_css_class(cls);
+    }
+}
+
+/// Synchronizes a mutually exclusive set of CSS classes on `w` so only `active` (if any) is
+/// present, touching GTK CSS state only for classes whose membership actually changes.
+#[inline]
+pub(crate) fn sync_exclusive_css_class(
+    w: &impl IsA<Widget>,
+    classes: &[&str],
+    active: Option<&str>,
+) {
+    for &cls in classes {
+        let want = active == Some(cls);
+        set_css_class(w, cls, want);
+    }
+}
+
 pub(crate) fn rule() -> GtkBox {
     let r = GtkBox::new(Orientation::Horizontal, 0);
     r.add_css_class("rule");
@@ -1269,7 +1297,11 @@ pub(crate) fn section_header_with_tip(txt: &str, tips: &TooltipManager) -> Label
     l.set_xalign(0.0);
     l.set_ellipsize(EllipsizeMode::End);
     l.add_css_class("section-header");
-    tips.attach(&l, explain_section_header(txt));
+    let lw = l.downgrade();
+    tips.attach_dynamic(&l, move || {
+        lw.upgrade()
+            .map(|lbl| explain_section_header(lbl.text().as_str()))
+    });
     l
 }
 
@@ -1326,7 +1358,7 @@ pub(crate) fn new_table_grid(tips: &TooltipManager) -> StatTable {
                 _ => sg_diff.add_widget(&l),
             }
         }
-        tips.attach(&l, explain_table_column(txt));
+        tips.attach_lazy_key(&l, explain_table_column, txt);
         hdr.append(&l);
     }
     container.append(&hdr);

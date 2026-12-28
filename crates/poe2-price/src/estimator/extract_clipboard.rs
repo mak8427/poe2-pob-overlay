@@ -81,6 +81,7 @@ impl ItemFeatures {
 
         for raw_sec in raw.split("--------") {
             let mut in_rune_adv_block = false;
+            let mut prev_was_desecrated_hdr = false;
             let mut has_any = false;
             for line in raw_sec.lines().map(str::trim) {
                 if !line.is_empty() {
@@ -126,15 +127,19 @@ impl ItemFeatures {
                 let last_b = bytes[bytes.len() - 1];
                 if first_b == b'{' && last_b == b'}' {
                     in_rune_adv_block = contains_ascii_ci(line, "rune modifier");
+                    let is_desecrated_hdr = contains_ascii_ci(line, "desecrated prefix")
+                        || contains_ascii_ci(line, "desecrated suffix");
+                    prev_was_desecrated_hdr = is_desecrated_hdr;
                     if contains_ascii_ci(line, "prefix modifier")
                         || contains_ascii_ci(line, "suffix modifier")
-                        || contains_ascii_ci(line, "desecrated prefix")
-                        || contains_ascii_ci(line, "desecrated suffix")
+                        || is_desecrated_hdr
                     {
                         adv_block_count += 1;
                     }
                     continue;
                 }
+                let was_desecrated_hdr = prev_was_desecrated_hdr;
+                prev_was_desecrated_hdr = false;
                 if first_b == b'(' && last_b == b')' {
                     // Reminder text
                     continue;
@@ -144,7 +149,9 @@ impl ItemFeatures {
                     || line.eq_ignore_ascii_case("unrevealed desecrated prefix")
                     || line.eq_ignore_ascii_case("unrevealed desecrated suffix")
                 {
-                    unrevealed_desecrated_lines += 1;
+                    if !was_desecrated_hdr {
+                        unrevealed_desecrated_lines += 1;
+                    }
                     continue;
                 }
                 if line.eq_ignore_ascii_case("corrupted")
@@ -357,7 +364,7 @@ pub(super) fn affix_cap_for(
     usize::from(max_p) + usize::from(max_s)
 }
 
-pub(crate) fn parse_inline_req_level(rest: &str) -> Option<i64> {
+fn parse_inline_req_level(rest: &str) -> Option<i64> {
     for part in rest.split(',') {
         let p = part.trim();
         let mut saw_level = false;
@@ -427,22 +434,6 @@ pub(super) fn parse_damage_ranges_avg(s: &str) -> f64 {
 #[inline]
 pub(super) fn is_ignored_clean_mod(cleaned: &str) -> bool {
     starts_with_ascii_ci(cleaned, "bonded:") || starts_with_ascii_ci(cleaned, "grants skill:")
-}
-
-/// Returns `true` for PoE 2 `Bonded:` and `Grants Skill:` mod lines (case-insensitive after
-/// stripping Trade2 bracket markup and trailing tags).
-#[allow(dead_code)]
-pub(crate) fn is_ignored_special_mod(raw_line: &str) -> bool {
-    let trimmed = raw_line.trim();
-    if !trimmed.contains('[') && !trimmed.contains('(') {
-        return is_ignored_clean_mod(trimmed);
-    }
-    let mut b_stack = [0u8; 256];
-    let mut c_stack = [0u8; 256];
-    let mut b_buf = String::new();
-    let mut c_buf = String::new();
-    let cleaned = clean_mod_line_fast(trimmed, &mut b_stack, &mut c_stack, &mut b_buf, &mut c_buf);
-    is_ignored_clean_mod(cleaned)
 }
 
 #[inline]

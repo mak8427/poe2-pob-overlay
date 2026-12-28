@@ -241,6 +241,22 @@ impl CraftAbstractState {
     }
 
     #[inline]
+    pub(crate) const fn unpack_u64(v: u64) -> Self {
+        Self {
+            rarity: (v & 0xF) as u8,
+            target_mask: ((v >> 4) & 0xF) as u8,
+            frac_slot: ((v >> 8) & 0xF) as u8,
+            desec_state: ((v >> 12) & 0xF) as u8,
+            junk_p_low: ((v >> 16) & 0xF) as u8,
+            junk_p_high: ((v >> 20) & 0xF) as u8,
+            junk_s_low: ((v >> 24) & 0xF) as u8,
+            junk_s_high: ((v >> 28) & 0xF) as u8,
+            elem_lock: ((v >> 32) & 0xF) as u8,
+            blocked_target_mask: ((v >> 36) & 0xF) as u8,
+        }
+    }
+
+    #[inline]
     pub fn is_goal(self, k: usize) -> bool {
         let mask = if k == 0 {
             0
@@ -415,12 +431,10 @@ impl CraftAbstractState {
     }
 }
 
-/// Side-specific Whittling safety iLvl thresholds `(l_p, l_s, l_min)`.
+/// Whittling safety iLvl thresholds (`target_min_ilvl` per target and global `l_min`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SideCutoffs {
     pub target_min_ilvl: [u8; MAX_TARGETS],
-    pub l_p: u8,
-    pub l_s: u8,
     pub l_min: u8,
 }
 
@@ -430,9 +444,7 @@ pub(crate) fn compute_side_cutoffs_from_specs(
 ) -> SideCutoffs {
     let k = targets.len().min(MAX_TARGETS);
     let mut target_min_ilvl = [1u8; MAX_TARGETS];
-    let mut l_p = u8::MAX;
-    let mut l_s = u8::MAX;
-    let mut l_all = u8::MAX;
+    let mut l_min = u8::MAX;
 
     for i in 0..k {
         let eff = resolved_ilvls
@@ -451,34 +463,16 @@ pub(crate) fn compute_side_cutoffs_from_specs(
                 }
             });
         target_min_ilvl[i] = eff;
-        if eff < l_all {
-            l_all = eff;
-        }
-        match targets[i].affix_type {
-            AffixSlot::Prefix if eff < l_p => {
-                l_p = eff;
-            }
-            AffixSlot::Suffix if eff < l_s => {
-                l_s = eff;
-            }
-            _ => {}
+        if eff < l_min {
+            l_min = eff;
         }
     }
 
-    if l_all == u8::MAX {
-        l_all = 1;
+    if l_min == u8::MAX {
+        l_min = 1;
     }
-    if l_p == u8::MAX {
-        l_p = l_all;
-    }
-    if l_s == u8::MAX {
-        l_s = l_all;
-    }
-    let l_min = l_p.min(l_s);
     SideCutoffs {
         target_min_ilvl,
-        l_p,
-        l_s,
         l_min,
     }
 }

@@ -141,8 +141,12 @@ pub(super) fn wire(
 ) {
     let drag = GestureDrag::new();
     drag.set_button(1);
-    let begin = ui.clone();
+    let weak = ui.downgrade();
+    let begin = weak.clone();
     drag.connect_drag_begin(move |gesture, _, _| {
+        let Some(begin) = OverlayUi::upgrade(&begin) else {
+            return;
+        };
         let (tips, grip) = {
             let mut st = begin.state.borrow_mut();
             if st.resize_drag.is_some() {
@@ -198,10 +202,13 @@ pub(super) fn wire(
         tips.set_suppressed(true);
         grip.add_css_class("resizing");
     });
-    let update = ui.clone();
+    let update = weak.clone();
     drag.connect_drag_update(move |gesture, dx, dy| {
+        let Some(update_ui) = OverlayUi::upgrade(&update) else {
+            return;
+        };
         let win = {
-            let mut st = update.state.borrow_mut();
+            let mut st = update_ui.state.borrow_mut();
             let Some(d) = st.resize_drag.as_mut().filter(|d| d.corner == corner) else {
                 return;
             };
@@ -223,15 +230,23 @@ pub(super) fn wire(
         };
         let frame = update.clone();
         win.add_tick_callback(move |win, _| {
-            draw_frame(&frame, win, corner, model);
+            if let Some(frame_ui) = OverlayUi::upgrade(&frame) {
+                draw_frame(&frame_ui, win, corner, model);
+            }
             glib::ControlFlow::Break
         });
     });
-    let end = ui.clone();
+    let end = weak.clone();
     drag.connect_drag_end(move |gesture, dx, dy| {
-        finish(&end, corner, Some((gesture, model, (dx, dy))))
+        if let Some(end_ui) = OverlayUi::upgrade(&end) {
+            finish(&end_ui, corner, Some((gesture, model, (dx, dy))));
+        }
     });
-    drag.connect_cancel(move |_, _| finish(&ui, corner, None));
+    drag.connect_cancel(move |_, _| {
+        if let Some(cancel_ui) = OverlayUi::upgrade(&weak) {
+            finish(&cancel_ui, corner, None);
+        }
+    });
     handle.add_controller(drag);
 }
 

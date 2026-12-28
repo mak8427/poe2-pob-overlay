@@ -1,4 +1,3 @@
-#![allow(dead_code, unused_imports)]
 //! Clean-room MIT PoE 2 1.0 crafting engine (M0–M4).
 //!
 //! Public facade (`CraftService`) consumed by Stage 1B's native GTK4 `src/ui/craft_tab.rs`
@@ -102,9 +101,10 @@ pub use rules::{
     abyssal_echoes_optimal_stopping, abyssal_echoes_single_target_prob, alchemy_affix_splits,
     annul_removal_distribution, chaos_add_possible_slots, chaos_removal_distribution,
     collect_item_homogenising_tags, essence_has_group_collision, evaluate_fracturing_orb,
-    filter_homogenising_pool, filter_mods_with_floor_and_retention, mod_matches_abyssal_lord,
-    orb_level_floor, unveil_3_without_replacement_prob, validate_action,
-    validate_essence_with_pool,
+    filter_homogenising_pool, filter_homogenising_pool_with_pool,
+    filter_mods_with_floor_and_retention, mod_matches_abyssal_lord,
+    mod_matches_abyssal_lord_with_pool, orb_level_floor, unveil_3_without_replacement_prob,
+    validate_action, validate_essence_with_pool,
 };
 pub use sim::{
     CraftDatabase, CraftSimError, McVerificationReport, SplitMix64, VirtualBenchLogEntry,

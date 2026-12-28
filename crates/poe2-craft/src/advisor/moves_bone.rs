@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use super::NextMoveRecommendation;
-use super::moves_exalt::{effective_tags_without_mod, open_affix_slots, slot_list_label};
+use super::moves_exalt::{effective_tags_without_mod, slot_list_label};
 use super::prepared::{
     BoneScratch, PreparedMod, bone_unveil_prob_and_hit_val_prepared_scratch,
     filter_prepared_excluding_into, filter_prepared_refs_for_roll, format_targets_note_prepared,
@@ -18,6 +18,7 @@ use crate::rules::{
     DesecrateUnveilOmens, RulesConfig, SideOmen, abyssal_echoes_single_target_prob,
     mod_matches_abyssal_lord_with_pool, orb_level_floor, validate_action,
 };
+use crate::solver::CraftPlanAction;
 use crate::wallet::WalletState;
 use crate::weights::{ProbabilityEstimate, WeightProvenance, WeightTable};
 use poe2_core::text::clamp_prob;
@@ -194,7 +195,7 @@ pub(super) fn evaluate_abyssal_bones(
     rules_cfg: &RulesConfig,
     recs: &mut Vec<NextMoveRecommendation>,
 ) {
-    let Some(bone_noun) = abyssal_bone_noun_for_type(&item.item_type) else {
+    let Some(bone_noun) = CraftPlanAction::bone_noun_for_type(&item.item_type) else {
         return;
     };
     if item.has_desecrated() || prepared_bone.is_empty() {
@@ -279,15 +280,34 @@ pub(super) fn evaluate_abyssal_bones(
     let mut post_groups_stack: [&str; 8] = [""; 8];
     let mut bone_candidates: Vec<(f64, NextMoveRecommendation)> = Vec::new();
 
-    for (bone_tier, bone_name) in [
-        (AbyssalBoneTier::Gnawed, gnawed_bone_name.as_str()),
-        (AbyssalBoneTier::Preserved, pres_bone_name.as_str()),
-        (AbyssalBoneTier::Ancient, anc_bone_name.as_str()),
-    ] {
-        let floor = orb_level_floor(CurrencyOrb::AbyssalBone(bone_tier));
+    for &lord in &lord_options {
+        // Restrict pool to the Abyssal Lord's veiled mods ONCE per lord across all bone tiers & necro sides!
+        active_bone_pool.clear();
+        if let Some(l) = lord {
+            for &pm in prepared_bone {
+                if mod_matches_abyssal_lord_with_pool(pm.em.mod_entry, l, Some(pool)) {
+                    active_bone_pool.push(pm);
+                }
+            }
+        } else {
+            active_bone_pool.extend_from_slice(prepared_bone);
+        }
+        if active_bone_pool.is_empty() {
+            continue;
+        }
 
-        for &necro in &necro_sides {
-            for &lord in &lord_options {
+        for (bone_tier, bone_name) in [
+            (AbyssalBoneTier::Gnawed, gnawed_bone_name.as_str()),
+            (AbyssalBoneTier::Preserved, pres_bone_name.as_str()),
+            (AbyssalBoneTier::Ancient, anc_bone_name.as_str()),
+        ] {
+            let floor = orb_level_floor(CurrencyOrb::AbyssalBone(bone_tier));
+            // Full-item Bone `necro` dedup: per-`rem_idx` unveil outcome depends only on
+            // `(bone_tier, lord, rem_idx)`, so reuse lazily across `necro = None, Sinistral, Dextral`!
+            let mut full_rem_cache: [Option<(ProbabilityEstimate, f64, String)>; 8] =
+                Default::default();
+
+            for &necro in &necro_sides {
                 let action = CraftAction::DesecrateApply {
                     bone: bone_tier,
                     omens: DesecrateApplyOmens {
@@ -322,25 +342,10 @@ pub(super) fn evaluate_abyssal_bones(
                     continue;
                 }
 
-                // Restrict pool to the Abyssal Lord's veiled mods when a Lord omen is active.
-                active_bone_pool.clear();
-                if let Some(l) = lord {
-                    for &pm in prepared_bone {
-                        if mod_matches_abyssal_lord_with_pool(pm.em.mod_entry, l, Some(pool)) {
-                            active_bone_pool.push(pm);
-                        }
-                    }
-                } else {
-                    active_bone_pool.extend_from_slice(prepared_bone);
-                }
-                if active_bone_pool.is_empty() {
-                    continue;
-                }
-
                 let (p3_est, echoes_est, avg_hit_val, gain_note, risk_penalty, risk_note) =
                     if is_full {
                         // Full-item Abyssal Bone: average unveil over EACH removable mod index with
-                        // THAT removed mod's group and `added_tags` removed!
+                        // THAT removed mod's group and `added_tags` removed (cached across necro modes!).
                         let mut rem_indices: [usize; 8] = [0; 8];
                         let mut rem_len = 0usize;
                         for m in &item.explicit_mods {
@@ -369,60 +374,29 @@ pub(super) fn evaluate_abyssal_bones(
                         let mut rem_val_sum = 0.0f64;
 
                         for (step_idx, &rem_idx) in rem_indices[..rem_len].iter().enumerate() {
-                            let rem_mod = &item.explicit_mods[rem_idx];
                             rem_val_sum += existing_values.get(rem_idx).copied().unwrap_or(0.0);
-                            let mut pg_len = 0usize;
-                            for (i, m) in item.explicit_mods.iter().enumerate() {
-                                if i != rem_idx
-                                    && !m.group.is_empty()
-                                    && pg_len < post_groups_stack.len()
-                                {
-                                    post_groups_stack[pg_len] = m.group.as_str();
-                                    pg_len += 1;
-                                }
-                            }
-                            let post_groups = &post_groups_stack[..pg_len];
-                            let unveil_slots = match rem_mod.slot {
-                                AffixSlot::Prefix => [AffixSlot::Prefix],
-                                AffixSlot::Suffix => [AffixSlot::Suffix],
-                                _ => [AffixSlot::Prefix],
-                            };
-
-                            let (p_i, val_i, note_i) = if rem_mod.added_tags.is_empty() {
-                                filter_prepared_excluding_into(
-                                    active_bone_pool.iter().copied(),
-                                    post_groups,
-                                    &unveil_slots,
-                                    floor,
-                                    true,
-                                    &mut filt_buf,
-                                );
-                                let (pi, vi) = bone_unveil_prob_and_hit_val_prepared_scratch(
-                                    &filt_buf,
-                                    &mut bone_scratch,
-                                );
-                                let n = if step_idx == 0 {
-                                    Some(format_targets_note_prepared(&filt_buf))
-                                } else {
-                                    None
-                                };
-                                (pi, vi, n)
-                            } else {
-                                let prep =
-                                    post_removal_bone_mods[rem_idx].as_deref().unwrap_or(&[]);
-                                if let Some(l) = lord {
-                                    lord_post_refs.clear();
-                                    for pm in prep.iter() {
-                                        if mod_matches_abyssal_lord_with_pool(
-                                            pm.em.mod_entry,
-                                            l,
-                                            Some(pool),
-                                        ) {
-                                            lord_post_refs.push(pm);
-                                        }
+                            if rem_idx < full_rem_cache.len() && full_rem_cache[rem_idx].is_none() {
+                                let rem_mod = &item.explicit_mods[rem_idx];
+                                let mut pg_len = 0usize;
+                                for (i, m) in item.explicit_mods.iter().enumerate() {
+                                    if i != rem_idx
+                                        && !m.group.is_empty()
+                                        && pg_len < post_groups_stack.len()
+                                    {
+                                        post_groups_stack[pg_len] = m.group.as_str();
+                                        pg_len += 1;
                                     }
+                                }
+                                let post_groups = &post_groups_stack[..pg_len];
+                                let unveil_slots = match rem_mod.slot {
+                                    AffixSlot::Prefix => [AffixSlot::Prefix],
+                                    AffixSlot::Suffix => [AffixSlot::Suffix],
+                                    _ => [AffixSlot::Prefix],
+                                };
+
+                                if rem_mod.added_tags.is_empty() {
                                     filter_prepared_excluding_into(
-                                        lord_post_refs.iter().copied(),
+                                        active_bone_pool.iter().copied(),
                                         post_groups,
                                         &unveil_slots,
                                         floor,
@@ -430,38 +404,59 @@ pub(super) fn evaluate_abyssal_bones(
                                         &mut filt_buf,
                                     );
                                 } else {
-                                    filter_prepared_excluding_into(
-                                        prep,
-                                        post_groups,
-                                        &unveil_slots,
-                                        floor,
-                                        true,
-                                        &mut filt_buf,
-                                    );
+                                    let prep =
+                                        post_removal_bone_mods[rem_idx].as_deref().unwrap_or(&[]);
+                                    if let Some(l) = lord {
+                                        lord_post_refs.clear();
+                                        for pm in prep.iter() {
+                                            if mod_matches_abyssal_lord_with_pool(
+                                                pm.em.mod_entry,
+                                                l,
+                                                Some(pool),
+                                            ) {
+                                                lord_post_refs.push(pm);
+                                            }
+                                        }
+                                        filter_prepared_excluding_into(
+                                            lord_post_refs.iter().copied(),
+                                            post_groups,
+                                            &unveil_slots,
+                                            floor,
+                                            true,
+                                            &mut filt_buf,
+                                        );
+                                    } else {
+                                        filter_prepared_excluding_into(
+                                            prep,
+                                            post_groups,
+                                            &unveil_slots,
+                                            floor,
+                                            true,
+                                            &mut filt_buf,
+                                        );
+                                    }
                                 }
                                 let (pi, vi) = bone_unveil_prob_and_hit_val_prepared_scratch(
                                     &filt_buf,
                                     &mut bone_scratch,
                                 );
-                                let n = if step_idx == 0 {
-                                    Some(format_targets_note_prepared(&filt_buf))
-                                } else {
-                                    None
-                                };
-                                (pi, vi, n)
-                            };
+                                let note = format_targets_note_prepared(&filt_buf);
+                                full_rem_cache[rem_idx] = Some((pi, vi, note));
+                            }
 
-                            p3_mid += p_rem * p_i.mid;
-                            p3_lo += p_rem * p_i.low;
-                            p3_hi += p_rem * p_i.high;
-                            ec_mid += p_rem * abyssal_echoes_single_target_prob(p_i.mid);
-                            ec_lo += p_rem * abyssal_echoes_single_target_prob(p_i.low);
-                            ec_hi += p_rem * abyssal_echoes_single_target_prob(p_i.high);
-                            hit_val_weighted += p_rem * p_i.mid * val_i;
-                            hit_prob_sum += p_rem * p_i.mid;
-                            prov = prov.combine(p_i.provenance);
-                            if let Some(n) = note_i {
-                                sample_note = n;
+                            if let Some((p_i, val_i, ref note_i)) = full_rem_cache[rem_idx] {
+                                p3_mid += p_rem * p_i.mid;
+                                p3_lo += p_rem * p_i.low;
+                                p3_hi += p_rem * p_i.high;
+                                ec_mid += p_rem * abyssal_echoes_single_target_prob(p_i.mid);
+                                ec_lo += p_rem * abyssal_echoes_single_target_prob(p_i.low);
+                                ec_hi += p_rem * abyssal_echoes_single_target_prob(p_i.high);
+                                hit_val_weighted += p_rem * p_i.mid * val_i;
+                                hit_prob_sum += p_rem * p_i.mid;
+                                prov = prov.combine(p_i.provenance);
+                                if step_idx == 0 {
+                                    sample_note = note_i.clone();
+                                }
                             }
                         }
 
@@ -498,7 +493,7 @@ pub(super) fn evaluate_abyssal_bones(
                         let allowed_slots = match necro {
                             Some(SideOmen::Sinistral) => vec![AffixSlot::Prefix],
                             Some(SideOmen::Dextral) => vec![AffixSlot::Suffix],
-                            None => open_affix_slots(item),
+                            None => item.open_affix_slots(),
                         };
                         if allowed_slots.is_empty() {
                             continue;
@@ -672,17 +667,4 @@ pub(super) fn evaluate_abyssal_bones(
 
     bone_candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
     recs.extend(bone_candidates.into_iter().take(2).map(|(_, r)| r));
-}
-
-pub(super) fn abyssal_bone_noun_for_type(item_type: &str) -> Option<&'static str> {
-    match item_type.trim() {
-        "Body Armour" | "Helmet" | "Gloves" | "Boots" | "Shield" | "Focus" => Some("Rib"),
-        "Ring" | "Amulet" | "Belt" => Some("Collarbone"),
-        "Wand" | "Staff" | "Sceptre" | "Bow" | "Crossbow" | "Quiver" | "One Hand Sword"
-        | "Two Hand Sword" | "One Hand Axe" | "Two Hand Axe" | "One Hand Mace"
-        | "Two Hand Mace" | "Quarterstaff" | "Spear" | "Dagger" | "Claw" | "Flail" | "Talisman" => {
-            Some("Jawbone")
-        }
-        _ => None,
-    }
 }

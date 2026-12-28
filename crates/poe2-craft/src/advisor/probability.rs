@@ -73,8 +73,33 @@ pub fn greater_exaltation_hit_prob_at_alpha(
     side: Option<SideOmen>,
     base_effective_tags: &HashSet<&str>,
 ) -> f64 {
-    greater_exaltation_hit_prob_at_alpha_inner(
+    greater_exaltation_hit_prob_at_alpha_with_pool(
         None,
+        pool_mods,
+        is_target,
+        mod_weights,
+        open_prefixes,
+        open_suffixes,
+        side,
+        base_effective_tags,
+    )
+}
+
+/// Pool-aware version of `greater_exaltation_hit_prob_at_alpha` reading interned `added_tags`
+/// and eligibility rules from `pool` when available.
+#[allow(clippy::too_many_arguments)]
+pub fn greater_exaltation_hit_prob_at_alpha_with_pool(
+    pool: Option<&CraftPool>,
+    pool_mods: &[EligibleMod<'_>],
+    is_target: &[bool],
+    mod_weights: &[f64],
+    open_prefixes: u8,
+    open_suffixes: u8,
+    side: Option<SideOmen>,
+    base_effective_tags: &HashSet<&str>,
+) -> f64 {
+    greater_exaltation_hit_prob_at_alpha_inner(
+        pool,
         pool_mods,
         is_target,
         mod_weights,
@@ -412,6 +437,33 @@ pub fn greater_exaltation_hit_prob_with_range(
     weights: &WeightTable,
     base_bucket: &str,
 ) -> ProbabilityEstimate {
+    greater_exaltation_hit_prob_with_range_with_pool(
+        None,
+        pool_mods,
+        is_target,
+        open_prefixes,
+        open_suffixes,
+        side,
+        base_effective_tags,
+        weights,
+        base_bucket,
+    )
+}
+
+/// Pool-aware version of `greater_exaltation_hit_prob_with_range` reading interned `added_tags`
+/// and eligibility rules from `pool` when available.
+#[allow(clippy::too_many_arguments)]
+pub fn greater_exaltation_hit_prob_with_range_with_pool(
+    pool: Option<&CraftPool>,
+    pool_mods: &[EligibleMod<'_>],
+    is_target: &[bool],
+    open_prefixes: u8,
+    open_suffixes: u8,
+    side: Option<SideOmen>,
+    base_effective_tags: &HashSet<&str>,
+    weights: &WeightTable,
+    base_bucket: &str,
+) -> ProbabilityEstimate {
     if pool_mods.is_empty() || !is_target.iter().any(|&t| t) {
         return ProbabilityEstimate::deterministic(0.0);
     }
@@ -421,7 +473,8 @@ pub fn greater_exaltation_hit_prob_with_range(
 
     let (w_mid, calibrated) =
         collect_weights_and_calibration(pool_mods, is_target, weights, base_bucket, ALPHA_MID);
-    let p_mid = greater_exaltation_hit_prob_at_alpha(
+    let p_mid = greater_exaltation_hit_prob_at_alpha_inner(
+        pool,
         pool_mods,
         is_target,
         &w_mid,
@@ -442,7 +495,8 @@ pub fn greater_exaltation_hit_prob_with_range(
             .zip(is_target.iter())
             .map(|(&w, &t)| if t { w * 1.15 } else { w * 0.85 })
             .collect();
-        let p_low = greater_exaltation_hit_prob_at_alpha(
+        let p_low = greater_exaltation_hit_prob_at_alpha_inner(
+            pool,
             pool_mods,
             is_target,
             &w_lo_pert,
@@ -451,7 +505,8 @@ pub fn greater_exaltation_hit_prob_with_range(
             side,
             base_effective_tags,
         );
-        let p_high = greater_exaltation_hit_prob_at_alpha(
+        let p_high = greater_exaltation_hit_prob_at_alpha_inner(
+            pool,
             pool_mods,
             is_target,
             &w_hi_pert,
@@ -469,7 +524,8 @@ pub fn greater_exaltation_hit_prob_with_range(
     } else {
         let w_lo = collect_alpha_sweep_weights(pool_mods, weights, base_bucket, ALPHA_LO);
         let w_hi = collect_alpha_sweep_weights(pool_mods, weights, base_bucket, ALPHA_HI);
-        let p_lo = greater_exaltation_hit_prob_at_alpha(
+        let p_lo = greater_exaltation_hit_prob_at_alpha_inner(
+            pool,
             pool_mods,
             is_target,
             &w_lo,
@@ -478,7 +534,8 @@ pub fn greater_exaltation_hit_prob_with_range(
             side,
             base_effective_tags,
         );
-        let p_hi = greater_exaltation_hit_prob_at_alpha(
+        let p_hi = greater_exaltation_hit_prob_at_alpha_inner(
+            pool,
             pool_mods,
             is_target,
             &w_hi,

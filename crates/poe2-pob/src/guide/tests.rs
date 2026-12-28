@@ -47,7 +47,7 @@ fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
 }
 
 fn item_has_affix(mods: &str, meta: &ItemMeta, target: &str) -> bool {
-    let mut pos_lines = Vec::new();
+    let mut pos_buf = String::new();
     let mut resist_union = 0u8;
     for l in mods.lines() {
         let trimmed = l.trim();
@@ -57,10 +57,13 @@ fn item_has_affix(mods: &str, meta: &ItemMeta, target: &str) -> bool {
         let low = trimmed.to_lowercase();
         if !poe2_core::affix::is_downside_mod(&low) {
             resist_union |= extract_resist_mask(&low);
-            pos_lines.push(low);
+            if !pos_buf.is_empty() {
+                pos_buf.push('\n');
+            }
+            pos_buf.push_str(&low);
         }
     }
-    item_has_affix_preparsed(&pos_lines, resist_union, meta, target)
+    item_has_affix_preparsed(&pos_buf, resist_union, meta, target)
 }
 
 #[test]
@@ -1588,4 +1591,73 @@ Rattling Sceptre
     let ids = load_pob_tree_string_ids_from_dir(&tmp_root);
     let _ = fs::remove_dir_all(&tmp_root);
     assert_eq!(ids.get("testnode"), Some(&3));
+}
+
+#[test]
+fn r9_10_maxroll_null_primary_weapon_falls_back_to_weapon2_and_rejects_bad_headers() {
+    let payload = serde_json::json!({
+        "name": "Weapon Swap Test",
+        "data": {
+            "items": {
+                "200": {
+                    "rarity": "Rare",
+                    "name": "Swap Crossbow",
+                    "properties": { "physical_dps": 450.0 },
+                    "explicit": []
+                },
+                "201": {
+                    "rarity": "Rare",
+                    "name": "Swap Focus",
+                    "properties": { "energy_shield": 280.0 },
+                    "explicit": []
+                }
+            },
+            "profiles": [{
+                "name": "Endgame",
+                "equipment": {
+                    "active": 0,
+                    "variants": [{
+                        "items": {
+                            "Weapon1": null,
+                            "Weapon2": "200",
+                            "Offhand1": "999_missing",
+                            "Offhand2": 201
+                        }
+                    }]
+                }
+            }]
+        }
+    });
+    let guide = parse_maxroll_planner_json(&payload, "https://maxroll.gg/poe2/planner/test")
+        .expect("parse maxroll planner with null Weapon1");
+    let slot_affixes = &guide.stages[0].slot_affixes;
+    assert!(
+        slot_affixes
+            .get("Weapon 1")
+            .is_some_and(|v| v.iter().any(|a| a == "Physical Damage")),
+        "Weapon2 must populate Weapon 1 when Weapon1 is null: {slot_affixes:?}"
+    );
+    assert!(
+        slot_affixes
+            .get("Weapon 2")
+            .is_some_and(|v| v.iter().any(|a| a == "Energy Shield")),
+        "Offhand2 must populate Weapon 2 when Offhand1 is missing from items: {slot_affixes:?}"
+    );
+
+    // R3-8b: reject malformed HTTP header names before running curl
+    for bad_name in [
+        "",
+        "@file",
+        "Bad:Name",
+        "Bad Name",
+        "Bad\rName",
+        "Bad\x00Name",
+    ] {
+        let err = http_get("https://pobb.in/pob/abc123", &[(bad_name, "ok")])
+            .expect_err("invalid header name must be rejected");
+        assert!(
+            err.to_string().contains("invalid HTTP header name"),
+            "unexpected error for {bad_name:?}: {err}"
+        );
+    }
 }

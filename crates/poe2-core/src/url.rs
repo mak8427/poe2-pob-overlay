@@ -23,9 +23,18 @@ pub fn percent_encode_component(s: &str) -> String {
 }
 
 pub fn curl_escape_cfg(s: &str) -> String {
-    s.replace(['\r', '\n', '\0'], "")
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii_control() {
+            continue;
+        }
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 #[inline]
@@ -169,4 +178,24 @@ pub fn is_safe_open_url(url: &str) -> bool {
         || is_safe_weighted_trade_url(url)
         || is_safe_wiki_url(url)
         || is_safe_forum_url(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curl_escape_cfg_strips_all_ascii_control_chars_and_escapes_quotes_backslashes() {
+        let mut raw = String::from("ok");
+        for b in 0u8..=0x1F {
+            raw.push(b as char);
+        }
+        raw.push(0x7F as char);
+        raw.push_str(r#"a"b\c"#);
+        raw.push_str("—é");
+
+        let escaped = curl_escape_cfg(&raw);
+        assert_eq!(escaped, r#"oka\"b\\c—é"#);
+        assert!(!escaped.chars().any(|c| c.is_ascii_control()));
+    }
 }

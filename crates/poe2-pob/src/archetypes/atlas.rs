@@ -6,7 +6,7 @@ use super::{BuildArchetype, BuildArchetypeAtlas};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-const EMBEDDED_ATLAS_JSON: &str = include_str!(concat!(
+static EMBEDDED_ATLAS_JSON: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../assets/builds/poe2_archetypes.json"
 ));
@@ -22,19 +22,259 @@ pub(super) const DEF_EVASION: u8 = 1 << 4;
 pub(super) const DEF_MOM: u8 = 1 << 5;
 pub(super) const DEF_BLOCK: u8 = 1 << 6;
 
+pub(super) const DEMAND_AFFIX_COUNT: usize = 46;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum DemandAffixKey {
+    Pdps = 0,
+    Edps = 1,
+    Armour = 2,
+    Evasion = 3,
+    Es = 4,
+    Block = 5,
+    Spirit = 6,
+    Life = 7,
+    Mana = 8,
+    EleRes = 9,
+    ChaosRes = 10,
+    Ms = 11,
+    MeleeLvls = 12,
+    SpellLvls = 13,
+    ProjLvls = 14,
+    MinionLvls = 15,
+    AllLvls = 16,
+    AtkSpd = 17,
+    CastSpd = 18,
+    Crit = 19,
+    CritDmg = 20,
+    SpellDmg = 21,
+    ExtraDmg = 22,
+    FlatAtk = 23,
+    Accuracy = 24,
+    Aoe = 25,
+    ProjSpd = 26,
+    ManaReg = 27,
+    LifeReg = 28,
+    Leech = 29,
+    Str = 30,
+    Dex = 31,
+    Int = 32,
+    Attrs = 33,
+    Rarity = 34,
+    LightRad = 35,
+    Thorns = 36,
+    MinionDmg = 37,
+    Trap = 38,
+    Ailment = 39,
+    Cdr = 40,
+    CharmSlot = 41,
+    StunBrk = 42,
+    Dur = 43,
+    ArmourEle = 44,
+    Sockets = 45,
+}
+
+impl DemandAffixKey {
+    #[inline]
+    pub(super) fn from_str(k: &str) -> Option<Self> {
+        match k {
+            "pdps" => Some(Self::Pdps),
+            "edps" => Some(Self::Edps),
+            "armour" => Some(Self::Armour),
+            "evasion" => Some(Self::Evasion),
+            "es" => Some(Self::Es),
+            "block" => Some(Self::Block),
+            "spirit" => Some(Self::Spirit),
+            "life" => Some(Self::Life),
+            "mana" => Some(Self::Mana),
+            "ele_res" => Some(Self::EleRes),
+            "chaos_res" => Some(Self::ChaosRes),
+            "ms" => Some(Self::Ms),
+            "melee_lvls" => Some(Self::MeleeLvls),
+            "spell_lvls" => Some(Self::SpellLvls),
+            "proj_lvls" => Some(Self::ProjLvls),
+            "minion_lvls" => Some(Self::MinionLvls),
+            "all_lvls" => Some(Self::AllLvls),
+            "atk_spd" => Some(Self::AtkSpd),
+            "cast_spd" => Some(Self::CastSpd),
+            "crit" => Some(Self::Crit),
+            "crit_dmg" => Some(Self::CritDmg),
+            "spell_dmg" => Some(Self::SpellDmg),
+            "extra_dmg" => Some(Self::ExtraDmg),
+            "flat_atk" => Some(Self::FlatAtk),
+            "accuracy" => Some(Self::Accuracy),
+            "aoe" => Some(Self::Aoe),
+            "proj_spd" => Some(Self::ProjSpd),
+            "mana_reg" => Some(Self::ManaReg),
+            "life_reg" => Some(Self::LifeReg),
+            "leech" => Some(Self::Leech),
+            "str" => Some(Self::Str),
+            "dex" => Some(Self::Dex),
+            "int" => Some(Self::Int),
+            "attrs" => Some(Self::Attrs),
+            "rarity" => Some(Self::Rarity),
+            "light_rad" => Some(Self::LightRad),
+            "thorns" => Some(Self::Thorns),
+            "minion_dmg" => Some(Self::MinionDmg),
+            "trap" => Some(Self::Trap),
+            "ailment" => Some(Self::Ailment),
+            "cdr" => Some(Self::Cdr),
+            "charm_slot" => Some(Self::CharmSlot),
+            "stun_brk" => Some(Self::StunBrk),
+            "dur" => Some(Self::Dur),
+            "armour_ele" => Some(Self::ArmourEle),
+            "sockets" => Some(Self::Sockets),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pdps => "pdps",
+            Self::Edps => "edps",
+            Self::Armour => "armour",
+            Self::Evasion => "evasion",
+            Self::Es => "es",
+            Self::Block => "block",
+            Self::Spirit => "spirit",
+            Self::Life => "life",
+            Self::Mana => "mana",
+            Self::EleRes => "ele_res",
+            Self::ChaosRes => "chaos_res",
+            Self::Ms => "ms",
+            Self::MeleeLvls => "melee_lvls",
+            Self::SpellLvls => "spell_lvls",
+            Self::ProjLvls => "proj_lvls",
+            Self::MinionLvls => "minion_lvls",
+            Self::AllLvls => "all_lvls",
+            Self::AtkSpd => "atk_spd",
+            Self::CastSpd => "cast_spd",
+            Self::Crit => "crit",
+            Self::CritDmg => "crit_dmg",
+            Self::SpellDmg => "spell_dmg",
+            Self::ExtraDmg => "extra_dmg",
+            Self::FlatAtk => "flat_atk",
+            Self::Accuracy => "accuracy",
+            Self::Aoe => "aoe",
+            Self::ProjSpd => "proj_spd",
+            Self::ManaReg => "mana_reg",
+            Self::LifeReg => "life_reg",
+            Self::Leech => "leech",
+            Self::Str => "str",
+            Self::Dex => "dex",
+            Self::Int => "int",
+            Self::Attrs => "attrs",
+            Self::Rarity => "rarity",
+            Self::LightRad => "light_rad",
+            Self::Thorns => "thorns",
+            Self::MinionDmg => "minion_dmg",
+            Self::Trap => "trap",
+            Self::Ailment => "ailment",
+            Self::Cdr => "cdr",
+            Self::CharmSlot => "charm_slot",
+            Self::StunBrk => "stun_brk",
+            Self::Dur => "dur",
+            Self::ArmourEle => "armour_ele",
+            Self::Sockets => "sockets",
+        }
+    }
+
+    #[inline]
+    pub(super) const fn is_chase_anchor(self) -> bool {
+        matches!(
+            self,
+            Self::MeleeLvls
+                | Self::SpellLvls
+                | Self::ProjLvls
+                | Self::MinionLvls
+                | Self::AllLvls
+                | Self::Spirit
+                | Self::Ms
+                | Self::Pdps
+                | Self::Edps
+                | Self::ArmourEle
+                | Self::LightRad
+                | Self::Trap
+                | Self::Attrs
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DenseAffixTable {
+    pub(super) vals: [f64; DEMAND_AFFIX_COUNT],
+    pub(super) present: u64,
+}
+
+impl DenseAffixTable {
+    pub(super) fn from_map(map: &HashMap<String, f64>) -> Self {
+        let mut vals = [0.0f64; DEMAND_AFFIX_COUNT];
+        let mut present = 0u64;
+        for (k, &v) in map {
+            if let Some(dk) = DemandAffixKey::from_str(k) {
+                let idx = dk as usize;
+                vals[idx] = v;
+                present |= 1u64 << idx;
+            }
+        }
+        Self { vals, present }
+    }
+
+    #[inline]
+    pub(super) fn get_exact(&self, key: DemandAffixKey) -> f64 {
+        let idx = key as usize;
+        if (self.present & (1u64 << idx)) != 0 {
+            self.vals[idx]
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    pub(super) fn lookup(&self, key: DemandAffixKey) -> f64 {
+        let idx = key as usize;
+        if (self.present & (1u64 << idx)) != 0 {
+            return self.vals[idx];
+        }
+        match key {
+            DemandAffixKey::MeleeLvls
+            | DemandAffixKey::SpellLvls
+            | DemandAffixKey::ProjLvls
+            | DemandAffixKey::MinionLvls => self.get_exact(DemandAffixKey::AllLvls),
+            DemandAffixKey::AllLvls => self
+                .get_exact(DemandAffixKey::MeleeLvls)
+                .max(self.get_exact(DemandAffixKey::SpellLvls))
+                .max(self.get_exact(DemandAffixKey::ProjLvls))
+                .max(self.get_exact(DemandAffixKey::MinionLvls)),
+            DemandAffixKey::Str | DemandAffixKey::Dex | DemandAffixKey::Int => {
+                self.get_exact(DemandAffixKey::Attrs)
+            }
+            _ => 0.0,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct SynthCombo {
     pub(super) role: &'static str,
     pub(super) weight: f64,
-    pub(super) affixes: [&'static str; 4],
+    pub(super) affixes: [DemandAffixKey; 4],
     pub(super) len: usize,
 }
 
 impl SynthCombo {
     #[inline]
-    pub(super) fn affixes(&self) -> &[&'static str] {
+    pub(super) fn affixes(&self) -> &[DemandAffixKey] {
         &self.affixes[..self.len]
     }
+}
+
+pub(super) struct IndexedSlotCombo {
+    pub(super) role: &'static str,
+    pub(super) weight: f64,
+    pub(super) affixes: Vec<DemandAffixKey>,
 }
 
 pub(super) struct IndexedArchetype {
@@ -48,6 +288,7 @@ pub(super) struct IndexedArchetype {
     pub(super) def_bits: u8,
     pub(super) tie_break: f64,
     pub(super) synth_combos: [Option<SynthCombo>; 8],
+    pub(super) slot_combos: HashMap<&'static str, Vec<IndexedSlotCombo>>,
 }
 
 pub(super) struct AtlasIndex {
@@ -222,6 +463,38 @@ impl AtlasIndex {
                 }
             }
 
+            let mut slot_combos: HashMap<&'static str, Vec<IndexedSlotCombo>> =
+                HashMap::with_capacity(arch.slot_affix_combos.len());
+            for (cat, combos) in &arch.slot_affix_combos {
+                let mut indexed = Vec::with_capacity(combos.len());
+                let mut all_known = true;
+                for sc in combos {
+                    let mut keys = Vec::with_capacity(sc.affixes().len());
+                    for af in sc.affixes() {
+                        if let Some(dk) = DemandAffixKey::from_str(af) {
+                            keys.push(dk);
+                        } else {
+                            all_known = false;
+                            break;
+                        }
+                    }
+                    if !all_known {
+                        break;
+                    }
+                    keys.shrink_to_fit();
+                    indexed.push(IndexedSlotCombo {
+                        role: sc.role(),
+                        weight: sc.weight(),
+                        affixes: keys,
+                    });
+                }
+                if all_known {
+                    indexed.shrink_to_fit();
+                    slot_combos.insert(cat.as_str(), indexed);
+                }
+            }
+            slot_combos.shrink_to_fit();
+
             let mut entry = IndexedArchetype {
                 primary_skills_norm: arch
                     .primary_skills
@@ -262,6 +535,7 @@ impl AtlasIndex {
                 def_bits,
                 tie_break: (arch.meta_share_pct.max(0.0).sqrt() * 0.35).min(1.5),
                 synth_combos,
+                slot_combos,
             };
             entry.primary_skills_norm.shrink_to_fit();
             entry.support_tags_norm.shrink_to_fit();

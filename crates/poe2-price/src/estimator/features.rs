@@ -174,6 +174,16 @@ impl ItemFeatures {
     fn for_each_relevant_feature(
         &self,
         other: Option<&Self>,
+        visit: impl FnMut(f64, f64, f64, f64),
+    ) {
+        self.for_each_relevant_feature_with_arch(self.archetype(), other, visit);
+    }
+
+    #[inline]
+    fn for_each_relevant_feature_with_arch(
+        &self,
+        arch: ItemArchetype,
+        other: Option<&Self>,
         mut visit: impl FnMut(f64, f64, f64, f64),
     ) {
         let mut emit = |a: f64, b: f64, scale: f64, weight: f64| {
@@ -193,7 +203,7 @@ impl ItemFeatures {
             };
         }
 
-        match self.archetype() {
+        match arch {
             ItemArchetype::Boots => {
                 p!(move_speed, 35.0, 3.0);
                 p!(life, 120.0, 2.0);
@@ -383,9 +393,10 @@ impl ItemFeatures {
     /// Weighted normalized L2 distance across category-relevant features, ignoring irrelevant
     /// stats (like pDPS on boots or Armour on rings).
     pub fn feature_distance(&self, other: &ItemFeatures) -> f64 {
+        let arch = self.archetype();
         let mut sq_sum = 0.0f64;
         let mut active_w = 0.0f64;
-        self.for_each_relevant_feature(Some(other), |a, b, scale, weight| {
+        self.for_each_relevant_feature_with_arch(arch, Some(other), |a, b, scale, weight| {
             if a > 0.0 || b > 0.0 {
                 let diff = (a - b) / scale;
                 sq_sum += weight * diff * diff;
@@ -407,7 +418,7 @@ impl ItemFeatures {
             && !other.base_type.is_empty()
             && !self.base_type.eq_ignore_ascii_case(&other.base_type)
             && matches!(
-                self.archetype(),
+                arch,
                 ItemArchetype::MartialWeapon
                     | ItemArchetype::CasterWeapon
                     | ItemArchetype::BodyArmour
@@ -425,6 +436,11 @@ impl ItemFeatures {
     /// Pure-arithmetic 46-dimensional nonlinear PoE 2 feature vector matching
     /// `tests/train_pricing_model.py::extract_nonlinear_features` bit-for-bit.
     pub fn nonlinear_features(&self) -> [f64; N_NONLINEAR_FEATS] {
+        self.nonlinear_features_with_quality(self.quality_score())
+    }
+
+    /// Computes [`Self::nonlinear_features`] reusing a precomputed `quality_score()`.
+    pub(super) fn nonlinear_features_with_quality(&self, qual: f64) -> [f64; N_NONLINEAR_FEATS] {
         let ilvl_a = ((self.ilvl as f64) - 65.0).max(0.0);
         let ilvl_ge81 = if self.ilvl >= 81 { 1.0 } else { 0.0 };
         let sock = self.sockets.max(0) as f64;
@@ -450,7 +466,7 @@ impl ItemFeatures {
         let open_af = non_neg_finite(self.open_affixes);
         let full6 = if open_af <= 0.5 { 1.0 } else { 0.0 };
         let corr = if self.is_uncraftable() { 1.0 } else { 0.0 };
-        let qual = non_neg_finite(self.quality_score());
+        let qual = non_neg_finite(qual);
         let blk_19 = (blk - 19.0).max(0.0);
 
         [
@@ -458,15 +474,15 @@ impl ItemFeatures {
             ilvl_ge81,
             sock,
             sock_ge2,
-            pdps.ln_1p(),
-            edps.ln_1p(),
-            arm.ln_1p(),
-            eva.ln_1p(),
-            es.ln_1p(),
+            ln_1p_pos(pdps),
+            ln_1p_pos(edps),
+            ln_1p_pos(arm),
+            ln_1p_pos(eva),
+            ln_1p_pos(es),
             blk_a / 15.0,
             spi / 45.0,
             life / 100.0,
-            mana.ln_1p(),
+            ln_1p_pos(mana),
             eres / 90.0,
             cres / 30.0,
             ms / 30.0,
@@ -605,6 +621,12 @@ impl ItemFeatures {
     }
 }
 
+#[inline]
 fn non_neg_finite(v: f64) -> f64 {
     if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+#[inline]
+fn ln_1p_pos(v: f64) -> f64 {
+    if v > 0.0 { v.ln_1p() } else { 0.0 }
 }

@@ -1437,26 +1437,24 @@ fn prob_all_in_subset(subset_weights: &[f64], total_w: f64, draws: usize) -> f64
             clamp_prob(acc)
         }
         _ => {
-            // O(k^2) exact formula instead of O(k^3) by pre-summing the 3rd draw `(sub_sum - wi - wj)`!
+            // Upper-triangle O(k*(k-1)/2) exact Plackett-Luce formula combining (i,j) and (j,i).
+            let inv_total = 1.0 / total_w;
             let mut acc = 0.0;
-            for (i, &wi) in subset_weights.iter().enumerate() {
-                let p1 = wi / total_w;
-                let rem1 = total_w - wi;
-                if rem1 <= 0.0 {
-                    continue;
-                }
-                for (j, &wj) in subset_weights.iter().enumerate() {
-                    if j == i {
-                        continue;
-                    }
-                    let rem2 = rem1 - wj;
+            for i in 0..k {
+                let wi = subset_weights[i];
+                let rem1_i = total_w - wi;
+                let inv_rem1_i = if rem1_i > 0.0 { 1.0 / rem1_i } else { 0.0 };
+                for &wj in &subset_weights[(i + 1)..k] {
+                    let rem2 = rem1_i - wj;
                     if rem2 <= 0.0 {
                         continue;
                     }
-                    acc += p1 * (wj / rem1) * ((sub_sum - wi - wj) / rem2);
+                    let rem1_j = total_w - wj;
+                    let inv_rem1_j = if rem1_j > 0.0 { 1.0 / rem1_j } else { 0.0 };
+                    acc += (wi * wj) * (inv_rem1_i + inv_rem1_j) * ((sub_sum - wi - wj) / rem2);
                 }
             }
-            clamp_prob(acc)
+            clamp_prob(acc * inv_total)
         }
     }
 }

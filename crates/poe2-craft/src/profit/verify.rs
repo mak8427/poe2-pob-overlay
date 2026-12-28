@@ -1,15 +1,20 @@
 //! Layer 1 (epistemic LCB damping), Layer 2 (no-arbitrage OOD gate), and
 //! Layer 3 (iterative live Trade2 probe verification & disproof logging).
 
+#[cfg(not(test))]
+use super::ProfitVerifyProbe;
 use super::{
     ProfitCraftReport, ProfitCraftVerdict, ProfitMoveRecommendation, ProfitVerificationState,
-    ProfitVerifyProbe, TradeProbeOutcome, format_ex_compact, format_signed_ex, format_wait_short,
+    TradeProbeOutcome, format_ex_compact, format_signed_ex, format_wait_short,
 };
 use crate::item_state::CraftItemState;
 use crate::weights::WeightProvenance;
 use poe2_price::model_v3::{V3Prediction, V3RawExtract};
+#[cfg(not(test))]
 use std::io::Write as _;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+#[cfg(not(test))]
+use std::time::SystemTime;
 
 pub(super) fn v3_pred_to_ex(pred: V3Prediction, live_div: f64) -> (f64, f64, f64) {
     let shift = (live_div / pred.ref_divine_ex).ln();
@@ -453,6 +458,35 @@ pub fn sort_and_summarize_profit_report(report: &mut ProfitCraftReport, truncate
     report.verdict_summary = verdict_summary;
 }
 
+#[inline]
+fn damped_reanchor_scale(scale: f64) -> f64 {
+    if scale > 1.0 {
+        let ln_s = scale.ln();
+        (ln_s / (1.0 + ln_s / 3.0)).exp()
+    } else {
+        scale
+    }
+}
+
+/// Returns `true` strictly for truly single-outcome deterministic crafts (e.g. Guaranteed single-mod
+/// Magic Essence, 1-target Perfect Essence, Quality 20%, Artificer Sockets, Annul + Omen of Light).
+/// Multi-outcome uniform gambles (`Fracturing Orb`, `Annulment`, multi-target `Perfect Essence`,
+/// `AttributeChoice` Magic Essence) return `false` so live re-anchor never snaps their `profit_prob`
+/// to `1.0 / 0.0`.
+fn is_single_outcome_deterministic_move(mv: &ProfitMoveRecommendation) -> bool {
+    if mv.provenance != WeightProvenance::Deterministic {
+        return false;
+    }
+    match mv.verify_probe.as_ref() {
+        Some(pr) => pr.is_deterministic_mod && !pr.is_anchor_ratio,
+        None => {
+            mv.action_label.starts_with("Quality to ")
+                || mv.action_label.contains("Artificer's Orb")
+                || mv.action_label == "Orb of Annulment + Omen of Light"
+        }
+    }
+}
+
 /// Instantly re-anchors an already-computed offline `ProfitCraftReport` when live `PriceUpdate`
 /// finishes after `CraftReportReady`, without re-running PoB or ML inference.
 pub fn reanchor_profit_report_to_live_price(
@@ -473,8 +507,45 @@ pub fn reanchor_profit_report_to_live_price(
         return false;
     }
 
+    let was_live = report.current_price_live;
     let old_cur = report.current_price_ex.max(0.05);
-    let scale = (live_fair_ex / old_cur).clamp(1e-4, 200.0);
+    let ml_cur = if report.ml_current_price_ex.is_finite() && report.ml_current_price_ex > 0.0 {
+        report.ml_current_price_ex
+    } else {
+        report.current_price_ex
+    }
+    .max(0.05);
+    if !report.ml_current_price_ex.is_finite() || report.ml_current_price_ex <= 0.0 {
+        report.ml_current_price_ex = ml_cur;
+    }
+
+    let prev_scale = (old_cur / ml_cur).clamp(1e-4, 200.0);
+    let prev_damped_scale = damped_reanchor_scale(prev_scale);
+    let scale = (live_fair_ex / ml_cur).clamp(1e-4, 200.0);
+    let damped_scale = damped_reanchor_scale(scale);
+
+    // Exact inverse of `reanchor_price` so `upside_price_ex` and `verify_probe.ml_probe_price_ex`
+    // also remain idempotent across repeated live price updates!
+    let unanchor_price = |cur_px: f64| -> f64 {
+        let cur_px = cur_px.max(0.05);
+        if !was_live {
+            return cur_px;
+        }
+        if cur_px >= old_cur {
+            (ml_cur + (cur_px - old_cur) / prev_damped_scale).max(0.05)
+        } else {
+            (ml_cur * (cur_px / old_cur)).max(0.05)
+        }
+    };
+    let reanchor_price = |ml_px: f64| -> f64 {
+        let ml_px = ml_px.max(0.05);
+        if ml_px >= ml_cur {
+            (live_fair_ex + (ml_px - ml_cur) * damped_scale).max(0.05)
+        } else {
+            (live_fair_ex * (ml_px / ml_cur)).max(0.05)
+        }
+    };
+
     report.current_price_ex = live_fair_ex;
     report.current_q25_ex = if live_q25_ex.is_finite() && live_q25_ex > 0.0 {
         live_q25_ex.min(live_fair_ex)
@@ -497,37 +568,71 @@ pub fn reanchor_profit_report_to_live_price(
         352.4
     };
     for mv in &mut report.moves {
+        let is_single_outcome = is_single_outcome_deterministic_move(mv);
         // Never overwrite moves already grounded by a direct Trade2 probe — only update their
-        // gain/net relative to the live baseline!
+        // gain/net, summary, and verdict/verification relative to the live baseline!
         if matches!(
             mv.verification,
             ProfitVerificationState::TradeVerified | ProfitVerificationState::TradeDisproved
         ) {
             mv.expected_value_gain_ex = mv.expected_post_price_ex - live_fair_ex;
             mv.net_profit_ex = mv.expected_value_gain_ex - mv.cost_ex;
+            if mv.net_profit_ex <= 0.0 {
+                if is_single_outcome || mv.upside_price_ex <= live_fair_ex + mv.cost_ex {
+                    mv.profit_prob = 0.0;
+                } else {
+                    let breakeven = (live_fair_ex + mv.cost_ex).max(0.05);
+                    let spread_ln = (mv.upside_price_ex / mv.expected_post_price_ex.max(0.05))
+                        .ln()
+                        .max(0.25);
+                    let z = (mv.expected_post_price_ex.max(0.05).ln() - breakeven.ln()) / spread_ln;
+                    mv.profit_prob = (1.0 / (1.0 + (-1.7 * z).exp())).clamp(0.0, 0.5);
+                }
+            }
             mv.verdict =
                 classify_profit_verdict(mv.net_profit_ex, mv.profit_prob, live_fair_ex, mv.cost_ex);
+            if mv.verdict == ProfitCraftVerdict::NegativeEv
+                && mv.verification == ProfitVerificationState::TradeVerified
+            {
+                mv.verification = ProfitVerificationState::TradeDisproved;
+                report.probes_disproved = report.probes_disproved.saturating_add(1);
+            }
+            let tag = if mv.verification == ProfitVerificationState::TradeDisproved {
+                "Trade2 disproved"
+            } else {
+                "Trade2 verified"
+            };
+            mv.summary = format!(
+                "{tag} · Live baseline {} · After {} ({} val, -{} cost, {} net)",
+                format_ex_compact(live_fair_ex, eff_div),
+                format_ex_compact(mv.expected_post_price_ex, eff_div),
+                format_signed_ex(mv.expected_value_gain_ex, eff_div),
+                format_ex_compact(mv.cost_ex, eff_div),
+                format_signed_ex(mv.net_profit_ex, eff_div),
+            );
             continue;
         }
-        // Damped multiplicative re-anchor so large live-vs-ML ratios do not explode additive
-        // mod value gains unboundedly, plus log-normal profit_prob recalculation so win odds
-        // never stay stale after re-anchoring to live Trade2!
-        let old_post = mv.expected_post_price_ex.max(0.05);
-        let damped_scale = if scale > 1.0 {
-            let ln_s = scale.ln();
-            (ln_s / (1.0 + ln_s / 3.0)).exp()
+        // Anchor from immutable `(report.ml_current_price_ex, mv.ml_post_price_ex)` WITHOUT
+        // overwriting `mv.ml_post_price_ex` so repeated live re-anchors are idempotent!
+        let ml_post = if mv.ml_post_price_ex.is_finite() && mv.ml_post_price_ex > 0.0 {
+            mv.ml_post_price_ex
         } else {
-            scale
-        };
-        mv.expected_post_price_ex = (old_post * damped_scale).max(0.05);
-        mv.ml_post_price_ex = mv.expected_post_price_ex;
-        mv.upside_price_ex = (mv.upside_price_ex * damped_scale).max(mv.expected_post_price_ex);
+            mv.expected_post_price_ex
+        }
+        .max(0.05);
+        if !mv.ml_post_price_ex.is_finite() || mv.ml_post_price_ex <= 0.0 {
+            mv.ml_post_price_ex = ml_post;
+        }
+        let ml_upside = unanchor_price(mv.upside_price_ex);
+        mv.expected_post_price_ex = reanchor_price(ml_post);
+        mv.upside_price_ex = reanchor_price(ml_upside).max(mv.expected_post_price_ex);
         if let Some(ref mut pr) = mv.verify_probe {
-            pr.ml_probe_price_ex = (pr.ml_probe_price_ex * damped_scale).max(0.05);
+            let ml_probe = unanchor_price(pr.ml_probe_price_ex);
+            pr.ml_probe_price_ex = reanchor_price(ml_probe);
         }
         mv.expected_value_gain_ex = mv.expected_post_price_ex - live_fair_ex;
         mv.net_profit_ex = mv.expected_value_gain_ex - mv.cost_ex;
-        if mv.provenance == WeightProvenance::Deterministic {
+        if is_single_outcome {
             mv.profit_prob = if mv.net_profit_ex > 0.0 { 1.0 } else { 0.0 };
         } else {
             // Re-estimate break-even win probability from post-craft dispersion (`upside` vs `post`)
@@ -605,6 +710,7 @@ pub fn apply_trade_probe_result(
     let current_ex = report.current_price_ex.max(0.05);
     let mut hard_neg_pair: Option<(f64, f64)> = None;
     let mut commodity_floor_cap: Option<(f64, f64)> = None;
+    let is_rate_limited = matches!(outcome, TradeProbeOutcome::RateLimited { .. });
 
     match outcome {
         TradeProbeOutcome::Verified {
@@ -619,19 +725,22 @@ pub fn apply_trade_probe_result(
             report.probes_completed = report.probes_completed.saturating_add(1);
             let mv = &mut report.moves[idx];
             let probe = mv.verify_probe.clone();
+            let old_ml_post =
+                if mv.expected_post_price_ex.is_finite() && mv.expected_post_price_ex > 0.0 {
+                    mv.expected_post_price_ex
+                } else {
+                    mv.ml_post_price_ex.max(0.05)
+                };
+            if !mv.ml_post_price_ex.is_finite() || mv.ml_post_price_ex <= 0.0 {
+                mv.ml_post_price_ex = old_ml_post;
+            }
             let ml_probe_ex = probe
                 .as_ref()
                 .map(|p| p.ml_probe_price_ex)
                 .filter(|&x| x.is_finite() && x > 0.0)
-                .unwrap_or(mv.ml_post_price_ex.max(0.1));
+                .unwrap_or(old_ml_post.max(0.1));
             let is_anchor_ratio = probe.as_ref().is_some_and(|p| p.is_anchor_ratio);
             let is_det_mod = probe.as_ref().is_some_and(|p| p.is_deterministic_mod);
-            let old_ml_post = if mv.ml_post_price_ex > 0.0 {
-                mv.ml_post_price_ex
-            } else {
-                mv.expected_post_price_ex
-            };
-            mv.ml_post_price_ex = old_ml_post;
 
             let probe_prob = probe
                 .as_ref()
@@ -846,14 +955,23 @@ pub fn apply_trade_probe_result(
         }
     }
 
-    if report.probes_completed > 0 && report.verification_note.is_none() {
+    if !is_rate_limited && report.probes_completed > 0 {
+        let any_verified = report
+            .moves
+            .iter()
+            .any(|m| m.verification == ProfitVerificationState::TradeVerified);
         report.verification_note = Some(if report.probes_disproved > 0 {
             format!(
                 "Trade2 checked {} move(s) and disproved {} inflated offline estimate(s).",
                 report.probes_completed, report.probes_disproved
             )
-        } else {
+        } else if any_verified {
             format!("Trade2 verified ({} check(s)).", report.probes_completed)
+        } else {
+            format!(
+                "Trade2 checked {} move(s) (inconclusive).",
+                report.probes_completed
+            )
         });
     }
 
@@ -886,10 +1004,10 @@ pub fn verify_profit_report_iterative<C, F>(
     report: &mut ProfitCraftReport,
     league: &str,
     max_probes: usize,
-    mut should_cancel: C,
+    should_cancel: C,
     mut on_progress: F,
 ) where
-    C: FnMut() -> bool,
+    C: Fn() -> bool + Sync,
     F: FnMut(&ProfitCraftReport),
 {
     if max_probes == 0 || !has_verifiable_profit_candidates(report) {
@@ -935,7 +1053,11 @@ pub fn verify_profit_report_iterative<C, F>(
             .position(|m| m.action_label == action_label)
             .unwrap_or(idx);
 
-        let outcome = price_svc.verify_craft_probe_live(&probe, &effective_league);
+        let outcome = price_svc.verify_craft_probe_live_cancellable(
+            &probe,
+            &effective_league,
+            &should_cancel,
+        );
         if should_cancel() {
             break;
         }
@@ -954,7 +1076,22 @@ pub fn verify_profit_report_iterative<C, F>(
         if let Some((ml_ex, trade_ex)) = apply_trade_probe_result(report, cur_idx, outcome)
             && let Some((q25_ex, q75_ex, comp_count, total_matches)) = outcome_meta
         {
+            #[cfg(not(test))]
             log_ood_craft_disproof(
+                &effective_league,
+                &action_label,
+                &probe,
+                ml_ex,
+                trade_ex,
+                q25_ex,
+                q75_ex,
+                comp_count,
+                total_matches,
+                fam_sigma,
+                iqr_ln,
+            );
+            #[cfg(test)]
+            let _ = (
                 &effective_league,
                 &action_label,
                 &probe,
@@ -992,6 +1129,7 @@ pub fn verify_profit_report_iterative<C, F>(
 
 /// Appends an anonymized `>= 2.5×` OOD craft discrepancy to `<cache_dir>/ood_craft_disproofs.jsonl`
 /// (bounded to 2 MiB) so future model retraining (`v4.3`) can fold real Trade2 disproofs back in.
+#[cfg(not(test))]
 #[allow(clippy::too_many_arguments)]
 fn log_ood_craft_disproof(
     league: &str,
@@ -1006,6 +1144,15 @@ fn log_ood_craft_disproof(
     family_sigma: f64,
     iqr_ln: f64,
 ) {
+    if !ml_probe_ex.is_finite()
+        || !trade_fair_ex.is_finite()
+        || !trade_q25_ex.is_finite()
+        || !trade_q75_ex.is_finite()
+        || !family_sigma.is_finite()
+        || !iqr_ln.is_finite()
+    {
+        return;
+    }
     const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
     let dir = poe2_core::config::cache_dir();
     if std::fs::create_dir_all(&dir).is_err() {
@@ -1040,11 +1187,15 @@ fn log_ood_craft_disproof(
         "iqr_ln": iqr_ln,
         "post_clipboard": probe.post_clipboard,
     });
+    let Ok(mut line) = serde_json::to_string(&rec) else {
+        return;
+    };
+    line.push('\n');
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
     {
-        let _ = writeln!(f, "{rec}");
+        let _ = f.write_all(line.as_bytes());
     }
 }

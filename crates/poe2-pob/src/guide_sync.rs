@@ -3,9 +3,9 @@ use crate::breakage;
 use crate::cache::rehydrate_trimmed_new_stats_if_needed;
 use crate::guide::{
     FetchedGuide, ParsedGuide, ParsedGuideStage, ResolvedGemMeta, ResolvedNodeMeta,
-    cache_parsed_guide, compute_guide_progress, evaluate_item_against_guide, fetch_guide_unlocked,
+    cache_parsed_guide, cache_parsed_guide_in, compute_guide_progress, evaluate_item_against_guide,
     normalize_pob_slot, parse_pob_xml_guide, pick_stage_index, provider_for_pob_source,
-    try_load_cached_or_local_guide,
+    read_cached_guide_in, try_load_cached_or_local_guide,
 };
 use crate::item_parse::{parse_clipboard_item_extras, parse_lightweight_item_meta};
 use crate::scoring::{RotationContext, evaluate_slot_with_rotation};
@@ -18,8 +18,8 @@ use poe2_core::types::{
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 impl PobEngine {
     fn resolve_guide_metadata_for(&mut self, parsed: &ParsedGuide) {
@@ -190,7 +190,7 @@ impl PobEngine {
                 match decoded_res {
                     Ok(parsed) => {
                         if let Some(base) = cache_base {
-                            write_cached_guide_in(base, trimmed, &parsed);
+                            cache_parsed_guide_in(base, trimmed, &parsed);
                         } else {
                             cache_parsed_guide(trimmed, &parsed);
                         }
@@ -199,8 +199,11 @@ impl PobEngine {
                     Err(e) => {
                         let cached = if allow_stale_fallback {
                             match cache_base {
-                                Some(base) => read_cached_guide_fallback_in(base, trimmed),
-                                None => read_cached_guide_fallback(trimmed),
+                                Some(base) => read_cached_guide_in(base, trimmed).map(|(g, _)| g),
+                                None => {
+                                    read_cached_guide_in(&poe2_core::config::cache_dir(), trimmed)
+                                        .map(|(g, _)| g)
+                                }
                             }
                         } else {
                             None
@@ -269,37 +272,6 @@ impl PobEngine {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn ensure_guide_loaded(&mut self, force_refresh: bool) -> Result<(), PobError> {
-        let profile = self.active_profile();
-        let Some(src) = profile
-            .guide_source
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-        else {
-            self.clear_loaded_guide();
-            return Ok(());
-        };
-        if !force_refresh
-            && self.loaded_guide_src.as_deref().map(str::trim) == Some(src.as_str())
-            && self.parsed_guide.is_some()
-        {
-            if !self.guide_meta_resolved
-                && self.loaded_path.is_some()
-                && let Some(parsed) = self.parsed_guide.clone()
-            {
-                self.resolve_guide_metadata_for(&parsed);
-                self.rebuild_guide_progress_cache();
-            }
-            return Ok(());
-        }
-
-        let fetched = fetch_guide_unlocked(&src, force_refresh)?;
-        self.apply_fetched_guide_opts(&src, fetched, !force_refresh)
-    }
-
     pub(super) fn rebuild_guide_progress_cache(&mut self) {
         let Some(guide) = self.parsed_guide.as_ref() else {
             self.cached_guide_progress = None;
@@ -362,7 +334,7 @@ impl PobEngine {
         } else if let Some((ref active_raw, ref active_res)) = self.last_active_comparison
             && active_raw == candidate_raw
         {
-            Some(active_res.clone())
+            Some((**active_res).clone())
         } else {
             self.compare_cache.get(candidate_raw).map(|(_, rc)| {
                 let mut cloned = (**rc).clone();
@@ -376,8 +348,12 @@ impl PobEngine {
         res.guide_progress = self.current_guide_progress();
         res.archetype_report = self.current_archetype_report();
         self.reevaluate_comparison_for_stage(&mut res);
-        self.last_active_comparison = Some((candidate_raw.to_string(), res.clone()));
-        if let Some((xml_path, mtime, _)) = prev_stamp {
+        let arc_res = Arc::new(res.clone());
+        self.last_active_comparison = Some((candidate_raw.to_string(), arc_res));
+        if let Some((xml_path, mtime, _)) = prev_stamp
+            && self.loaded_path.as_deref() == Some(xml_path.as_path())
+            && self.loaded_mtime == Some(mtime)
+        {
             self.cache_insert(&xml_path, mtime, candidate_raw.to_string(), &res);
         }
         Some(res)
@@ -637,41 +613,9 @@ impl PobEngine {
                 .map(|(i, _)| i)
                 .unwrap_or(0);
         }
+        result.profile_name = profile.build_match.clone();
+        result.preset_name = profile.preset.clone();
+        result.pinned_stats = profile.pinned_stats.clone();
         result.guide_progress = self.current_guide_progress();
     }
-}
-
-fn guide_cache_key(source: &str) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for b in source.as_bytes() {
-        hash ^= *b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("{hash:016x}.json")
-}
-
-fn read_cached_guide_fallback_in(cache_base: &Path, src: &str) -> Option<ParsedGuide> {
-    let cfile = cache_base.join("guides").join(guide_cache_key(src));
-    let raw = fs::read_to_string(&cfile).ok()?;
-    let parsed = serde_json::from_str::<ParsedGuide>(&raw).ok()?;
-    let has_content = parsed.stages.iter().any(|s| {
-        !s.passive_order.is_empty() || !s.skill_groups.is_empty() || !s.slot_affixes.is_empty()
-    });
-    has_content.then_some(parsed)
-}
-
-pub(super) fn write_cached_guide_in(cache_base: &Path, src: &str, parsed: &ParsedGuide) {
-    let dir = cache_base.join("guides");
-    if fs::create_dir_all(&dir).is_ok()
-        && let Ok(body) = serde_json::to_string(parsed)
-    {
-        let _ = fs::write(dir.join(guide_cache_key(src)), body);
-    }
-}
-
-/// Reads any existing disk-cached guide (even if stale past the 24h TTL) matching
-/// `crate::guide::cache_parsed_guide`'s exact path & content check, so PoB code decode/parse
-/// failures (e.g. HTTP 200 Cloudflare interstitial) never wipe a working cached guide.
-fn read_cached_guide_fallback(src: &str) -> Option<ParsedGuide> {
-    read_cached_guide_fallback_in(&poe2_core::config::cache_dir(), src)
 }

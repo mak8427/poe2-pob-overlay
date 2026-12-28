@@ -8,7 +8,7 @@ use super::{
     BuildSnapshotLite, ParsedGuide, ResolvedGemMeta, ResolvedNodeMeta, humanize_gem_id,
     with_lowercase,
 };
-use poe2_core::text::contains_ascii_ci;
+use poe2_core::text::{contains_ascii_ci, lowercase_into};
 use poe2_core::types::{
     GuideItemMatch, GuidePassiveNode, GuideProgress, GuideSkillCheck, GuideSkillGroupCheck,
     ItemMeta,
@@ -186,8 +186,9 @@ pub fn evaluate_item_against_guide(
         return None;
     }
 
-    // Lowercase, split, and filter downside mods ONCE per item instead of once per target!
-    let mut pos_lines: Vec<String> = Vec::with_capacity(item_meta.props.mods.len());
+    // Lowercase, split, and filter downside mods ONCE per item into a single flat buffer!
+    let mut pos_buf = String::with_capacity(item_meta.props.mods.len().saturating_mul(36));
+    let mut low_tmp = String::with_capacity(96);
     let mut resist_union: u8 = 0;
     for raw_mod in &item_meta.props.mods {
         for sub in raw_mod.lines() {
@@ -195,10 +196,13 @@ pub fn evaluate_item_against_guide(
             if trimmed.is_empty() {
                 continue;
             }
-            let low = trimmed.to_lowercase();
-            if !poe2_core::affix::is_downside_mod(&low) {
-                resist_union |= extract_resist_mask(&low);
-                pos_lines.push(low);
+            lowercase_into(trimmed, &mut low_tmp);
+            if !poe2_core::affix::is_downside_mod(&low_tmp) {
+                resist_union |= extract_resist_mask(&low_tmp);
+                if !pos_buf.is_empty() {
+                    pos_buf.push('\n');
+                }
+                pos_buf.push_str(&low_tmp);
             }
         }
     }
@@ -218,7 +222,7 @@ pub fn evaluate_item_against_guide(
                     .contains(&uname.to_lowercase())
             }
         } else {
-            item_has_affix_preparsed(&pos_lines, resist_union, item_meta, target)
+            item_has_affix_preparsed(&pos_buf, resist_union, item_meta, target)
         };
         if hit {
             matched.push(target.clone());
@@ -260,29 +264,26 @@ pub fn evaluate_item_against_guide(
 }
 
 pub(super) fn item_has_affix_preparsed(
-    pos_lines: &[String],
+    pos_buf: &str,
     resist_union: u8,
     meta: &ItemMeta,
     target: &str,
 ) -> bool {
+    let lines = || pos_buf.split('\n').filter(|l| !l.is_empty());
     let is_minion_line =
         |l: &str| l.contains("minions ") || l.contains("minion ") || l.contains("your minions");
-    let any_player_contains = |needle: &str| {
-        pos_lines
-            .iter()
-            .any(|l| !is_minion_line(l) && l.contains(needle))
-    };
-    let any_player_line =
-        |pred: fn(&str) -> bool| pos_lines.iter().any(|l| !is_minion_line(l) && pred(l));
+    let any_player_contains =
+        |needle: &str| lines().any(|l| !is_minion_line(l) && l.contains(needle));
+    let any_player_line = |pred: fn(&str) -> bool| lines().any(|l| !is_minion_line(l) && pred(l));
     let is_all_skills = |l: &str| l.contains("all skills") || l.contains("all skill gems");
 
     match target {
         "Maximum Life" => any_player_contains("maximum life"),
         "Maximum Mana" => any_player_contains("maximum mana"),
         "Armour" => meta.props.armour > 0.0 || any_player_line(line_is_armour_mod),
-        "Armour applies to Ele" => pos_lines
-            .iter()
-            .any(|l| !is_minion_line(l) && line_is_armour_mod(l) && l.contains("elemental")),
+        "Armour applies to Ele" => {
+            lines().any(|l| !is_minion_line(l) && line_is_armour_mod(l) && l.contains("elemental"))
+        }
         "Block Chance" => {
             meta.props.block_chance > 0.0 || any_player_line(line_is_block_chance_mod)
         }
@@ -303,11 +304,10 @@ pub(super) fn item_has_affix_preparsed(
         "Charm Slots" => any_player_contains("charm slot"),
         "Energy Shield" => meta.props.energy_shield > 0.0 || any_player_contains("energy shield"),
         "Evasion" => meta.props.evasion > 0.0 || any_player_contains("evasion"),
-        "Attack Speed" => pos_lines.iter().any(|l| {
+        "Attack Speed" => lines().any(|l| {
             !is_minion_line(l) && (l.contains("attack speed") || l.contains("skill speed"))
         }),
-        "Cast Speed" => pos_lines
-            .iter()
+        "Cast Speed" => lines()
             .any(|l| !is_minion_line(l) && (l.contains("cast speed") || l.contains("skill speed"))),
         "Cooldown Recovery" => any_player_contains("cooldown recovery"),
         "Projectile Speed" => any_player_contains("projectile speed"),
@@ -317,7 +317,7 @@ pub(super) fn item_has_affix_preparsed(
         "Physical Damage" => meta.props.phys_dps > 0.0 || any_player_contains("physical damage"),
         "Elemental Damage" => {
             meta.props.ele_dps > 0.0
-                || pos_lines.iter().any(|l| {
+                || lines().any(|l| {
                     !is_minion_line(l)
                         && (l.contains("fire damage")
                             || l.contains("cold damage")
@@ -326,51 +326,49 @@ pub(super) fn item_has_affix_preparsed(
                 })
         }
         "Spell Damage" => any_player_contains("spell damage"),
-        "Minion Damage" => pos_lines.iter().any(|l| {
+        "Minion Damage" => lines().any(|l| {
             l.contains("minion") && (l.contains("damage") || l.contains("attack and cast speed"))
         }),
         "Damage over Time" => any_player_line(line_is_dot_damage_mod),
         "Gain Extra Damage" => any_player_line(line_is_gain_extra_damage_mod),
-        "+Melee Skill Levels" => pos_lines
-            .iter()
-            .any(|l| line_is_skill_level_mod(l) && (l.contains("melee") || is_all_skills(l))),
-        "+Spell Skill Levels" => pos_lines
-            .iter()
-            .any(|l| line_is_skill_level_mod(l) && (l.contains("spell") || is_all_skills(l))),
-        "+Minion Skill Levels" => pos_lines
-            .iter()
+        "+Melee Skill Levels" => {
+            lines().any(|l| line_is_skill_level_mod(l) && (l.contains("melee") || is_all_skills(l)))
+        }
+        "+Spell Skill Levels" => {
+            lines().any(|l| line_is_skill_level_mod(l) && (l.contains("spell") || is_all_skills(l)))
+        }
+        "+Minion Skill Levels" => lines()
             .any(|l| line_is_skill_level_mod(l) && (l.contains("minion") || is_all_skills(l))),
-        "+Projectile Skill Levels" => pos_lines
-            .iter()
+        "+Projectile Skill Levels" => lines()
             .any(|l| line_is_skill_level_mod(l) && (l.contains("projectile") || is_all_skills(l))),
-        "+Skill Levels" => pos_lines.iter().any(|l| line_is_skill_level_mod(l)),
-        "Strength" => pos_lines.iter().any(|l| {
+        "+Skill Levels" => lines().any(line_is_skill_level_mod),
+        "Strength" => lines().any(|l| {
             !is_minion_line(l) && (l.contains("strength") || l.contains("all attributes"))
         }),
-        "Dexterity" => pos_lines.iter().any(|l| {
+        "Dexterity" => lines().any(|l| {
             !is_minion_line(l) && (l.contains("dexterity") || l.contains("all attributes"))
         }),
-        "Intelligence" => pos_lines.iter().any(|l| {
+        "Intelligence" => lines().any(|l| {
             !is_minion_line(l) && (l.contains("intelligence") || l.contains("all attributes"))
         }),
         "All Attributes" => any_player_contains("all attributes"),
         "Light Radius" => any_player_contains("light radius"),
-        "Life Regen" => pos_lines.iter().any(|l| {
+        "Life Regen" => lines().any(|l| {
             !is_minion_line(l)
                 && (l.contains("regenerate") || l.contains("life regeneration"))
                 && l.contains("life")
         }),
-        "Life Leech" => pos_lines
-            .iter()
-            .any(|l| !is_minion_line(l) && l.contains("leech") && l.contains("life")),
-        "Mana Regen" => pos_lines.iter().any(|l| {
+        "Life Leech" => {
+            lines().any(|l| !is_minion_line(l) && l.contains("leech") && l.contains("life"))
+        }
+        "Mana Regen" => lines().any(|l| {
             !is_minion_line(l)
                 && (l.contains("mana regeneration")
                     || (l.contains("regenerate") && l.contains("mana")))
         }),
-        "Mana Leech" => pos_lines
-            .iter()
-            .any(|l| !is_minion_line(l) && l.contains("leech") && l.contains("mana")),
+        "Mana Leech" => {
+            lines().any(|l| !is_minion_line(l) && l.contains("leech") && l.contains("mana"))
+        }
         "Recoup" => any_player_contains("recoup"),
         "Item Rarity" => any_player_contains("rarity of items"),
         "Area of Effect" => any_player_contains("area of effect"),
@@ -378,9 +376,9 @@ pub(super) fn item_has_affix_preparsed(
         "Stun" => any_player_line(line_is_stun_mod),
         other => with_lowercase(other, |needle| {
             if needle.contains('\n') {
-                pos_lines.join("\n").contains(needle)
+                pos_buf.contains(needle)
             } else {
-                pos_lines.iter().any(|l| l.contains(needle))
+                lines().any(|l| l.contains(needle))
             }
         }),
     }

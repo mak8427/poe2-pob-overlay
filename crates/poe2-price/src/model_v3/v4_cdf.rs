@@ -1,12 +1,21 @@
 //! `POE2M4` 0..1 CDF ensemble evaluation (`eval_v4_model_cdf`, `predict_v4`) and
 //! Laplace / PAVA / isotonic quantile math.
 
-use super::format::{V4Backend, V4ModelKind, read_f32, read_i32, read_u16, read_u32};
-use super::kernel::{f16_to_f32, read_f16};
+use super::format::{V4Backend, V4ModelKind, read_f32};
+use super::kernel::{
+    accumulate_laplace_cdf_fast, eval_coral_surv8, eval_hl_softmax8, fuse_metacdf_both,
+    fuse_metacdf_one,
+};
 use super::{
     MAX_V4_BINS, MAX_V4_EXP, MAX_V4_GRID, MAX_V4_H, MAX_V4_THRESH, N_GBDT_V3, N_GBDT_V4,
     N_V4_INTER, Poe2M3Model, V3EvalMode,
 };
+
+struct TabmScratch8 {
+    h: [[f32; 8]; MAX_V4_H],
+    buf: [[f32; 8]; MAX_V4_H],
+    xr: [[f32; 8]; MAX_V4_H],
+}
 
 impl Poe2M3Model {
     fn eval_v4_model_cdf(
@@ -14,6 +23,7 @@ impl Poe2M3Model {
         v4: &V4Backend,
         model: &V4ModelKind,
         x306: &[f32; N_GBDT_V4],
+        scratch: &mut TabmScratch8,
         out_cdf: &mut [f32; MAX_V4_GRID],
     ) {
         let b = self.blob;
@@ -38,9 +48,6 @@ impl Poe2M3Model {
                     self.eval_tabm_wide_cdf(v4, model, x306, out_cdf);
                     return;
                 }
-                let mut h = [[0.0f32; 8]; MAX_V4_H];
-                let mut buf = [[0.0f32; 8]; MAX_V4_H];
-                let mut xr = [[0.0f32; 8]; MAX_V4_H];
                 self.eval_tabm_trunk8(
                     x306,
                     *d_num,
@@ -48,38 +55,21 @@ impl Poe2M3Model {
                     *mu_off,
                     *inv_sd_off,
                     *trunk,
-                    &mut h,
-                    &mut buf,
-                    &mut xr,
+                    &mut scratch.h,
+                    &mut scratch.buf,
+                    &mut scratch.xr,
                 );
                 let mut hl_log = [[0.0f32; 8]; MAX_V4_BINS];
                 self.eval_be_layer8(
                     *hl_head,
-                    &buf[..trunk.h2],
-                    &mut xr[..trunk.h2],
+                    &scratch.buf[..trunk.h2],
+                    &mut scratch.xr[..trunk.h2],
                     &mut hl_log[..*n_hl],
                 );
 
-                // Mean softmax across K ensemble members
+                // Mean softmax across K ensemble members (AVX2-vectorized for k_ens == 8)
                 let mut p_hl = [0.0f64; MAX_V4_BINS];
-                let inv_k = 1.0 / (*k_ens as f64);
-                for k in 0..*k_ens {
-                    let mut mx = f64::NEG_INFINITY;
-                    for row in hl_log.iter().take(*n_hl) {
-                        mx = mx.max(row[k] as f64);
-                    }
-                    let mut sum_e = 0.0f64;
-                    let mut exps = [0.0f64; MAX_V4_BINS];
-                    for j in 0..*n_hl {
-                        let e = ((hl_log[j][k] as f64) - mx).exp();
-                        exps[j] = e;
-                        sum_e += e;
-                    }
-                    let inv_s = inv_k / sum_e.max(1e-12);
-                    for j in 0..*n_hl {
-                        p_hl[j] += exps[j] * inv_s;
-                    }
-                }
+                eval_hl_softmax8(&hl_log[..*n_hl], *n_hl, *k_ens, &mut p_hl);
 
                 let mut edges = [0.0f32; MAX_V4_BINS + 1];
                 for (j, slot) in edges.iter_mut().enumerate().take(*n_hl + 1) {
@@ -88,19 +78,16 @@ impl Poe2M3Model {
                 let mut hl_cdf = [0.0f32; MAX_V4_GRID];
                 interp_edges_cdf_to_grid(&edges[..=*n_hl], &p_hl[..*n_hl], &v4.grid, &mut hl_cdf);
 
-                // CORAL-36 survival head
+                // CORAL-36 survival head (AVX2-vectorized for k_ens == 8)
                 let mut cw_out = [[0.0f32; 8]; 1];
-                self.eval_be_layer8(*coral_w, &buf[..trunk.h2], &mut xr[..trunk.h2], &mut cw_out);
+                self.eval_be_layer8(
+                    *coral_w,
+                    &scratch.buf[..trunk.h2],
+                    &mut scratch.xr[..trunk.h2],
+                    &mut cw_out,
+                );
                 let mut surv = [0.0f64; MAX_V4_THRESH];
-                for (c, s_slot) in surv.iter_mut().enumerate().take(*n_coral) {
-                    let mut acc = 0.0f64;
-                    for (k, &cw_k) in cw_out[0].iter().enumerate().take(*k_ens) {
-                        let cb = read_f32(b, *coral_b_off + (k * *n_coral + c) * 4) as f64;
-                        let lg = ((cw_k as f64) + cb).clamp(-30.0, 30.0);
-                        acc += 1.0 / (1.0 + (-lg).exp());
-                    }
-                    *s_slot = acc * inv_k;
-                }
+                eval_coral_surv8(b, *coral_b_off, *n_coral, *k_ens, &cw_out[0], &mut surv);
                 let mut thresh = [0.0f32; MAX_V4_THRESH];
                 for (c, slot) in thresh.iter_mut().enumerate().take(*n_coral) {
                     *slot = read_f32(b, *coral_thresh_off + c * 4);
@@ -138,9 +125,6 @@ impl Poe2M3Model {
                     self.eval_tabm_wide_cdf(v4, model, x306, out_cdf);
                     return;
                 }
-                let mut h = [[0.0f32; 8]; MAX_V4_H];
-                let mut buf = [[0.0f32; 8]; MAX_V4_H];
-                let mut xr = [[0.0f32; 8]; MAX_V4_H];
                 self.eval_tabm_trunk8(
                     x306,
                     *d_num,
@@ -148,9 +132,9 @@ impl Poe2M3Model {
                     *mu_off,
                     *inv_sd_off,
                     *trunk,
-                    &mut h,
-                    &mut buf,
-                    &mut xr,
+                    &mut scratch.h,
+                    &mut scratch.buf,
+                    &mut scratch.xr,
                 );
                 let mut g_log = [[0.0f32; 8]; MAX_V4_EXP];
                 let mut mu_d = [[0.0f32; 8]; MAX_V4_EXP];
@@ -158,24 +142,25 @@ impl Poe2M3Model {
 
                 self.eval_be_layer8(
                     *gate,
-                    &buf[..trunk.h2],
-                    &mut xr[..trunk.h2],
+                    &scratch.buf[..trunk.h2],
+                    &mut scratch.xr[..trunk.h2],
                     &mut g_log[..*n_exp],
                 );
                 self.eval_be_layer8(
                     *exp_mu,
-                    &buf[..trunk.h2],
-                    &mut xr[..trunk.h2],
+                    &scratch.buf[..trunk.h2],
+                    &mut scratch.xr[..trunk.h2],
                     &mut mu_d[..*n_exp],
                 );
                 self.eval_be_layer8(
                     *exp_b,
-                    &buf[..trunk.h2],
-                    &mut xr[..trunk.h2],
+                    &scratch.buf[..trunk.h2],
+                    &mut scratch.xr[..trunk.h2],
                     &mut b_raw[..*n_exp],
                 );
 
                 let mut cdf_acc = [0.0f64; MAX_V4_GRID];
+                let mut const_diff = [0.0f64; MAX_V4_GRID];
                 let inv_k = 1.0 / (*k_ens as f64);
                 let g_lo = v4.grid_lo as f64;
                 let dg = ((v4.grid_hi as f64) - g_lo) / ((n_grid - 1) as f64);
@@ -212,7 +197,7 @@ impl Poe2M3Model {
                         if !mu_e.is_finite() || !inv_be.is_finite() {
                             continue;
                         }
-                        accumulate_laplace_cdf(
+                        accumulate_laplace_cdf_fast(
                             &v4.grid,
                             g_lo,
                             dg,
@@ -221,43 +206,27 @@ impl Poe2M3Model {
                             inv_be,
                             w_ke,
                             &mut cdf_acc,
+                            &mut const_diff,
                         );
                     }
                 }
+                let mut running = 0.0f64;
                 for g in 0..n_grid {
-                    out_cdf[g] = cdf_acc[g].clamp(0.0, 1.0) as f32;
+                    running += const_diff[g];
+                    out_cdf[g] = (cdf_acc[g] + running).clamp(0.0, 1.0) as f32;
                 }
             }
             V4ModelKind::OrdCatBoost {
                 depth,
                 thresh_off,
                 subs,
+                splits_ok,
             } => {
                 let n_th = subs.len();
-                let depth = *depth;
-                let stride = 1usize << depth;
                 let mut surv = [0.0f64; MAX_V4_THRESH];
-                for (j, sub) in subs.iter().enumerate() {
-                    let sp_slice = &b[sub.splits_off..sub.splits_off + sub.n_trees * depth * 8];
-                    let lv_slice = &b[sub.leaves_off..sub.leaves_off + sub.n_trees * stride * 2];
-                    let mut acc = 0.0f64;
-                    for t in 0..sub.n_trees {
-                        let mut idx = 0usize;
-                        let sp_tree = &sp_slice[t * depth * 8..(t + 1) * depth * 8];
-                        for (d, chunk) in sp_tree.as_chunks::<8>().0.iter().enumerate() {
-                            let feat = u16::from_le_bytes([chunk[0], chunk[1]]) as usize;
-                            let border =
-                                f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                            if x306[feat] > border {
-                                idx |= 1usize << d;
-                            }
-                        }
-                        let lo = (t * stride + idx) * 2;
-                        acc +=
-                            f16_to_f32(u16::from_le_bytes([lv_slice[lo], lv_slice[lo + 1]])) as f64;
-                    }
-                    let logit = ((sub.bias as f64) + (sub.scale as f64) * acc).clamp(-30.0, 30.0);
-                    surv[j] = 1.0 / (1.0 + (-logit).exp());
+                if !self.eval_ord_catboost(*depth, subs, splits_ok, x306, &mut surv) {
+                    out_cdf[..n_grid].fill(0.5);
+                    return;
                 }
                 let mut thresh = [0.0f32; MAX_V4_THRESH];
                 for (j, slot) in thresh.iter_mut().enumerate().take(n_th) {
@@ -272,67 +241,16 @@ impl Poe2M3Model {
                     out_cdf,
                 );
             }
-            V4ModelKind::OrdLgbm { thresh_off, subs } => {
+            V4ModelKind::OrdLgbm {
+                thresh_off,
+                subs,
+                fast_kind,
+            } => {
                 let n_th = subs.len();
                 let mut surv = [0.0f64; MAX_V4_THRESH];
-                for (j, sub) in subs.iter().enumerate() {
-                    let meta_slice = &b[sub.meta_off..sub.meta_off + sub.n_trees * 12];
-                    let mut acc = sub.init_score as f64;
-                    for m_chunk in meta_slice.as_chunks::<12>().0 {
-                        let sp_base =
-                            u32::from_le_bytes([m_chunk[0], m_chunk[1], m_chunk[2], m_chunk[3]])
-                                as usize;
-                        let lv_base =
-                            u32::from_le_bytes([m_chunk[4], m_chunk[5], m_chunk[6], m_chunk[7]])
-                                as usize;
-                        let n_sp = u16::from_le_bytes([m_chunk[8], m_chunk[9]]);
-                        if n_sp == 0 {
-                            acc += read_f16(b, sub.leaves_off + lv_base * 2) as f64;
-                            continue;
-                        }
-                        let mut cur: i32 = 0;
-                        while cur >= 0 {
-                            let s_off = sub.splits_off + (sp_base + (cur as usize)) * 16;
-                            let feat = read_u16(b, s_off) as usize;
-                            let flags = b[s_off + 2];
-                            let cw = b[s_off + 3] as usize;
-                            let thr_u32 = read_u32(b, s_off + 4);
-                            let lref = read_i32(b, s_off + 8);
-                            let rref = read_i32(b, s_off + 12);
-                            let v = x306[feat];
-                            if (flags & 1) != 0 {
-                                let iv = if v.is_finite() { v.round() as i32 } else { -1 };
-                                let go_l = if iv >= 0 {
-                                    let wi = (iv as usize) >> 5;
-                                    let bi = (iv as usize) & 31;
-                                    wi < cw
-                                        && ((read_u32(
-                                            b,
-                                            sub.bitmasks_off + (thr_u32 as usize + wi) * 4,
-                                        ) >> bi)
-                                            & 1)
-                                            != 0
-                                } else {
-                                    false
-                                };
-                                cur = if go_l { lref } else { rref };
-                            } else if !v.is_finite() {
-                                cur = if (flags & 2) != 0 { lref } else { rref };
-                            } else {
-                                let thr_f = f32::from_bits(thr_u32);
-                                let go_l = if (flags & 4) != 0 {
-                                    v < thr_f
-                                } else {
-                                    v <= thr_f
-                                };
-                                cur = if go_l { lref } else { rref };
-                            }
-                        }
-                        let leaf_idx = (-(cur + 1)) as usize;
-                        acc += read_f16(b, sub.leaves_off + (lv_base + leaf_idx) * 2) as f64;
-                    }
-                    let logit = acc.clamp(-30.0, 30.0);
-                    surv[j] = 1.0 / (1.0 + (-logit).exp());
+                if !self.eval_ord_lgbm(subs, fast_kind, x306, &mut surv) {
+                    out_cdf[..n_grid].fill(0.5);
+                    return;
                 }
                 let mut thresh = [0.0f32; MAX_V4_THRESH];
                 for (j, slot) in thresh.iter_mut().enumerate().take(n_th) {
@@ -363,6 +281,11 @@ impl Poe2M3Model {
         let mut cdf_raw = [0.0f32; MAX_V4_GRID];
         let mut cdf_nat = [0.0f32; MAX_V4_GRID];
         let mut m_cdf = [0.0f32; MAX_V4_GRID];
+        let mut tabm_scratch = TabmScratch8 {
+            h: [[0.0f32; 8]; MAX_V4_H],
+            buf: [[0.0f32; 8]; MAX_V4_H],
+            xr: [[0.0f32; 8]; MAX_V4_H],
+        };
         const MAX_SPREAD_MODELS: usize = 16;
         let mut m_meds = [(0.0f64, 0.0f64); MAX_SPREAD_MODELS];
         let mut n_meds = 0usize;
@@ -375,7 +298,7 @@ impl Poe2M3Model {
             if !use_raw && !use_nat {
                 continue;
             }
-            self.eval_v4_model_cdf(v4, model, x306, &mut m_cdf);
+            self.eval_v4_model_cdf(v4, model, x306, &mut tabm_scratch, &mut m_cdf);
             let spread_w = if need_raw {
                 if use_raw { rw as f64 } else { 0.0 }
             } else if use_nat {
@@ -391,68 +314,19 @@ impl Poe2M3Model {
                 }
             }
             if use_raw && use_nat {
-                let tr = v4.raw_temp[m] as f64;
-                let wr = rw as f64;
-                let tn = v4.nat_temp[m] as f64;
-                let wn = nw as f64;
-                const LG0_LO: f64 = -11.512915464920228; // ln(1e-5 / (1 - 1e-5))
-                const LG0_HI: f64 = 11.512915464920228;
-                let lo_r = (wr / (1.0 + (-(LG0_LO * tr).clamp(-30.0, 30.0)).exp())) as f32;
-                let hi_r = (wr / (1.0 + (-(LG0_HI * tr).clamp(-30.0, 30.0)).exp())) as f32;
-                let lo_n = (wn / (1.0 + (-(LG0_LO * tn).clamp(-30.0, 30.0)).exp())) as f32;
-                let hi_n = (wn / (1.0 + (-(LG0_HI * tn).clamp(-30.0, 30.0)).exp())) as f32;
-                for g in 0..n_grid {
-                    let raw_c = m_cdf[g] as f64;
-                    if raw_c <= 1e-5 {
-                        cdf_raw[g] += lo_r;
-                        cdf_nat[g] += lo_n;
-                    } else if raw_c >= 1.0 - 1e-5 {
-                        cdf_raw[g] += hi_r;
-                        cdf_nat[g] += hi_n;
-                    } else {
-                        let lg0 = (raw_c / (1.0 - raw_c)).ln();
-                        let lgr = (lg0 * tr).clamp(-30.0, 30.0);
-                        let lgn = (lg0 * tn).clamp(-30.0, 30.0);
-                        cdf_raw[g] += (wr / (1.0 + (-lgr).exp())) as f32;
-                        cdf_nat[g] += (wn / (1.0 + (-lgn).exp())) as f32;
-                    }
-                }
+                fuse_metacdf_both(
+                    &m_cdf[..n_grid],
+                    &mut cdf_raw[..n_grid],
+                    &mut cdf_nat[..n_grid],
+                    rw,
+                    v4.raw_temp[m],
+                    nw,
+                    v4.nat_temp[m],
+                );
             } else if use_raw {
-                let t = v4.raw_temp[m] as f64;
-                let w = rw as f64;
-                const LG0_LO: f64 = -11.512915464920228;
-                const LG0_HI: f64 = 11.512915464920228;
-                let lo = (w / (1.0 + (-(LG0_LO * t).clamp(-30.0, 30.0)).exp())) as f32;
-                let hi = (w / (1.0 + (-(LG0_HI * t).clamp(-30.0, 30.0)).exp())) as f32;
-                for g in 0..n_grid {
-                    let raw_c = m_cdf[g] as f64;
-                    if raw_c <= 1e-5 {
-                        cdf_raw[g] += lo;
-                    } else if raw_c >= 1.0 - 1e-5 {
-                        cdf_raw[g] += hi;
-                    } else {
-                        let lg = ((raw_c / (1.0 - raw_c)).ln() * t).clamp(-30.0, 30.0);
-                        cdf_raw[g] += (w / (1.0 + (-lg).exp())) as f32;
-                    }
-                }
+                fuse_metacdf_one(&m_cdf[..n_grid], &mut cdf_raw[..n_grid], rw, v4.raw_temp[m]);
             } else {
-                let t = v4.nat_temp[m] as f64;
-                let w = nw as f64;
-                const LG0_LO: f64 = -11.512915464920228;
-                const LG0_HI: f64 = 11.512915464920228;
-                let lo = (w / (1.0 + (-(LG0_LO * t).clamp(-30.0, 30.0)).exp())) as f32;
-                let hi = (w / (1.0 + (-(LG0_HI * t).clamp(-30.0, 30.0)).exp())) as f32;
-                for g in 0..n_grid {
-                    let raw_c = m_cdf[g] as f64;
-                    if raw_c <= 1e-5 {
-                        cdf_nat[g] += lo;
-                    } else if raw_c >= 1.0 - 1e-5 {
-                        cdf_nat[g] += hi;
-                    } else {
-                        let lg = ((raw_c / (1.0 - raw_c)).ln() * t).clamp(-30.0, 30.0);
-                        cdf_nat[g] += (w / (1.0 + (-lg).exp())) as f32;
-                    }
-                }
+                fuse_metacdf_one(&m_cdf[..n_grid], &mut cdf_nat[..n_grid], nw, v4.nat_temp[m]);
             }
         }
 
@@ -563,9 +437,15 @@ pub(super) fn accumulate_laplace_cdf(
     inv_be: f64,
     w_ke: f64,
     cdf_acc: &mut [f64; MAX_V4_GRID],
+    const_diff: &mut [f64; MAX_V4_GRID],
 ) {
     let n_grid = grid.len();
     let step = (-dg * inv_be).exp();
+    let step2 = step * step;
+    let step3 = step2 * step;
+    let step4 = step2 * step2;
+    let cutoff = w_ke * 1e-11;
+
     let mid_f = ((mu_e - g_lo) * inv_dg).ceil();
     let mid = if mid_f <= 0.0 {
         0usize
@@ -574,35 +454,69 @@ pub(super) fn accumulate_laplace_cdf(
     } else {
         mid_f as usize
     };
-    if mid > 0 {
-        let mut val = 0.5
+
+    let (val_left_init, val_right_init) = if mid > 0 && mid < n_grid {
+        let d_r = (grid[mid] as f64) - mu_e;
+        let vr = 0.5 * (-(d_r * inv_be)).clamp(-25.0, 0.0).exp();
+        // `grid[mid] - grid[mid - 1] == dg` on the uniform grid -> derive left start via 1 div
+        // instead of a 3rd `exp()` call.
+        let vl = if d_r >= 0.0 && d_r <= dg * 1.01 && vr > 1e-9 {
+            (0.25 * step) / vr
+        } else {
+            0.5 * (((grid[mid - 1] as f64) - mu_e) * inv_be)
+                .clamp(-25.0, 0.0)
+                .exp()
+        };
+        (vl, vr)
+    } else if mid > 0 {
+        let vl = 0.5
             * (((grid[mid - 1] as f64) - mu_e) * inv_be)
                 .clamp(-25.0, 0.0)
                 .exp();
-        for g in (0..mid).rev() {
-            cdf_acc[g] += w_ke * val;
-            val *= step;
-            if val < 1e-11 {
-                break;
-            }
+        (vl, 0.0)
+    } else {
+        let vr = 0.5
+            * (-(((grid[0] as f64) - mu_e) * inv_be))
+                .clamp(-25.0, 0.0)
+                .exp();
+        (0.0, vr)
+    };
+
+    if mid > 0 {
+        let mut wv = w_ke * val_left_init;
+        let mut g = mid;
+        while g >= 4 && wv >= cutoff {
+            cdf_acc[g - 1] += wv;
+            cdf_acc[g - 2] += wv * step;
+            cdf_acc[g - 3] += wv * step2;
+            cdf_acc[g - 4] += wv * step3;
+            wv *= step4;
+            g -= 4;
+        }
+        while g > 0 && wv >= cutoff {
+            g -= 1;
+            cdf_acc[g] += wv;
+            wv *= step;
         }
     }
     if mid < n_grid {
-        let mut val = 0.5
-            * (-(((grid[mid] as f64) - mu_e) * inv_be))
-                .clamp(-25.0, 0.0)
-                .exp();
+        // Right-tail constant `+w_ke` for `mid..n_grid` is deferred to a single O(n_grid) prefix
+        // sum after the expert loop via `const_diff`.
+        const_diff[mid] += w_ke;
+        let mut wv = w_ke * val_right_init;
         let mut g = mid;
-        while g < n_grid {
-            cdf_acc[g] += w_ke * (1.0 - val);
-            val *= step;
+        while g + 4 <= n_grid && wv >= cutoff {
+            cdf_acc[g] -= wv;
+            cdf_acc[g + 1] -= wv * step;
+            cdf_acc[g + 2] -= wv * step2;
+            cdf_acc[g + 3] -= wv * step3;
+            wv *= step4;
+            g += 4;
+        }
+        while g < n_grid && wv >= cutoff {
+            cdf_acc[g] -= wv;
+            wv *= step;
             g += 1;
-            if val < 1e-11 {
-                for slot in &mut cdf_acc[g..n_grid] {
-                    *slot += w_ke;
-                }
-                break;
-            }
         }
     }
 }
@@ -812,14 +726,7 @@ fn normalize_cdf_inplace(c: &mut [f32]) {
 fn cdf_quantile(c: &[f32], grid: &[f32], q: f64) -> f64 {
     let qf = q as f32;
     let n_g = grid.len() - 1;
-    let mut n_lt = 0usize;
-    for &cv in c {
-        if cv < qf {
-            n_lt += 1;
-        } else {
-            break;
-        }
-    }
+    let n_lt = c.partition_point(|&cv| cv < qf);
     let idx = n_lt.saturating_sub(1).min(n_g - 1);
     let c0 = c[idx] as f64;
     let c1 = c[idx + 1] as f64;

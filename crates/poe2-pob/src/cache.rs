@@ -1,6 +1,8 @@
 use crate::PobEngine;
 use poe2_core::types::{ComparisonResult, ModRemovalDelta, SlotEvaluation};
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -17,6 +19,58 @@ const CACHED_NEW_STATS_KEYS: &[&str] = &[
     "ChaosMaximumHitTaken",
     "Cooldown",
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ModRemovalCacheKey {
+    pub(crate) slot: String,
+    pub(crate) item_text: String,
+    pub(crate) mods_key: Vec<(usize, String)>,
+}
+
+trait ModRemovalKeyRef {
+    fn as_parts(&self) -> (&str, &str, &[(usize, String)]);
+}
+
+impl ModRemovalKeyRef for ModRemovalCacheKey {
+    fn as_parts(&self) -> (&str, &str, &[(usize, String)]) {
+        (&self.slot, &self.item_text, &self.mods_key)
+    }
+}
+
+struct ModRemovalKeyLookup<'a> {
+    slot: &'a str,
+    item_text: &'a str,
+    mods_key: &'a [(usize, String)],
+}
+
+impl ModRemovalKeyRef for ModRemovalKeyLookup<'_> {
+    fn as_parts(&self) -> (&str, &str, &[(usize, String)]) {
+        (self.slot, self.item_text, self.mods_key)
+    }
+}
+
+impl<'a> Borrow<dyn ModRemovalKeyRef + 'a> for ModRemovalCacheKey {
+    fn borrow(&self) -> &(dyn ModRemovalKeyRef + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn ModRemovalKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_parts() == other.as_parts()
+    }
+}
+
+impl Eq for dyn ModRemovalKeyRef + '_ {}
+
+impl Hash for dyn ModRemovalKeyRef + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (slot, item_text, mods_key) = self.as_parts();
+        slot.hash(state);
+        item_text.hash(state);
+        mods_key.hash(state);
+    }
+}
 
 impl PobEngine {
     pub fn clear_compare_cache(&mut self) {
@@ -113,10 +167,15 @@ impl PobEngine {
         if !self.mod_removal_stamp_matches(xml_path, mtime) {
             return None;
         }
-        let key = (slot.to_string(), item_text.to_string(), mods_key.to_vec());
+        let lookup = ModRemovalKeyLookup {
+            slot,
+            item_text,
+            mods_key,
+        };
+        let lookup_ref: &dyn ModRemovalKeyRef = &lookup;
         self.mod_removal_tick = self.mod_removal_tick.wrapping_add(1);
         let tick = self.mod_removal_tick;
-        if let Some(entry) = self.mod_removal_cache.get_mut(&key) {
+        if let Some(entry) = self.mod_removal_cache.get_mut(lookup_ref) {
             entry.0 = tick;
             return Some(entry.1.clone());
         }
@@ -136,7 +195,11 @@ impl PobEngine {
             self.mod_removal_cache.clear();
             self.mod_removal_stamp = Some((xml_path.to_path_buf(), mtime));
         }
-        let key = (slot, item_text, mods_key);
+        let key = ModRemovalCacheKey {
+            slot,
+            item_text,
+            mods_key,
+        };
         if self.mod_removal_cache.len() >= MOD_REMOVAL_CACHE_CAP
             && !self.mod_removal_cache.contains_key(&key)
             && let Some(oldest_key) = self
@@ -153,20 +216,81 @@ impl PobEngine {
     }
 }
 
-fn trim_cached_slot_new_stats(stats: &mut HashMap<String, f64>) {
+pub(crate) fn trim_cached_slot_new_stats(stats: &mut HashMap<String, f64>) {
     stats.retain(|k, _| CACHED_NEW_STATS_KEYS.contains(&k.as_str()));
     stats.shrink_to_fit();
 }
 
-fn strip_comparison_for_cache(res: &ComparisonResult) -> Arc<ComparisonResult> {
-    let mut slim = res.clone();
-    slim.base_stats = HashMap::new();
-    slim.archetype_report = None;
-    slim.guide_progress = None;
-    for slot in &mut slim.slots {
-        trim_cached_slot_new_stats(&mut slot.new_stats);
+fn clone_trimmed_new_stats(stats: &HashMap<String, f64>) -> HashMap<String, f64> {
+    if stats.is_empty() {
+        return HashMap::new();
     }
-    Arc::new(slim)
+    let mut out = HashMap::with_capacity(CACHED_NEW_STATS_KEYS.len().min(stats.len()));
+    for &key in CACHED_NEW_STATS_KEYS {
+        if let Some(&val) = stats.get(key) {
+            out.insert(key.to_string(), val);
+        }
+    }
+    out
+}
+
+fn strip_slot_for_cache(slot: &SlotEvaluation) -> SlotEvaluation {
+    SlotEvaluation {
+        slot: slot.slot.clone(),
+        equipped_name: slot.equipped_name.clone(),
+        score: slot.score,
+        verdict: slot.verdict,
+        badge: slot.badge.clone(),
+        decision: slot.decision,
+        blockers: slot.blockers.clone(),
+        deltas: slot.deltas.clone(),
+        skills: slot.skills.clone(),
+        advice: slot.advice.clone(),
+        guide_match: slot.guide_match.clone(),
+        ranked_affixes: slot.ranked_affixes.clone(),
+        new_stats: clone_trimmed_new_stats(&slot.new_stats),
+        slot_base_stats: slot.slot_base_stats.clone(),
+        unequips_offhand: slot.unequips_offhand.clone(),
+        potential: slot.potential.clone(),
+        tier_report: slot.tier_report.clone(),
+        upgrade_focus: slot.upgrade_focus.clone(),
+        simulated_socket: slot.simulated_socket,
+        copied_anoint: slot.copied_anoint.clone(),
+        breakage: slot.breakage.clone(),
+    }
+}
+
+fn strip_comparison_for_cache(res: &ComparisonResult) -> Arc<ComparisonResult> {
+    Arc::new(ComparisonResult {
+        ok: res.ok,
+        error: res.error.clone(),
+        timestamp: res.timestamp,
+        elapsed_ms: res.elapsed_ms,
+        reloaded_build: res.reloaded_build,
+        build_file: res.build_file.clone(),
+        build_name: res.build_name.clone(),
+        profile_name: res.profile_name.clone(),
+        preset_name: res.preset_name.clone(),
+        pinned_stats: res.pinned_stats.clone(),
+        character: res.character.clone(),
+        item_header: res.item_header.clone(),
+        item_meta: res.item_meta.clone(),
+        candidate_raw: res.candidate_raw.clone(),
+        best_slot_index: res.best_slot_index,
+        slots: res.slots.iter().map(strip_slot_for_cache).collect(),
+        base_stats: HashMap::new(),
+        guide_progress: None,
+        sync_info: res.sync_info.clone(),
+        waystone: res.waystone.clone(),
+        price: res.price.clone(),
+        price_only: res.price_only,
+        sell_threshold_ex: res.sell_threshold_ex,
+        sell_hint: res.sell_hint.clone(),
+        sell_strictness: res.sell_strictness.clone(),
+        archetype_report: None,
+        item_demand: res.item_demand.clone(),
+        base_craft_hint: res.base_craft_hint.clone(),
+    })
 }
 
 pub(super) fn rehydrate_trimmed_new_stats_if_needed(slot: &mut SlotEvaluation) {
@@ -185,6 +309,7 @@ pub(super) fn rehydrate_trimmed_new_stats_if_needed(slot: &mut SlotEvaluation) {
         return;
     }
     let m = &mut slot.new_stats;
+    m.reserve(64);
     if !d.dps_key.is_empty() {
         m.insert(d.dps_key.clone(), d.new_dps);
     }

@@ -5,13 +5,71 @@ use crate::guide::{BuildSnapshotLite, ParsedGuide, ParsedGuideStage};
 use crate::tiering;
 use crate::{PobEngine, PobError};
 use poe2_core::affix::contains_ascii_ci;
-use poe2_core::types::{BuildDoctorReport, ComparisonResult, EncounterBench, SlotLeverage};
+use poe2_core::types::{
+    BuildDoctorReport, CharacterInfo, ComparisonResult, EncounterBench, SlotLeverage,
+};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Owned snapshot of `PobEngine` state required to run [`build_doctor::build_doctor_report`]
+/// completely unlocked on a background worker thread without holding the `PobEngine` mutex.
+#[derive(Debug, Clone)]
+pub struct BuildDoctorSnapshot {
+    build_name: String,
+    character: CharacterInfo,
+    base_stats: HashMap<String, f64>,
+    sensitivities: Vec<archetypes::StatSensitivity>,
+    slot_leverage: HashMap<String, SlotLeverage>,
+    equipped_items: HashMap<String, (String, String)>,
+    equipped_item_subtypes: HashMap<String, String>,
+    allocated_node_count: usize,
+    passive_points_used: Option<usize>,
+    allocated_notable_names: HashSet<String>,
+    equipped_amulet_anoint: Option<String>,
+    archetype_input: archetypes::BuildDetectionInput,
+    main_gem_info: Option<(String, i64, i64)>,
+    fallback_economy: Option<Arc<poe2_price::economy::EconomySnapshot>>,
+}
+
+impl BuildDoctorSnapshot {
+    /// Runs the pure-Rust Build Doctor, Upgrade ROI advisor, Liquid Emotion Amulet Anoint
+    /// optimizer, and per-slot Weighted-Sum Trade2 generator unlocked against this snapshot.
+    pub fn build_report(
+        &self,
+        economy: Option<&poe2_price::economy::EconomySnapshot>,
+        craft_pool: Option<&poe2_core::craft_pool::CraftPool>,
+        league: &str,
+    ) -> BuildDoctorReport {
+        let (main_gem_name, main_gem_level, main_gem_quality) = match self.main_gem_info.as_ref() {
+            Some((name, lvl, qual)) => (Some(name.as_str()), Some(*lvl), Some(*qual)),
+            None => (None, None, None),
+        };
+        build_doctor::build_doctor_report(&build_doctor::BuildDoctorInput {
+            build_name: &self.build_name,
+            character: &self.character,
+            base_stats: &self.base_stats,
+            sensitivities: &self.sensitivities,
+            slot_leverage: &self.slot_leverage,
+            equipped_items: &self.equipped_items,
+            equipped_item_subtypes: Some(&self.equipped_item_subtypes),
+            allocated_node_count: self.allocated_node_count,
+            passive_points_used: self.passive_points_used,
+            allocated_notable_names: &self.allocated_notable_names,
+            equipped_amulet_anoint: self.equipped_amulet_anoint.as_deref(),
+            archetype_input: &self.archetype_input,
+            main_gem_name,
+            main_gem_level,
+            main_gem_quality,
+            economy: economy.or(self.fallback_economy.as_deref()),
+            craft_pool,
+            league,
+        })
+    }
+}
 
 impl PobEngine {
     pub(super) fn persist_comparison(&self, result: Arc<ComparisonResult>) {
@@ -217,7 +275,16 @@ impl PobEngine {
         league: String,
         snap: Arc<poe2_price::economy::EconomySnapshot>,
     ) {
+        let changed = match self.shared_economy.as_ref() {
+            Some((old_league, old_snap)) => {
+                !old_league.eq_ignore_ascii_case(&league) || !Arc::ptr_eq(old_snap, &snap)
+            }
+            None => true,
+        };
         self.shared_economy = Some((league, snap));
+        if changed {
+            self.clear_compare_cache();
+        }
     }
 
     /// Returns the cached character league from the currently loaded PoB 2 build without a LuaJIT RPC.
@@ -287,15 +354,7 @@ impl PobEngine {
             })
     }
 
-    /// Runs the pure-Rust (`< 5 ms`, zero Lua calls) live PoB 2 Build Doctor, Upgrade ROI
-    /// advisor, Liquid Emotion Amulet Anoint optimizer, and per-slot Weighted-Sum Trade2 generator.
-    #[allow(dead_code)]
-    pub fn build_doctor_report(
-        &self,
-        economy: Option<&poe2_price::economy::EconomySnapshot>,
-        craft_pool: Option<&poe2_core::craft_pool::CraftPool>,
-        league: &str,
-    ) -> BuildDoctorReport {
+    fn collect_allocated_notable_names(&self) -> HashSet<String> {
         let mut alloc_notables = self.allocated_notable_names.clone();
         for ks in &self.archetype_input.allocated_keystones {
             let low = ks.trim().to_ascii_lowercase();
@@ -322,6 +381,50 @@ impl PobEngine {
                 }
             }
         }
+        alloc_notables
+    }
+
+    fn cached_breakage_economy_arc(&self) -> Option<Arc<poe2_price::economy::EconomySnapshot>> {
+        self.shared_economy
+            .as_ref()
+            .map(|(_, s)| Arc::clone(s))
+            .or_else(|| {
+                self.cached_breakage_economy
+                    .as_ref()
+                    .map(|(_, _, s)| Arc::clone(s))
+            })
+    }
+
+    /// Captures a cheap owned [`BuildDoctorSnapshot`] so background workers can drop the
+    /// `PobEngine` mutex before executing `build_doctor::build_doctor_report(...)`.
+    pub fn snapshot_doctor_inputs(&self) -> BuildDoctorSnapshot {
+        BuildDoctorSnapshot {
+            build_name: self.active_build_name(),
+            character: self.character.clone(),
+            base_stats: self.last_base_stats.clone(),
+            sensitivities: self.stat_sensitivities.clone(),
+            slot_leverage: self.slot_leverage.clone(),
+            equipped_items: self.equipped_items.clone(),
+            equipped_item_subtypes: self.equipped_item_subtypes.clone(),
+            allocated_node_count: self.snapshot.allocated_node_ids.len(),
+            passive_points_used: self.passive_points_used,
+            allocated_notable_names: self.collect_allocated_notable_names(),
+            equipped_amulet_anoint: self.equipped_amulet_anoint.clone(),
+            archetype_input: self.archetype_input.clone(),
+            main_gem_info: self.main_gem_info.clone(),
+            fallback_economy: self.cached_breakage_economy_arc(),
+        }
+    }
+
+    /// Runs the pure-Rust (`< 5 ms`, zero Lua calls) live PoB 2 Build Doctor, Upgrade ROI
+    /// advisor, Liquid Emotion Amulet Anoint optimizer, and per-slot Weighted-Sum Trade2 generator.
+    pub fn build_doctor_report(
+        &self,
+        economy: Option<&poe2_price::economy::EconomySnapshot>,
+        craft_pool: Option<&poe2_core::craft_pool::CraftPool>,
+        league: &str,
+    ) -> BuildDoctorReport {
+        let alloc_notables = self.collect_allocated_notable_names();
         let (main_gem_name, main_gem_level, main_gem_quality) = match self.main_gem_info.as_ref() {
             Some((name, lvl, qual)) => (Some(name.as_str()), Some(*lvl), Some(*qual)),
             None => (None, None, None),

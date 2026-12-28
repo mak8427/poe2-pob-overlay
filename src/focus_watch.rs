@@ -453,6 +453,7 @@ impl NiriState {
             && let Some(win) = woc.get("window")
             && let Some((id, ctx, focused)) = Self::parse_window(win)
         {
+            let affects_focused = focused || self.focused_window_id == Some(id);
             if focused {
                 self.focused_window_id = Some(id);
                 if let Ok(ws) = ctx.workspace_id.parse::<u64>() {
@@ -460,16 +461,17 @@ impl NiriState {
                 }
             }
             self.windows.insert(id, ctx);
-            return self.has_windows_snapshot;
+            return self.has_windows_snapshot && affects_focused;
         }
         if let Some(wc) = obj.get("WindowClosed")
             && let Some(id) = wc.get("id").and_then(|x| x.as_u64())
         {
             self.windows.remove(&id);
-            if self.focused_window_id == Some(id) {
+            let was_focused = self.focused_window_id == Some(id);
+            if was_focused {
                 self.focused_window_id = None;
             }
-            return self.has_windows_snapshot;
+            return self.has_windows_snapshot && was_focused;
         }
         false
     }
@@ -1049,6 +1051,29 @@ fn find_sway_focused(node: &Value, current_ws: &str) -> Option<FocusContext> {
     None
 }
 
+/// Fast filter for Sway `subscribe` event lines: only focus/close/move events can alter the
+/// focused window or active workspace; high-frequency `title`/`urgent`/`floating`/`mark` events
+/// are skipped without spawning a `swaymsg -t get_tree` subprocess.
+fn sway_event_is_focus_relevant(raw: &[u8]) -> bool {
+    let line = String::from_utf8_lossy(raw);
+    let needle = "\"change\"";
+    let Some(pos) = line.find(needle) else {
+        return false;
+    };
+    let rest = line[pos + needle.len()..].trim_start();
+    let Some(rest) = rest.strip_prefix(':') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let Some(rest) = rest.strip_prefix('"') else {
+        return false;
+    };
+    let Some(end) = rest.find('"') else {
+        return false;
+    };
+    matches!(&rest[..end], "focus" | "close" | "move")
+}
+
 fn run_sway_loop<F>(
     initial_sock: PathBuf,
     shutdown: &ShutdownSignal,
@@ -1075,7 +1100,9 @@ fn run_sway_loop<F>(
             let stdout = proc.stdout.take();
             // Track child before blocking on stdout so `DaemonRuntime::cleanup()` or drop
             // immediately kills & reaps `swaymsg`.
-            sway_child.replace(proc);
+            if !sway_child.replace(proc) {
+                break;
+            }
             let _guard = SwayChildGuard(sway_child);
             if shutdown.is_requested() {
                 break;
@@ -1088,7 +1115,9 @@ fn run_sway_loop<F>(
                     match reader.read_until(b'\n', &mut raw_buf) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
-                            if let Some(snap) = query_sway_snapshot(&sock) {
+                            if sway_event_is_focus_relevant(&raw_buf)
+                                && let Some(snap) = query_sway_snapshot(&sock)
+                            {
                                 tracker.update_and_notify(snap, on_change);
                             }
                             if raw_buf.capacity() > 8192 {
@@ -1109,6 +1138,16 @@ fn run_sway_loop<F>(
 }
 
 // ── X11 fallback poll loop ───────────────────────────────────────────────────
+
+fn parse_x11_desktop_and_window(stdout: &str) -> (String, Option<String>) {
+    let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
+    let ws = lines.next().unwrap_or("").to_string();
+    let wid = lines
+        .next()
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .map(str::to_string);
+    (ws, wid)
+}
 
 fn query_x11_window_app_id(wid: &str, own_pid: u32) -> String {
     let pid_matches_self = Command::new("xdotool")
@@ -1147,63 +1186,55 @@ where
     let mut cached_wid = String::new();
     let mut cached_app_id = String::new();
     while !shutdown.is_requested() {
-        let ws = match Command::new("xdotool")
-            .args(["get_desktop"])
+        let (ws, wid_opt) = match Command::new("xdotool")
+            .args(["get_desktop", "getactivewindow"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
         {
-            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-            Ok(_) => String::new(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("Info: xdotool not found; disabling X11 focus watcher");
-                return;
-            }
-            Err(_) => String::new(),
-        };
-
-        let window = match Command::new("xdotool")
-            .args(["getactivewindow"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        {
-            Ok(o) if o.status.success() => {
-                let id = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                if id.is_empty() {
-                    None
+            Ok(o) => {
+                let out = String::from_utf8_lossy(&o.stdout);
+                let (ws, wid) = parse_x11_desktop_and_window(&out);
+                if o.status.success() {
+                    (ws, wid)
                 } else {
-                    // Avoid re-spawning getwindowpid + getwindowclassname every 350 ms when focus
-                    // remains on the same X11 window ID.
-                    let app_id = if id == cached_wid {
-                        cached_app_id.clone()
-                    } else {
-                        let fresh = query_x11_window_app_id(&id, own_pid);
-                        cached_wid.clear();
-                        cached_wid.push_str(&id);
-                        cached_app_id.clear();
-                        cached_app_id.push_str(&fresh);
-                        fresh
-                    };
-                    Some(FocusContext {
-                        window_id: id,
-                        app_id,
-                        title: String::new(),
-                        workspace_id: ws.clone(),
-                    })
+                    (ws, None)
                 }
             }
-            Ok(_) => None,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 eprintln!("Info: xdotool not found; disabling X11 focus watcher");
                 return;
             }
-            Err(_) => None,
+            Err(_) => (String::new(), None),
         };
-        if window.is_none() {
-            cached_wid.clear();
-            cached_app_id.clear();
-        }
+
+        let window = match wid_opt {
+            Some(id) => {
+                // Avoid re-spawning getwindowpid + getwindowclassname every 350 ms when focus
+                // remains on the same X11 window ID.
+                let app_id = if id == cached_wid {
+                    cached_app_id.clone()
+                } else {
+                    let fresh = query_x11_window_app_id(&id, own_pid);
+                    cached_wid.clear();
+                    cached_wid.push_str(&id);
+                    cached_app_id.clear();
+                    cached_app_id.push_str(&fresh);
+                    fresh
+                };
+                Some(FocusContext {
+                    window_id: id,
+                    app_id,
+                    title: String::new(),
+                    workspace_id: ws.clone(),
+                })
+            }
+            None => {
+                cached_wid.clear();
+                cached_app_id.clear();
+                None
+            }
+        };
 
         tracker.update_and_notify(
             FocusSnapshot {
@@ -1620,5 +1651,59 @@ mod tests {
         let poe2 = st.snapshot().window.expect("poe after empty desktop");
         assert_eq!(poe2.window_id, "111");
         assert_eq!(poe2.app_id, "steam_app_2694490");
+    }
+
+    #[test]
+    fn focus_watch_skips_unfocused_niri_updates_non_focus_sway_and_parses_combined_x11() {
+        // 1. Niri skips unfocused background window title/open updates and unfocused closes
+        let mut st = NiriState::default();
+        assert!(st.apply_event(&json!({
+            "WindowsChanged": {
+                "windows": [
+                    {"id": 8, "title": "Path of Exile 2", "app_id": "steam_app_2694490", "workspace_id": 2, "is_focused": true},
+                    {"id": 9, "title": "Firefox", "app_id": "firefox", "workspace_id": 2, "is_focused": false}
+                ]
+            }
+        })));
+        assert!(!st.apply_event(&json!({
+            "WindowOpenedOrChanged": {
+                "window": {"id": 9, "title": "Firefox - New Tab", "app_id": "firefox", "workspace_id": 2, "is_focused": false}
+            }
+        })));
+        assert!(!st.apply_event(&json!({"WindowClosed": {"id": 9}})));
+        // Focused window update or close still returns true
+        assert!(st.apply_event(&json!({
+            "WindowOpenedOrChanged": {
+                "window": {"id": 8, "title": "Path of Exile 2 (Loaded)", "app_id": "steam_app_2694490", "workspace_id": 2, "is_focused": true}
+            }
+        })));
+        assert!(st.apply_event(&json!({"WindowClosed": {"id": 8}})));
+
+        // 2. Sway event filter skips non-focus churn (title/urgent/floating/etc.)
+        assert!(sway_event_is_focus_relevant(
+            br#"{"change":"focus","container":{}}"#
+        ));
+        assert!(sway_event_is_focus_relevant(
+            br#"{"change": "close", "container": {}}"#
+        ));
+        assert!(sway_event_is_focus_relevant(
+            br#"{"change":"move","current":{}}"#
+        ));
+        assert!(!sway_event_is_focus_relevant(
+            br#"{"change":"title","container":{}}"#
+        ));
+        assert!(!sway_event_is_focus_relevant(
+            br#"{"change":"urgent","container":{}}"#
+        ));
+        assert!(!sway_event_is_focus_relevant(
+            br#"{"change":"floating","container":{}}"#
+        ));
+
+        // 3. Combined X11 `xdotool get_desktop getactivewindow` output parser
+        assert_eq!(
+            parse_x11_desktop_and_window("2\n41943045\n"),
+            ("2".to_string(), Some("41943045".to_string()))
+        );
+        assert_eq!(parse_x11_desktop_and_window("3\n"), ("3".to_string(), None));
     }
 }

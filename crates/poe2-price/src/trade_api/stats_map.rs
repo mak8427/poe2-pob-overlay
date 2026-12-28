@@ -3,7 +3,6 @@ use super::stats_index::{
 };
 use poe2_core::affix::is_property_line;
 use poe2_core::item_text::strip_bracket_markup_into;
-use std::borrow::Cow;
 use std::sync::Arc;
 
 const EMPTY_REC: u32 = u32::MAX;
@@ -102,16 +101,14 @@ impl CompactStrMap {
         }
     }
 
-    fn from_entries(arena: &str, entries: &[(u32, u16, u32)]) -> Self {
+    fn from_entries(entries: &[(u32, u16, u32, u64)]) -> Self {
         if entries.is_empty() {
             return Self::empty();
         }
         let cap = ((entries.len() * 10) / 7 + 1).max(4).next_power_of_two();
         let mask = cap - 1;
         let mut slots = vec![MapSlot::EMPTY; cap];
-        for &(key_off, key_len, rec_idx) in entries {
-            let key = &arena[key_off as usize..key_off as usize + key_len as usize];
-            let h = hash_str(key);
+        for &(key_off, key_len, rec_idx, h) in entries {
             let tag = (h >> 48) as u16;
             let mut idx = (h as usize) & mask;
             while slots[idx].rec_idx != EMPTY_REC {
@@ -148,7 +145,9 @@ impl CompactStrMap {
             }
             if slot.hash_tag == tag && slot.key_len == key_len {
                 let off = slot.key_off as usize;
-                if &arena_bytes[off..off + key_len as usize] == key_bytes {
+                // Keys are aliased directly to `StatRec.display` whenever `display` matches
+                // case-insensitively (ASCII), saving ~200 KB of duplicate key storage.
+                if arena_bytes[off..off + key_len as usize].eq_ignore_ascii_case(key_bytes) {
                     return Some(slot.rec_idx);
                 }
             }
@@ -288,24 +287,32 @@ impl BuildMap {
 }
 
 #[inline]
-fn to_unsigned_norm_cow(norm: &str) -> Cow<'_, str> {
+fn to_unsigned_norm_fast<'a>(
+    norm: &'a str,
+    stack: &'a mut [u8; 256],
+    heap: &'a mut String,
+) -> &'a str {
     let trimmed = norm.trim_start_matches('+');
     if !trimmed.contains('+') {
-        return Cow::Borrowed(trimmed);
+        return trimmed;
     }
     let bytes = trimmed.as_bytes();
-    let mut out = String::with_capacity(trimmed.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'+' && bytes.get(i + 1) == Some(&b'#') {
+    if bytes.len() <= stack.len() {
+        let mut len = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'+' && bytes.get(i + 1) == Some(&b'#') {
+                i += 1;
+                continue;
+            }
+            stack[len] = bytes[i];
+            len += 1;
             i += 1;
-            continue;
         }
-        let ch = trimmed[i..].chars().next().unwrap_or(' ');
-        out.push(ch);
-        i += ch.len_utf8();
+        return std::str::from_utf8(&stack[..len]).unwrap_or(trimmed);
     }
-    Cow::Owned(out)
+    write_unsigned_norm_into(trimmed, heap);
+    heap.as_str()
 }
 
 #[inline]
@@ -330,6 +337,19 @@ pub(super) fn write_unsigned_norm_into(norm: &str, out: &mut String) {
     }
 }
 
+#[inline]
+fn try_alias_key(arena: &str, rec: StatRec, key: &str) -> Option<u32> {
+    let disp = rec.display(arena).as_bytes();
+    let kb = key.as_bytes();
+    if disp.len() >= kb.len() && disp[..kb.len()].eq_ignore_ascii_case(kb) {
+        return Some(rec.disp_off);
+    }
+    if disp.len() > kb.len() && disp[0] == b'+' && disp[1..1 + kb.len()].eq_ignore_ascii_case(kb) {
+        return Some(rec.disp_off + 1);
+    }
+    None
+}
+
 #[derive(Debug)]
 pub(super) struct TradeStatsTables {
     arena: Box<str>,
@@ -342,6 +362,11 @@ pub(super) struct TradeStatsTables {
     pub(super) jewel_explicit_unsigned_fallback: CompactStrMap,
     pub(super) implicit_norm: CompactStrMap,
     pub(super) implicit_unsigned_fallback: CompactStrMap,
+    pub(super) pseudo_life: Option<Box<str>>,
+    pub(super) pseudo_ele_res: Option<Box<str>>,
+    pub(super) pseudo_chaos_res: Option<Box<str>>,
+    pub(super) pseudo_attrs: Option<Box<str>>,
+    pub(super) has_explicit_group: bool,
 }
 
 impl TradeStatsTables {
@@ -355,11 +380,13 @@ impl TradeStatsTables {
         let rec_idx = if let Some(idx) = norm_map.get(&self.arena, norm) {
             idx
         } else {
-            let unsigned = to_unsigned_norm_cow(norm);
-            if let Some(idx) = uns_fallback.get(&self.arena, unsigned.as_ref()) {
+            let mut u_stack = [0u8; 256];
+            let mut u_heap = String::new();
+            let unsigned = to_unsigned_norm_fast(norm, &mut u_stack, &mut u_heap);
+            if let Some(idx) = uns_fallback.get(&self.arena, unsigned) {
                 idx
             } else if unsigned.len() != norm.len() {
-                norm_map.get(&self.arena, unsigned.as_ref())?
+                norm_map.get(&self.arena, unsigned)?
             } else {
                 return None;
             }
@@ -396,14 +423,14 @@ impl TradeStatsBuilder {
             val_arena: String::with_capacity(est_norm * 96),
             records: Vec::with_capacity(est_norm + 64),
             by_norm: BuildMap::with_capacity(est_norm),
-            by_unsigned: BuildMap::with_capacity(est_norm),
+            by_unsigned: BuildMap::with_capacity((est_norm / 8).max(16)),
             local_norm: BuildMap::with_capacity(16),
-            local_unsigned: BuildMap::with_capacity(16),
+            local_unsigned: BuildMap::with_capacity(8),
             jewel_norm: BuildMap::with_capacity(8),
-            jewel_unsigned: BuildMap::with_capacity(8),
+            jewel_unsigned: BuildMap::with_capacity(4),
             implicit_norm: BuildMap::with_capacity(if estimated_entries > 100 { 300 } else { 0 }),
             implicit_unsigned: BuildMap::with_capacity(if estimated_entries > 100 {
-                300
+                64
             } else {
                 0
             }),
@@ -471,31 +498,58 @@ impl TradeStatsBuilder {
             return;
         }
         write_unsigned_norm_into(&self.norm_buf, &mut self.uns_buf);
+        let same_as_uns = self.uns_buf == self.norm_buf;
         let h_norm = hash_str(&self.norm_buf);
-        let h_uns = if self.uns_buf == self.norm_buf {
+        let h_uns = if same_as_uns {
             h_norm
         } else {
             hash_str(&self.uns_buf)
         };
 
-        let need_norm = overwrite
-            || self
+        // In single-pass streaming, `explicit` may arrive BEFORE non-explicit groups:
+        // never let a lower-priority non-explicit entry insert into `by_norm`/`by_unsigned`
+        // when an `explicit` entry already owns this unsigned template.
+        let explicit_owns_uns = !overwrite
+            && (self
                 .by_norm
-                .get_with_hash(&self.key_arena, &self.norm_buf, h_norm)
-                .is_none();
-        let need_uns = overwrite
-            || self
-                .by_unsigned
                 .get_with_hash(&self.key_arena, &self.uns_buf, h_uns)
-                .is_none();
+                .is_some_and(|r| self.record_is_explicit(r))
+                || self
+                    .by_unsigned
+                    .get_with_hash(&self.key_arena, &self.uns_buf, h_uns)
+                    .is_some_and(|r| self.record_is_explicit(r)));
+
+        let need_norm = overwrite
+            || (!explicit_owns_uns
+                && self
+                    .by_norm
+                    .get_with_hash(&self.key_arena, &self.norm_buf, h_norm)
+                    .is_none());
+        // Sparse `by_unsigned`: only store when `uns_buf != norm_buf` (contains stripped `+`).
+        let need_uns = !same_as_uns
+            && (overwrite
+                || (!explicit_owns_uns
+                    && self
+                        .by_unsigned
+                        .get_with_hash(&self.key_arena, &self.uns_buf, h_uns)
+                        .is_none()
+                    && self
+                        .by_norm
+                        .get_with_hash(&self.key_arena, &self.uns_buf, h_uns)
+                        .is_none()));
         let need_imp_norm = also_implicit
             && self
                 .implicit_norm
                 .get_with_hash(&self.key_arena, &self.norm_buf, h_norm)
                 .is_none();
         let need_imp_uns = also_implicit
+            && !same_as_uns
             && self
                 .implicit_unsigned
+                .get_with_hash(&self.key_arena, &self.uns_buf, h_uns)
+                .is_none()
+            && self
+                .implicit_norm
                 .get_with_hash(&self.key_arena, &self.uns_buf, h_uns)
                 .is_none();
 
@@ -585,10 +639,17 @@ impl TradeStatsBuilder {
                 (rep, hs)
             };
 
-        let replace_uns = self
-            .by_unsigned
-            .get_with_hash(&self.key_arena, &self.uns_buf, h_uns)
-            .is_none_or(|existing| !self.record_is_explicit(existing));
+        // Sparse `by_unsigned`: when `same_as_uns`, only overwrite a stale non-explicit slot
+        // (so `finish()` drops it cleanly); when `!same_as_uns`, insert/overwrite as fallback.
+        let replace_uns = if same_as_uns {
+            self.by_unsigned
+                .get_with_hash(&self.key_arena, &self.uns_buf, h_uns)
+                .is_some_and(|existing| !self.record_is_explicit(existing))
+        } else {
+            self.by_unsigned
+                .get_with_hash(&self.key_arena, &self.uns_buf, h_uns)
+                .is_none_or(|existing| !self.record_is_explicit(existing))
+        };
 
         if !replace_norm && !replace_uns_in_norm && !replace_signed_in_norm && !replace_uns {
             return;
@@ -647,8 +708,9 @@ impl TradeStatsBuilder {
             return;
         }
         write_unsigned_norm_into(&self.norm_buf, &mut self.uns_buf);
+        let same_as_uns = self.uns_buf == self.norm_buf;
         let h_norm = hash_str(&self.norm_buf);
-        let h_uns = if self.uns_buf == self.norm_buf {
+        let h_uns = if same_as_uns {
             h_norm
         } else {
             hash_str(&self.uns_buf)
@@ -657,10 +719,15 @@ impl TradeStatsBuilder {
             .local_norm
             .get_with_hash(&self.key_arena, &self.norm_buf, h_norm)
             .is_none();
-        let need_uns = self
-            .local_unsigned
-            .get_with_hash(&self.key_arena, &self.uns_buf, h_uns)
-            .is_none();
+        let need_uns = !same_as_uns
+            && self
+                .local_unsigned
+                .get_with_hash(&self.key_arena, &self.uns_buf, h_uns)
+                .is_none()
+            && self
+                .local_norm
+                .get_with_hash(&self.key_arena, &self.uns_buf, h_uns)
+                .is_none();
         if !need_norm && !need_uns {
             return;
         }
@@ -705,8 +772,9 @@ impl TradeStatsBuilder {
             return;
         }
         write_unsigned_norm_into(&self.norm_buf, &mut self.uns_buf);
+        let same_as_uns = self.uns_buf == self.norm_buf;
         let h_norm = hash_str(&self.norm_buf);
-        let h_uns = if self.uns_buf == self.norm_buf {
+        let h_uns = if same_as_uns {
             h_norm
         } else {
             hash_str(&self.uns_buf)
@@ -715,10 +783,15 @@ impl TradeStatsBuilder {
             .jewel_norm
             .get_with_hash(&self.key_arena, &self.norm_buf, h_norm)
             .is_none();
-        let need_uns = self
-            .jewel_unsigned
-            .get_with_hash(&self.key_arena, &self.uns_buf, h_uns)
-            .is_none();
+        let need_uns = !same_as_uns
+            && self
+                .jewel_unsigned
+                .get_with_hash(&self.key_arena, &self.uns_buf, h_uns)
+                .is_none()
+            && self
+                .jewel_norm
+                .get_with_hash(&self.key_arena, &self.uns_buf, h_uns)
+                .is_none();
         if !need_norm && !need_uns {
             return;
         }
@@ -745,9 +818,14 @@ impl TradeStatsBuilder {
         }
     }
 
-    pub(super) fn finish(self) -> Arc<TradeStatsTables> {
-        // Deduplicate unsigned maps against their paired norm maps: only store entries where
-        // `norm_map.get(k) != Some(rec_idx)`, cutting ~93% of unsigned table entries & keys!
+    pub(super) fn finish(
+        self,
+        pseudo_life: Option<Box<str>>,
+        pseudo_ele_res: Option<Box<str>>,
+        pseudo_chaos_res: Option<Box<str>>,
+        pseudo_attrs: Option<Box<str>>,
+        has_explicit_group: bool,
+    ) -> Arc<TradeStatsTables> {
         let collect_filtered_uns =
             |norm_map: &BuildMap, uns_map: &BuildMap, key_arena: &str| -> Vec<MapSlot> {
                 let mut out = Vec::new();
@@ -776,10 +854,9 @@ impl TradeStatsBuilder {
             &self.key_arena,
         );
 
-        // Compute exact reachable records & exact final arena byte count for zero slack!
         let mut remap = vec![EMPTY_REC; self.records.len()];
         let mut live_rec_count = 0usize;
-        let mut total_bytes = 0usize;
+        let mut live_val_bytes = 0usize;
 
         let all_lists: [&[MapSlot]; 8] = [
             &by_norm_slots,
@@ -793,55 +870,85 @@ impl TradeStatsBuilder {
         ];
         for list in all_lists {
             for slot in list {
-                total_bytes += slot.key_len as usize;
                 let old_idx = slot.rec_idx as usize;
                 if remap[old_idx] == EMPTY_REC {
                     remap[old_idx] = live_rec_count as u32;
                     live_rec_count += 1;
                     let rec = self.records[old_idx];
-                    total_bytes += rec.id_len as usize + rec.disp_len as usize;
+                    live_val_bytes += rec.id_len as usize + rec.disp_len as usize;
                 }
             }
         }
 
-        let mut arena = String::with_capacity(total_bytes);
-        let mut final_records = vec![
-            StatRec {
-                id_off: 0,
-                disp_off: 0,
-                id_len: 0,
-                disp_len: 0,
-            };
-            live_rec_count
-        ];
-
-        for (old_idx, &new_idx) in remap.iter().enumerate() {
-            if new_idx == EMPTY_REC {
-                continue;
+        let dead_records = self.records.len().saturating_sub(live_rec_count);
+        let (mut arena, final_records, use_identity_idx) = if dead_records == 0 {
+            // Zero-copy fast path: reuse `self.val_arena` and `self.records` directly!
+            (self.val_arena, self.records, true)
+        } else {
+            let mut extra_key_bytes = 0usize;
+            for list in all_lists {
+                for slot in list {
+                    let key = &self.key_arena
+                        [slot.key_off as usize..slot.key_off as usize + slot.key_len as usize];
+                    let rec = self.records[slot.rec_idx as usize];
+                    if try_alias_key(&self.val_arena, rec, key).is_none() {
+                        extra_key_bytes += slot.key_len as usize;
+                    }
+                }
             }
-            let old = self.records[old_idx];
-            let id_off = arena.len() as u32;
-            arena.push_str(old.id(&self.val_arena));
-            let disp_off = arena.len() as u32;
-            arena.push_str(old.display(&self.val_arena));
-            final_records[new_idx as usize] = StatRec {
-                id_off,
-                disp_off,
-                id_len: old.id_len,
-                disp_len: old.disp_len,
-            };
-        }
+            let mut compacted_arena = String::with_capacity(live_val_bytes + extra_key_bytes);
+            let mut compacted_records = vec![
+                StatRec {
+                    id_off: 0,
+                    disp_off: 0,
+                    id_len: 0,
+                    disp_len: 0,
+                };
+                live_rec_count
+            ];
+            for (old_idx, &new_idx) in remap.iter().enumerate() {
+                if new_idx == EMPTY_REC {
+                    continue;
+                }
+                let old = self.records[old_idx];
+                let id_off = compacted_arena.len() as u32;
+                compacted_arena.push_str(old.id(&self.val_arena));
+                let disp_off = compacted_arena.len() as u32;
+                compacted_arena.push_str(old.display(&self.val_arena));
+                compacted_records[new_idx as usize] = StatRec {
+                    id_off,
+                    disp_off,
+                    id_len: old.id_len,
+                    disp_len: old.disp_len,
+                };
+            }
+            (compacted_arena, compacted_records, false)
+        };
 
         let mut pack_map = |slots: &[MapSlot]| -> CompactStrMap {
             let mut entries = Vec::with_capacity(slots.len());
             for slot in slots {
                 let key = &self.key_arena
                     [slot.key_off as usize..slot.key_off as usize + slot.key_len as usize];
-                let key_off = arena.len() as u32;
-                arena.push_str(key);
-                entries.push((key_off, slot.key_len, remap[slot.rec_idx as usize]));
+                let h = hash_str(key);
+                let new_rec_idx = if use_identity_idx {
+                    slot.rec_idx
+                } else {
+                    remap[slot.rec_idx as usize]
+                };
+                let rec = final_records[new_rec_idx as usize];
+                let key_off = if let Some(aliased_off) = try_alias_key(&arena, rec, key) {
+                    aliased_off
+                } else {
+                    let Ok(off) = u32::try_from(arena.len()) else {
+                        continue;
+                    };
+                    arena.push_str(key);
+                    off
+                };
+                entries.push((key_off, slot.key_len, new_rec_idx, h));
             }
-            CompactStrMap::from_entries(&arena, &entries)
+            CompactStrMap::from_entries(&entries)
         };
 
         let by_norm = pack_map(&by_norm_slots);
@@ -852,6 +959,9 @@ impl TradeStatsBuilder {
         let jewel_explicit_unsigned_fallback = pack_map(&jewel_uns_slots);
         let implicit_norm = pack_map(&imp_norm_slots);
         let implicit_unsigned_fallback = pack_map(&imp_uns_slots);
+
+        drop(self.key_arena);
+        drop(remap);
 
         Arc::new(TradeStatsTables {
             arena: arena.into_boxed_str(),
@@ -864,6 +974,11 @@ impl TradeStatsBuilder {
             jewel_explicit_unsigned_fallback,
             implicit_norm,
             implicit_unsigned_fallback,
+            pseudo_life,
+            pseudo_ele_res,
+            pseudo_chaos_res,
+            pseudo_attrs,
+            has_explicit_group,
         })
     }
 }

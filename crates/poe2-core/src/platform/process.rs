@@ -41,9 +41,37 @@ pub enum PidWaitOutcome {
 /// Owned Linux `pidfd` (`O_CLOEXEC`) that closes automatically on drop with zero fd leaks.
 #[derive(Debug)]
 pub struct PidFd {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            all(target_arch = "x86_64", target_pointer_width = "64"),
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "powerpc64",
+            target_arch = "powerpc",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))]
     fd: std::os::fd::OwnedFd,
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(
+        target_os = "linux",
+        any(
+            all(target_arch = "x86_64", target_pointer_width = "64"),
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "powerpc64",
+            target_arch = "powerpc",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    )))]
     _private: (),
 }
 
@@ -54,13 +82,27 @@ impl PidFd {
             return Err(PidFdOpenError::InvalidPid);
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                all(target_arch = "x86_64", target_pointer_width = "64"),
+                target_arch = "aarch64",
+                target_arch = "x86",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "powerpc64",
+                target_arch = "powerpc",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        ))]
         {
             use std::ffi::{c_int, c_long};
             use std::io;
             use std::os::fd::{FromRawFd, OwnedFd};
 
-            // Standardized across Linux architectures since kernel 5.3 (`__NR_pidfd_open = 434`).
+            // Verified Linux ABI syscall number since kernel 5.3 (`__NR_pidfd_open = 434`).
             const SYS_PIDFD_OPEN: c_long = 434;
             const ESRCH: i32 = 3;
 
@@ -72,8 +114,9 @@ impl PidFd {
                 fn syscall(num: c_long, ...) -> c_long;
             }
 
-            // SAFETY: `pidfd_open(pid, 0)` takes a positive `pid_t` and flags (0), returning a
-            // newly created O_CLOEXEC file descriptor >= 0 or -1 with `errno` set.
+            // SAFETY: `pidfd_open(pid, 0)` takes a positive `pid_t` and flags (0) on a verified
+            // Linux ABI where `__NR_pidfd_open == 434`, returning a newly created O_CLOEXEC file
+            // descriptor >= 0 or -1 with `errno` set.
             let ret = unsafe { syscall(SYS_PIDFD_OPEN, c_long::from(pid_i32), c_long::from(0)) };
             if ret < 0 {
                 let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -91,7 +134,21 @@ impl PidFd {
             Ok(Self { fd })
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(
+            target_os = "linux",
+            any(
+                all(target_arch = "x86_64", target_pointer_width = "64"),
+                target_arch = "aarch64",
+                target_arch = "x86",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "powerpc64",
+                target_arch = "powerpc",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        )))]
         {
             let _ = pid;
             Err(PidFdOpenError::Unsupported)
@@ -101,12 +158,26 @@ impl PidFd {
     /// Sends `SIGKILL` to the exact process referenced by this `pidfd` (`pidfd_send_signal(2)`).
     /// Returns `true` if delivered, or `false` if already exited/reaped (`ESRCH`) or unsupported.
     pub fn send_sigkill(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                all(target_arch = "x86_64", target_pointer_width = "64"),
+                target_arch = "aarch64",
+                target_arch = "x86",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "powerpc64",
+                target_arch = "powerpc",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        ))]
         {
             use std::ffi::{c_int, c_long, c_void};
             use std::os::fd::AsRawFd;
 
-            // Standardized across Linux architectures since kernel 5.1 (`__NR_pidfd_send_signal = 424`).
+            // Verified Linux ABI syscall number since kernel 5.1 (`__NR_pidfd_send_signal = 424`).
             const SYS_PIDFD_SEND_SIGNAL: c_long = 424;
             const SIGKILL: c_int = 9;
 
@@ -114,8 +185,9 @@ impl PidFd {
                 fn syscall(num: c_long, ...) -> c_long;
             }
 
-            // SAFETY: `self.fd` is a valid open pidfd; NULL `siginfo` with flags=0 is the
-            // documented `pidfd_send_signal(2)` signature for SIGKILL and returns ESRCH once reaped.
+            // SAFETY: `self.fd` is a valid open pidfd on a verified Linux ABI where
+            // `__NR_pidfd_send_signal == 424`; NULL `siginfo` with flags=0 is the documented
+            // `pidfd_send_signal(2)` signature for SIGKILL and returns ESRCH once reaped.
             let ret = unsafe {
                 syscall(
                     SYS_PIDFD_SEND_SIGNAL,
@@ -128,7 +200,21 @@ impl PidFd {
             ret == 0
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(
+            target_os = "linux",
+            any(
+                all(target_arch = "x86_64", target_pointer_width = "64"),
+                target_arch = "aarch64",
+                target_arch = "x86",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "powerpc64",
+                target_arch = "powerpc",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        )))]
         {
             false
         }
@@ -138,7 +224,21 @@ impl PidFd {
     /// optional `wake_fd` becomes readable.
     #[cfg(unix)]
     pub fn wait_exit(&self, wake_fd: Option<std::os::fd::BorrowedFd<'_>>) -> PidWaitOutcome {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                all(target_arch = "x86_64", target_pointer_width = "64"),
+                target_arch = "aarch64",
+                target_arch = "x86",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "powerpc64",
+                target_arch = "powerpc",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        ))]
         {
             use std::ffi::{c_int, c_short, c_ulong};
             use std::io;
@@ -199,11 +299,159 @@ impl PidFd {
             }
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(
+            target_os = "linux",
+            any(
+                all(target_arch = "x86_64", target_pointer_width = "64"),
+                target_arch = "aarch64",
+                target_arch = "x86",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "powerpc64",
+                target_arch = "powerpc",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        )))]
         {
             let _ = wake_fd;
             PidWaitOutcome::Unsupported
         }
+    }
+}
+
+/// Returns the effective user ID of the calling process via POSIX `geteuid(2)`.
+#[cfg(unix)]
+pub fn current_euid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+
+    // SAFETY: POSIX `geteuid(2)` takes no arguments, is thread-safe, and never fails.
+    unsafe { geteuid() }
+}
+
+/// Queries the kernel-authenticated effective user ID of the peer connected to a Unix domain
+/// stream socket (`SO_PEERCRED` via `getsockopt(2)` on Linux, `getpeereid(3)` on macOS/BSD).
+/// Returns `None` if the platform does not support peer credentials or the call fails.
+#[cfg(unix)]
+pub fn unix_stream_peer_uid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "powerpc64",
+            target_arch = "powerpc",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))]
+    {
+        use std::ffi::{c_int, c_void};
+        use std::os::fd::AsRawFd;
+
+        const SOL_SOCKET: c_int = 1;
+        #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
+        const SO_PEERCRED: c_int = 21;
+        #[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64")))]
+        const SO_PEERCRED: c_int = 17;
+
+        #[repr(C)]
+        struct UCred {
+            pid: c_int,
+            uid: u32,
+            gid: u32,
+        }
+
+        unsafe extern "C" {
+            fn getsockopt(
+                sockfd: c_int,
+                level: c_int,
+                optname: c_int,
+                optval: *mut c_void,
+                optlen: *mut u32,
+            ) -> c_int;
+        }
+
+        let mut cred = UCred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = std::mem::size_of::<UCred>() as u32;
+        // SAFETY: `stream` is an open Unix stream socket FD, `cred` is a properly aligned
+        // `struct ucred` buffer matching the Linux `SO_PEERCRED` ABI on the guarded target
+        // architectures, and `len` is initialized to `sizeof(UCred)`.
+        let rc = unsafe {
+            getsockopt(
+                stream.as_raw_fd(),
+                SOL_SOCKET,
+                SO_PEERCRED,
+                (&mut cred as *mut UCred).cast::<c_void>(),
+                &mut len,
+            )
+        };
+        if rc == 0 && len as usize == std::mem::size_of::<UCred>() {
+            Some(cred.uid)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        use std::ffi::c_int;
+        use std::os::fd::AsRawFd;
+
+        unsafe extern "C" {
+            fn getpeereid(s: c_int, euid: *mut u32, egid: *mut u32) -> c_int;
+        }
+
+        let mut euid: u32 = 0;
+        let mut egid: u32 = 0;
+        // SAFETY: `stream` is an open Unix stream socket FD, and `euid`/`egid` are valid
+        // writable `uid_t`/`gid_t` (`u32`) out-pointers for BSD/macOS `getpeereid(3)`.
+        let rc = unsafe { getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+        if rc == 0 { Some(euid) } else { None }
+    }
+
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "x86",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "powerpc64",
+                target_arch = "powerpc",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        ),
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        let _ = stream;
+        None
     }
 }
 

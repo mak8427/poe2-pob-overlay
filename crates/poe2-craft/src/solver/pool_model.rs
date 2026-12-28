@@ -1,11 +1,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::data::{
-    AffixSlot, CraftBase, CraftMod, CraftPool, EligibleMod, EssenceResolver, EssenceTier,
-    ModPoolKind, ResolvedEssenceOutcome,
+    AffixSlot, CraftBase, CraftPool, EssenceResolver, EssenceTier, ModPoolKind,
+    ResolvedEssenceOutcome,
 };
 use crate::item_state::CraftItemState;
-use crate::rules::filter_mods_with_floor_and_retention;
 use crate::weights::{ALPHA_MID, WeightProvenance, WeightTable, normalize_base_bucket};
 
 use super::types::{CraftTargetSpec, MAX_TARGETS, SideCutoffs, compute_side_cutoffs_from_specs};
@@ -80,7 +79,6 @@ pub(super) struct SideRollStats {
     pub(super) target_low_below_w: [f64; MAX_TARGETS],
     /// Weight of non-qualifying lower tiers of target `i`'s group with `level >= l_min`.
     pub(super) target_low_above_w: [f64; MAX_TARGETS],
-    pub(super) target_group_all_w: [f64; MAX_TARGETS],
     pub(super) junk_low_w: f64,
     pub(super) junk_high_w: f64,
     /// Junk mods that add a dynamic negative tag blocking an unhit target element.
@@ -115,7 +113,6 @@ pub(super) struct UnveilGroupStat {
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedEssenceEntry {
     pub essence_id: String,
-    pub essence_name: String,
     pub tier: EssenceTier,
     pub target_idx: usize,
     pub target_slot: AffixSlot,
@@ -139,6 +136,10 @@ pub struct BasePoolModel {
     pub magic_max_prefixes: u8,
     pub magic_max_suffixes: u8,
     pub target_slots: Vec<AffixSlot>,
+    /// 4-bit target masks for O(1) prefix/suffix/elem-blocker checks.
+    pub(crate) target_prefix_mask: u8,
+    pub(crate) target_suffix_mask: u8,
+    pub(crate) target_elem_blocker_mask: u8,
     pub(crate) cutoffs: SideCutoffs,
     pub base_elem_lock: u8,
     pub target_elem_blockers: Vec<Vec<String>>,
@@ -376,6 +377,19 @@ impl BasePoolModel {
                 }
             })
             .collect();
+        let mut target_prefix_mask = 0u8;
+        let mut target_suffix_mask = 0u8;
+        let mut target_elem_blocker_mask = 0u8;
+        for i in 0..k {
+            if target_slots[i] == AffixSlot::Prefix {
+                target_prefix_mask |= 1u8 << i;
+            } else {
+                target_suffix_mask |= 1u8 << i;
+            }
+            if !target_elem_blockers[i].is_empty() {
+                target_elem_blocker_mask |= 1u8 << i;
+            }
+        }
 
         // Collect all dynamic blocker tags relevant to targets.
         let all_target_blockers: HashSet<&str> = target_elem_blockers
@@ -383,7 +397,9 @@ impl BasePoolModel {
             .flat_map(|v| v.iter().map(String::as_str))
             .collect();
 
-        // Build side stats for every `(is_suffix, include_veiled, floor, elem_lock)`.
+        // Build side stats for every `(is_suffix, include_veiled, floor, elem_lock)` using a
+        // single-pass `PreparedSideMod` per `(include_veiled, is_suffix)` (eliminating redundant
+        // per-floor HashMap/sort/HashSet builds and per-(floor, elock) target/tag scans!).
         let floors = [
             FloorBucket::None,
             FloorBucket::F35,
@@ -414,45 +430,105 @@ impl BasePoolModel {
                     AffixSlot::Prefix
                 };
 
-                // Pre-filter eligible mods for this (slot, pool_set) keeping cached weights!
-                let side_elig: Vec<(&EligibleMod<'_>, f64, WeightProvenance)> = all_base_elig
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, em)| {
-                        pool.mod_slot(em.mod_entry) == slot
-                            && (include_veiled || em.mod_entry.pool != ModPoolKind::Veiled)
-                    })
-                    .map(|(i, em)| (em, cached_w_mid[i], cached_prov[i]))
-                    .collect();
+                // Pass 1: compute max rollable level per `(pool, group)` on this side once.
+                let mut gmax_by_pool_group: HashMap<(ModPoolKind, &str), u8> =
+                    HashMap::with_capacity(64);
+                for em in &all_base_elig {
+                    let m = em.mod_entry;
+                    if pool.mod_slot(m) != slot
+                        || (!include_veiled && m.pool == ModPoolKind::Veiled)
+                        || m.level > ilvl
+                    {
+                        continue;
+                    }
+                    let e = gmax_by_pool_group
+                        .entry((m.pool, m.group.as_str()))
+                        .or_insert(0);
+                    if m.level > *e {
+                        *e = m.level;
+                    }
+                }
+
+                // Pass 2: build compact `PreparedSideMod` once per `(include_veiled, is_suffix)`.
+                let mut prepared_side: Vec<PreparedSideMod<'_>> =
+                    Vec::with_capacity(all_base_elig.len() / 2 + 16);
+                for (idx, em) in all_base_elig.iter().enumerate() {
+                    let m = em.mod_entry;
+                    if pool.mod_slot(m) != slot
+                        || (!include_veiled && m.pool == ModPoolKind::Veiled)
+                        || m.level > ilvl
+                    {
+                        continue;
+                    }
+                    let w = cached_w_mid[idx];
+                    if !w.is_finite() || w <= 0.0 {
+                        continue;
+                    }
+                    let prov = cached_prov[idx];
+                    let group_max_level = gmax_by_pool_group
+                        .get(&(m.pool, m.group.as_str()))
+                        .copied()
+                        .unwrap_or(m.level);
+
+                    let mut matched_target: Option<u8> = None;
+                    let mut qualifies = false;
+                    for (i, target) in active_targets.iter().enumerate().take(k) {
+                        let explicit_ess_match = target
+                            .essence_mod_id
+                            .as_deref()
+                            .is_some_and(|want| want.eq_ignore_ascii_case(&m.id));
+                        if explicit_ess_match
+                            || ((target.affix_type == AffixSlot::Unknown
+                                || target.affix_type == slot)
+                                && m.group.eq_ignore_ascii_case(&target.group))
+                        {
+                            matched_target = Some(i as u8);
+                            qualifies = explicit_ess_match
+                                || (m.level >= cutoffs.target_min_ilvl[i]
+                                    && (target.min_tier == 0
+                                        || em.tier_rank <= target.min_tier
+                                        || target.min_ilvl > 0));
+                            break;
+                        }
+                    }
+                    let is_wrong_elem = matched_target.is_none()
+                        && !all_target_blockers.is_empty()
+                        && pool
+                            .mod_added_tags_iter(m)
+                            .any(|t| all_target_blockers.contains(t));
+                    let gkey = if m.group.is_empty() {
+                        m.id.as_str()
+                    } else {
+                        m.group.as_str()
+                    };
+                    prepared_side.push(PreparedSideMod {
+                        w,
+                        prov,
+                        level: m.level,
+                        group_max_level,
+                        gkey,
+                        matched_target,
+                        qualifies,
+                        is_wrong_elem,
+                        is_low: m.level < cutoffs.l_min,
+                    });
+                }
 
                 for &floor_b in &floors {
                     // Only F40 & None are relevant for veiled/bone; all floors for item.
                     if include_veiled && !matches!(floor_b, FloorBucket::None | FloorBucket::F40) {
                         continue;
                     }
-                    let raw_refs: Vec<&CraftMod> =
-                        side_elig.iter().map(|(em, _, _)| em.mod_entry).collect();
-                    let retained_ids: HashSet<&str> =
-                        filter_mods_with_floor_and_retention(&raw_refs, ilvl, floor_b.level())
-                            .into_iter()
-                            .map(|m| m.id.as_str())
-                            .collect();
-
+                    let floor_lvl = floor_b.level();
                     let need_whittle_pmfs = !include_veiled && floor_b == FloorBucket::None;
                     for &elock in elem_states {
                         let stats = build_side_roll_stats(
-                            pool,
-                            slot,
-                            &side_elig,
-                            &retained_ids,
-                            active_targets,
-                            &cutoffs,
-                            cutoffs.l_min,
+                            &prepared_side,
+                            floor_lvl,
                             elock,
                             include_veiled,
                             need_whittle_pmfs,
-                            &target_elem_blockers,
-                            &all_target_blockers,
+                            target_elem_blocker_mask,
                         );
                         if !include_veiled && floor_b == FloorBucket::None && elock == 0 {
                             overall_prov = overall_prov.combine(stats.provenance);
@@ -489,6 +565,9 @@ impl BasePoolModel {
             magic_max_prefixes,
             magic_max_suffixes,
             target_slots,
+            target_prefix_mask,
+            target_suffix_mask,
+            target_elem_blocker_mask,
             cutoffs,
             base_elem_lock,
             target_elem_blockers,
@@ -562,27 +641,30 @@ impl BasePoolModel {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct PreparedSideMod<'a> {
+    w: f64,
+    prov: WeightProvenance,
+    level: u8,
+    group_max_level: u8,
+    gkey: &'a str,
+    matched_target: Option<u8>,
+    qualifies: bool,
+    is_wrong_elem: bool,
+    is_low: bool,
+}
+
 fn build_side_roll_stats(
-    pool: &CraftPool,
-    slot: AffixSlot,
-    side_elig: &[(&EligibleMod<'_>, f64, WeightProvenance)],
-    retained_ids: &HashSet<&str>,
-    targets: &[CraftTargetSpec],
-    cutoffs: &SideCutoffs,
-    side_l: u8,
+    prepared_side: &[PreparedSideMod<'_>],
+    floor_lvl: Option<u8>,
     elem_lock: u8,
     need_unveil: bool,
     need_whittle_pmfs: bool,
-    target_elem_blockers: &[Vec<String>],
-    all_target_blockers: &HashSet<&str>,
+    target_elem_blocker_mask: u8,
 ) -> SideRollStats {
-    let k = targets.len().min(MAX_TARGETS);
     let mut total_w = 0.0f64;
     let mut target_hit_w = [0.0f64; MAX_TARGETS];
     let mut target_low_below_w = [0.0f64; MAX_TARGETS];
     let mut target_low_above_w = [0.0f64; MAX_TARGETS];
-    let mut target_group_all_w = [0.0f64; MAX_TARGETS];
     let mut junk_low_w = 0.0f64;
     let mut junk_high_w = 0.0f64;
     let mut wrong_elem_low_w = 0.0f64;
@@ -602,59 +684,32 @@ fn build_side_roll_stats(
         HashMap::new()
     };
 
-    for &(em, w, prov) in side_elig {
-        let m = em.mod_entry;
-        if !retained_ids.contains(m.id.as_str()) {
+    for pm in prepared_side {
+        if let Some(min_lvl) = floor_lvl
+            && pm.level < min_lvl
+            && pm.level != pm.group_max_level
+        {
             continue;
         }
 
-        let mut matched_target_group: Option<usize> = None;
-        let mut matched_essence_id = false;
-        for (i, target) in targets.iter().enumerate().take(k) {
-            let explicit_ess_match = target
-                .essence_mod_id
-                .as_deref()
-                .is_some_and(|want| want.eq_ignore_ascii_case(&m.id));
-            if explicit_ess_match
-                || ((target.affix_type == AffixSlot::Unknown || target.affix_type == slot)
-                    && m.group.eq_ignore_ascii_case(&target.group))
-            {
-                matched_target_group = Some(i);
-                matched_essence_id = explicit_ess_match;
-                break;
-            }
-        }
-        let is_wrong_elem_mod = matched_target_group.is_none()
-            && !all_target_blockers.is_empty()
-            && pool
-                .mod_added_tags_iter(m)
-                .any(|t| all_target_blockers.contains(t));
-
         if elem_lock == 2 {
-            if let Some(ti) = matched_target_group
-                && !target_elem_blockers[ti].is_empty()
+            if let Some(ti_u8) = pm.matched_target
+                && (target_elem_blocker_mask & (1u8 << ti_u8)) != 0
             {
                 continue;
             }
-        } else if elem_lock == 1 && is_wrong_elem_mod {
+        } else if elem_lock == 1 && pm.is_wrong_elem {
             continue;
         }
 
-        if !w.is_finite() || w <= 0.0 {
-            continue;
-        }
+        let w = pm.w;
         total_w += w;
-        if prov == WeightProvenance::UnweightedRange {
+        if pm.prov == WeightProvenance::UnweightedRange {
             uncal_w += w;
         }
 
-        let gkey = if m.group.is_empty() {
-            m.id.as_str()
-        } else {
-            m.group.as_str()
-        };
         let u_entry = if need_unveil {
-            let e = unveil_map.entry(gkey).or_insert(UnveilGroupStat {
+            let e = unveil_map.entry(pm.gkey).or_insert(UnveilGroupStat {
                 total_w: 0.0,
                 target: None,
                 low_w: 0.0,
@@ -662,7 +717,7 @@ fn build_side_roll_stats(
                 wrong_elem: false,
             });
             e.total_w += w;
-            if is_wrong_elem_mod {
+            if pm.is_wrong_elem {
                 e.wrong_elem = true;
             }
             Some(e)
@@ -670,17 +725,11 @@ fn build_side_roll_stats(
             None
         };
 
-        let is_low = m.level < side_l;
-        if let Some(ti) = matched_target_group {
-            target_group_all_w[ti] += w;
-            let qualifies = matched_essence_id
-                || (m.level >= cutoffs.target_min_ilvl[ti]
-                    && (targets[ti].min_tier == 0
-                        || em.tier_rank <= targets[ti].min_tier
-                        || targets[ti].min_ilvl > 0));
-            if qualifies {
+        if let Some(ti_u8) = pm.matched_target {
+            let ti = ti_u8 as usize;
+            if pm.qualifies {
                 target_hit_w[ti] += w;
-                if prov == WeightProvenance::UnweightedRange {
+                if pm.prov == WeightProvenance::UnweightedRange {
                     any_target_uncal = true;
                 }
                 if let Some(ue) = u_entry {
@@ -689,10 +738,10 @@ fn build_side_roll_stats(
                         None => ue.target = Some((ti, w)),
                     }
                 }
-            } else if is_low {
+            } else if pm.is_low {
                 target_low_below_w[ti] += w;
                 if need_whittle_pmfs {
-                    *all_low_lvl_weights.entry(m.level).or_insert(0.0) += w;
+                    *all_low_lvl_weights.entry(pm.level).or_insert(0.0) += w;
                 }
                 if let Some(ue) = u_entry {
                     if ue.target.is_none() {
@@ -703,7 +752,7 @@ fn build_side_roll_stats(
             } else {
                 target_low_above_w[ti] += w;
                 if need_whittle_pmfs {
-                    *all_high_lvl_weights.entry(m.level).or_insert(0.0) += w;
+                    *all_high_lvl_weights.entry(pm.level).or_insert(0.0) += w;
                 }
                 if let Some(ue) = u_entry {
                     if ue.target.is_none() {
@@ -713,15 +762,15 @@ fn build_side_roll_stats(
                 }
             }
         } else {
-            if !is_wrong_elem_mod {
-                *junk_group_weights.entry(gkey).or_insert(0.0) += w;
+            if !pm.is_wrong_elem {
+                *junk_group_weights.entry(pm.gkey).or_insert(0.0) += w;
             }
-            if is_low {
+            if pm.is_low {
                 if need_whittle_pmfs {
-                    *low_lvl_weights.entry(m.level).or_insert(0.0) += w;
-                    *all_low_lvl_weights.entry(m.level).or_insert(0.0) += w;
+                    *low_lvl_weights.entry(pm.level).or_insert(0.0) += w;
+                    *all_low_lvl_weights.entry(pm.level).or_insert(0.0) += w;
                 }
-                if is_wrong_elem_mod {
+                if pm.is_wrong_elem {
                     wrong_elem_low_w += w;
                 } else {
                     junk_low_w += w;
@@ -731,17 +780,17 @@ fn build_side_roll_stats(
                 }
             } else {
                 if need_whittle_pmfs {
-                    *high_lvl_weights.entry(m.level).or_insert(0.0) += w;
-                    *all_high_lvl_weights.entry(m.level).or_insert(0.0) += w;
+                    *high_lvl_weights.entry(pm.level).or_insert(0.0) += w;
+                    *all_high_lvl_weights.entry(pm.level).or_insert(0.0) += w;
                 }
-                if is_wrong_elem_mod {
+                if pm.is_wrong_elem {
                     wrong_elem_high_w += w;
                 } else {
                     junk_high_w += w;
                     if need_whittle_pmfs {
-                        let e = high_junk_group_max.entry(gkey).or_insert(0);
-                        if m.level > *e {
-                            *e = m.level;
+                        let e = high_junk_group_max.entry(pm.gkey).or_insert(0);
+                        if pm.level > *e {
+                            *e = pm.level;
                         }
                     }
                 }
@@ -829,7 +878,6 @@ fn build_side_roll_stats(
         target_hit_w,
         target_low_below_w,
         target_low_above_w,
-        target_group_all_w,
         junk_low_w,
         junk_high_w,
         wrong_elem_low_w,
@@ -907,7 +955,6 @@ fn resolve_target_essences(
             let hit_prob = (matching as f64) / (mids.len() as f64);
             let entry = ResolvedEssenceEntry {
                 essence_id: ess.id.clone(),
-                essence_name: ess.name.clone(),
                 tier,
                 target_idx: i,
                 target_slot: mod_slot,

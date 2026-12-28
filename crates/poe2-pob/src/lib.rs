@@ -22,19 +22,16 @@ mod tests;
 pub use bridge::{BridgeError, BridgeKiller};
 pub use craft_export::CraftPoolExportSpec;
 pub use item_parse::{is_poe_item, normalize_item_potential_for_level, parse_item_header};
-#[allow(unused_imports)]
 pub use scoring::render_markdown;
+pub use snapshot::BuildDoctorSnapshot;
 
 use crate::bridge::{StdinWriteReq, spawn_state_writer};
-use crate::cache::{COMPARE_CACHE_CAP, MOD_REMOVAL_CACHE_CAP};
+use crate::cache::{COMPARE_CACHE_CAP, MOD_REMOVAL_CACHE_CAP, ModRemovalCacheKey};
 use crate::guide::{
     BuildSnapshotLite, HttpClientError, ParsedGuide, ResolvedGemMeta, ResolvedNodeMeta,
 };
 use crate::sync::{FetchedCharacter, SyncRequest};
-use poe2_core::config::{
-    AppConfig, BuildProfile, ConfigError, ScoringWeights, config_path, state_dir,
-};
-use poe2_core::craft_pool::CraftPoolError;
+use poe2_core::config::{AppConfig, BuildProfile, ScoringWeights, config_path, state_dir};
 use poe2_core::types::{
     CharacterInfo, ComparisonResult, EncounterBench, GuideProgress, ModRemovalDelta, SlotLeverage,
     SyncInfo,
@@ -54,10 +51,6 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[derive(Debug)]
 pub enum PobError {
     Bridge(BridgeError),
-    #[allow(dead_code)]
-    Config(ConfigError),
-    #[allow(dead_code)]
-    CraftPool(CraftPoolError),
     Http(HttpClientError),
     Io {
         context: &'static str,
@@ -71,8 +64,6 @@ impl fmt::Display for PobError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Bridge(source) => fmt::Display::fmt(source, f),
-            Self::Config(source) => fmt::Display::fmt(source, f),
-            Self::CraftPool(source) => fmt::Display::fmt(source, f),
             Self::Http(source) => fmt::Display::fmt(source, f),
             Self::Io { context, source } => write!(f, "{context}: {source}"),
             Self::Json(source) => write!(f, "JSON error: {source}"),
@@ -85,8 +76,6 @@ impl std::error::Error for PobError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Bridge(source) => Some(source),
-            Self::Config(source) => Some(source),
-            Self::CraftPool(source) => Some(source),
             Self::Http(source) => Some(source),
             Self::Io { source, .. } => Some(source),
             Self::Json(source) => Some(source),
@@ -98,18 +87,6 @@ impl std::error::Error for PobError {
 impl From<BridgeError> for PobError {
     fn from(source: BridgeError) -> Self {
         Self::Bridge(source)
-    }
-}
-
-impl From<ConfigError> for PobError {
-    fn from(source: ConfigError) -> Self {
-        Self::Config(source)
-    }
-}
-
-impl From<CraftPoolError> for PobError {
-    fn from(source: CraftPoolError) -> Self {
-        Self::CraftPool(source)
     }
 }
 
@@ -156,11 +133,64 @@ fn config_file_stamp(path: &Path) -> Option<ConfigFileStamp> {
     }
 }
 
-type ModRemovalCacheKey = (String, String, Vec<(usize, String)>);
 type ModRemovalCache = HashMap<ModRemovalCacheKey, (u64, Vec<ModRemovalDelta>)>;
+
+fn scoring_weights_eq(a: &ScoringWeights, b: &ScoringWeights) -> bool {
+    a.dps.to_bits() == b.dps.to_bits()
+        && a.ehp.to_bits() == b.ehp.to_bits()
+        && a.max_hit.to_bits() == b.max_hit.to_bits()
+        && a.resist.to_bits() == b.resist.to_bits()
+        && a.chaos_resist.to_bits() == b.chaos_resist.to_bits()
+        && a.move_speed.to_bits() == b.move_speed.to_bits()
+        && a.spirit.to_bits() == b.spirit.to_bits()
+        && a.light_radius.to_bits() == b.light_radius.to_bits()
+        && a.guide_match.to_bits() == b.guide_match.to_bits()
+        && a.resist_cap_penalty.to_bits() == b.resist_cap_penalty.to_bits()
+}
+
+fn build_profile_eq(a: &BuildProfile, b: &BuildProfile) -> bool {
+    a.build_match == b.build_match
+        && a.character_name == b.character_name
+        && a.guide_source == b.guide_source
+        && a.guide_stage == b.guide_stage
+        && a.preset == b.preset
+        && a.pinned_stats == b.pinned_stats
+        && match (&a.weights, &b.weights) {
+            (Some(wa), Some(wb)) => scoring_weights_eq(wa, wb),
+            (None, None) => true,
+            _ => false,
+        }
+}
+
+fn non_ui_price_config_changed(prev: &AppConfig, next: &AppConfig) -> bool {
+    prev.paths.pob_install_dir != next.paths.pob_install_dir
+        || prev.paths.pob_builds_dir != next.paths.pob_builds_dir
+        || prev.paths.pob_settings_xml != next.paths.pob_settings_xml
+        || prev.paths.bridge_lua != next.paths.bridge_lua
+        || prev.paths.luajit != next.paths.luajit
+        || prev.paths.zlib_path != next.paths.zlib_path
+        || prev.sync.auto_sync != next.sync.auto_sync
+        || prev.sync.sync_on_startup != next.sync.sync_on_startup
+        || prev.sync.cooldown_secs != next.sync.cooldown_secs
+        || prev.sync.zone_settle_ms != next.sync.zone_settle_ms
+        || prev.sync.client_log_path != next.sync.client_log_path
+        || prev.sync.exit_when_game_closes != next.sync.exit_when_game_closes
+        || prev.trade.port != next.trade.port
+        || prev.trade.divine_exalt_rate.to_bits() != next.trade.divine_exalt_rate.to_bits()
+        || prev.trade.chaos_exalt_rate.to_bits() != next.trade.chaos_exalt_rate.to_bits()
+        || prev.waystone.danger_mods != next.waystone.danger_mods
+        || !build_profile_eq(&prev.default_profile, &next.default_profile)
+        || prev.profiles.len() != next.profiles.len()
+        || prev
+            .profiles
+            .iter()
+            .zip(next.profiles.iter())
+            .any(|(a, b)| !build_profile_eq(a, b))
+}
 
 pub struct PobEngine {
     pub config: AppConfig,
+    config_path: PathBuf,
     config_stamp: Option<ConfigFileStamp>,
     pub(crate) pob_dir: PathBuf,
     builds_dir: PathBuf,
@@ -214,7 +244,7 @@ pub struct PobEngine {
     // O(1) comparison LRU cache (item_text -> (monotonic tick, stripped Arc<ComparisonResult>))
     pub(crate) cache_stamp: Option<(PathBuf, SystemTime, Option<usize>)>,
     pub(crate) compare_cache: HashMap<String, (u64, Arc<ComparisonResult>)>,
-    pub(crate) last_active_comparison: Option<(String, ComparisonResult)>,
+    pub(crate) last_active_comparison: Option<(String, Arc<ComparisonResult>)>,
     cache_tick: u64,
     // Bounded Leave-One-Mod-Out removal LRU cache ((slot, item_text, mods_key) -> (tick, Vec<ModRemovalDelta>))
     mod_removal_stamp: Option<(PathBuf, SystemTime)>,
@@ -241,8 +271,13 @@ impl fmt::Debug for PobEngine {
 
 impl PobEngine {
     pub fn new() -> Result<Self, PobError> {
+        Self::new_with_killer(BridgeKiller::new())
+    }
+
+    pub fn new_with_killer(bridge_killer: BridgeKiller) -> Result<Self, PobError> {
         let (config, _config_mtime) = AppConfig::load_or_create();
-        let config_stamp = config_file_stamp(&config_path());
+        let cfg_path = config_path();
+        let config_stamp = config_file_stamp(&cfg_path);
         let pob_dir = config.resolve_pob_dir();
         let builds_dir = config.resolve_builds_dir();
         let settings_xml = config.resolve_settings_xml();
@@ -255,6 +290,7 @@ impl PobEngine {
 
         let mut eng = Self {
             config,
+            config_path: cfg_path,
             config_stamp,
             pob_dir,
             builds_dir,
@@ -266,7 +302,7 @@ impl PobEngine {
             zlib_path,
             state_writer,
             child: None,
-            bridge_killer: BridgeKiller::new(),
+            bridge_killer,
             stdin_tx: None,
             stdout_rx: None,
             stderr_ring: Arc::new(Mutex::new(VecDeque::new())),
@@ -329,6 +365,11 @@ impl PobEngine {
     }
 
     fn apply_reloaded_config(&mut self, cfg: AppConfig, new_stamp: Option<ConfigFileStamp>) {
+        if !non_ui_price_config_changed(&self.config, &cfg) {
+            self.config = cfg;
+            self.config_stamp = new_stamp;
+            return;
+        }
         let prev_prof = self.active_profile();
         let prev_guide_src = prev_prof
             .guide_source
@@ -378,17 +419,24 @@ impl PobEngine {
         self.rebuild_guide_progress_cache();
     }
 
+    pub fn config_stamp_changed(&self) -> bool {
+        #[cfg(test)]
+        if self.skip_config_reload {
+            return false;
+        }
+        config_file_stamp(&self.config_path) != self.config_stamp
+    }
+
     pub fn reload_config_if_changed(&mut self) -> bool {
         #[cfg(test)]
         if self.skip_config_reload {
             return false;
         }
-        let p = config_path();
-        let stamp = config_file_stamp(&p);
+        let stamp = config_file_stamp(&self.config_path);
         if stamp != self.config_stamp {
             match AppConfig::try_load() {
                 Ok((cfg, _)) => {
-                    let post_stamp = config_file_stamp(&p).or(stamp);
+                    let post_stamp = config_file_stamp(&self.config_path).or(stamp);
                     self.apply_reloaded_config(cfg, post_stamp);
                     return true;
                 }
@@ -449,7 +497,6 @@ impl PobEngine {
         self.character.last_league.trim()
     }
 
-    #[allow(dead_code)]
     pub fn active_character_name(&self) -> Option<String> {
         self.active_profile()
             .character_name
@@ -466,9 +513,59 @@ impl PobEngine {
             })
     }
 
-    #[allow(dead_code)]
     pub fn child_pid(&self) -> Option<u32> {
         self.child.as_ref().map(Child::id)
+    }
+
+    pub fn stat_sensitivities(&self) -> &[archetypes::StatSensitivity] {
+        &self.stat_sensitivities
+    }
+
+    pub fn current_guide_stage_index(&self) -> Option<usize> {
+        self.cached_guide_progress
+            .as_ref()
+            .map(|gp| gp.active_stage_index)
+            .or_else(|| {
+                self.parsed_guide.as_ref().map(|guide| {
+                    let profile = self.active_profile();
+                    crate::guide::pick_stage_index(
+                        guide,
+                        self.character.level,
+                        self.stage_override.or(profile.guide_stage),
+                    )
+                })
+            })
+    }
+
+    pub fn guide_slot_target_affixes(&self, slot: &str) -> Vec<String> {
+        let norm = crate::guide::normalize_pob_slot(slot);
+        if let Some(ref gp) = self.cached_guide_progress
+            && let Some(affixes) = gp.slot_target_affixes.get(&norm)
+            && !affixes.is_empty()
+        {
+            return affixes.clone();
+        }
+        if let Some(ref guide) = self.parsed_guide {
+            let profile = self.active_profile();
+            let idx = crate::guide::pick_stage_index(
+                guide,
+                self.character.level,
+                self.stage_override.or(profile.guide_stage),
+            );
+            if let Some(st) = guide.stages.get(idx).or_else(|| guide.stages.first())
+                && let Some(affixes) = st.slot_affixes.get(&norm)
+                && !affixes.is_empty()
+            {
+                return affixes.clone();
+            }
+        }
+        if let Some(ref auto_guide) = self.cached_auto_target_guide
+            && let Some(st) = auto_guide.stages.first()
+            && let Some(affixes) = st.slot_affixes.get(&norm)
+        {
+            return affixes.clone();
+        }
+        Vec::new()
     }
 
     pub fn loaded_path(&self) -> Option<&Path> {

@@ -1,8 +1,7 @@
 use super::risk_format::essence_tier_label;
 use super::state::{CraftPoolFilter, MAX_POOL_ROWS};
 use crate::craft::{
-    AffixSlot, CraftTargetSpec, DeterministicCraftReport, EssenceGuaranteeView, ModPoolKind,
-    PoolEntryView,
+    AffixSlot, CraftTargetSpec, DeterministicCraftReport, ModPoolKind, PoolEntryView,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
@@ -148,6 +147,17 @@ pub(super) fn group_pool_entries<'a>(
 pub(crate) struct IndexedPoolEntry {
     pub entry: GroupedPoolEntry,
     pub clean_stat: String,
+    pub tier_label: String,
+    pub ilvl_label: String,
+    pub search_haystack: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct IndexedEssenceEntry {
+    pub essence_idx: usize,
+    pub applies_to_current_rarity: bool,
+    pub clean_stat: String,
+    pub tier_label: &'static str,
     pub search_haystack: String,
 }
 
@@ -156,6 +166,9 @@ pub(crate) struct CachedPoolIndex {
     pub report_ptr: usize,
     pub counts: PoolFilterCounts,
     pub all: Vec<IndexedPoolEntry>,
+    /// Pre-sorted guaranteed Essences (`usable` first, then alphabetical by essence name),
+    /// with precomputed clean stat strings and lowercase search haystacks.
+    pub essences: Vec<IndexedEssenceEntry>,
     /// Indices into `all` for base-rollable (`Item`/`Jewel`/`Flask`/`Charm`) pool entries,
     /// pre-sorted by `target_priority_score` descending so `suggest_extra_targets_from_index`
     /// and the Virtual Bench picker avoid rebuilding `group_pool_entries` on every click.
@@ -196,6 +209,23 @@ impl CachedPoolIndex {
                 ModPoolKind::Item | ModPoolKind::Jewel | ModPoolKind::Flask | ModPoolKind::Charm
             );
             let clean_stat = clean_pool_stat_display(&entry.stat_line);
+            let tier_label = if entry.best_tier_rank > 0 && entry.total_tiers > 0 {
+                if entry.worst_tier_rank > entry.best_tier_rank {
+                    format!(
+                        "T{}-T{}/{}",
+                        entry.best_tier_rank, entry.worst_tier_rank, entry.total_tiers
+                    )
+                } else {
+                    format!("T{}/{}", entry.best_tier_rank, entry.total_tiers)
+                }
+            } else {
+                format!("{}t", entry.rollable_tiers)
+            };
+            let ilvl_label = if entry.min_ilvl < entry.best_ilvl {
+                format!("iLv {}-{}", entry.min_ilvl, entry.best_ilvl)
+            } else {
+                format!("iLv {}", entry.best_ilvl)
+            };
             let mut hay = String::with_capacity(
                 entry.stat_line.len() + entry.group.len() + entry.affix_name.len() + 32,
             );
@@ -216,6 +246,8 @@ impl CachedPoolIndex {
             all.push(IndexedPoolEntry {
                 entry,
                 clean_stat,
+                tier_label,
+                ilvl_label,
                 search_haystack: hay,
             });
             if is_item_pool {
@@ -224,10 +256,44 @@ impl CachedPoolIndex {
         }
         item_priority_indices
             .sort_by_key(|&i| std::cmp::Reverse(target_priority_score(&all[i].entry)));
+
+        let mut ess_order: Vec<usize> = (0..report.available_essences.len()).collect();
+        ess_order.sort_by(|&a, &b| {
+            let ea = &report.available_essences[a];
+            let eb = &report.available_essences[b];
+            eb.applies_to_current_rarity
+                .cmp(&ea.applies_to_current_rarity)
+                .then_with(|| ea.essence_name.cmp(&eb.essence_name))
+        });
+        let mut essences = Vec::with_capacity(ess_order.len());
+        for essence_idx in ess_order {
+            let ess = &report.available_essences[essence_idx];
+            let clean_stat = clean_pool_stat_display(&ess.guaranteed_stat);
+            let tier_label = essence_tier_label(ess.tier);
+            let mut hay = String::with_capacity(
+                ess.essence_name.len() + ess.guaranteed_stat.len() + tier_label.len() + 16,
+            );
+            hay.push_str(&ess.essence_name.to_ascii_lowercase());
+            hay.push('\x1f');
+            hay.push_str(&ess.guaranteed_stat.to_ascii_lowercase());
+            hay.push('\x1f');
+            hay.push_str(&ess.mod_slot.short_label().to_ascii_lowercase());
+            hay.push('\x1f');
+            hay.push_str(&tier_label.to_ascii_lowercase());
+            essences.push(IndexedEssenceEntry {
+                essence_idx,
+                applies_to_current_rarity: ess.applies_to_current_rarity,
+                clean_stat,
+                tier_label,
+                search_haystack: hay,
+            });
+        }
+
         Self {
             report_ptr: Rc::as_ptr(report) as usize,
             counts,
             all,
+            essences,
             item_priority_indices,
         }
     }
@@ -273,27 +339,6 @@ impl CachedPoolIndex {
         }
         out
     }
-}
-
-pub(super) fn matches_essence_query(ess: &EssenceGuaranteeView, query: &str) -> bool {
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_ascii_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
-    if tokens.is_empty() {
-        return true;
-    }
-    let name_low = ess.essence_name.to_ascii_lowercase();
-    let stat_low = ess.guaranteed_stat.to_ascii_lowercase();
-    let slot_low = ess.mod_slot.short_label().to_ascii_lowercase();
-    let tier_low = essence_tier_label(ess.tier).to_ascii_lowercase();
-    tokens.iter().all(|tok| {
-        name_low.contains(tok)
-            || stat_low.contains(tok)
-            || slot_low.contains(tok)
-            || tier_low.contains(tok)
-    })
 }
 
 /// Converts a grouped pool entry into a clean `CraftTargetSpec` for the MDP planner.

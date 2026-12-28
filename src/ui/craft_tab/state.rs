@@ -1,7 +1,8 @@
+use super::bench_refresh::{VirtualBenchHandles, refresh_bench_pob_in_place};
 use super::pool_index::{CachedPoolIndex, resolve_target_min_ilvl, seed_default_targets};
 use crate::craft::{
     CraftItemState, CraftPlanReport, CraftPool, CraftProgressDiff, CraftTargetSpec,
-    DeterministicCraftReport, ItemRarity, SolveMode, VirtualBenchState, WeightTable,
+    DeterministicCraftReport, SolveMode, VirtualBenchState, WalletState, WeightTable,
     diff_craft_progress,
 };
 use crate::price::economy::EconomySnapshot;
@@ -10,8 +11,26 @@ use crate::runtime::{
 };
 use crate::types::ComparisonResult;
 use crate::ui::format::decision_of;
+use crate::ui::tooltip::TooltipManager;
+use gtk4::Box as GtkBox;
+use gtk4::glib;
 use std::rc::Rc;
 use std::sync::Arc;
+
+/// WeakRef-backed handle to the mounted Plan & Risk left column so `Solve Plan` / `PlanReady` /
+/// `PlanError` update only the left column in-place without tearing down panel 5 or the ~130-widget
+/// right risk-audit column (P9-8).
+#[derive(Clone)]
+pub(crate) struct PlanLeftHandle {
+    pub(crate) left_box: glib::WeakRef<GtkBox>,
+    pub(crate) candidate_raw: String,
+    pub(crate) slot_name: String,
+    pub(crate) report: Rc<DeterministicCraftReport>,
+    pub(crate) eval_ctx: CraftEvalContext,
+    pub(crate) wallet: WalletState,
+    pub(crate) div_rate: f64,
+    pub(crate) tips: TooltipManager,
+}
 
 /// Cap rendered pool rows so GTK4 layout & paint stays `< 5 ms` even on huge weapon pools.
 pub(super) const MAX_POOL_ROWS: usize = 120;
@@ -74,7 +93,7 @@ impl PinnedCraftPlan {
     /// (same base & item type, non-Unique, and if locked/uncraftable, shares at least one
     /// explicit mod line or group with the pinned item so unrelated corrupted drops never match).
     pub(crate) fn matches_item(&self, curr: &CraftItemState) -> bool {
-        if curr.rarity == ItemRarity::Unique {
+        if curr.rarity.is_unique_like() {
             return false;
         }
         if !self.base_name.eq_ignore_ascii_case(&curr.base_name)
@@ -107,7 +126,7 @@ pub(crate) enum CraftMoveGoal {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub(super) struct CraftEvalContext {
+pub(crate) struct CraftEvalContext {
     pub(super) decision: Option<&'static str>,
     pub(super) dps_pct: Option<f64>,
     pub(super) ehp_pct: Option<f64>,
@@ -152,7 +171,7 @@ impl CraftEvalContext {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct CraftUiState {
     pub expanded: bool,
     pub sub_tab: CraftSubTab,
@@ -197,6 +216,10 @@ pub(crate) struct CraftUiState {
     pub bench_pob_gen: Generation<BenchPobTag>,
     pub bench_pob_slot: Option<String>,
     pub bench_pob_delta: Option<BenchPobDelta>,
+
+    // ── WeakRef-backed mounted sub-tab handles for in-place updates (P9-8) ──
+    pub bench_handles: Option<VirtualBenchHandles>,
+    pub plan_left_box: Option<PlanLeftHandle>,
 
     // ── Layer-3 Trade2 Profit Verification state ──
     pub profit_verify_generation: Generation<ProfitVerifyTag>,
@@ -264,7 +287,16 @@ impl CraftUiState {
         self.plan_loading = false;
         self.plan_report = None;
         self.plan_error = None;
+        self.bench_handles = None;
+        self.plan_left_box = None;
         self.cancel_bench_pob_eval();
+    }
+
+    /// Updates the mounted Virtual Bench PoB button + KPI strip in-place if alive (P9-8).
+    pub(crate) fn try_refresh_bench_pob_in_place(&self) -> bool {
+        self.bench_handles.as_ref().is_some_and(|h| {
+            refresh_bench_pob_in_place(h, self.bench_pob_loading, self.bench_pob_delta.as_ref())
+        })
     }
 
     /// Cancels any in-flight Virtual Bench PoB evaluation and clears stale delta/slot state.
@@ -331,6 +363,8 @@ impl CraftUiState {
         self.bench_omens = VirtualBenchOmens::default();
         self.bench_picker_open = false;
         self.bench_status = None;
+        self.bench_handles = None;
+        self.plan_left_box = None;
         self.cancel_bench_pob_eval();
     }
 

@@ -339,6 +339,37 @@ impl WalletState {
     }
 }
 
+/// Zero-allocation stack canonicalizer matching `canonicalize_currency_name`.
+#[inline]
+pub(crate) fn with_canon_currency_name<R>(name: &str, f: impl FnOnce(&str) -> R) -> R {
+    let trimmed = name.trim();
+    if trimmed.is_ascii() && trimmed.len() <= 128 {
+        let mut buf = [0u8; 128];
+        let mut len = 0usize;
+        let mut prev_space = false;
+        for &b in trimmed.as_bytes() {
+            if b.is_ascii_whitespace() {
+                if !prev_space && len > 0 {
+                    buf[len] = b' ';
+                    len += 1;
+                    prev_space = true;
+                }
+            } else {
+                prev_space = false;
+                buf[len] = b.to_ascii_lowercase();
+                len += 1;
+            }
+        }
+        if len > 0 && buf[len - 1] == b' ' {
+            len -= 1;
+        }
+        let s = std::str::from_utf8(&buf[..len]).unwrap_or(trimmed);
+        return f(s);
+    }
+    let owned = canonicalize_currency_name(name);
+    f(&owned)
+}
+
 /// Canonicalizes a currency/omen/essence/bone/emotion name into lowercase lookup form
 /// matching `EconomySnapshot::exchange_items`.
 pub fn canonicalize_currency_name(name: &str) -> String {

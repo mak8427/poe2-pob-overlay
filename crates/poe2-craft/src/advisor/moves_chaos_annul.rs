@@ -8,7 +8,7 @@ use super::prepared::{
     PreparedMod, filter_prepared_excluding_into, format_targets_note_prepared, prepare_mods,
     single_roll_stats_mixed_slots,
 };
-use super::pricing::build_recommendation_str;
+use super::pricing::{build_recommendation_str, mats_permitted_by_wallet};
 use super::scorer::{BuildModScorer, short_stat_line};
 use crate::data::{AffixSlot, CraftPool, ModPoolKind};
 use crate::item_state::{CraftItemState, ItemRarity};
@@ -23,10 +23,11 @@ use poe2_core::text::clamp_prob;
 use poe2_price::economy::EconomySnapshot;
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn evaluate_whittling_chaos(
-    pool: &CraftPool,
+pub(super) fn evaluate_whittling_chaos<'a>(
+    pool: &'a CraftPool,
     item: &CraftItemState,
-    prepared_item: &[&PreparedMod<'_>],
+    prepared_item: &[&PreparedMod<'a>],
+    post_removal_cache: &mut [Option<Vec<PreparedMod<'a>>>; 8],
     existing_values: &[f64],
     ilvl: u8,
     is_jewel: bool,
@@ -118,6 +119,19 @@ pub(super) fn evaluate_whittling_chaos(
             if !validate_action(item, &action, *rules_cfg).legal {
                 continue;
             }
+            let mut mats: [(&str, u32); 3] = [(orb_mat, 1), ("Omen of Whittling", 1), ("", 0)];
+            let mut mats_len = 2usize;
+            if let Some(side) = erasure {
+                let e_name = match side {
+                    SideOmen::Sinistral => "Omen of Sinistral Erasure",
+                    SideOmen::Dextral => "Omen of Dextral Erasure",
+                };
+                mats[mats_len] = (e_name, 1);
+                mats_len += 1;
+            }
+            if !mats_permitted_by_wallet(&mats[..mats_len], wallet, economy) {
+                continue;
+            }
             let floor = orb_level_floor(orb);
 
             let mut mid_acc = 0.0f64;
@@ -159,20 +173,39 @@ pub(super) fn evaluate_whittling_chaos(
                     };
                     (e, ev, note)
                 } else {
-                    let post_tags = effective_tags_without_mod(pool, item, rem_idx);
-                    let post_tag_refs: HashSet<&str> =
-                        post_tags.iter().map(String::as_str).collect();
-                    let elig = pool.eligible_mods_for_item(
-                        &post_tag_refs,
-                        ilvl,
-                        item_pools,
-                        None,
-                        !is_jewel,
-                    );
-                    let prep = prepare_mods(&elig, scorer, target_threshold, weights, base_bucket);
-                    let mut local_filt: Vec<&PreparedMod<'_>> = Vec::with_capacity(prep.len());
+                    let owned_fallback;
+                    let prep: &[PreparedMod<'a>] = if rem_idx < post_removal_cache.len() {
+                        post_removal_cache[rem_idx].get_or_insert_with(|| {
+                            let post_tags = effective_tags_without_mod(pool, item, rem_idx);
+                            let post_tag_refs: HashSet<&str> =
+                                post_tags.iter().map(String::as_str).collect();
+                            let elig = pool.eligible_mods_for_item(
+                                &post_tag_refs,
+                                ilvl,
+                                item_pools,
+                                None,
+                                !is_jewel,
+                            );
+                            prepare_mods(&elig, scorer, target_threshold, weights, base_bucket)
+                        })
+                    } else {
+                        let post_tags = effective_tags_without_mod(pool, item, rem_idx);
+                        let post_tag_refs: HashSet<&str> =
+                            post_tags.iter().map(String::as_str).collect();
+                        let elig = pool.eligible_mods_for_item(
+                            &post_tag_refs,
+                            ilvl,
+                            item_pools,
+                            None,
+                            !is_jewel,
+                        );
+                        owned_fallback =
+                            prepare_mods(&elig, scorer, target_threshold, weights, base_bucket);
+                        &owned_fallback
+                    };
+                    let mut local_filt: Vec<&PreparedMod<'a>> = Vec::with_capacity(prep.len());
                     filter_prepared_excluding_into(
-                        &prep,
+                        prep,
                         post_groups,
                         &add_slots,
                         floor,
@@ -207,17 +240,6 @@ pub(super) fn evaluate_whittling_chaos(
             };
             if prob_est.mid <= 0.0 {
                 continue;
-            }
-
-            let mut mats: [(&str, u32); 3] = [(orb_mat, 1), ("Omen of Whittling", 1), ("", 0)];
-            let mut mats_len = 2usize;
-            if let Some(side) = erasure {
-                let e_name = match side {
-                    SideOmen::Sinistral => "Omen of Sinistral Erasure",
-                    SideOmen::Dextral => "Omen of Dextral Erasure",
-                };
-                mats[mats_len] = (e_name, 1);
-                mats_len += 1;
             }
 
             let rem_mod = &item.explicit_mods[assess.target_indices[0]];
@@ -267,10 +289,11 @@ pub(super) fn evaluate_whittling_chaos(
 /// `Sinistral/Dextral Erasure` on Rare items — essential for Fractured T1 bases and budget
 /// rerolling on full 6-mod Rares when 1,200 Ex Whittling is overkill.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn evaluate_plain_and_erasure_chaos(
-    pool: &CraftPool,
+pub(super) fn evaluate_plain_and_erasure_chaos<'a>(
+    pool: &'a CraftPool,
     item: &CraftItemState,
-    prepared_item: &[&PreparedMod<'_>],
+    prepared_item: &[&PreparedMod<'a>],
+    post_removal_cache: &mut [Option<Vec<PreparedMod<'a>>>; 8],
     existing_values: &[f64],
     ilvl: u8,
     is_jewel: bool,
@@ -339,6 +362,21 @@ pub(super) fn evaluate_plain_and_erasure_chaos(
             if !validate_action(item, &action, *rules_cfg).legal {
                 continue;
             }
+            let mut mats: [(&str, u32); 2] = [(orb_mat, 1), ("", 0)];
+            let mats_len = match erasure {
+                None => 1,
+                Some(SideOmen::Sinistral) => {
+                    mats[1] = ("Omen of Sinistral Erasure", 1);
+                    2
+                }
+                Some(SideOmen::Dextral) => {
+                    mats[1] = ("Omen of Dextral Erasure", 1);
+                    2
+                }
+            };
+            if !mats_permitted_by_wallet(&mats[..mats_len], wallet, economy) {
+                continue;
+            }
             let floor = orb_level_floor(orb);
 
             let mut mid_acc = 0.0f64;
@@ -378,20 +416,39 @@ pub(super) fn evaluate_plain_and_erasure_chaos(
                         (step_idx == 0).then(|| format_targets_note_prepared(&filt_buf)),
                     )
                 } else {
-                    let post_tags = effective_tags_without_mod(pool, item, rem_idx);
-                    let post_tag_refs: HashSet<&str> =
-                        post_tags.iter().map(String::as_str).collect();
-                    let elig = pool.eligible_mods_for_item(
-                        &post_tag_refs,
-                        ilvl,
-                        item_pools,
-                        None,
-                        !is_jewel,
-                    );
-                    let prep = prepare_mods(&elig, scorer, target_threshold, weights, base_bucket);
-                    let mut local_filt: Vec<&PreparedMod<'_>> = Vec::with_capacity(prep.len());
+                    let owned_fallback;
+                    let prep: &[PreparedMod<'a>] = if rem_idx < post_removal_cache.len() {
+                        post_removal_cache[rem_idx].get_or_insert_with(|| {
+                            let post_tags = effective_tags_without_mod(pool, item, rem_idx);
+                            let post_tag_refs: HashSet<&str> =
+                                post_tags.iter().map(String::as_str).collect();
+                            let elig = pool.eligible_mods_for_item(
+                                &post_tag_refs,
+                                ilvl,
+                                item_pools,
+                                None,
+                                !is_jewel,
+                            );
+                            prepare_mods(&elig, scorer, target_threshold, weights, base_bucket)
+                        })
+                    } else {
+                        let post_tags = effective_tags_without_mod(pool, item, rem_idx);
+                        let post_tag_refs: HashSet<&str> =
+                            post_tags.iter().map(String::as_str).collect();
+                        let elig = pool.eligible_mods_for_item(
+                            &post_tag_refs,
+                            ilvl,
+                            item_pools,
+                            None,
+                            !is_jewel,
+                        );
+                        owned_fallback =
+                            prepare_mods(&elig, scorer, target_threshold, weights, base_bucket);
+                        &owned_fallback
+                    };
+                    let mut local_filt: Vec<&PreparedMod<'a>> = Vec::with_capacity(prep.len());
                     filter_prepared_excluding_into(
-                        &prep,
+                        prep,
                         post_groups,
                         &add_slots,
                         floor,
@@ -426,10 +483,9 @@ pub(super) fn evaluate_plain_and_erasure_chaos(
                 high: clamp_prob(high_acc).max(mid),
                 provenance: prov,
             };
-            let (label, mats, risk_note): (String, Vec<(&str, u32)>, String) = match erasure {
+            let (label, risk_note): (String, String) = match erasure {
                 None => (
                     orb_short.to_string(),
-                    vec![(orb_mat, 1)],
                     if has_fractured {
                         "✓ Fractured mod protected · swaps 1 random non-fractured mod".to_string()
                     } else {
@@ -441,17 +497,23 @@ pub(super) fn evaluate_plain_and_erasure_chaos(
                 ),
                 Some(SideOmen::Sinistral) => (
                     format!("{orb_short} + Omen of Sinistral Erasure"),
-                    vec![(orb_mat, 1), ("Omen of Sinistral Erasure", 1)],
                     "⚠ Removes a random Prefix (protects all Suffixes)".to_string(),
                 ),
                 Some(SideOmen::Dextral) => (
                     format!("{orb_short} + Omen of Dextral Erasure"),
-                    vec![(orb_mat, 1), ("Omen of Dextral Erasure", 1)],
                     "⚠ Removes a random Suffix (protects all Prefixes)".to_string(),
                 ),
             };
             if let Some(rec) = build_recommendation_str(
-                label, prob_est, &mats, net_val, gain_note, risk_note, wallet, economy, div_rate,
+                label,
+                prob_est,
+                &mats[..mats_len],
+                net_val,
+                gain_note,
+                risk_note,
+                wallet,
+                economy,
+                div_rate,
             ) {
                 if erasure.is_some() {
                     recs.push(rec);

@@ -1,16 +1,17 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::advisor::unveil_3_hit_prob_scratch;
 use crate::data::{AffixSlot, CraftMod, CraftPool, ModPoolKind};
 use crate::item_state::{CraftItemState, ItemRarity};
 use crate::rules::{
-    AbyssalBoneTier, ChaosOmens, CurrencyOrb, RulesConfig, SideOmen,
-    abyssal_echoes_single_target_prob, alchemy_affix_splits, chaos_add_possible_slots,
-    chaos_removal_distribution, collect_item_homogenising_tags, evaluate_fracturing_orb,
-    filter_homogenising_pool_with_pool, filter_mods_with_floor_and_retention, orb_level_floor,
+    AbyssalBoneTier, ChaosOmens, CurrencyOrb, RulesConfig, SideOmen, alchemy_affix_splits,
+    chaos_add_possible_slots, chaos_removal_distribution, collect_item_homogenising_tags,
+    evaluate_fracturing_orb, filter_homogenising_pool_with_pool,
+    filter_mods_with_floor_and_retention, orb_level_floor,
 };
 use crate::weights::{ALPHA_MID, WeightTable, normalize_base_bucket};
 
-use super::pool_model::{BasePoolModel, FloorBucket, UnveilGroupStat};
+use super::pool_model::{BasePoolModel, FloorBucket, SideRollStats, UnveilGroupStat};
 use super::types::{
     CraftAbstractState, CraftPlanAction, CraftTargetSpec, MAX_TARGETS, project_concrete_internal,
 };
@@ -18,6 +19,40 @@ use super::types::{
 // ===========================================================================
 // Abstract & Step-0 Concrete Transition Kernel
 // ===========================================================================
+
+/// Deduplicates & normalizes packed `(state_u64, prob)` transitions in-place (ZERO HashMap!).
+fn dedup_and_normalize_packed_in_place(raw: &mut Vec<(u64, f64)>) {
+    raw.retain(|&(_, p)| p.is_finite() && p > 1e-12);
+    if raw.is_empty() {
+        return;
+    }
+    if raw.len() == 1 {
+        raw[0].1 = 1.0;
+        return;
+    }
+    raw.sort_unstable_by_key(|&(k, _)| k);
+    let mut write = 0usize;
+    let mut total = 0.0f64;
+    for read in 0..raw.len() {
+        let (k, p) = raw[read];
+        total += p;
+        if write > 0 && raw[write - 1].0 == k {
+            raw[write - 1].1 += p;
+        } else {
+            raw[write] = (k, p);
+            write += 1;
+        }
+    }
+    raw.truncate(write);
+    if total <= 0.0 {
+        raw.clear();
+        return;
+    }
+    let inv = 1.0 / total;
+    for (_, p) in raw.iter_mut() {
+        *p *= inv;
+    }
+}
 
 /// Deduplicates & normalizes successor abstract state probabilities in-place (ZERO HashMap!).
 fn dedup_and_normalize_in_place(raw: &mut Vec<(CraftAbstractState, f64)>) {
@@ -61,7 +96,7 @@ fn normalize_transitions(
     raw
 }
 
-/// Appends weighted single-mod roll outcomes from `state` into `outcomes`, scaled by `weight_scale`.
+/// Appends weighted single-mod roll outcomes from `state` into packed `outcomes`, scaled by `weight_scale`.
 #[allow(clippy::too_many_arguments)]
 fn roll_one_mod_into(
     state: CraftAbstractState,
@@ -71,40 +106,32 @@ fn roll_one_mod_into(
     floor: FloorBucket,
     next_rarity: u8,
     weight_scale: f64,
-    outcomes: &mut Vec<(CraftAbstractState, f64)>,
+    outcomes: &mut Vec<(u64, f64)>,
 ) {
     let k = model.target_slots.len();
     let mut denom_total = 0.0f64;
 
+    // Compact 48-byte `SideAdjusted` borrowing `&SideRollStats` directly (zero `[f64; 4]` copies!).
     #[derive(Clone, Copy)]
-    struct SideAdjusted {
-        slot: AffixSlot,
+    struct SideAdjusted<'a> {
+        stats: &'a SideRollStats,
         side_total: f64,
-        target_w: [f64; MAX_TARGETS],
-        target_low_below_w: [f64; MAX_TARGETS],
-        target_low_above_w: [f64; MAX_TARGETS],
         junk_low_w: f64,
         junk_high_w: f64,
         wrong_low_w: f64,
         wrong_high_w: f64,
+        slot: AffixSlot,
+        unhit_mask: u8,
     }
-    const EMPTY_ADJ: SideAdjusted = SideAdjusted {
-        slot: AffixSlot::Unknown,
-        side_total: 0.0,
-        target_w: [0.0; MAX_TARGETS],
-        target_low_below_w: [0.0; MAX_TARGETS],
-        target_low_above_w: [0.0; MAX_TARGETS],
-        junk_low_w: 0.0,
-        junk_high_w: 0.0,
-        wrong_low_w: 0.0,
-        wrong_high_w: 0.0,
-    };
 
-    let mut sides_adj = [EMPTY_ADJ; 2];
+    let mut sides_adj: [Option<SideAdjusted<'_>>; 2] = [None, None];
     let mut sides_len = 0usize;
-    let candidate_slots = [(allow_p, AffixSlot::Prefix), (allow_s, AffixSlot::Suffix)];
+    let candidate_slots = [
+        (allow_p, AffixSlot::Prefix, model.target_prefix_mask),
+        (allow_s, AffixSlot::Suffix, model.target_suffix_mask),
+    ];
 
-    for (allowed, slot) in candidate_slots {
+    for (allowed, slot, side_tmask) in candidate_slots {
         if !allowed {
             continue;
         }
@@ -114,31 +141,19 @@ fn roll_one_mod_into(
         if stats.total_w <= 0.0 {
             continue;
         }
-        let mut target_w = [0.0f64; MAX_TARGETS];
-        let mut target_low_below_w = [0.0f64; MAX_TARGETS];
-        let mut target_low_above_w = [0.0f64; MAX_TARGETS];
+        let blocked_on_side = (state.blocked_target_mask & side_tmask).count_ones() as u8;
+        let unhit_mask = side_tmask & !state.target_mask & !state.blocked_target_mask;
         let mut target_sum = 0.0f64;
-        let mut blocked_on_side = 0u8;
-
-        for i in 0..k {
-            if model.target_slots[i] != slot {
-                continue;
-            }
-            let bit = 1u8 << i;
-            if (state.blocked_target_mask & bit) != 0 {
-                blocked_on_side += 1;
-                continue;
-            }
-            if (state.target_mask & bit) == 0 {
-                target_w[i] = stats.target_hit_w[i];
-                target_low_below_w[i] = stats.target_low_below_w[i];
-                target_low_above_w[i] = stats.target_low_above_w[i];
-                target_sum += target_w[i] + target_low_below_w[i] + target_low_above_w[i];
-            }
+        let mut m_iter = unhit_mask;
+        while m_iter != 0 {
+            let i = m_iter.trailing_zeros() as usize;
+            m_iter &= m_iter - 1;
+            target_sum +=
+                stats.target_hit_w[i] + stats.target_low_below_w[i] + stats.target_low_above_w[i];
         }
 
         // Count existing PURE non-target junk mods on this side (subtracting blocked target mods
-        // which are already excluded explicitly from `target_w`/`target_low_*_w` above!).
+        // which are already excluded explicitly via `unhit_mask` above!).
         let existing_junk_on_side = match slot {
             AffixSlot::Prefix => {
                 let mut c = state.junk_p_low + state.junk_p_high;
@@ -198,17 +213,16 @@ fn roll_one_mod_into(
             continue;
         }
         denom_total += side_total;
-        sides_adj[sides_len] = SideAdjusted {
-            slot,
+        sides_adj[sides_len] = Some(SideAdjusted {
+            stats,
             side_total,
-            target_w,
-            target_low_below_w,
-            target_low_above_w,
             junk_low_w: jl,
             junk_high_w: jh,
             wrong_low_w: wl,
             wrong_high_w: wh,
-        };
+            slot,
+            unhit_mask,
+        });
         sides_len += 1;
     }
 
@@ -223,42 +237,47 @@ fn roll_one_mod_into(
         weight_scale
     };
 
-    for sa in &sides_adj[..sides_len] {
+    for sa_opt in &sides_adj[..sides_len] {
+        let sa = sa_opt.unwrap();
         let scale = side_weight / sa.side_total;
-        for i in 0..k {
-            let tw = sa.target_w[i];
+        let mut m_iter = sa.unhit_mask;
+        while m_iter != 0 {
+            let i = m_iter.trailing_zeros() as usize;
+            let bit = 1u8 << i;
+            m_iter &= m_iter - 1;
+            let tw = sa.stats.target_hit_w[i];
             if tw > 0.0 {
                 let mut ns = state;
                 ns.rarity = next_rarity;
-                ns.target_mask |= 1u8 << i;
-                if !model.target_elem_blockers[i].is_empty() && ns.elem_lock == 0 {
+                ns.target_mask |= bit;
+                if (model.target_elem_blocker_mask & bit) != 0 && ns.elem_lock == 0 {
                     ns.elem_lock = 1;
                 }
-                outcomes.push((ns, tw * scale));
+                outcomes.push((ns.pack_u64(), tw * scale));
             }
-            let tlb = sa.target_low_below_w[i];
+            let tlb = sa.stats.target_low_below_w[i];
             if tlb > 0.0 {
                 let mut ns = state;
                 ns.rarity = next_rarity;
-                ns.blocked_target_mask |= 1u8 << i;
+                ns.blocked_target_mask |= bit;
                 if sa.slot == AffixSlot::Prefix {
                     ns.junk_p_low = ns.junk_p_low.saturating_add(1);
                 } else {
                     ns.junk_s_low = ns.junk_s_low.saturating_add(1);
                 }
-                outcomes.push((ns, tlb * scale));
+                outcomes.push((ns.pack_u64(), tlb * scale));
             }
-            let tla = sa.target_low_above_w[i];
+            let tla = sa.stats.target_low_above_w[i];
             if tla > 0.0 {
                 let mut ns = state;
                 ns.rarity = next_rarity;
-                ns.blocked_target_mask |= 1u8 << i;
+                ns.blocked_target_mask |= bit;
                 if sa.slot == AffixSlot::Prefix {
                     ns.junk_p_high = ns.junk_p_high.saturating_add(1);
                 } else {
                     ns.junk_s_high = ns.junk_s_high.saturating_add(1);
                 }
-                outcomes.push((ns, tla * scale));
+                outcomes.push((ns.pack_u64(), tla * scale));
             }
         }
         // When `state.elem_lock == 2`, `wrong_*` produces the exact same successor state as `junk_*`,
@@ -281,7 +300,7 @@ fn roll_one_mod_into(
             } else {
                 ns.junk_s_low = ns.junk_s_low.saturating_add(1);
             }
-            outcomes.push((ns, eff_jl * scale));
+            outcomes.push((ns.pack_u64(), eff_jl * scale));
         }
         if eff_jh > 0.0 {
             let mut ns = state;
@@ -291,7 +310,7 @@ fn roll_one_mod_into(
             } else {
                 ns.junk_s_high = ns.junk_s_high.saturating_add(1);
             }
-            outcomes.push((ns, eff_jh * scale));
+            outcomes.push((ns.pack_u64(), eff_jh * scale));
         }
         if eff_wl > 0.0 {
             let mut ns = state;
@@ -302,7 +321,7 @@ fn roll_one_mod_into(
                 ns.junk_s_low = ns.junk_s_low.saturating_add(1);
             }
             ns.elem_lock = 2;
-            outcomes.push((ns, eff_wl * scale));
+            outcomes.push((ns.pack_u64(), eff_wl * scale));
         }
         if eff_wh > 0.0 {
             let mut ns = state;
@@ -313,40 +332,19 @@ fn roll_one_mod_into(
                 ns.junk_s_high = ns.junk_s_high.saturating_add(1);
             }
             ns.elem_lock = 2;
-            outcomes.push((ns, eff_wh * scale));
+            outcomes.push((ns.pack_u64(), eff_wh * scale));
         }
     }
 }
 
-/// Computes single-mod roll transition probabilities from `state` across `allowed_slots` at `floor`.
-fn roll_one_mod_transitions(
-    state: CraftAbstractState,
-    model: &BasePoolModel,
-    allowed_slots: &[AffixSlot],
-    floor: FloorBucket,
-    next_rarity: u8,
-) -> Vec<(CraftAbstractState, f64)> {
-    let allow_p = allowed_slots.contains(&AffixSlot::Prefix);
-    let allow_s = allowed_slots.contains(&AffixSlot::Suffix);
-    let mut outcomes: Vec<(CraftAbstractState, f64)> = Vec::with_capacity(12);
-    roll_one_mod_into(
-        state,
-        model,
-        allow_p,
-        allow_s,
-        floor,
-        next_rarity,
-        1.0,
-        &mut outcomes,
-    );
-    outcomes
-}
-
-/// Packed memoization key for Plackett-Luce 3-draw unveil probabilities.
+/// Packed memoization key for Plackett-Luce 3-draw unveil probabilities (`echoes` factored out!).
 pub(super) type UnveilCacheKey = u32;
-/// Zero-alloc `Copy` cached unveil outcome distribution.
+/// Zero-alloc `Copy` cached plain (`echoes = false`) unveil outcome distribution.
+/// Applying `Abyssal Echoes` scales `target_hits` by `2 - p3_any` and all miss terms by `1 - p3_any`
+/// with 100% exact mathematical equivalence (2x fewer Plackett-Luce calls!).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CachedUnveilDist {
+    p3_any: f64,
     target_hits: [(u8, f64); MAX_TARGETS],
     target_hits_len: u8,
     p_miss_low: f64,
@@ -357,6 +355,105 @@ pub(super) struct CachedUnveilDist {
     p_block_high: [f64; MAX_TARGETS],
 }
 
+/// Flat open-addressed `u32 -> CachedUnveilDist` cache (zero HashMap hashing overhead).
+struct FlatUnveilCache {
+    keys: Vec<u32>,
+    vals: Vec<CachedUnveilDist>,
+    mask: usize,
+    shift: u32,
+    len: usize,
+}
+
+impl FlatUnveilCache {
+    const EMPTY_KEY: u32 = u32::MAX;
+    const EMPTY_DIST: CachedUnveilDist = CachedUnveilDist {
+        p3_any: 0.0,
+        target_hits: [(0, 0.0); MAX_TARGETS],
+        target_hits_len: 0,
+        p_miss_low: 0.0,
+        p_miss_high: 0.0,
+        p_wrong_low: 0.0,
+        p_wrong_high: 0.0,
+        p_block_low: [0.0; MAX_TARGETS],
+        p_block_high: [0.0; MAX_TARGETS],
+    };
+
+    fn with_capacity(min_cap: usize) -> Self {
+        let cap = (min_cap.max(32) * 2).next_power_of_two();
+        Self {
+            keys: vec![Self::EMPTY_KEY; cap],
+            vals: vec![Self::EMPTY_DIST; cap],
+            mask: cap - 1,
+            shift: 32 - cap.trailing_zeros(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn hash_idx(&self, k: u32) -> usize {
+        (k.wrapping_mul(0x9E37_79B9) >> self.shift) as usize
+    }
+
+    #[inline]
+    fn get(&self, k: u32) -> Option<CachedUnveilDist> {
+        let mut idx = self.hash_idx(k);
+        loop {
+            let ck = self.keys[idx];
+            if ck == Self::EMPTY_KEY {
+                return None;
+            }
+            if ck == k {
+                return Some(self.vals[idx]);
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = self.keys.len() * 2;
+        let new_mask = new_cap - 1;
+        let new_shift = 32 - new_cap.trailing_zeros();
+        let mut new_keys = vec![Self::EMPTY_KEY; new_cap];
+        let mut new_vals = vec![Self::EMPTY_DIST; new_cap];
+        for (i, &ck) in self.keys.iter().enumerate() {
+            if ck != Self::EMPTY_KEY {
+                let mut idx = (ck.wrapping_mul(0x9E37_79B9) >> new_shift) as usize;
+                while new_keys[idx] != Self::EMPTY_KEY {
+                    idx = (idx + 1) & new_mask;
+                }
+                new_keys[idx] = ck;
+                new_vals[idx] = self.vals[i];
+            }
+        }
+        self.keys = new_keys;
+        self.vals = new_vals;
+        self.mask = new_mask;
+        self.shift = new_shift;
+    }
+
+    #[inline]
+    fn insert(&mut self, k: u32, v: CachedUnveilDist) {
+        if (self.len + 1) * 2 >= self.keys.len() {
+            self.grow();
+        }
+        let mut idx = self.hash_idx(k);
+        loop {
+            let ck = self.keys[idx];
+            if ck == Self::EMPTY_KEY {
+                self.keys[idx] = k;
+                self.vals[idx] = v;
+                self.len += 1;
+                return;
+            }
+            if ck == k {
+                self.vals[idx] = v;
+                return;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+}
+
 #[inline]
 const fn pack_unveil_key(
     is_suffix: bool,
@@ -365,7 +462,6 @@ const fn pack_unveil_key(
     target_mask: u8,
     blocked_mask: u8,
     existing_junk: u8,
-    echoes: bool,
 ) -> UnveilCacheKey {
     (is_suffix as u32)
         | ((floor.idx() as u32) << 1)
@@ -373,11 +469,11 @@ const fn pack_unveil_key(
         | ((target_mask as u32 & 15) << 6)
         | ((blocked_mask as u32 & 15) << 10)
         | ((existing_junk as u32 & 15) << 14)
-        | ((echoes as u32) << 18)
 }
 
 /// Zero-alloc exact Plackett-Luce 3-draw unveil transitions (with optional `Abyssal Echoes`
-/// 1-time commit-or-discard reroll: `1 - (1 - p3)^2`) appended into `outcomes` scaled by `p_scale`.
+/// 1-time commit-or-discard reroll: exact `2 - p3_any` hit / `1 - p3_any` miss scaling)
+/// appended into packed `scratch.trans` scaled by `p_scale`.
 #[allow(clippy::too_many_arguments)]
 fn unveil_transitions_on_side_into(
     state: CraftAbstractState,
@@ -386,14 +482,16 @@ fn unveil_transitions_on_side_into(
     floor: FloorBucket,
     echoes: bool,
     p_scale: f64,
-    cache: Option<&mut HashMap<UnveilCacheKey, CachedUnveilDist>>,
-    outcomes: &mut Vec<(CraftAbstractState, f64)>,
+    scratch: &mut GraphBuildScratch,
 ) {
     let k = model.target_slots.len();
     let is_suffix = side == AffixSlot::Suffix;
-    let blocked_on_side = (0..k)
-        .filter(|&i| model.target_slots[i] == side && (state.blocked_target_mask & (1u8 << i)) != 0)
-        .count() as u8;
+    let side_tmask = if is_suffix {
+        model.target_suffix_mask
+    } else {
+        model.target_prefix_mask
+    };
+    let blocked_on_side = (state.blocked_target_mask & side_tmask).count_ones() as u8;
     let existing_junk = match side {
         AffixSlot::Prefix => (state.junk_p_low
             + state.junk_p_high
@@ -412,44 +510,54 @@ fn unveil_transitions_on_side_into(
         state.target_mask,
         state.blocked_target_mask,
         existing_junk,
-        echoes,
     );
 
-    let dist = if let Some(&c) = cache.as_ref().and_then(|m| m.get(&key)) {
+    let dist = if let Some(c) = scratch.unveil_cache.get(key) {
         c
     } else {
         let computed =
-            compute_unveil_dist(state, model, side, floor, echoes, existing_junk as usize);
-        if let Some(m) = cache {
-            m.insert(key, computed);
-        }
+            compute_unveil_dist(state, model, side, floor, existing_junk as usize, scratch);
+        scratch.unveil_cache.insert(key, computed);
         computed
+    };
+
+    let (hit_mul, miss_mul) = if echoes {
+        (2.0 - dist.p3_any, (1.0 - dist.p3_any).max(0.0))
+    } else {
+        (1.0, 1.0)
     };
 
     let mut sum = 0.0f64;
     for &(_, share) in &dist.target_hits[..(dist.target_hits_len as usize)] {
-        if share > 0.0 {
-            sum += share;
+        let s = share * hit_mul;
+        if s > 0.0 {
+            sum += s;
         }
     }
-    if dist.p_miss_low > 1e-12 {
-        sum += dist.p_miss_low;
+    let ml = dist.p_miss_low * miss_mul;
+    let mh = dist.p_miss_high * miss_mul;
+    let wl = dist.p_wrong_low * miss_mul;
+    let wh = dist.p_wrong_high * miss_mul;
+    if ml > 1e-12 {
+        sum += ml;
     }
-    if dist.p_miss_high > 1e-12 {
-        sum += dist.p_miss_high;
+    if mh > 1e-12 {
+        sum += mh;
     }
-    if dist.p_wrong_low > 1e-12 {
-        sum += dist.p_wrong_low;
+    if wl > 1e-12 {
+        sum += wl;
     }
-    if dist.p_wrong_high > 1e-12 {
-        sum += dist.p_wrong_high;
+    if wh > 1e-12 {
+        sum += wh;
     }
     for i in 0..k {
-        if dist.p_block_low[i] > 1e-12 {
-            sum += dist.p_block_low[i];
+        let bl = dist.p_block_low[i] * miss_mul;
+        let bh = dist.p_block_high[i] * miss_mul;
+        if bl > 1e-12 {
+            sum += bl;
         }
-        if dist.p_block_high[i] > 1e-12 {
-            sum += dist.p_block_high[i];
+        if bh > 1e-12 {
+            sum += bh;
         }
     }
     if sum <= 0.0 {
@@ -458,15 +566,16 @@ fn unveil_transitions_on_side_into(
     let norm = p_scale / sum;
 
     for &(ti_u8, share) in &dist.target_hits[..(dist.target_hits_len as usize)] {
-        if share > 0.0 {
-            let ti = ti_u8 as usize;
+        let s = share * hit_mul;
+        if s > 0.0 {
+            let bit = 1u8 << ti_u8;
             let mut ns = state;
-            ns.target_mask |= 1u8 << ti;
+            ns.target_mask |= bit;
             ns.desec_state = 3 + ti_u8;
-            if !model.target_elem_blockers[ti].is_empty() && ns.elem_lock == 0 {
+            if (model.target_elem_blocker_mask & bit) != 0 && ns.elem_lock == 0 {
                 ns.elem_lock = 1;
             }
-            outcomes.push((ns, share * norm));
+            scratch.trans.push((ns.pack_u64(), s * norm));
         }
     }
     let (low_code, high_code) = if side == AffixSlot::Prefix {
@@ -480,40 +589,42 @@ fn unveil_transitions_on_side_into(
             CraftAbstractState::desec_rev_junk_s_high(k),
         )
     };
-    if dist.p_miss_low > 1e-12 {
+    if ml > 1e-12 {
         let mut ns = state;
         ns.desec_state = low_code;
-        outcomes.push((ns, dist.p_miss_low * norm));
+        scratch.trans.push((ns.pack_u64(), ml * norm));
     }
-    if dist.p_miss_high > 1e-12 {
+    if mh > 1e-12 {
         let mut ns = state;
         ns.desec_state = high_code;
-        outcomes.push((ns, dist.p_miss_high * norm));
+        scratch.trans.push((ns.pack_u64(), mh * norm));
     }
-    if dist.p_wrong_low > 1e-12 {
+    if wl > 1e-12 {
         let mut ns = state;
         ns.desec_state = low_code;
         ns.elem_lock = 2;
-        outcomes.push((ns, dist.p_wrong_low * norm));
+        scratch.trans.push((ns.pack_u64(), wl * norm));
     }
-    if dist.p_wrong_high > 1e-12 {
+    if wh > 1e-12 {
         let mut ns = state;
         ns.desec_state = high_code;
         ns.elem_lock = 2;
-        outcomes.push((ns, dist.p_wrong_high * norm));
+        scratch.trans.push((ns.pack_u64(), wh * norm));
     }
     for i in 0..k {
-        if dist.p_block_low[i] > 1e-12 {
+        let bl = dist.p_block_low[i] * miss_mul;
+        let bh = dist.p_block_high[i] * miss_mul;
+        if bl > 1e-12 {
             let mut ns = state;
             ns.desec_state = low_code;
             ns.blocked_target_mask |= 1u8 << i;
-            outcomes.push((ns, dist.p_block_low[i] * norm));
+            scratch.trans.push((ns.pack_u64(), bl * norm));
         }
-        if dist.p_block_high[i] > 1e-12 {
+        if bh > 1e-12 {
             let mut ns = state;
             ns.desec_state = high_code;
             ns.blocked_target_mask |= 1u8 << i;
-            outcomes.push((ns, dist.p_block_high[i] * norm));
+            scratch.trans.push((ns.pack_u64(), bh * norm));
         }
     }
 }
@@ -523,19 +634,10 @@ fn compute_unveil_dist(
     model: &BasePoolModel,
     side: AffixSlot,
     floor: FloorBucket,
-    echoes: bool,
     existing_junk: usize,
+    scratch: &mut GraphBuildScratch,
 ) -> CachedUnveilDist {
-    let empty = CachedUnveilDist {
-        target_hits: [(0, 0.0); MAX_TARGETS],
-        target_hits_len: 0,
-        p_miss_low: 0.0,
-        p_miss_high: 0.0,
-        p_wrong_low: 0.0,
-        p_wrong_high: 0.0,
-        p_block_low: [0.0; MAX_TARGETS],
-        p_block_high: [0.0; MAX_TARGETS],
-    };
+    let empty = FlatUnveilCache::EMPTY_DIST;
     let Some(stats) = model.get_side_stats(side, true, floor, state.elem_lock) else {
         return empty;
     };
@@ -544,9 +646,13 @@ fn compute_unveil_dist(
     }
 
     let k = model.target_slots.len();
+    let side_tmask = if side == AffixSlot::Suffix {
+        model.target_suffix_mask
+    } else {
+        model.target_prefix_mask
+    };
     let is_side_target = |g: &UnveilGroupStat| -> Option<(usize, f64)> {
-        g.target
-            .filter(|&(ti, _)| ti < k && model.target_slots[ti] == side)
+        g.target.filter(|&(ti, _)| (side_tmask & (1u8 << ti)) != 0)
     };
 
     // Exclude `existing_junk` non-target groups evenly across the sorted weight spectrum
@@ -562,17 +668,43 @@ fn compute_unveil_dist(
         total_junk_groups.saturating_sub(3).min(existing_junk)
     };
 
-    let mut active_groups: Vec<&UnveilGroupStat> = Vec::with_capacity(stats.unveil_groups.len());
+    scratch.unveil_g_weights.clear();
+    scratch.unveil_q.clear();
+    let mut active_indices: Vec<usize> = Vec::with_capacity(stats.unveil_groups.len());
     let mut junk_idx = 0usize;
     let mut skipped_junk = 0usize;
-    for g in &stats.unveil_groups {
-        if let Some((ti, _)) = is_side_target(g) {
-            if (state.target_mask & (1u8 << ti)) != 0
-                || (state.blocked_target_mask & (1u8 << ti)) != 0
-            {
+    let mut unhit_targets_on_side = [0usize; MAX_TARGETS];
+    let mut unhit_len = 0usize;
+    let mut pure_low_w = 0.0f64;
+    let mut pure_high_w = 0.0f64;
+    let mut wrong_low_w = 0.0f64;
+    let mut wrong_high_w = 0.0f64;
+    let mut block_low_w = [0.0f64; MAX_TARGETS];
+    let mut block_high_w = [0.0f64; MAX_TARGETS];
+
+    for (gi, g) in stats.unveil_groups.iter().enumerate() {
+        if let Some((ti, hw)) = is_side_target(g) {
+            let bit = 1u8 << ti;
+            if (state.target_mask & bit) != 0 || (state.blocked_target_mask & bit) != 0 {
                 continue;
             }
-            active_groups.push(g);
+            active_indices.push(gi);
+            scratch.unveil_g_weights.push(g.total_w);
+            let q = if hw > 0.0 && g.total_w > 0.0 {
+                (hw / g.total_w).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            scratch.unveil_q.push(q);
+            if hw > 0.0
+                && !unhit_targets_on_side[..unhit_len].contains(&ti)
+                && unhit_len < MAX_TARGETS
+            {
+                unhit_targets_on_side[unhit_len] = ti;
+                unhit_len += 1;
+            }
+            block_low_w[ti] += g.low_w;
+            block_high_w[ti] += g.high_w;
         } else {
             let should_skip = if skip_cnt > 0 && total_junk_groups > 0 {
                 let next_slot =
@@ -586,45 +718,9 @@ fn compute_unveil_dist(
                 skipped_junk += 1;
                 continue;
             }
-            active_groups.push(g);
-        }
-    }
-
-    if active_groups.is_empty() {
-        return empty;
-    }
-
-    let mut g_weights: Vec<f64> = Vec::with_capacity(active_groups.len());
-    let mut any_q: Vec<f64> = Vec::with_capacity(active_groups.len());
-    let mut unhit_targets_on_side = [0usize; MAX_TARGETS];
-    let mut unhit_len = 0usize;
-    let mut pure_low_w = 0.0f64;
-    let mut pure_high_w = 0.0f64;
-    let mut wrong_low_w = 0.0f64;
-    let mut wrong_high_w = 0.0f64;
-    let mut block_low_w = [0.0f64; MAX_TARGETS];
-    let mut block_high_w = [0.0f64; MAX_TARGETS];
-
-    for g in &active_groups {
-        g_weights.push(g.total_w);
-        if let Some((ti, hw)) = is_side_target(g) {
-            let q = if hw > 0.0 && g.total_w > 0.0 {
-                (hw / g.total_w).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            any_q.push(q);
-            if hw > 0.0
-                && !unhit_targets_on_side[..unhit_len].contains(&ti)
-                && unhit_len < MAX_TARGETS
-            {
-                unhit_targets_on_side[unhit_len] = ti;
-                unhit_len += 1;
-            }
-            block_low_w[ti] += g.low_w;
-            block_high_w[ti] += g.high_w;
-        } else {
-            any_q.push(0.0);
+            active_indices.push(gi);
+            scratch.unveil_g_weights.push(g.total_w);
+            scratch.unveil_q.push(0.0);
             if g.wrong_elem && state.elem_lock != 2 {
                 wrong_low_w += g.low_w;
                 wrong_high_w += g.high_w;
@@ -635,39 +731,50 @@ fn compute_unveil_dist(
         }
     }
 
-    let p3_any = crate::advisor::unveil_3_hit_prob(&g_weights, &any_q);
-    let p_hit_any = if echoes {
-        abyssal_echoes_single_target_prob(p3_any)
-    } else {
-        p3_any
-    };
+    if active_indices.is_empty() {
+        return empty;
+    }
+
+    let p3_any = unveil_3_hit_prob_scratch(
+        &scratch.unveil_g_weights,
+        &scratch.unveil_q,
+        &mut scratch.unveil_active,
+        &mut scratch.unveil_target_indices,
+    );
 
     let mut target_hits = [(0u8, 0.0f64); MAX_TARGETS];
     let mut target_hits_len = 0u8;
-    if p_hit_any > 0.0 && unhit_len > 0 {
+    if p3_any > 0.0 && unhit_len > 0 {
         if unhit_len == 1 {
-            target_hits[0] = (unhit_targets_on_side[0] as u8, p_hit_any);
+            target_hits[0] = (unhit_targets_on_side[0] as u8, p3_any);
             target_hits_len = 1;
         } else {
             let mut indiv_p = [(0usize, 0.0f64); MAX_TARGETS];
             let mut sum_indiv = 0.0f64;
             for (idx, &ti) in unhit_targets_on_side[..unhit_len].iter().enumerate() {
-                let q_i: Vec<f64> = active_groups
-                    .iter()
-                    .map(|g| match is_side_target(g) {
+                scratch.unveil_q.clear();
+                for &gi in &active_indices {
+                    let g = &stats.unveil_groups[gi];
+                    let q = match is_side_target(g) {
                         Some((t, hw)) if t == ti && hw > 0.0 => (hw / g.total_w).clamp(0.0, 1.0),
                         _ => 0.0,
-                    })
-                    .collect();
-                let pi = crate::advisor::unveil_3_hit_prob(&g_weights, &q_i);
+                    };
+                    scratch.unveil_q.push(q);
+                }
+                let pi = unveil_3_hit_prob_scratch(
+                    &scratch.unveil_g_weights,
+                    &scratch.unveil_q,
+                    &mut scratch.unveil_active,
+                    &mut scratch.unveil_target_indices,
+                );
                 indiv_p[idx] = (ti, pi);
                 sum_indiv += pi;
             }
             for &(ti, pi) in &indiv_p[..unhit_len] {
                 let share = if sum_indiv > 0.0 {
-                    p_hit_any * (pi / sum_indiv)
+                    p3_any * (pi / sum_indiv)
                 } else {
-                    p_hit_any / (unhit_len as f64)
+                    p3_any / (unhit_len as f64)
                 };
                 if share > 0.0 {
                     target_hits[target_hits_len as usize] = (ti as u8, share);
@@ -677,7 +784,7 @@ fn compute_unveil_dist(
         }
     }
 
-    let p_miss = (1.0 - p_hit_any).max(0.0);
+    let p_miss = (1.0 - p3_any).max(0.0);
     let mut p_miss_low = 0.0f64;
     let mut p_miss_high = 0.0f64;
     let mut p_wrong_low = 0.0f64;
@@ -741,6 +848,7 @@ fn compute_unveil_dist(
     }
 
     CachedUnveilDist {
+        p3_any,
         target_hits,
         target_hits_len,
         p_miss_low,
@@ -755,12 +863,7 @@ fn compute_unveil_dist(
 /// Resets `elem_lock = 1 -> model.base_elem_lock` when removing the last element-locked target.
 #[inline]
 fn recompute_elem_lock_after_target_removal(ns: &mut CraftAbstractState, model: &BasePoolModel) {
-    let k = model.target_slots.len();
-    if ns.elem_lock == 1
-        && !(0..k).any(|j| {
-            (ns.target_mask & (1u8 << j)) != 0 && !model.target_elem_blockers[j].is_empty()
-        })
-    {
+    if ns.elem_lock == 1 && (ns.target_mask & model.target_elem_blocker_mask) == 0 {
         ns.elem_lock = model.base_elem_lock;
     }
 }
@@ -828,9 +931,7 @@ fn push_junk_removal_with_unblock(
     let rem_wrong_capable = wrong_capable_junk_count(ns_base, model);
     let can_clear_elem =
         ns_base.elem_lock == 2 && model.base_elem_lock == 0 && (wrong_mask & slot_bit) != 0;
-    let cleared_elem_lock = if (0..k).any(|j| {
-        (ns_base.target_mask & (1u8 << j)) != 0 && !model.target_elem_blockers[j].is_empty()
-    }) {
+    let cleared_elem_lock = if (ns_base.target_mask & model.target_elem_blocker_mask) != 0 {
         1u8
     } else {
         0u8
@@ -1127,10 +1228,7 @@ fn wrong_capable_junk_count(ns: CraftAbstractState, model: &BasePoolModel) -> u8
 /// junk mods remain on wrong-element-capable side(s).
 fn clear_wrong_elem_if_no_junk(ns: &mut CraftAbstractState, model: &BasePoolModel) {
     if ns.elem_lock == 2 && model.base_elem_lock == 0 && wrong_capable_junk_count(*ns, model) == 0 {
-        let k = model.target_slots.len();
-        ns.elem_lock = if (0..k).any(|j| {
-            (ns.target_mask & (1u8 << j)) != 0 && !model.target_elem_blockers[j].is_empty()
-        }) {
+        ns.elem_lock = if (ns.target_mask & model.target_elem_blocker_mask) != 0 {
             1
         } else {
             0
@@ -1282,11 +1380,13 @@ fn prob_min_junk_below_target(pmf: &[(u8, f64)], n_eff: f64, target_lvl: u8) -> 
     }
 }
 
-/// Computes Whittling removal distribution `(post_removal_state, removed_slot, prob)` into `out`.
+/// Computes Whittling removal distribution `(post_removal_state, removed_slot, prob)` into `out`
+/// using memoized Whittle PMF tables in `scratch`.
 fn whittle_removal_abstract_into(
     state: CraftAbstractState,
     model: &BasePoolModel,
     erasure_side: Option<AffixSlot>,
+    whittle_memo: &mut WhittleMemo,
     out: &mut Vec<(CraftAbstractState, AffixSlot, f64)>,
 ) {
     out.clear();
@@ -1331,23 +1431,20 @@ fn whittle_removal_abstract_into(
         }
     }
 
+    let el = if model.has_elem_lock_mechanics {
+        (state.elem_lock as usize).min(2)
+    } else {
+        0
+    };
+
     // 1. Any `low` junk mod exists (`ilvl < global l_min <= ALL targets` -> 100% safe for targets!).
     if low_p_cnt + low_s_cnt > 0 {
-        let pmf_p = model
-            .get_side_stats(AffixSlot::Prefix, false, FloorBucket::None, state.elem_lock)
-            .map(|s| s.low_level_pmf.as_slice())
-            .unwrap_or(&[]);
-        let pmf_s = model
-            .get_side_stats(AffixSlot::Suffix, false, FloorBucket::None, state.elem_lock)
-            .map(|s| s.low_level_pmf.as_slice())
-            .unwrap_or(&[]);
-
         let p_remove_p = if low_s_cnt == 0 {
             1.0
         } else if low_p_cnt == 0 {
             0.0
         } else {
-            prob_min_prefix_beats_suffix(pmf_p, low_p_cnt, pmf_s, low_s_cnt)
+            whittle_memo.low_p_beats_s(model, el, low_p_cnt, low_s_cnt)
         };
         let p_remove_s = (1.0 - p_remove_p).clamp(0.0, 1.0);
 
@@ -1432,13 +1529,6 @@ fn whittle_removal_abstract_into(
         0
     };
 
-    let stats_p =
-        model.get_side_stats(AffixSlot::Prefix, false, FloorBucket::None, state.elem_lock);
-    let stats_s =
-        model.get_side_stats(AffixSlot::Suffix, false, FloorBucket::None, state.elem_lock);
-    let pmf_hi_p = stats_p.map(|s| s.high_level_pmf.as_slice()).unwrap_or(&[]);
-    let pmf_hi_s = stats_s.map(|s| s.high_level_pmf.as_slice()).unwrap_or(&[]);
-
     if lowest_len == 0 && hi_p_cnt + hi_s_cnt == 0 {
         return;
     }
@@ -1456,7 +1546,7 @@ fn whittle_removal_abstract_into(
         return;
     }
 
-    // Exact Pigeonhole + Whittle survivorship check on `high` junk mods:
+    // Exact Pigeonhole + Whittle survivorship check on `high` junk mods (memoized in `whittle_memo`):
     let (p_junk, p_tgt, p_side_p) = if lowest_len == 0 {
         // No non-fractured target on allowed side(s): compare `pmf_hi_p` vs `pmf_hi_s` directly!
         let p_p = if hi_s_cnt == 0 {
@@ -1464,40 +1554,26 @@ fn whittle_removal_abstract_into(
         } else if hi_p_cnt == 0 {
             0.0
         } else {
-            prob_min_prefix_beats_suffix(pmf_hi_p, hi_p_cnt, pmf_hi_s, hi_s_cnt)
+            whittle_memo.hi_p_beats_s(model, el, hi_p_cnt, hi_s_cnt)
         };
         (1.0, 0.0, p_p)
     } else {
-        let ge_groups_p = stats_p
-            .map(|s| {
-                s.high_junk_group_max_lvls
-                    .iter()
-                    .filter(|&&ml| ml >= min_active_target_lvl)
-                    .count()
-            })
-            .unwrap_or(0);
-        let ge_groups_s = stats_s
-            .map(|s| {
-                s.high_junk_group_max_lvls
-                    .iter()
-                    .filter(|&&ml| ml >= min_active_target_lvl)
-                    .count()
-            })
-            .unwrap_or(0);
+        let ge_groups_p = whittle_memo.ge_groups(model, el, false, min_active_target_lvl);
+        let ge_groups_s = whittle_memo.ge_groups(model, el, true, min_active_target_lvl);
 
         let p_hi_p_beats_tgt = if hi_p_cnt == 0 {
             0.0
         } else if (hi_p_cnt as usize) > ge_groups_p {
             1.0
         } else {
-            prob_min_junk_below_target(pmf_hi_p, hi_p_cnt as f64, min_active_target_lvl)
+            whittle_memo.below_target(model, el, false, hi_p_cnt, min_active_target_lvl)
         };
         let p_hi_s_beats_tgt = if hi_s_cnt == 0 {
             0.0
         } else if (hi_s_cnt as usize) > ge_groups_s {
             1.0
         } else {
-            prob_min_junk_below_target(pmf_hi_s, hi_s_cnt as f64, min_active_target_lvl)
+            whittle_memo.below_target(model, el, true, hi_s_cnt, min_active_target_lvl)
         };
         let pj = (1.0 - (1.0 - p_hi_p_beats_tgt) * (1.0 - p_hi_s_beats_tgt)).clamp(0.0, 1.0);
         let pt = (1.0 - pj).clamp(0.0, 1.0);
@@ -1508,30 +1584,18 @@ fn whittle_removal_abstract_into(
         } else if hi_p_cnt == 0 || p_hi_p_beats_tgt <= 1e-12 {
             0.0
         } else if (hi_p_cnt as usize) <= ge_groups_p && (hi_s_cnt as usize) <= ge_groups_s {
-            prob_prefix_beats_suffix_given_below(
-                pmf_hi_p,
-                hi_p_cnt,
-                pmf_hi_s,
-                hi_s_cnt,
-                min_active_target_lvl,
-            )
-            .unwrap_or_else(|| {
-                (p_hi_p_beats_tgt / (p_hi_p_beats_tgt + p_hi_s_beats_tgt)).clamp(0.0, 1.0)
-            })
+            whittle_memo
+                .given_below(model, el, hi_p_cnt, hi_s_cnt, min_active_target_lvl)
+                .unwrap_or_else(|| {
+                    (p_hi_p_beats_tgt / (p_hi_p_beats_tgt + p_hi_s_beats_tgt)).clamp(0.0, 1.0)
+                })
         } else {
             // Pigeonhole forced one or both sides below target: weight exact solo vs joint wins.
             let p_only_p = p_hi_p_beats_tgt * (1.0 - p_hi_s_beats_tgt);
             let p_both = p_hi_p_beats_tgt * p_hi_s_beats_tgt;
-            let p_p_given_both = prob_prefix_beats_suffix_given_below(
-                pmf_hi_p,
-                hi_p_cnt,
-                pmf_hi_s,
-                hi_s_cnt,
-                min_active_target_lvl,
-            )
-            .unwrap_or_else(|| {
-                prob_min_prefix_beats_suffix(pmf_hi_p, hi_p_cnt, pmf_hi_s, hi_s_cnt)
-            });
+            let p_p_given_both = whittle_memo
+                .given_below(model, el, hi_p_cnt, hi_s_cnt, min_active_target_lvl)
+                .unwrap_or_else(|| whittle_memo.hi_p_beats_s(model, el, hi_p_cnt, hi_s_cnt));
             ((p_only_p + p_both * p_p_given_both) / pj.max(1e-12)).clamp(0.0, 1.0)
         };
         (pj, pt, p_p)
@@ -1615,13 +1679,158 @@ fn whittle_removal_abstract_into(
     }
 }
 
+/// Memoized Whittle PMF probability tables shared across the entire `build_mdp_graph` expansion.
+struct WhittleMemo {
+    low_p_vs_s: [[[f64; 8]; 8]; 3],
+    hi_p_vs_s: [[[f64; 8]; 8]; 3],
+    below_tgt: HashMap<u32, f64>,
+    given_below: HashMap<u32, f64>,
+    ge_groups: HashMap<u16, usize>,
+}
+
+impl WhittleMemo {
+    fn new() -> Self {
+        Self {
+            low_p_vs_s: [[[-1.0; 8]; 8]; 3],
+            hi_p_vs_s: [[[-1.0; 8]; 8]; 3],
+            below_tgt: HashMap::with_capacity(64),
+            given_below: HashMap::with_capacity(64),
+            ge_groups: HashMap::with_capacity(16),
+        }
+    }
+
+    #[inline]
+    fn low_p_beats_s(&mut self, model: &BasePoolModel, el: usize, n_p: u8, n_s: u8) -> f64 {
+        let (ip, is) = (n_p as usize, n_s as usize);
+        if ip < 8 && is < 8 {
+            let cached = self.low_p_vs_s[el][ip][is];
+            if cached >= 0.0 {
+                return cached;
+            }
+        }
+        let pmf_p = model
+            .get_side_stats(AffixSlot::Prefix, false, FloorBucket::None, el as u8)
+            .map(|s| s.low_level_pmf.as_slice())
+            .unwrap_or(&[]);
+        let pmf_s = model
+            .get_side_stats(AffixSlot::Suffix, false, FloorBucket::None, el as u8)
+            .map(|s| s.low_level_pmf.as_slice())
+            .unwrap_or(&[]);
+        let val = prob_min_prefix_beats_suffix(pmf_p, n_p, pmf_s, n_s);
+        if ip < 8 && is < 8 {
+            self.low_p_vs_s[el][ip][is] = val;
+        }
+        val
+    }
+
+    #[inline]
+    fn hi_p_beats_s(&mut self, model: &BasePoolModel, el: usize, n_p: u8, n_s: u8) -> f64 {
+        let (ip, is) = (n_p as usize, n_s as usize);
+        if ip < 8 && is < 8 {
+            let cached = self.hi_p_vs_s[el][ip][is];
+            if cached >= 0.0 {
+                return cached;
+            }
+        }
+        let pmf_p = model
+            .get_side_stats(AffixSlot::Prefix, false, FloorBucket::None, el as u8)
+            .map(|s| s.high_level_pmf.as_slice())
+            .unwrap_or(&[]);
+        let pmf_s = model
+            .get_side_stats(AffixSlot::Suffix, false, FloorBucket::None, el as u8)
+            .map(|s| s.high_level_pmf.as_slice())
+            .unwrap_or(&[]);
+        let val = prob_min_prefix_beats_suffix(pmf_p, n_p, pmf_s, n_s);
+        if ip < 8 && is < 8 {
+            self.hi_p_vs_s[el][ip][is] = val;
+        }
+        val
+    }
+
+    #[inline]
+    fn ge_groups(&mut self, model: &BasePoolModel, el: usize, is_suffix: bool, lvl: u8) -> usize {
+        let key = ((el as u16) << 9) | ((is_suffix as u16) << 8) | (lvl as u16);
+        *self.ge_groups.entry(key).or_insert_with(|| {
+            let slot = if is_suffix {
+                AffixSlot::Suffix
+            } else {
+                AffixSlot::Prefix
+            };
+            model
+                .get_side_stats(slot, false, FloorBucket::None, el as u8)
+                .map(|s| {
+                    s.high_junk_group_max_lvls
+                        .iter()
+                        .filter(|&&ml| ml >= lvl)
+                        .count()
+                })
+                .unwrap_or(0)
+        })
+    }
+
+    #[inline]
+    fn below_target(
+        &mut self,
+        model: &BasePoolModel,
+        el: usize,
+        is_suffix: bool,
+        cnt: u8,
+        lvl: u8,
+    ) -> f64 {
+        let key =
+            ((el as u32) << 17) | ((is_suffix as u32) << 16) | ((cnt as u32) << 8) | (lvl as u32);
+        *self.below_tgt.entry(key).or_insert_with(|| {
+            let slot = if is_suffix {
+                AffixSlot::Suffix
+            } else {
+                AffixSlot::Prefix
+            };
+            let pmf = model
+                .get_side_stats(slot, false, FloorBucket::None, el as u8)
+                .map(|s| s.high_level_pmf.as_slice())
+                .unwrap_or(&[]);
+            prob_min_junk_below_target(pmf, cnt as f64, lvl)
+        })
+    }
+
+    #[inline]
+    fn given_below(
+        &mut self,
+        model: &BasePoolModel,
+        el: usize,
+        n_p: u8,
+        n_s: u8,
+        lvl: u8,
+    ) -> Option<f64> {
+        let key = ((el as u32) << 20) | ((n_p as u32) << 14) | ((n_s as u32) << 8) | (lvl as u32);
+        let raw = *self.given_below.entry(key).or_insert_with(|| {
+            let pmf_p = model
+                .get_side_stats(AffixSlot::Prefix, false, FloorBucket::None, el as u8)
+                .map(|s| s.high_level_pmf.as_slice())
+                .unwrap_or(&[]);
+            let pmf_s = model
+                .get_side_stats(AffixSlot::Suffix, false, FloorBucket::None, el as u8)
+                .map(|s| s.high_level_pmf.as_slice())
+                .unwrap_or(&[]);
+            prob_prefix_beats_suffix_given_below(pmf_p, n_p, pmf_s, n_s, lvl).unwrap_or(-1.0)
+        });
+        (raw >= 0.0).then_some(raw)
+    }
+}
+
 /// Reusable zero-alloc scratch buffers threaded through `build_mdp_graph`.
 pub(super) struct GraphBuildScratch {
-    pub(super) trans: Vec<(CraftAbstractState, f64)>,
+    /// Packed `(CraftAbstractState::pack_u64(), prob)` transitions.
+    pub(super) trans: Vec<(u64, f64)>,
     rem_none: Vec<(CraftAbstractState, AffixSlot, f64)>,
     pub(super) rem_none_valid: bool,
     rem_tmp: Vec<(CraftAbstractState, AffixSlot, f64)>,
-    unveil_cache: HashMap<UnveilCacheKey, CachedUnveilDist>,
+    unveil_cache: FlatUnveilCache,
+    unveil_active: Vec<(f64, f64)>,
+    unveil_target_indices: Vec<usize>,
+    unveil_g_weights: Vec<f64>,
+    unveil_q: Vec<f64>,
+    whittle_memo: WhittleMemo,
 }
 
 impl GraphBuildScratch {
@@ -1631,7 +1840,12 @@ impl GraphBuildScratch {
             rem_none: Vec::with_capacity(16),
             rem_none_valid: false,
             rem_tmp: Vec::with_capacity(16),
-            unveil_cache: HashMap::with_capacity(256),
+            unveil_cache: FlatUnveilCache::with_capacity(256),
+            unveil_active: Vec::with_capacity(64),
+            unveil_target_indices: Vec::with_capacity(16),
+            unveil_g_weights: Vec::with_capacity(64),
+            unveil_q: Vec::with_capacity(64),
+            whittle_memo: WhittleMemo::new(),
         }
     }
 }
@@ -1642,29 +1856,29 @@ pub(super) fn abstract_transitions(
     action: &CraftPlanAction,
     model: &BasePoolModel,
     rules_cfg: RulesConfig,
-    unveil_cache: Option<&mut HashMap<UnveilCacheKey, CachedUnveilDist>>,
+    _unveil_cache: Option<&mut HashMap<UnveilCacheKey, CachedUnveilDist>>,
 ) -> Vec<(CraftAbstractState, f64)> {
     let mut scratch = GraphBuildScratch::new();
-    if let Some(uc) = unveil_cache {
-        std::mem::swap(&mut scratch.unveil_cache, uc);
-        abstract_transitions_into(state, action, model, rules_cfg, &mut scratch);
-        std::mem::swap(&mut scratch.unveil_cache, uc);
-    } else {
-        abstract_transitions_into(state, action, model, rules_cfg, &mut scratch);
-    }
-    scratch.trans
+    abstract_transitions_into(state, action, u16::MAX, model, rules_cfg, &mut scratch);
+    scratch
+        .trans
+        .into_iter()
+        .map(|(k, p)| (CraftAbstractState::unpack_u64(k), p))
+        .collect()
 }
 
-/// Evaluates all transitions for `(state, action)` into `scratch.trans` (ZERO per-call Vec allocs
-/// on Chaos/Whittle/Exalt/Annul/Essence/Desecrate hot paths!).
+/// Evaluates all transitions for `(state, action)` into packed `scratch.trans` (ZERO per-call
+/// Vec allocs on Chaos/Whittle/Exalt/Annul/Essence/Desecrate hot paths!).
 pub(super) fn abstract_transitions_into(
     state: CraftAbstractState,
     action: &CraftPlanAction,
+    action_essence_idx: u16,
     model: &BasePoolModel,
     rules_cfg: RulesConfig,
     scratch: &mut GraphBuildScratch,
 ) {
     scratch.trans.clear();
+    let _ = rules_cfg;
     // Flasks & Charms can NEVER be Rare or use Rare/Essence/Bone/Fracture orbs in PoE 2 1.0.
     if model.is_flask_or_charm
         && !matches!(
@@ -1698,7 +1912,7 @@ pub(super) fn abstract_transitions_into(
         CraftPlanAction::RestartFreshBase => {
             let fresh = CraftAbstractState::fresh_normal(model.base_elem_lock);
             if state != fresh {
-                scratch.trans.push((fresh, 1.0));
+                scratch.trans.push((fresh.pack_u64(), 1.0));
             }
         }
 
@@ -1788,46 +2002,63 @@ pub(super) fn abstract_transitions_into(
                 return;
             }
             let p_split = 1.0 / (splits.len() as f64);
-            let mut dist: HashMap<CraftAbstractState, f64> = HashMap::new();
+            let mut dist: HashMap<u64, f64> = HashMap::new();
+            let mut step_buf: Vec<(u64, f64)> = Vec::with_capacity(16);
             for (np, ns_cnt) in splits {
                 let mut cur: Vec<(CraftAbstractState, f64)> =
                     vec![(CraftAbstractState { rarity: 2, ..state }, p_split)];
                 for _ in 0..np {
-                    let mut next_map: HashMap<CraftAbstractState, f64> = HashMap::new();
+                    let mut next_map: HashMap<u64, f64> = HashMap::new();
                     for (st, p) in cur {
-                        for (st2, p2) in roll_one_mod_transitions(
+                        step_buf.clear();
+                        roll_one_mod_into(
                             st,
                             model,
-                            &[AffixSlot::Prefix],
+                            true,
+                            false,
                             FloorBucket::None,
                             2,
-                        ) {
-                            *next_map.entry(st2).or_insert(0.0) += p * p2;
+                            p,
+                            &mut step_buf,
+                        );
+                        for &(k2, p2) in &step_buf {
+                            *next_map.entry(k2).or_insert(0.0) += p2;
                         }
                     }
-                    cur = next_map.into_iter().collect();
+                    cur = next_map
+                        .into_iter()
+                        .map(|(k2, p2)| (CraftAbstractState::unpack_u64(k2), p2))
+                        .collect();
                 }
                 for _ in 0..ns_cnt {
-                    let mut next_map: HashMap<CraftAbstractState, f64> = HashMap::new();
+                    let mut next_map: HashMap<u64, f64> = HashMap::new();
                     for (st, p) in cur {
-                        for (st2, p2) in roll_one_mod_transitions(
+                        step_buf.clear();
+                        roll_one_mod_into(
                             st,
                             model,
-                            &[AffixSlot::Suffix],
+                            false,
+                            true,
                             FloorBucket::None,
                             2,
-                        ) {
-                            *next_map.entry(st2).or_insert(0.0) += p * p2;
+                            p,
+                            &mut step_buf,
+                        );
+                        for &(k2, p2) in &step_buf {
+                            *next_map.entry(k2).or_insert(0.0) += p2;
                         }
                     }
-                    cur = next_map.into_iter().collect();
+                    cur = next_map
+                        .into_iter()
+                        .map(|(k2, p2)| (CraftAbstractState::unpack_u64(k2), p2))
+                        .collect();
                 }
                 for (st, p) in cur {
-                    *dist.entry(st).or_insert(0.0) += p;
+                    *dist.entry(st.pack_u64()).or_insert(0.0) += p;
                 }
             }
             scratch.trans.extend(dist);
-            dedup_and_normalize_in_place(&mut scratch.trans);
+            dedup_and_normalize_packed_in_place(&mut scratch.trans);
         }
 
         CraftPlanAction::Exalt
@@ -1879,22 +2110,9 @@ pub(super) fn abstract_transitions_into(
         }
 
         CraftPlanAction::LegacyHomogenisingExalt => {
-            if !rules_cfg.allow_legacy_standard_omens || state.rarity != 2 {
-                return;
-            }
-            if open_p == 0 && open_s == 0 {
-                return;
-            }
-            roll_one_mod_into(
-                state,
-                model,
-                open_p > 0,
-                open_s > 0,
-                FloorBucket::None,
-                2,
-                1.0,
-                &mut scratch.trans,
-            );
+            // R7-8: Restrict `LegacyHomogenisingExalt` to concrete Step 0 where exact item
+            // `mod_tags` exist; never charge 451 Ex for unfiltered Exalt probabilities on
+            // abstract states!
         }
 
         CraftPlanAction::Chaos
@@ -1920,7 +2138,13 @@ pub(super) fn abstract_transitions_into(
                 _ => (false, None, FloorBucket::None),
             };
             let rem_slice: &[(CraftAbstractState, AffixSlot, f64)] = if is_whittle {
-                whittle_removal_abstract_into(state, model, erasure, &mut scratch.rem_tmp);
+                whittle_removal_abstract_into(
+                    state,
+                    model,
+                    erasure,
+                    &mut scratch.whittle_memo,
+                    &mut scratch.rem_tmp,
+                );
                 &scratch.rem_tmp
             } else if erasure.is_none() {
                 if !scratch.rem_none_valid {
@@ -1954,7 +2178,7 @@ pub(super) fn abstract_transitions_into(
                     &mut scratch.trans,
                 );
             }
-            dedup_and_normalize_in_place(&mut scratch.trans);
+            dedup_and_normalize_packed_in_place(&mut scratch.trans);
         }
 
         CraftPlanAction::Annul
@@ -1979,9 +2203,9 @@ pub(super) fn abstract_transitions_into(
                 &scratch.rem_tmp
             };
             for &(s, _, p) in rem_slice {
-                scratch.trans.push((s, p));
+                scratch.trans.push((s.pack_u64(), p));
             }
-            dedup_and_normalize_in_place(&mut scratch.trans);
+            dedup_and_normalize_packed_in_place(&mut scratch.trans);
         }
 
         CraftPlanAction::AnnulLight => {
@@ -1998,7 +2222,7 @@ pub(super) fn abstract_transitions_into(
                 ns.desec_state = 0;
                 ns.target_mask &= !(1u8 << ti);
                 recompute_elem_lock_after_target_removal(&mut ns, model);
-                scratch.trans.push((ns, 1.0));
+                scratch.trans.push((ns.pack_u64(), 1.0));
                 return;
             }
             let rev_p_lo = CraftAbstractState::desec_rev_junk_p_low(k);
@@ -2041,14 +2265,16 @@ pub(super) fn abstract_transitions_into(
                     model,
                 );
                 for &(s, _, p) in &scratch.rem_tmp {
-                    scratch.trans.push((s, p));
+                    scratch.trans.push((s.pack_u64(), p));
                 }
-                dedup_and_normalize_in_place(&mut scratch.trans);
+                if scratch.trans.len() > 1 {
+                    dedup_and_normalize_packed_in_place(&mut scratch.trans);
+                }
                 return;
             }
             let mut ns = state;
             ns.desec_state = 0;
-            scratch.trans.push((ns, 1.0));
+            scratch.trans.push((ns.pack_u64(), 1.0));
         }
 
         CraftPlanAction::EssenceMagic {
@@ -2062,10 +2288,17 @@ pub(super) fn abstract_transitions_into(
             {
                 return;
             }
-            let Some(ess) = model.essences.iter().find(|e| {
-                e.essence_id == *essence_id && e.target_idx == *target_idx && e.tier.is_magic_only()
-            }) else {
-                return;
+            let ess = if (action_essence_idx as usize) < model.essences.len() {
+                &model.essences[action_essence_idx as usize]
+            } else {
+                let Some(e) = model.essences.iter().find(|e| {
+                    e.essence_id == *essence_id
+                        && e.target_idx == *target_idx
+                        && e.tier.is_magic_only()
+                }) else {
+                    return;
+                };
+                e
             };
             let rare_open = if ess.target_slot == AffixSlot::Prefix {
                 model.max_prefixes.saturating_sub(p_cnt)
@@ -2075,14 +2308,17 @@ pub(super) fn abstract_transitions_into(
             if rare_open == 0 {
                 return;
             }
+            let bit = 1u8 << target_idx;
             let mut hit_s = state;
             hit_s.rarity = 2;
-            hit_s.target_mask |= 1u8 << target_idx;
-            if !model.target_elem_blockers[*target_idx].is_empty() && hit_s.elem_lock == 0 {
+            hit_s.target_mask |= bit;
+            if (model.target_elem_blocker_mask & bit) != 0 && hit_s.elem_lock == 0 {
                 hit_s.elem_lock = 1;
             }
-            scratch.trans.push((hit_s, ess.hit_prob));
-            if ess.hit_prob < 1.0 - 1e-9 {
+            if ess.hit_prob >= 1.0 - 1e-9 {
+                scratch.trans.push((hit_s.pack_u64(), 1.0));
+            } else {
+                scratch.trans.push((hit_s.pack_u64(), ess.hit_prob));
                 let mut miss_s = state;
                 miss_s.rarity = 2;
                 let is_low = ess.added_mod_ilvl < model.cutoffs.l_min;
@@ -2093,9 +2329,8 @@ pub(super) fn abstract_transitions_into(
                     (AffixSlot::Suffix, false) => miss_s.junk_s_high += 1,
                     _ => {}
                 }
-                scratch.trans.push((miss_s, 1.0 - ess.hit_prob));
+                scratch.trans.push((miss_s.pack_u64(), 1.0 - ess.hit_prob));
             }
-            dedup_and_normalize_in_place(&mut scratch.trans);
         }
 
         CraftPlanAction::PerfectEssence {
@@ -2110,10 +2345,17 @@ pub(super) fn abstract_transitions_into(
             {
                 return;
             }
-            let Some(ess) = model.essences.iter().find(|e| {
-                e.essence_id == *essence_id && e.target_idx == *target_idx && e.tier.is_rare_only()
-            }) else {
-                return;
+            let ess = if (action_essence_idx as usize) < model.essences.len() {
+                &model.essences[action_essence_idx as usize]
+            } else {
+                let Some(e) = model.essences.iter().find(|e| {
+                    e.essence_id == *essence_id
+                        && e.target_idx == *target_idx
+                        && e.tier.is_rare_only()
+                }) else {
+                    return;
+                };
+                e
             };
             let target_side_open = if ess.target_slot == AffixSlot::Prefix {
                 open_p > 0
@@ -2141,13 +2383,14 @@ pub(super) fn abstract_transitions_into(
             if rem_slice.is_empty() {
                 return;
             }
+            let bit = 1u8 << target_idx;
             for &(post_rem, _, p_rem) in rem_slice {
                 let mut hit_s = post_rem;
-                hit_s.target_mask |= 1u8 << target_idx;
-                if !model.target_elem_blockers[*target_idx].is_empty() && hit_s.elem_lock == 0 {
+                hit_s.target_mask |= bit;
+                if (model.target_elem_blocker_mask & bit) != 0 && hit_s.elem_lock == 0 {
                     hit_s.elem_lock = 1;
                 }
-                scratch.trans.push((hit_s, p_rem * ess.hit_prob));
+                scratch.trans.push((hit_s.pack_u64(), p_rem * ess.hit_prob));
                 if ess.hit_prob < 1.0 - 1e-9 {
                     let mut miss_s = post_rem;
                     let is_low = ess.added_mod_ilvl < model.cutoffs.l_min;
@@ -2158,10 +2401,12 @@ pub(super) fn abstract_transitions_into(
                         (AffixSlot::Suffix, false) => miss_s.junk_s_high += 1,
                         _ => {}
                     }
-                    scratch.trans.push((miss_s, p_rem * (1.0 - ess.hit_prob)));
+                    scratch
+                        .trans
+                        .push((miss_s.pack_u64(), p_rem * (1.0 - ess.hit_prob)));
                 }
             }
-            dedup_and_normalize_in_place(&mut scratch.trans);
+            dedup_and_normalize_packed_in_place(&mut scratch.trans);
         }
 
         CraftPlanAction::DesecrateBone {
@@ -2200,14 +2445,7 @@ pub(super) fn abstract_transitions_into(
                     for ri in 0..rem_len {
                         let (post_rem, rem_slot, p_rem) = scratch.rem_none[ri];
                         unveil_transitions_on_side_into(
-                            post_rem,
-                            model,
-                            rem_slot,
-                            floor,
-                            *echoes,
-                            p_rem,
-                            Some(&mut scratch.unveil_cache),
-                            &mut scratch.trans,
+                            post_rem, model, rem_slot, floor, *echoes, p_rem, scratch,
                         );
                     }
                 } else {
@@ -2219,17 +2457,11 @@ pub(super) fn abstract_transitions_into(
                     for ri in 0..rem_len {
                         let (post_rem, rem_slot, p_rem) = scratch.rem_tmp[ri];
                         unveil_transitions_on_side_into(
-                            post_rem,
-                            model,
-                            rem_slot,
-                            floor,
-                            *echoes,
-                            p_rem,
-                            Some(&mut scratch.unveil_cache),
-                            &mut scratch.trans,
+                            post_rem, model, rem_slot, floor, *echoes, p_rem, scratch,
                         );
                     }
                 }
+                dedup_and_normalize_packed_in_place(&mut scratch.trans);
             } else {
                 let mut side_choices = [(AffixSlot::Unknown, 0.0f64); 2];
                 let sc_len: usize;
@@ -2267,18 +2499,22 @@ pub(super) fn abstract_transitions_into(
                 }
                 for &(side, p_side) in &side_choices[..sc_len] {
                     unveil_transitions_on_side_into(
-                        state,
-                        model,
-                        side,
-                        floor,
-                        *echoes,
-                        p_side,
-                        Some(&mut scratch.unveil_cache),
-                        &mut scratch.trans,
+                        state, model, side, floor, *echoes, p_side, scratch,
                     );
                 }
+                // Prefix and Suffix unveils produce disjoint `desec_state` codes (target_i belongs
+                // to a single slot and rev_junk_p_* != rev_junk_s_*), and single-side unveils are
+                // already normalized to `p_side`! Only re-normalize if one side had an empty pool.
+                if sc_len == 2 {
+                    let sum: f64 = scratch.trans.iter().map(|&(_, p)| p).sum();
+                    if (sum - 1.0).abs() > 1e-9 && sum > 0.0 {
+                        let inv = 1.0 / sum;
+                        for (_, p) in scratch.trans.iter_mut() {
+                            *p *= inv;
+                        }
+                    }
+                }
             }
-            dedup_and_normalize_in_place(&mut scratch.trans);
         }
 
         CraftPlanAction::DesecrateStageUnrevealed { bone_tier, necro } => {
@@ -2313,21 +2549,21 @@ pub(super) fn abstract_transitions_into(
                 }
                 for &(mut ns, rem_slot, p) in rem_slice {
                     ns.desec_state = if rem_slot == AffixSlot::Suffix { 2 } else { 1 };
-                    scratch.trans.push((ns, p));
+                    scratch.trans.push((ns.pack_u64(), p));
                 }
-                dedup_and_normalize_in_place(&mut scratch.trans);
+                dedup_and_normalize_packed_in_place(&mut scratch.trans);
                 return;
             }
             match necro {
                 Some(AffixSlot::Prefix) if open_p > 0 => {
                     let mut ns = state;
                     ns.desec_state = 1;
-                    scratch.trans.push((ns, 1.0));
+                    scratch.trans.push((ns.pack_u64(), 1.0));
                 }
                 Some(AffixSlot::Suffix) if open_s > 0 => {
                     let mut ns = state;
                     ns.desec_state = 2;
-                    scratch.trans.push((ns, 1.0));
+                    scratch.trans.push((ns.pack_u64(), 1.0));
                 }
                 None => match (open_p > 0, open_s > 0) {
                     (true, true) => {
@@ -2335,18 +2571,18 @@ pub(super) fn abstract_transitions_into(
                         ns_p.desec_state = 1;
                         let mut ns_s = state;
                         ns_s.desec_state = 2;
-                        scratch.trans.push((ns_p, 0.5));
-                        scratch.trans.push((ns_s, 0.5));
+                        scratch.trans.push((ns_p.pack_u64(), 0.5));
+                        scratch.trans.push((ns_s.pack_u64(), 0.5));
                     }
                     (true, false) => {
                         let mut ns = state;
                         ns.desec_state = 1;
-                        scratch.trans.push((ns, 1.0));
+                        scratch.trans.push((ns.pack_u64(), 1.0));
                     }
                     (false, true) => {
                         let mut ns = state;
                         ns.desec_state = 2;
-                        scratch.trans.push((ns, 1.0));
+                        scratch.trans.push((ns.pack_u64(), 1.0));
                     }
                     (false, false) => {}
                 },
@@ -2367,17 +2603,7 @@ pub(super) fn abstract_transitions_into(
                 FloorBucket::from_floor(orb_level_floor(CurrencyOrb::AbyssalBone(*bone_tier)));
             let mut stripped = state;
             stripped.desec_state = 0;
-            unveil_transitions_on_side_into(
-                stripped,
-                model,
-                side,
-                floor,
-                *echoes,
-                1.0,
-                Some(&mut scratch.unveil_cache),
-                &mut scratch.trans,
-            );
-            dedup_and_normalize_in_place(&mut scratch.trans);
+            unveil_transitions_on_side_into(stripped, model, side, floor, *echoes, 1.0, scratch);
         }
 
         CraftPlanAction::FractureOrb => {
@@ -2396,7 +2622,7 @@ pub(super) fn abstract_transitions_into(
                 if (state.target_mask & (1u8 << i)) != 0 {
                     let mut ns = state;
                     ns.frac_slot = (i as u8) + 1;
-                    scratch.trans.push((ns, 1.0));
+                    scratch.trans.push((ns.pack_u64(), 1.0));
                     n_frac += 1.0;
                 }
             }
@@ -2406,7 +2632,7 @@ pub(super) fn abstract_transitions_into(
                 let mut ns = state;
                 ns.junk_p_low -= 1;
                 ns.frac_slot = CraftAbstractState::frac_junk_p(k);
-                scratch.trans.push((ns, c));
+                scratch.trans.push((ns.pack_u64(), c));
                 n_frac += c;
             }
             if state.junk_p_high > 0 {
@@ -2414,7 +2640,7 @@ pub(super) fn abstract_transitions_into(
                 let mut ns = state;
                 ns.junk_p_high -= 1;
                 ns.frac_slot = CraftAbstractState::frac_junk_p(k);
-                scratch.trans.push((ns, c));
+                scratch.trans.push((ns.pack_u64(), c));
                 n_frac += c;
             }
             // Junk Suffixes (low & high)
@@ -2423,7 +2649,7 @@ pub(super) fn abstract_transitions_into(
                 let mut ns = state;
                 ns.junk_s_low -= 1;
                 ns.frac_slot = CraftAbstractState::frac_junk_s(k);
-                scratch.trans.push((ns, c));
+                scratch.trans.push((ns.pack_u64(), c));
                 n_frac += c;
             }
             if state.junk_s_high > 0 {
@@ -2431,7 +2657,7 @@ pub(super) fn abstract_transitions_into(
                 let mut ns = state;
                 ns.junk_s_high -= 1;
                 ns.frac_slot = CraftAbstractState::frac_junk_s(k);
-                scratch.trans.push((ns, c));
+                scratch.trans.push((ns.pack_u64(), c));
                 n_frac += c;
             }
             // Revealed desecrated junk (unrevealed 1/2 are strictly EXCLUDED -> 1/3 trick!)
@@ -2443,7 +2669,7 @@ pub(super) fn abstract_transitions_into(
                 let mut ns = state;
                 ns.desec_state = CraftAbstractState::desec_frac_junk(k);
                 ns.frac_slot = CraftAbstractState::frac_junk_p(k);
-                scratch.trans.push((ns, 1.0));
+                scratch.trans.push((ns.pack_u64(), 1.0));
                 n_frac += 1.0;
             } else if state.desec_state == CraftAbstractState::desec_rev_junk_s_low(k)
                 || state.desec_state == CraftAbstractState::desec_rev_junk_s_high(k)
@@ -2451,7 +2677,7 @@ pub(super) fn abstract_transitions_into(
                 let mut ns = state;
                 ns.desec_state = CraftAbstractState::desec_frac_junk(k);
                 ns.frac_slot = CraftAbstractState::frac_junk_s(k);
-                scratch.trans.push((ns, 1.0));
+                scratch.trans.push((ns.pack_u64(), 1.0));
                 n_frac += 1.0;
             }
 
@@ -2463,7 +2689,6 @@ pub(super) fn abstract_transitions_into(
             for e in scratch.trans.iter_mut() {
                 e.1 *= inv;
             }
-            dedup_and_normalize_in_place(&mut scratch.trans);
         }
     }
 }

@@ -4177,7 +4177,139 @@ local function countNonJewelSockets(item)
 	return math.max(count, tonumber(item.itemSocketCount) or 0)
 end
 
-local function extractItemSummary(item)
+local ITEM_SUMMARY_KIND_MAP = {
+	{ "implicitModLines", "implicit" },
+	{ "enchantModLines", "enchant" },
+	{ "runeModLines", "rune" },
+	{ "explicitModLines", "explicit" },
+}
+
+local DEFAULT_COMPARE_FIELDS = {
+	-- Offense
+	"FullDPS",
+	"CombinedDPS",
+	"TotalDPS",
+	"TotalDotDPS",
+	"WithIgniteDPS",
+	"AverageDamage",
+	"Speed",
+	"ActionSpeedMod",
+	"CritChance",
+	"CritMultiplier",
+	"HitChance",
+	"AreaOfEffectMod",
+	"ArmourBreakPerHit",
+	"HeavyStunBuildupAvg",
+	"ManaCost",
+	"ManaPerSecondCost",
+	"Cooldown",
+	-- Pools & Resources
+	"TotalEHP",
+	"Life",
+	"EnergyShield",
+	"Mana",
+	"Spirit",
+	"SpiritUnreserved",
+	"ChaosInoculation",
+	-- Max Hits
+	"PhysicalMaximumHitTaken",
+	"FireMaximumHitTaken",
+	"ColdMaximumHitTaken",
+	"LightningMaximumHitTaken",
+	"ChaosMaximumHitTaken",
+	-- Mitigation
+	"Armour",
+	"PhysicalDamageReduction",
+	"FireEffectiveAppliedArmour",
+	"ColdEffectiveAppliedArmour",
+	"LightningEffectiveAppliedArmour",
+	"Evasion",
+	"EvadeChance",
+	"DeflectChance",
+	"BlockChance",
+	"EffectiveBlockChance",
+	"EffectiveSpellBlockChance",
+	-- Sustain & Recovery
+	"LifeRegenRecovery",
+	"LifeLeechRateTotal",
+	"LifeOnHitRate",
+	"LifeOnBlock",
+	"LifeRecoup",
+	"EnergyShieldRegenRecovery",
+	"EnergyShieldRecharge",
+	"ManaRegenRecovery",
+	"ManaLeechRateTotal",
+	"ManaOnHitRate",
+	-- Resists, Overcaps & Dynamic Caps
+	"FireResist",
+	"FireResistOverCap",
+	"FireResistMax",
+	"ColdResist",
+	"ColdResistOverCap",
+	"ColdResistMax",
+	"LightningResist",
+	"LightningResistOverCap",
+	"LightningResistMax",
+	"ChaosResist",
+	"ChaosResistOverCap",
+	"ChaosResistMax",
+	-- Thresholds & Avoidance
+	"StunThreshold",
+	"AilmentThreshold",
+	"StunAvoidChance",
+	"FreezeAvoidChance",
+	"CritExtraDamageReduction",
+	-- Attributes & Build Global Reqs (numeric!)
+	"Str",
+	"Dex",
+	"Int",
+	"ReqStr",
+	"ReqDex",
+	"ReqInt",
+	-- Utility
+	"EffectiveMovementSpeedMod",
+	"LightRadiusMod",
+	"EffectiveLootRarityMod",
+	"PresenceRadiusMetres",
+}
+
+local function resolveCompareFields(params)
+	if params and type(params.fields) == "table" and params.fields ~= json.null then
+		return params.fields
+	end
+	if params and params.defaultFields == true then
+		return DEFAULT_COMPARE_FIELDS
+	end
+	return nil
+end
+
+local function serializeBaseSkillsWire(baseSkills)
+	local out = json.array({ })
+	for i, sk in ipairs(baseSkills) do
+		local entry = {
+			index = sk.index,
+			name = sk.name,
+			isMain = sk.isMain,
+			includeInFullDPS = sk.includeInFullDPS,
+			baseDps = sk.baseDps,
+			baseAvgHit = sk.baseAvgHit,
+			baseSpeed = sk.baseSpeed,
+			baseHitChance = sk.baseHitChance,
+			baseCritChance = sk.baseCritChance,
+			baseCritMulti = sk.baseCritMulti,
+			baseManaCost = sk.baseManaCost,
+			baseAoeMod = sk.baseAoeMod,
+		}
+		if (sk.baseIgniteDps or 0) ~= 0 then entry.baseIgniteDps = sk.baseIgniteDps end
+		if (sk.baseBleedDps or 0) ~= 0 then entry.baseBleedDps = sk.baseBleedDps end
+		if (sk.basePoisonDps or 0) ~= 0 then entry.basePoisonDps = sk.basePoisonDps end
+		if (sk.baseDotDps or 0) ~= 0 then entry.baseDotDps = sk.baseDotDps end
+		out[i] = entry
+	end
+	return out
+end
+
+local function extractItemSummary(item, potentialMode)
 	local runeCount = json.null
 	if type(item.runes) == "table" and #item.runes > 0 then
 		local count = 0
@@ -4221,17 +4353,14 @@ local function extractItemSummary(item)
 		props.cDps = tonumber(wd.ChaosDPS) or 0
 		props.totalDps = tonumber(wd.TotalDPS) or 0
 	end
+	if potentialMode then
+		return props
+	end
 	local canUseBonded = buildCanUseBonded()
 	local defaultQuality = (main and main.defaultItemAffixQuality)
 		or (mainObject and mainObject.main and mainObject.main.defaultItemAffixQuality)
 		or 0.5
-	local kindMap = {
-		{ "implicitModLines", "implicit" },
-		{ "enchantModLines", "enchant" },
-		{ "runeModLines", "rune" },
-		{ "explicitModLines", "explicit" },
-	}
-	for _, pair in ipairs(kindMap) do
+	for _, pair in ipairs(ITEM_SUMMARY_KIND_MAP) do
 		local list = item[pair[1]]
 		if type(list) == "table" then
 			for _, m in ipairs(list) do
@@ -5616,7 +5745,7 @@ function Craft.injectAnointIntoRawText(itemText, notable)
 	return normalized .. "\n{enchant}Allocates " .. notable .. "\n"
 end
 
-local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs, usedFullDPS, activeWeaponSet, getWeaponSetBaseline, groups, potentialMode, pinnedRotationGroups)
+local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs, usedFullDPS, activeWeaponSet, getWeaponSetBaseline, groups, potentialMode, pinnedRotationGroups, omitBaseSkills)
 	local item = new("Item"):Item(itemText)
 	if not item.base then
 		error("could not parse item text (unrecognised base type or format)", 0)
@@ -5705,29 +5834,27 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 		-- Unidentified Amulets that cannot be instilled in PoE 2.
 		local slotItem = item
 		local copiedAnoint = nil
-		local isLockedOrUnid = (item.corrupted == true)
-			or (item.mirrored == true)
-			or (item.sanctified == true)
-			or itemText:find("\nCorrupted", 1, true) ~= nil
-			or itemText:find("\nTwice Corrupted", 1, true) ~= nil
-			or itemText:find("\nMirrored", 1, true) ~= nil
-			or itemText:find("\nSanctified", 1, true) ~= nil
-			or itemText:find("\nUnidentified", 1, true) ~= nil
-			or itemText:match("^Unidentified") ~= nil
-		if sname == "Amulet"
-			and eqItem ~= nil
-			and not isLockedOrUnid
-			and not itemText:lower():find("allocates ", 1, true)
-		then
-			local eqAnoint = Craft.extractAnointNotable(eqItem)
-			if eqAnoint then
-				local anointedText = Craft.injectAnointIntoRawText(itemText, eqAnoint)
-				local okCopy, tmpItem = pcall(function()
-					return new("Item"):Item(anointedText)
-				end)
-				if okCopy and tmpItem and tmpItem.base then
-					slotItem = tmpItem
-					copiedAnoint = eqAnoint
+		if sname == "Amulet" and eqItem ~= nil then
+			local isLockedOrUnid = (item.corrupted == true)
+				or (item.mirrored == true)
+				or (item.sanctified == true)
+				or itemText:find("\nCorrupted", 1, true) ~= nil
+				or itemText:find("\nTwice Corrupted", 1, true) ~= nil
+				or itemText:find("\nMirrored", 1, true) ~= nil
+				or itemText:find("\nSanctified", 1, true) ~= nil
+				or itemText:find("\nUnidentified", 1, true) ~= nil
+				or itemText:match("^Unidentified") ~= nil
+			if not isLockedOrUnid and not itemText:lower():find("allocates ", 1, true) then
+				local eqAnoint = Craft.extractAnointNotable(eqItem)
+				if eqAnoint then
+					local anointedText = Craft.injectAnointIntoRawText(itemText, eqAnoint)
+					local okCopy, tmpItem = pcall(function()
+						return new("Item"):Item(anointedText)
+					end)
+					if okCopy and tmpItem and tmpItem.base then
+						slotItem = tmpItem
+						copiedAnoint = eqAnoint
+					end
 				end
 			end
 		end
@@ -5988,38 +6115,59 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 		end
 
 		local skillChanges = json.array({ })
+		local compactBase = (omitBaseSkills == true) and wsBaseline.isDefault
 		for pos, sk in ipairs(wsSkills) do
 			local m = metricsByPos[pos]
-			skillChanges[pos] = {
-				index = sk.index,
-				name = sk.name,
-				isMain = sk.isMain,
-				includeInFullDPS = sk.includeInFullDPS,
-				baseDps = sk.baseDps,
-				newDps = m.dps,
-				baseAvgHit = sk.baseAvgHit,
-				newAvgHit = m.avg,
-				baseIgniteDps = sk.baseIgniteDps,
-				newIgniteDps = m.ign,
-				baseBleedDps = sk.baseBleedDps,
-				newBleedDps = m.bld,
-				basePoisonDps = sk.basePoisonDps,
-				newPoisonDps = m.psn,
-				baseDotDps = sk.baseDotDps,
-				newDotDps = m.dot,
-				baseSpeed = sk.baseSpeed,
-				newSpeed = m.spd,
-				baseHitChance = sk.baseHitChance,
-				newHitChance = m.hit,
-				baseCritChance = sk.baseCritChance,
-				newCritChance = m.crit,
-				baseCritMulti = sk.baseCritMulti,
-				newCritMulti = m.critMul,
-				baseManaCost = sk.baseManaCost,
-				newManaCost = m.manaCost,
-				baseAoeMod = sk.baseAoeMod,
-				newAoeMod = m.aoe,
-			}
+			local entry
+			if compactBase then
+				entry = {
+					index = sk.index,
+					newDps = m.dps,
+					newAvgHit = m.avg,
+					newSpeed = m.spd,
+					newHitChance = m.hit,
+					newCritChance = m.crit,
+					newCritMulti = m.critMul,
+					newManaCost = m.manaCost,
+					newAoeMod = m.aoe,
+				}
+				if (m.ign or 0) ~= 0 then entry.newIgniteDps = m.ign end
+				if (m.bld or 0) ~= 0 then entry.newBleedDps = m.bld end
+				if (m.psn or 0) ~= 0 then entry.newPoisonDps = m.psn end
+				if (m.dot or 0) ~= 0 then entry.newDotDps = m.dot end
+			else
+				entry = {
+					index = sk.index,
+					name = sk.name,
+					isMain = sk.isMain,
+					includeInFullDPS = sk.includeInFullDPS,
+					baseDps = sk.baseDps,
+					newDps = m.dps,
+					baseAvgHit = sk.baseAvgHit,
+					newAvgHit = m.avg,
+					baseSpeed = sk.baseSpeed,
+					newSpeed = m.spd,
+					baseHitChance = sk.baseHitChance,
+					newHitChance = m.hit,
+					baseCritChance = sk.baseCritChance,
+					newCritChance = m.crit,
+					baseCritMulti = sk.baseCritMulti,
+					newCritMulti = m.critMul,
+					baseManaCost = sk.baseManaCost,
+					newManaCost = m.manaCost,
+					baseAoeMod = sk.baseAoeMod,
+					newAoeMod = m.aoe,
+				}
+				if (sk.baseIgniteDps or 0) ~= 0 then entry.baseIgniteDps = sk.baseIgniteDps end
+				if (m.ign or 0) ~= 0 then entry.newIgniteDps = m.ign end
+				if (sk.baseBleedDps or 0) ~= 0 then entry.baseBleedDps = sk.baseBleedDps end
+				if (m.bld or 0) ~= 0 then entry.newBleedDps = m.bld end
+				if (sk.basePoisonDps or 0) ~= 0 then entry.basePoisonDps = sk.basePoisonDps end
+				if (m.psn or 0) ~= 0 then entry.newPoisonDps = m.psn end
+				if (sk.baseDotDps or 0) ~= 0 then entry.baseDotDps = sk.baseDotDps end
+				if (m.dot or 0) ~= 0 then entry.newDotDps = m.dot end
+			end
+			skillChanges[pos] = entry
 		end
 
 		local unequipOff = checkUnequipsOffhand(item, sname)
@@ -6069,7 +6217,7 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 		reqStr = topReqStr,
 		reqDex = topReqDex,
 		reqInt = topReqInt,
-		itemProps = extractItemSummary(item),
+		itemProps = extractItemSummary(item, potentialMode),
 		comparisons = comparisons,
 	}
 end
@@ -6097,9 +6245,12 @@ methods.compare_item_raw = function(params)
 	ensureBuildLoaded()
 	local text = optStr(params and params.text)
 	if not text then error("params.text (raw item text) is required", 0) end
-	local fields = (type(params.fields) == "table" and params.fields ~= json.null) and params.fields or nil
+	local fields = resolveCompareFields(params)
 	local potentialMode = (params and params.potentialMode == true)
 	local skipBaseStats = (params and params.skipBaseStats == true)
+	local potentialText = optStr(params and params.potentialText)
+	local expectedUsedRunes = params and params.expectedUsedRunes
+	if expectedUsedRunes == json.null then expectedUsedRunes = nil end
 	local pinnedRotationGroups = B.normalizeGroupIndexSet(params and params.pinnedRotationGroups)
 	local calcFunc, outputBase = build.calcsTab:GetMiscCalculator()
 	local calcs = build.calcsTab and build.calcsTab.calcs
@@ -6111,10 +6262,27 @@ methods.compare_item_raw = function(params)
 		activeWeaponSet, calcFunc, calcs, outputBase, baseStats, baseSkills, fields, usedFullDPS
 	)
 	local groups = (build.skillsTab and build.skillsTab.socketGroupList) or { }
+	local explicitSlot = optStr(params.slot)
 	local ok, resOrErr = pcall(
 		compareSingleItem,
-		text, optStr(params.slot), fields, calcFunc, calcs, usedFullDPS, activeWeaponSet, getWeaponSetBaseline, groups, potentialMode, pinnedRotationGroups
+		text, explicitSlot, fields, calcFunc, calcs, usedFullDPS, activeWeaponSet, getWeaponSetBaseline, groups, potentialMode, pinnedRotationGroups, false
 	)
+	if ok and potentialText and not potentialMode then
+		local actualRunes = resOrErr.itemProps and resOrErr.itemProps.runeCount
+		local runesMatch = (expectedUsedRunes == nil)
+			or (actualRunes == nil)
+			or (actualRunes == json.null)
+			or (tonumber(actualRunes) == tonumber(expectedUsedRunes))
+		if runesMatch then
+			local okPot, potRes = pcall(
+				compareSingleItem,
+				potentialText, explicitSlot, fields, calcFunc, calcs, usedFullDPS, activeWeaponSet, getWeaponSetBaseline, groups, true, pinnedRotationGroups, false
+			)
+			if okPot then
+				resOrErr.potentialResult = potRes
+			end
+		end
+	end
 	wipeCalcGlobalCache()
 	B.compareItemCount = (B.compareItemCount or 0) + 1
 	if (B.compareItemCount % 16) == 0 then
@@ -6134,8 +6302,9 @@ methods.compare_batch_raw = function(params)
 	if not params or type(params.items) ~= "table" or params.items == json.null then
 		error("params.items (array of raw item strings) is required", 0)
 	end
-	local fields = (type(params.fields) == "table" and params.fields ~= json.null) and params.fields or nil
+	local fields = resolveCompareFields(params)
 	local potentialMode = (params and params.potentialMode == true)
+	local skipBaseStats = (params and params.skipBaseStats == true)
 	local pinnedRotationGroups = B.normalizeGroupIndexSet(params and params.pinnedRotationGroups)
 	local calcFunc, outputBase = build.calcsTab:GetMiscCalculator()
 	local calcs = build.calcsTab and build.calcsTab.calcs
@@ -6155,7 +6324,7 @@ methods.compare_batch_raw = function(params)
 		else
 			local ok, resOrErr = pcall(
 				compareSingleItem,
-				itemText, nil, fields, calcFunc, calcs, usedFullDPS, activeWeaponSet, getWeaponSetBaseline, groups, potentialMode, pinnedRotationGroups
+				itemText, nil, fields, calcFunc, calcs, usedFullDPS, activeWeaponSet, getWeaponSetBaseline, groups, potentialMode, pinnedRotationGroups, true
 			)
 			if ok then
 				results[i] = resOrErr
@@ -6169,11 +6338,15 @@ methods.compare_batch_raw = function(params)
 	end
 	wipeCalcGlobalCache()
 	B.trimParseModCache(false)
-	return {
+	local out = {
 		ok = true,
-		baseStats = baseStats,
+		baseSkills = serializeBaseSkillsWire(baseSkills),
 		results = results,
 	}
+	if not skipBaseStats then
+		out.baseStats = baseStats
+	end
+	return out
 end
 
 methods.equip_and_save = function(params)

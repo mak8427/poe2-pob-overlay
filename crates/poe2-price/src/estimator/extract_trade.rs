@@ -233,14 +233,15 @@ impl ItemFeatures {
 
         let mut explicit_count = 0usize;
         let mut cap_mod_lines: Vec<String> = Vec::new();
+        let mut special_explicit_mods: Vec<String> = Vec::new();
         for (key, is_explicit_key) in [
             ("implicitMods", false),
             ("enchantMods", false),
             ("runeMods", false),
             ("fracturedMods", true),
+            ("desecratedMods", true),
             ("explicitMods", true),
             ("craftedMods", true),
-            ("desecratedMods", true),
         ] {
             if let Some(arr) = item.get(key).and_then(Value::as_array) {
                 for m in arr {
@@ -256,6 +257,19 @@ impl ItemFeatures {
                             &mut bracket_buf,
                             &mut clean_buf,
                         );
+                        if key == "fracturedMods" || key == "desecratedMods" {
+                            if !cleaned.is_empty() {
+                                special_explicit_mods.push(cleaned.to_string());
+                            }
+                        } else if key == "explicitMods"
+                            && !special_explicit_mods.is_empty()
+                            && let Some(pos) = special_explicit_mods
+                                .iter()
+                                .position(|s| s.eq_ignore_ascii_case(cleaned))
+                        {
+                            special_explicit_mods.swap_remove(pos);
+                            continue;
+                        }
                         if contains_ascii_ci(cleaned, "modifier") {
                             let tagged = match key {
                                 "runeMods" => format!("{cleaned} (rune)"),
@@ -542,14 +556,15 @@ impl ItemFeatures {
 
         let mut explicit_count = 0usize;
         let mut cap_mod_lines: Vec<String> = Vec::new();
+        let mut special_explicit_mods: Vec<String> = Vec::new();
         for (tag_kind, is_explicit_key, mods) in [
             ("implicit", false, item.implicit_mods.as_slice()),
             ("enchant", false, item.enchant_mods.as_slice()),
             ("rune", false, item.rune_mods.as_slice()),
             ("fractured", true, item.fractured_mods.as_slice()),
+            ("desecrated", true, item.desecrated_mods.as_slice()),
             ("explicit", true, item.explicit_mods.as_slice()),
             ("crafted", true, item.crafted_mods.as_slice()),
-            ("desecrated", true, item.desecrated_mods.as_slice()),
         ] {
             for m in mods {
                 let line = m.text.as_str();
@@ -563,6 +578,19 @@ impl ItemFeatures {
                     &mut bracket_buf,
                     &mut clean_buf,
                 );
+                if tag_kind == "fractured" || tag_kind == "desecrated" {
+                    if !cleaned.is_empty() {
+                        special_explicit_mods.push(cleaned.to_string());
+                    }
+                } else if tag_kind == "explicit"
+                    && !special_explicit_mods.is_empty()
+                    && let Some(pos) = special_explicit_mods
+                        .iter()
+                        .position(|s| s.eq_ignore_ascii_case(cleaned))
+                {
+                    special_explicit_mods.swap_remove(pos);
+                    continue;
+                }
                 if contains_ascii_ci(cleaned, "modifier") {
                     let tagged = match tag_kind {
                         "rune" => format!("{cleaned} (rune)"),
@@ -751,10 +779,10 @@ fn extract_trade_json_category(item: &Value, fallback_category: &str) -> String 
 
 #[allow(dead_code)]
 fn is_jewel_socket_json(sock: &Value) -> bool {
-    let is_jewel_type = sock
-        .get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|t| t.trim().eq_ignore_ascii_case("jewel"));
+    let is_jewel_type = sock.get("type").and_then(Value::as_str).is_some_and(|t| {
+        let trimmed = t.trim();
+        trimmed.eq_ignore_ascii_case("jewel") || trimmed.eq_ignore_ascii_case("j")
+    });
     let is_jewel_attr = sock
         .get("attr")
         .and_then(Value::as_str)

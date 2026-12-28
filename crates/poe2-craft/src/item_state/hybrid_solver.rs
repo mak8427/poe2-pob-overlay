@@ -1,14 +1,13 @@
 //! Exact hybrid pair decomposition solver (`solve_hybrid_pair_ambiguity`).
 
-use crate::data::{AffixSlot, CraftPool, ModPoolKind, normalize_stat_skeleton};
+use crate::data::{AffixSlot, CraftPool, ModPoolKind};
 use std::collections::HashSet;
 
 use super::ResolvedCraftMod;
 use super::hybrid::{
-    HybridFamilyKey, HybridPairRef, all_other_sids_present, first_stat_range_of_scaled, fits_slots,
-    hybrid_family_key, range_contains,
+    HybridFamilyKey, HybridPairRef, ItemSubline, all_other_sids_present,
+    first_stat_range_of_scaled, fits_slots, hybrid_family_key, range_contains,
 };
-use super::range_match::extract_rolled_numbers;
 
 /// Checks if a hybrid pair `(line_a, line_b)` admits >= 2 structurally distinct valid
 /// decompositions in `pool` within `ilvl`, `rare_max_prefixes`, and `rare_max_suffixes`.
@@ -22,18 +21,22 @@ pub(super) fn solve_hybrid_pair_ambiguity(
     pool: &CraftPool,
     mods: &[ResolvedCraftMod],
     pair: &HybridPairRef,
+    item_sublines: &[ItemSubline],
+    entry_sids: &[Option<u32>],
     tag_refs: &HashSet<&str>,
     ilvl: u8,
     rare_max_prefixes: u8,
     rare_max_suffixes: u8,
     catalyst: Option<(u8, &str)>,
 ) -> Option<(Option<u8>, Option<AffixSlot>)> {
-    let nums_a = extract_rolled_numbers(&pair.line_a);
-    let nums_b = extract_rolled_numbers(&pair.line_b);
-    let (&val_a, &val_b) = (nums_a.first()?, nums_b.first()?);
-
-    let skel_a = normalize_stat_skeleton(&pair.line_a);
-    let skel_b = normalize_stat_skeleton(&pair.line_b);
+    let ea_idx = pair.entry_a?;
+    let eb_idx = pair.entry_b?;
+    let sub_a = &item_sublines[ea_idx];
+    let sub_b = &item_sublines[eb_idx];
+    let val_a = sub_a.first_num?;
+    let val_b = sub_b.first_num?;
+    let skel_a = sub_a.skel.as_str();
+    let skel_b = sub_b.skel.as_str();
 
     let other_prefixes = mods
         .iter()
@@ -46,32 +49,8 @@ pub(super) fn solve_hybrid_pair_ambiguity(
     let avail_prefixes = rare_max_prefixes.saturating_sub(other_prefixes);
     let avail_suffixes = rare_max_suffixes.saturating_sub(other_suffixes);
 
-    // Flatten non-fractured, non-desecrated item sublines for sibling skeleton verification.
-    let mut item_sublines: Vec<(usize, AffixSlot, Option<u32>, Option<f64>)> = Vec::new();
-    for m in mods {
-        if m.is_unrevealed_desecrated || m.is_desecrated || m.is_fractured {
-            continue;
-        }
-        for sub in m.line.lines() {
-            let t = sub.trim();
-            if !t.is_empty() {
-                let sid = pool.stat_skeleton_id(&normalize_stat_skeleton(t));
-                let num = extract_rolled_numbers(t).first().copied();
-                item_sublines.push((m.index, m.slot, sid, num));
-            }
-        }
-    }
-    let entry_sids: Vec<Option<u32>> = item_sublines.iter().map(|e| e.2).collect();
-    let skel_a_id = pool.stat_skeleton_id(&skel_a);
-    let skel_b_id = pool.stat_skeleton_id(&skel_b);
-    let entry_a = item_sublines
-        .iter()
-        .position(|e| e.0 == pair.idx_a && e.2 == skel_a_id);
-    let entry_b = item_sublines
-        .iter()
-        .enumerate()
-        .position(|(ei, e)| Some(ei) != entry_a && e.0 == pair.idx_b && e.2 == skel_b_id);
-    let fixed_entries: Vec<usize> = entry_a.into_iter().chain(entry_b).collect();
+    let skel_b_id = sub_b.sid;
+    let fixed_entries = [ea_idx, eb_idx];
 
     // Gather eligible standalone A, standalone B, and 2+ stat hybrid (A, B, ...) mods at `<= ilvl`,
     // tracking actual `AffixSlot`, distinct hybrid families, and 3-stat sibling absorption.
@@ -92,8 +71,8 @@ pub(super) fn solve_hybrid_pair_ambiguity(
     let mut families_a: HashSet<HybridFamilyKey<'_>> = HashSet::new();
     let mut families_b: HashSet<HybridFamilyKey<'_>> = HashSet::new();
 
-    if let Some((sid_a, idxs, _)) = pool.stat_skeleton_lookup(&skel_a) {
-        let fixed_a: Vec<usize> = entry_a.into_iter().collect();
+    if let Some((sid_a, idxs, _)) = pool.stat_skeleton_lookup(skel_a) {
+        let fixed_a = [ea_idx];
         for &idx in idxs {
             let c = &pool.mods[idx as usize];
             if c.pool != ModPoolKind::Item
@@ -112,7 +91,7 @@ pub(super) fn solve_hybrid_pair_ambiguity(
                 && m_sids.len() == c.stats.len()
                 && let Some(pos_a) = m_sids.iter().position(|&s| s == sid_a)
             {
-                if all_other_sids_present(m_sids, &[pos_a], &fixed_a, &entry_sids) {
+                if all_other_sids_present(m_sids, &[pos_a], &fixed_a, entry_sids) {
                     families_a.insert(hybrid_family_key(pool, c));
                 }
                 if let Some(sid_b) = skel_b_id
@@ -120,7 +99,7 @@ pub(super) fn solve_hybrid_pair_ambiguity(
                         .iter()
                         .enumerate()
                         .position(|(k, &s)| k != pos_a && s == sid_b)
-                    && all_other_sids_present(m_sids, &[pos_a, pos_b], &fixed_entries, &entry_sids)
+                    && all_other_sids_present(m_sids, &[pos_a, pos_b], &fixed_entries, entry_sids)
                     && let (Some(ra), Some(rb)) = (
                         first_stat_range_of_scaled(pool, c, pos_a, catalyst),
                         first_stat_range_of_scaled(pool, c, pos_b, catalyst),
@@ -130,18 +109,21 @@ pub(super) fn solve_hybrid_pair_ambiguity(
                     let mut extra_s = 0u8;
                     let mut extra_sib_slots: Vec<AffixSlot> = Vec::new();
                     if c.stats.len() >= 3 {
-                        let mut used_extra = fixed_entries.clone();
+                        let mut used_extra = fixed_entries.to_vec();
                         for (k, &sib_sid) in m_sids.iter().enumerate() {
                             if k == pos_a || k == pos_b {
                                 continue;
                             }
                             let sib_range = first_stat_range_of_scaled(pool, c, k, catalyst);
-                            if let Some((ei, &(mi, mslot, _, mval))) = item_sublines
-                                .iter()
-                                .enumerate()
-                                .find(|&(ei, e)| !used_extra.contains(&ei) && e.2 == Some(sib_sid))
+                            if let Some((ei, sub_e)) =
+                                item_sublines.iter().enumerate().find(|&(ei, e)| {
+                                    !used_extra.contains(&ei) && e.sid == Some(sib_sid)
+                                })
                             {
                                 used_extra.push(ei);
+                                let mi = sub_e.mod_index;
+                                let mslot = sub_e.slot;
+                                let mval = sub_e.first_num;
                                 if !extra_sib_slots.contains(&mslot) {
                                     extra_sib_slots.push(mslot);
                                 }
@@ -180,8 +162,8 @@ pub(super) fn solve_hybrid_pair_ambiguity(
         return None;
     }
 
-    if let Some((sid_b, idxs, _)) = pool.stat_skeleton_lookup(&skel_b) {
-        let fixed_b: Vec<usize> = entry_b.into_iter().collect();
+    if let Some((sid_b, idxs, _)) = pool.stat_skeleton_lookup(skel_b) {
+        let fixed_b = [eb_idx];
         for &idx in idxs {
             let c = &pool.mods[idx as usize];
             if c.pool != ModPoolKind::Item
@@ -198,7 +180,7 @@ pub(super) fn solve_hybrid_pair_ambiguity(
                 && let Some(m_sids) = pool.mod_stat_skel_ids(c)
                 && m_sids.len() == c.stats.len()
                 && let Some(pos_b) = m_sids.iter().position(|&s| s == sid_b)
-                && all_other_sids_present(m_sids, &[pos_b], &fixed_b, &entry_sids)
+                && all_other_sids_present(m_sids, &[pos_b], &fixed_b, entry_sids)
             {
                 families_b.insert(hybrid_family_key(pool, c));
             }

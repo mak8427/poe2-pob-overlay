@@ -1,10 +1,10 @@
 use crate::economy::EconomySnapshot;
 use crate::estimator::ItemFeatures;
 use poe2_core::config::PriceConfig;
-use poe2_core::fmt::{format_price_ex, is_offline_estimate, is_rate_limited_price};
+use poe2_core::fmt::{format_price_ex, is_rate_limited_price};
 use poe2_core::item_text::strip_ascii_suffix_ci;
 use poe2_core::text::{contains_ascii_ci, median_f64_in_place, strip_ascii_prefix_ci};
-use poe2_core::types::{PriceEstimate, PriceSource, SlotDecision};
+use poe2_core::types::{PriceEstimate, SlotDecision};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -111,7 +111,6 @@ impl SellStrictness {
         }
     }
 
-    #[allow(dead_code)]
     pub fn preset_key(&self) -> &'static str {
         match *self {
             Self::Relaxed => "relaxed",
@@ -316,7 +315,8 @@ pub fn extract_equipped_items_from_pob_xml(xml: &str) -> Vec<EquippedSlotItem> {
         Some((attrs, body)) => (Some(attrs), body),
         None => (None, items_body),
     };
-    let active_weapon_set = parse_active_weapon_set(active_set_attrs, items_open_attrs);
+    let active_weapon_set =
+        poe2_core::item_text::parse_active_weapon_set_attrs(active_set_attrs, items_open_attrs);
 
     // 3. Read <Slot name="..." itemId="..."/> entries for GEAR_SLOTS + active weapon set slots,
     //    decoding ONLY the ~10 actually equipped items!
@@ -358,33 +358,6 @@ fn active_weapon_slots(weapon_set: u8) -> [&'static str; 2] {
         3 => ["Weapon 1 Set 3", "Weapon 2 Set 3"],
         _ => ["Weapon 1", "Weapon 2"],
     }
-}
-
-fn parse_active_weapon_set(item_set_attrs: Option<&str>, items_attrs: &str) -> u8 {
-    let from_attrs = |attrs: &str| -> Option<u8> {
-        if let Some(ws) = parse_xml_attr(attrs, "weaponSet") {
-            match ws.trim() {
-                "2" => return Some(2),
-                "3" => return Some(3),
-                "1" => return Some(1),
-                _ => {}
-            }
-        }
-        if let Some(use_second) = parse_xml_attr(attrs, "useSecondWeaponSet") {
-            let trimmed = use_second.trim();
-            if trimmed.eq_ignore_ascii_case("true") {
-                return Some(2);
-            }
-            if trimmed.eq_ignore_ascii_case("false") {
-                return Some(1);
-            }
-        }
-        None
-    };
-    item_set_attrs
-        .and_then(from_attrs)
-        .or_else(|| from_attrs(items_attrs))
-        .unwrap_or(1)
 }
 
 fn canonical_active_slot_with_bit(name: &str, active_weapon_set: u8) -> Option<(u8, &'static str)> {
@@ -1535,7 +1508,7 @@ pub fn is_sell_callout_threshold(
     {
         return false;
     }
-    let effective_ex = if is_offline_estimate(p) {
+    let effective_ex = if p.ok && p.source.is_offline() {
         p.quick_sell_ex
     } else if let Some(s) = p.sellability.as_ref().filter(|s| s.sell_prob_24h < 0.25) {
         // Stalled asking pools must clear the SELL! threshold at their realistic clearing price.
@@ -1703,7 +1676,7 @@ pub fn evaluate_sell_decision(
     } else {
         0.0
     };
-    let is_offline = estimate.source == PriceSource::OfflineModel;
+    let is_offline = estimate.source.is_offline();
     let is_rate_limited = estimate
         .error
         .as_deref()
@@ -1814,6 +1787,7 @@ pub fn evaluate_sell_decision(
 mod tests {
     use super::*;
     use crate::economy::UniqueItemEntry;
+    use poe2_core::types::PriceSource;
 
     const SAMPLE_POB_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <PathOfBuilding2>
@@ -2608,8 +2582,9 @@ mod tests {
 
     #[test]
     fn parse_active_weapon_set_respects_explicit_false_over_items_parent() {
+        use poe2_core::item_text::parse_active_weapon_set_attrs;
         assert_eq!(
-            parse_active_weapon_set(
+            parse_active_weapon_set_attrs(
                 Some(r#"id="1" useSecondWeaponSet="false""#),
                 r#"activeItemSet="1" useSecondWeaponSet="true""#
             ),
@@ -2617,14 +2592,14 @@ mod tests {
             "explicit useSecondWeaponSet=\"false\" on active ItemSet must NOT fall through to Items"
         );
         assert_eq!(
-            parse_active_weapon_set(
+            parse_active_weapon_set_attrs(
                 Some(r#"id="1" useSecondWeaponSet="FALSE""#),
                 r#"activeItemSet="1" weaponSet="2""#
             ),
             1
         );
         assert_eq!(
-            parse_active_weapon_set(
+            parse_active_weapon_set_attrs(
                 Some(r#"id="1""#),
                 r#"activeItemSet="1" useSecondWeaponSet="true""#
             ),

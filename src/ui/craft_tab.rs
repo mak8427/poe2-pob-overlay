@@ -33,6 +33,7 @@ mod state;
 mod tests;
 mod wallet;
 
+pub(crate) use plan::try_refresh_plan_left_in_place;
 pub(crate) use pool_index::seed_default_targets;
 pub(crate) use state::{CraftMoveGoal, CraftPoolFilter, CraftSubTab, CraftUiState};
 

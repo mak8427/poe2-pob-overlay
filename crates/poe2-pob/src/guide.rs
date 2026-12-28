@@ -9,6 +9,7 @@ mod tests;
 
 pub use affix_humanize::normalize_pob_slot;
 pub use http::http_get;
+pub(crate) use http::run_curl_bounded;
 pub use pob_xml::parse_pob_xml_guide;
 pub use progress::{compute_guide_progress, evaluate_item_against_guide, pick_stage_index};
 
@@ -45,12 +46,17 @@ pub enum HttpClientError {
     },
     MalformedResponse(&'static str),
     HttpStatus {
-        #[allow(dead_code)]
         status: u16,
         detail: String,
     },
-    Io(std::io::Error),
-    Json(serde_json::Error),
+    Io {
+        context: String,
+        source: std::io::Error,
+    },
+    Json {
+        context: &'static str,
+        source: serde_json::Error,
+    },
     Parse(String),
 }
 
@@ -70,8 +76,8 @@ impl fmt::Display for HttpClientError {
             } => write!(f, "curl failed: {stderr}"),
             Self::MalformedResponse(detail) => f.write_str(detail),
             Self::HttpStatus { detail, .. } => f.write_str(detail),
-            Self::Io(source) => fmt::Display::fmt(source, f),
-            Self::Json(source) => fmt::Display::fmt(source, f),
+            Self::Io { context, source } => write!(f, "{context}: {source}"),
+            Self::Json { context, source } => write!(f, "{context}: {source}"),
             Self::Parse(msg) => f.write_str(msg),
         }
     }
@@ -80,8 +86,8 @@ impl fmt::Display for HttpClientError {
 impl std::error::Error for HttpClientError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Spawn(source) | Self::Io(source) => Some(source),
-            Self::Json(source) => Some(source),
+            Self::Spawn(source) | Self::Io { source, .. } => Some(source),
+            Self::Json { source, .. } => Some(source),
             Self::BlockedUrl { .. }
             | Self::TooManyRedirects { .. }
             | Self::CurlFailed { .. }
@@ -89,18 +95,6 @@ impl std::error::Error for HttpClientError {
             | Self::HttpStatus { .. }
             | Self::Parse(_) => None,
         }
-    }
-}
-
-impl From<std::io::Error> for HttpClientError {
-    fn from(source: std::io::Error) -> Self {
-        Self::Io(source)
-    }
-}
-
-impl From<serde_json::Error> for HttpClientError {
-    fn from(source: serde_json::Error) -> Self {
-        Self::Json(source)
     }
 }
 
@@ -170,13 +164,11 @@ pub struct ResolvedNodeMeta {
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedGemMeta {
     pub name: String,
-    #[allow(dead_code)]
     pub is_support: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct BuildSnapshotLite {
-    #[allow(dead_code)]
     pub level: i64,
     pub allocated_node_ids: HashSet<i64>,
     pub equipped_gem_names_lower: HashSet<String>,
@@ -205,7 +197,12 @@ fn guide_has_content(guide: &ParsedGuide) -> bool {
 }
 
 fn atomic_write_file(path: &Path, content: &str) -> Result<(), HttpClientError> {
-    poe2_core::platform::atomic_write_file(path, content.as_bytes())?;
+    poe2_core::platform::atomic_write_file(path, content.as_bytes()).map_err(|source| {
+        HttpClientError::Io {
+            context: format!("Cannot write guide cache at {path:?}"),
+            source,
+        }
+    })?;
     Ok(())
 }
 
@@ -223,7 +220,12 @@ fn read_local_guide_file(local_path: &Path) -> Result<Option<String>, HttpClient
     let meta = match fs::metadata(local_path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(HttpClientError::Io(e)),
+        Err(source) => {
+            return Err(HttpClientError::Io {
+                context: format!("Cannot stat local guide at {local_path:?}"),
+                source,
+            });
+        }
     };
     if !meta.is_file() {
         return Err(HttpClientError::Parse(format!(
@@ -238,15 +240,27 @@ fn read_local_guide_file(local_path: &Path) -> Result<Option<String>, HttpClient
             local_path.display()
         )));
     }
-    let f = File::open(local_path)?;
-    if !f.metadata()?.is_file() {
+    let f = File::open(local_path).map_err(|source| HttpClientError::Io {
+        context: format!("Cannot open local guide at {local_path:?}"),
+        source,
+    })?;
+    let f_meta = f.metadata().map_err(|source| HttpClientError::Io {
+        context: format!("Cannot stat open local guide at {local_path:?}"),
+        source,
+    })?;
+    if !f_meta.is_file() {
         return Err(HttpClientError::Parse(format!(
             "Guide path is not a regular file: {}",
             local_path.display()
         )));
     }
     let mut raw = String::new();
-    f.take(MAX_LOCAL_GUIDE_BYTES + 1).read_to_string(&mut raw)?;
+    f.take(MAX_LOCAL_GUIDE_BYTES + 1)
+        .read_to_string(&mut raw)
+        .map_err(|source| HttpClientError::Io {
+            context: format!("Cannot read local guide at {local_path:?}"),
+            source,
+        })?;
     if raw.len() as u64 > MAX_LOCAL_GUIDE_BYTES {
         return Err(HttpClientError::Parse(format!(
             "Guide file exceeds 20 MiB limit: {}",
@@ -256,7 +270,10 @@ fn read_local_guide_file(local_path: &Path) -> Result<Option<String>, HttpClient
     Ok(Some(raw))
 }
 
-fn read_cached_guide_in(base_cache_dir: &Path, src: &str) -> Option<(ParsedGuide, bool)> {
+pub(crate) fn read_cached_guide_in(
+    base_cache_dir: &Path,
+    src: &str,
+) -> Option<(ParsedGuide, bool)> {
     let cfile = base_cache_dir.join("guides").join(cache_key(src));
     if !cfile.exists() {
         return None;
@@ -275,7 +292,7 @@ fn read_cached_guide_in(base_cache_dir: &Path, src: &str) -> Option<(ParsedGuide
     }
 }
 
-fn cache_parsed_guide_in(base_cache_dir: &Path, source: &str, parsed: &ParsedGuide) {
+pub(crate) fn cache_parsed_guide_in(base_cache_dir: &Path, source: &str, parsed: &ParsedGuide) {
     let src = source.trim();
     if src.is_empty() || !guide_has_content(parsed) {
         return;
@@ -292,7 +309,6 @@ pub fn cache_parsed_guide(source: &str, parsed: &ParsedGuide) {
     cache_parsed_guide_in(&cache_dir(), source, parsed);
 }
 
-#[allow(dead_code)]
 pub fn provider_for_pob_source(source_url: &str) -> &'static str {
     if let Some(u) = parse_allowed_url(source_url.trim()) {
         match u.host.as_str() {
@@ -536,7 +552,6 @@ pub fn fetch_guide_unlocked(
     })
 }
 
-#[allow(dead_code)]
 fn load_guide_in<F>(
     base_cache_dir: &Path,
     source: &str,
@@ -571,7 +586,6 @@ where
     }
 }
 
-#[allow(dead_code)]
 pub fn load_guide<F>(
     source: &str,
     force_refresh: bool,

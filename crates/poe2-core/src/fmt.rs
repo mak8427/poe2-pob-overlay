@@ -1,7 +1,7 @@
 //! Pure price, duration, and offline/rate-limit formatting helpers shared across
 //! pricing, crafting, daemon, and GTK4 UI crates.
 
-use crate::types::{PriceEstimate, PriceSource};
+use crate::types::PriceEstimate;
 
 /// Format an Exalt-denominated market value cleanly (e.g. `18 Ex`, `3.5 Ex`, `0.25 Ex`, `2.4 Div`, `120 Div`).
 /// Switches to Divines when `divine_ex_rate > 0` and `ex >= divine_ex_rate`.
@@ -136,7 +136,7 @@ pub fn format_wait_short(secs: u64) -> String {
 /// True when this price estimate comes from the `<1 ms` embedded offline pricing model
 /// (either while live Trade2 comps are still loading or as an offline fallback).
 pub fn is_offline_estimate(p: &PriceEstimate) -> bool {
-    p.ok && p.source == PriceSource::OfflineModel
+    p.ok && p.source.is_offline()
 }
 
 /// True when the live GGG Trade2 query was rate-limited (HTTP 429 or local burst guard),

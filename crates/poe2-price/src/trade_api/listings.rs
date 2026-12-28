@@ -9,26 +9,117 @@ use std::collections::HashMap;
 // Typed Streaming DTOs for `/fetch` Response Parsing (Zero `serde_json::Value` DOM!)
 // =============================================================================
 
-#[derive(Deserialize)]
-pub(super) struct TradeFetchResponseDto {
-    #[serde(default, deserialize_with = "crate::model_v3::de_vec_or_null")]
-    result: Vec<TradeFetchEntryDto>,
+fn de_opt_cow_str<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Cow<'de, str>>, D::Error> {
+    struct OptCowVis;
+    impl<'de> serde::de::Visitor<'de> for OptCowVis {
+        type Value = Option<Cow<'de, str>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional string")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_str(OptCowVis)
+        }
+        fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Borrowed(v)))
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v.to_owned())))
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v)))
+        }
+    }
+    deserializer.deserialize_option(OptCowVis)
+}
+
+/// Zero-allocation status check for `online.status` (`"afk"` / `"dnd"` -> `true`, anything else -> `false`).
+struct IsAfkStatus(bool);
+
+impl<'de> Deserialize<'de> for IsAfkStatus {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AfkVis;
+        impl<'de> serde::de::Visitor<'de> for AfkVis {
+            type Value = IsAfkStatus;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a status string or ignorable non-string value")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(IsAfkStatus(
+                    v.eq_ignore_ascii_case("afk") || v.eq_ignore_ascii_case("dnd"),
+                ))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(IsAfkStatus(false))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(IsAfkStatus(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(IsAfkStatus(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(IsAfkStatus(false))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IsAfkStatus(false))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IsAfkStatus(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(IsAfkStatus(false))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(IsAfkStatus(false))
+            }
+        }
+        deserializer.deserialize_any(AfkVis)
+    }
 }
 
 #[derive(Deserialize)]
-struct TradeFetchEntryDto {
-    #[serde(default, deserialize_with = "crate::model_v3::de_opt_map_or_php_empty")]
-    listing: Option<TradeFetchListingDto>,
+pub(super) struct TradeFetchResponseDto<'a> {
+    #[serde(default, borrow, deserialize_with = "crate::model_v3::de_vec_or_null")]
+    result: Vec<TradeFetchEntryDto<'a>>,
+}
+
+#[derive(Deserialize)]
+struct TradeFetchEntryDto<'a> {
+    #[serde(
+        default,
+        borrow,
+        deserialize_with = "crate::model_v3::de_opt_map_or_php_empty"
+    )]
+    listing: Option<TradeFetchListingDto<'a>>,
     #[serde(default, deserialize_with = "crate::model_v3::de_opt_map_or_php_empty")]
     item: Option<crate::model_v3::TradeFetchItemDto>,
 }
 
 #[derive(Deserialize)]
-struct TradeFetchPriceDto {
+struct TradeFetchPriceDto<'a> {
     #[serde(default)]
     amount: Option<f64>,
-    #[serde(default)]
-    currency: Option<String>,
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    currency: Option<Cow<'a, str>>,
 }
 
 #[derive(Default)]
@@ -74,9 +165,7 @@ impl<'de> Deserialize<'de> for TradeFetchOnlineDto {
                 let mut is_afk = false;
                 while let Some(k) = map.next_key::<Cow<'de, str>>()? {
                     if k.as_ref() == "status" {
-                        if let Some(st) = map.next_value::<crate::model_v3::OptLossyString>()?.0
-                            && (st.eq_ignore_ascii_case("afk") || st.eq_ignore_ascii_case("dnd"))
-                        {
+                        if map.next_value::<IsAfkStatus>()?.0 {
                             is_afk = true;
                         }
                     } else {
@@ -94,31 +183,39 @@ impl<'de> Deserialize<'de> for TradeFetchOnlineDto {
 }
 
 #[derive(Default, Deserialize)]
-struct TradeFetchAccountDto {
-    #[serde(default)]
-    name: Option<String>,
+struct TradeFetchAccountDto<'a> {
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    name: Option<Cow<'a, str>>,
     #[serde(default)]
     online: Option<TradeFetchOnlineDto>,
 }
 
 #[derive(Deserialize)]
-struct TradeFetchListingDto {
-    #[serde(default)]
-    indexed: Option<String>,
+struct TradeFetchListingDto<'a> {
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    indexed: Option<Cow<'a, str>>,
     #[serde(default)]
     fee: Option<u64>,
-    #[serde(default)]
-    method: Option<String>,
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    method: Option<Cow<'a, str>>,
     #[serde(default, deserialize_with = "crate::model_v3::de_bool_or_null")]
     instant_buyout: bool,
-    #[serde(default, deserialize_with = "crate::model_v3::de_opt_map_or_php_empty")]
-    price: Option<TradeFetchPriceDto>,
-    #[serde(default, deserialize_with = "crate::model_v3::de_opt_map_or_php_empty")]
-    account: Option<TradeFetchAccountDto>,
+    #[serde(
+        default,
+        borrow,
+        deserialize_with = "crate::model_v3::de_opt_map_or_php_empty"
+    )]
+    price: Option<TradeFetchPriceDto<'a>>,
+    #[serde(
+        default,
+        borrow,
+        deserialize_with = "crate::model_v3::de_opt_map_or_php_empty"
+    )]
+    account: Option<TradeFetchAccountDto<'a>>,
 }
 
 fn parse_trade_fetch_entry_dto(
-    entry: &TradeFetchEntryDto,
+    entry: &TradeFetchEntryDto<'_>,
     fallback_category: &str,
     rates_in_ex: &HashMap<String, f64>,
     divine_ex: f64,
@@ -233,7 +330,7 @@ pub(super) fn parse_trade_fetch_body_into_in_league(
     league: Option<&str>,
     out: &mut Vec<MarketListing>,
 ) {
-    if let Ok(dto) = serde_json::from_str::<TradeFetchResponseDto>(body) {
+    if let Ok(dto) = serde_json::from_str::<TradeFetchResponseDto<'_>>(body) {
         for entry in dto.result {
             if let Some(m) = parse_trade_fetch_entry_dto(
                 &entry,
@@ -413,20 +510,27 @@ fn currency_to_exalted(
     rates_in_ex: &HashMap<String, f64>,
     divine_ex: f64,
 ) -> Option<f64> {
+    let div = if divine_ex.is_finite() && divine_ex > 0.0 {
+        divine_ex
+    } else {
+        rates_in_ex
+            .get("divine")
+            .copied()
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .unwrap_or(100.0)
+    };
+    match currency_id {
+        "exalted" | "exalt" | "ex" => return Some(1.0),
+        "divine" | "div" => return Some(div),
+        _ => {}
+    }
     if let Some(&r) = rates_in_ex.get(currency_id)
         && r.is_finite()
         && r > 0.0
     {
         return Some(r);
     }
-    let div = if divine_ex.is_finite() && divine_ex > 0.0 {
-        divine_ex
-    } else {
-        100.0
-    };
     match currency_id {
-        "exalted" | "exalt" | "ex" => Some(1.0),
-        "divine" | "div" => Some(div),
         "chaos" | "c" => Some(
             rates_in_ex
                 .get("chaos")
@@ -489,6 +593,21 @@ fn format_raw_trade_price(amount: f64, currency: &str, price_ex: f64, divine_ex:
 // Pure-Rust ISO-8601 UTC Parser & FIPS 180-4 SHA-256 (zero extra crates!)
 // =============================================================================
 
+#[inline]
+fn parse_ascii_digits(bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: i64 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc * 10 + i64::from(b - b'0');
+    }
+    Some(acc)
+}
+
 /// Parses an ISO-8601 UTC timestamp (e.g. `"2026-12-22T12:34:56Z"` or with fractional seconds /
 /// timezone offset) into Unix epoch seconds.
 pub fn parse_iso8601_utc_epoch(ts: &str) -> Option<i64> {
@@ -505,12 +624,12 @@ pub fn parse_iso8601_utc_epoch(ts: &str) -> Option<i64> {
     {
         return None;
     }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: i64 = s[5..7].parse().ok()?;
-    let day: i64 = s[8..10].parse().ok()?;
-    let hour: i64 = s[11..13].parse().ok()?;
-    let minute: i64 = s[14..16].parse().ok()?;
-    let second: i64 = s[17..19].parse().ok()?;
+    let year = parse_ascii_digits(&b[0..4])?;
+    let month = parse_ascii_digits(&b[5..7])?;
+    let day = parse_ascii_digits(&b[8..10])?;
+    let hour = parse_ascii_digits(&b[11..13])?;
+    let minute = parse_ascii_digits(&b[14..16])?;
+    let second = parse_ascii_digits(&b[17..19])?;
 
     if !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
@@ -521,26 +640,41 @@ pub fn parse_iso8601_utc_epoch(ts: &str) -> Option<i64> {
         return None;
     }
 
-    // Parse optional fractional seconds and timezone offset (`Z`, `+HH:MM`, `+HHMM`)
+    // Parse optional fractional seconds and timezone offset (`Z`, `+HH`, `+HHMM`, `+HH:MM`)
     let mut rest = &s[19..];
     if let Some(after_dot) = rest.strip_prefix('.') {
         let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if frac_len == 0 {
+            return None;
+        }
         rest = &after_dot[frac_len..];
     }
 
     let tz_offset_secs: i64 = if rest.is_empty() || rest.eq_ignore_ascii_case("z") {
         0
-    } else if (rest.starts_with('+') || rest.starts_with('-')) && rest.len() >= 5 {
-        let sign = if rest.starts_with('+') { 1 } else { -1 };
-        let tz_h: i64 = rest[1..3].parse().ok()?;
-        let tz_m: i64 = if rest.as_bytes().get(3) == Some(&b':') && rest.len() >= 6 {
-            rest[4..6].parse().ok()?
-        } else {
-            rest[3..5].parse().ok()?
+    } else if let Some(&sign_b) = rest.as_bytes().first()
+        && (sign_b == b'+' || sign_b == b'-')
+    {
+        let sign: i64 = if sign_b == b'+' { 1 } else { -1 };
+        let tz = &rest.as_bytes()[1..];
+        let (tz_h, tz_m) = match tz.len() {
+            2 => (parse_ascii_digits(tz)?, 0),
+            4 => (
+                parse_ascii_digits(&tz[0..2])?,
+                parse_ascii_digits(&tz[2..4])?,
+            ),
+            5 if tz[2] == b':' => (
+                parse_ascii_digits(&tz[0..2])?,
+                parse_ascii_digits(&tz[3..5])?,
+            ),
+            _ => return None,
         };
+        if tz_h > 23 || tz_m > 59 {
+            return None;
+        }
         sign * (tz_h * 3600 + tz_m * 60)
     } else {
-        0
+        return None;
     };
 
     let month_u32 = u32::try_from(month).ok()?;

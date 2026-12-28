@@ -430,6 +430,6 @@ pub(super) fn item_can_be_locked(item: &CraftItemState) -> bool {
 
 pub(super) fn compact_pre_vaal_should_show(item: &CraftItemState) -> bool {
     item_can_be_locked(item)
-        && matches!(item.rarity, ItemRarity::Rare | ItemRarity::Unique)
+        && (item.rarity == ItemRarity::Rare || item.rarity.is_unique_like())
         && (item.open_prefixes + item.open_suffixes == 0 || item.explicit_mods.len() >= 5)
 }

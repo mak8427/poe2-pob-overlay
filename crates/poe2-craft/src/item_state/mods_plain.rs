@@ -135,7 +135,11 @@ pub(super) fn parse_plain_explicit_mods<'a>(
                     multi_buf.clear();
                     for &midx in first_cands_idx {
                         let m = &p.mods[midx as usize];
-                        if m.stats.len() != k {
+                        if m.stats.len() != k
+                            || !p.is_mod_eligible(m, &tag_refs)
+                            || (ilvl > 0 && m.level > ilvl)
+                            || (!is_desecrated && m.pool == ModPoolKind::Veiled)
+                        {
                             continue;
                         }
                         if let Some(m_sids) = p.mod_stat_skel_ids(m) {
@@ -189,21 +193,25 @@ pub(super) fn parse_plain_explicit_mods<'a>(
                 if merged_match.is_none() {
                     let mut best_nonadj: Option<(Vec<usize>, BestCandidateMatch<'a>, String)> =
                         None;
+                    let mut seen_m_sids: Vec<&[u32]> = Vec::new();
                     for k in [3usize, 2usize] {
+                        seen_m_sids.clear();
                         for &midx in first_cands_idx {
                             let m = &p.mods[midx as usize];
                             if m.stats.len() != k
                                 || !p.is_mod_eligible(m, &tag_refs)
                                 || (ilvl > 0 && m.level > ilvl)
+                                || (!is_desecrated && m.pool == ModPoolKind::Veiled)
                             {
                                 continue;
                             }
                             let Some(m_sids) = p.mod_stat_skel_ids(m) else {
                                 continue;
                             };
-                            if m_sids.len() != k {
+                            if m_sids.len() != k || seen_m_sids.contains(&m_sids) {
                                 continue;
                             }
+                            seen_m_sids.push(m_sids);
                             let Some(pos_first) =
                                 m_sids.iter().position(|&sid| sid == first_skel_id)
                             else {
@@ -239,28 +247,15 @@ pub(super) fn parse_plain_explicit_mods<'a>(
                                 .iter()
                                 .flat_map(|c| extract_rolled_numbers(c))
                                 .collect();
-                            if !ordered_nums.is_empty()
-                                && !mod_stat_ranges_contain_scaled(
-                                    Some(p),
-                                    m,
-                                    &ordered_nums,
-                                    catalyst,
-                                )
-                            {
-                                continue;
-                            }
-                            let ordered_skels: Vec<String> = matched_idxs
-                                .iter()
-                                .map(|&idx| line_meta[idx].3.clone())
-                                .collect();
-                            let ordered_sids: Vec<Option<u32>> =
-                                matched_idxs.iter().map(|&idx| line_meta[idx].4).collect();
-                            // Collect all candidates in `first_cands_idx` matching this exact stat tuple
+                            // Collect all eligible candidates in `first_cands_idx` matching this exact stat tuple
                             // so ties across tiers are detected accurately!
                             multi_buf.clear();
                             for &cidx in first_cands_idx {
                                 let cm = &p.mods[cidx as usize];
                                 if cm.stats.len() == k
+                                    && p.is_mod_eligible(cm, &tag_refs)
+                                    && (ilvl == 0 || cm.level <= ilvl)
+                                    && (is_desecrated || cm.pool != ModPoolKind::Veiled)
                                     && p.mod_stat_skel_ids(cm) == Some(m_sids)
                                     && (ordered_nums.is_empty()
                                         || mod_stat_ranges_contain_scaled(
@@ -273,6 +268,15 @@ pub(super) fn parse_plain_explicit_mods<'a>(
                                     multi_buf.push(cm);
                                 }
                             }
+                            if multi_buf.is_empty() {
+                                continue;
+                            }
+                            let ordered_skels: Vec<String> = matched_idxs
+                                .iter()
+                                .map(|&idx| line_meta[idx].3.clone())
+                                .collect();
+                            let ordered_sids: Vec<Option<u32>> =
+                                matched_idxs.iter().map(|&idx| line_meta[idx].4).collect();
                             if let Some(best) = pick_best_mod_candidate_detailed(
                                 Some(p),
                                 &multi_buf,

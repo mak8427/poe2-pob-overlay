@@ -16,8 +16,133 @@ use super::{
 // Exact Clipboard & Trade2-JSON Feature Extraction (mirrors train_pricing_v3.py!)
 // ---------------------------------------------------------------------------
 
+pub(super) struct V3Input<'a, S: AsRef<str>> {
+    pub(super) category: &'a str,
+    pub(super) base_type: &'a str,
+    pub(super) rarity: &'a str,
+    pub(super) is_unique: bool,
+    pub(super) ilvl: i64,
+    pub(super) req_level: i64,
+    pub(super) req_str: i64,
+    pub(super) req_dex: i64,
+    pub(super) req_int: i64,
+    pub(super) quality: f64,
+    pub(super) catalyst_qual: f64,
+    pub(super) catalyst_type: &'a str,
+    pub(super) jewel_radius: f64,
+    pub(super) runic_ward: f64,
+    pub(super) reload_time: f64,
+    pub(super) sockets: i64,
+    pub(super) jewel_sockets: i64,
+    pub(super) corrupted: bool,
+    pub(super) double_corrupted: bool,
+    pub(super) sanctified: bool,
+    pub(super) mirrored: bool,
+    pub(super) fractured: bool,
+    pub(super) desecrated: bool,
+    pub(super) is_forgemarked: bool,
+    pub(super) n_forgemarked: usize,
+    pub(super) has_granted_skill: bool,
+    pub(super) armour: f64,
+    pub(super) evasion: f64,
+    pub(super) prop_es: f64,
+    pub(super) block: f64,
+    pub(super) prop_spirit: f64,
+    pub(super) phys_avg: f64,
+    pub(super) ele_avg: f64,
+    pub(super) chaos_avg: f64,
+    pub(super) aps: f64,
+    pub(super) crit_base: f64,
+    pub(super) pure_exp_mods: &'a [S],
+    pub(super) frac_mods: &'a [S],
+    pub(super) desec_mods: &'a [S],
+    pub(super) imp_mods: &'a [S],
+    pub(super) ench_mods: &'a [S],
+    pub(super) rune_mods: &'a [S],
+    pub(super) granted_skills: &'a [S],
+}
+
+impl<'a> V3Input<'a, String> {
+    pub(super) fn from_raw(raw: &'a V3RawExtract) -> Self {
+        Self {
+            category: &raw.category,
+            base_type: &raw.base_type,
+            rarity: &raw.rarity,
+            is_unique: raw.is_unique,
+            ilvl: raw.ilvl,
+            req_level: raw.req_level,
+            req_str: raw.req_str,
+            req_dex: raw.req_dex,
+            req_int: raw.req_int,
+            quality: raw.quality,
+            catalyst_qual: raw.catalyst_qual,
+            catalyst_type: &raw.catalyst_type,
+            jewel_radius: raw.jewel_radius,
+            runic_ward: raw.runic_ward,
+            reload_time: raw.reload_time,
+            sockets: raw.sockets,
+            jewel_sockets: raw.jewel_sockets,
+            corrupted: raw.corrupted,
+            double_corrupted: raw.double_corrupted,
+            sanctified: raw.sanctified,
+            mirrored: raw.mirrored,
+            fractured: raw.fractured,
+            desecrated: raw.desecrated,
+            is_forgemarked: raw.is_forgemarked,
+            n_forgemarked: raw.n_forgemarked,
+            has_granted_skill: raw.has_granted_skill,
+            armour: raw.armour,
+            evasion: raw.evasion,
+            prop_es: raw.prop_es,
+            block: raw.block,
+            prop_spirit: raw.prop_spirit,
+            phys_avg: raw.phys_avg,
+            ele_avg: raw.ele_avg,
+            chaos_avg: raw.chaos_avg,
+            aps: raw.aps,
+            crit_base: raw.crit_base,
+            pure_exp_mods: &raw.pure_exp_mods,
+            frac_mods: &raw.frac_mods,
+            desec_mods: &raw.desec_mods,
+            imp_mods: &raw.imp_mods,
+            ench_mods: &raw.ench_mods,
+            rune_mods: &raw.rune_mods,
+            granted_skills: &raw.granted_skills,
+        }
+    }
+}
+
 pub(super) fn canonical_cat_id(cat: &str) -> (i32, &'static str) {
     let c = cat.trim();
+    // Exact lowercase fast path (covers >99% of calls without scanning).
+    match c {
+        "accessory.amulet" => return (0, "accessory.amulet"),
+        "accessory.belt" => return (1, "accessory.belt"),
+        "accessory.ring" => return (2, "accessory.ring"),
+        "armour.boots" => return (3, "armour.boots"),
+        "armour.buckler" => return (4, "armour.buckler"),
+        "armour.chest" => return (5, "armour.chest"),
+        "armour.focus" => return (6, "armour.focus"),
+        "armour.gloves" => return (7, "armour.gloves"),
+        "armour.helmet" => return (8, "armour.helmet"),
+        "armour.quiver" => return (9, "armour.quiver"),
+        "armour.shield" => return (10, "armour.shield"),
+        "jewel" => return (11, "jewel"),
+        "weapon.bow" => return (12, "weapon.bow"),
+        "weapon.crossbow" => return (13, "weapon.crossbow"),
+        "weapon.dagger" => return (14, "weapon.dagger"),
+        "weapon.onemace" => return (15, "weapon.onemace"),
+        "weapon.onesword" => return (16, "weapon.onesword"),
+        "weapon.sceptre" => return (17, "weapon.sceptre"),
+        "weapon.spear" => return (18, "weapon.spear"),
+        "weapon.staff" => return (19, "weapon.staff"),
+        "weapon.talisman" => return (20, "weapon.talisman"),
+        "weapon.twomace" => return (21, "weapon.twomace"),
+        "weapon.twosword" => return (22, "weapon.twosword"),
+        "weapon.wand" => return (23, "weapon.wand"),
+        "weapon.warstaff" | "weapon.quarterstaff" => return (24, "weapon.warstaff"),
+        _ => {}
+    }
     if c.eq_ignore_ascii_case("weapon.quarterstaff") {
         return (24, "weapon.warstaff");
     }
@@ -124,18 +249,22 @@ fn extract_granted_level(low: &str) -> Option<f64> {
 
 pub(super) fn parse_catalyst_key(prop_name: &str) -> Option<String> {
     let trimmed = prop_name.trim();
-    let low = trimmed.to_ascii_lowercase();
-    let rest = low.strip_prefix("quality")?;
-    let rest = rest.trim_start();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 10
+        || !bytes[..7].eq_ignore_ascii_case(b"quality")
+        || bytes[bytes.len() - 1] != b')'
+    {
+        return None;
+    }
+    let rest = trimmed[7..].trim_start();
     let inner = rest.strip_prefix('(')?.strip_suffix(')')?.trim();
     if inner.is_empty() {
         return None;
     }
-    Some(collapse_ws(inner).replace(' ', "_"))
+    Some(collapse_ws(&inner.to_ascii_lowercase()).replace(' ', "_"))
 }
 
-fn is_ignored_mod(cleaned: &str) -> bool {
-    let low = cleaned.to_ascii_lowercase();
+fn is_ignored_mod_low(low: &str) -> bool {
     if low.is_empty() || low.starts_with("allocates ") {
         return false;
     }
@@ -159,10 +288,7 @@ fn is_true_downside_mod(low: &str, val: Option<f64>) -> bool {
         }
         return true;
     }
-    if BENEFICIAL_REDUCED_SUBSTRS.iter().any(|ex| low.contains(ex)) {
-        return false;
-    }
-    [
+    let has_trigger = [
         "reduced ",
         "less ",
         "slower ",
@@ -171,7 +297,11 @@ fn is_true_downside_mod(low: &str, val: Option<f64>) -> bool {
         "take increased ",
     ]
     .iter()
-    .any(|p| low.contains(p))
+    .any(|p| low.contains(p));
+    if !has_trigger {
+        return false;
+    }
+    !BENEFICIAL_REDUCED_SUBSTRS.iter().any(|ex| low.contains(ex))
 }
 
 pub(super) struct ParsedMod {
@@ -179,8 +309,6 @@ pub(super) struct ParsedMod {
     pub(super) gid: usize,
     pub(super) num_v: f64,
     pub(super) downside: bool,
-    pub(super) is_p: u8,
-    pub(super) is_s: u8,
     pub(super) pob_ratio: f64,
 }
 
@@ -199,6 +327,9 @@ pub(super) struct Pass1State {
     pub(super) granted_skill_names: Vec<String>,
     pub(super) parsed_mods: Vec<ParsedMod>,
     pub(super) exp_cnt: usize,
+    pub(super) n_pref: usize,
+    pub(super) n_suff: usize,
+    pub(super) n_ambig: usize,
     pub(super) open_aff: f64,
     pub(super) ilvl_ge81: f64,
     pub(super) belt_charms: f64,
@@ -234,21 +365,16 @@ pub(super) struct Pass1State {
     pub(super) cluster_hits: [usize; 10],
 }
 
-pub(super) fn extract_pass1(
+pub(super) fn extract_pass1<S: AsRef<str>>(
     model: &Poe2M3Model,
-    raw: &V3RawExtract,
+    raw: &V3Input<'_, S>,
     cat_id: i32,
     cat: &'static str,
 ) -> Pass1State {
     let slot_g = cat_to_slot_group(cat);
-    let base_low = model.normalize_base_name(&raw.base_type);
-    let binfo = if base_low.is_empty() {
-        None
-    } else {
-        model.lookup_base(&base_low)
-    };
+    let (base_low, binfo) = model.resolve_base_name_and_info(raw.base_type);
 
-    let rarity_code = rarity_code_from_str(&raw.rarity);
+    let rarity_code = rarity_code_from_str(raw.rarity);
     let corrupted = raw.corrupted || raw.double_corrupted;
     let is_uncraftable = corrupted || raw.mirrored || raw.sanctified;
     let desecrated = raw.desecrated || !raw.desec_mods.is_empty();
@@ -293,8 +419,8 @@ pub(super) fn extract_pass1(
     // Normalized granted skills & max level (mirrors Python `extract_item_v3_full`)
     let mut granted_lvl = 0.0f64;
     let mut granted_skill_names: Vec<String> = Vec::new();
-    for g in &raw.granted_skills {
-        let gs = strip_poe2_brackets(g);
+    for g in raw.granted_skills {
+        let gs = strip_poe2_brackets(g.as_ref());
         let gsl = gs.to_lowercase();
         if let Some(lv) = extract_granted_level(&gsl) {
             granted_lvl = granted_lvl.max(lv);
@@ -393,24 +519,31 @@ pub(super) fn extract_pass1(
 
     let mut parsed_mods: Vec<ParsedMod> = Vec::with_capacity(12);
     let mut total_mod_lines = 0usize;
+    let mut exp_cnt = 0usize;
+    let mut n_pref = 0usize;
+    let mut n_suff = 0usize;
+    let mut n_ambig = 0usize;
 
-    let mod_groups: [(&[String], usize); 6] = [
-        (&raw.pure_exp_mods, 0),
-        (&raw.frac_mods, 1),
-        (&raw.desec_mods, 2),
-        (&raw.imp_mods, 3),
-        (&raw.ench_mods, 4),
-        (&raw.rune_mods, 5),
+    let mod_groups: [(&[S], usize); 6] = [
+        (raw.pure_exp_mods, 0),
+        (raw.frac_mods, 1),
+        (raw.desec_mods, 2),
+        (raw.imp_mods, 3),
+        (raw.ench_mods, 4),
+        (raw.rune_mods, 5),
     ];
 
     for (mlist, gid) in mod_groups {
         for raw_m in mlist {
-            let cleaned = clean_mod_multiline(raw_m);
-            if cleaned.is_empty() || is_ignored_mod(&cleaned) {
+            let cleaned = clean_mod_multiline(raw_m.as_ref());
+            if cleaned.is_empty() {
+                continue;
+            }
+            let low = cleaned.to_lowercase();
+            if is_ignored_mod_low(&low) {
                 continue;
             }
             total_mod_lines += 1;
-            let low = cleaned.to_lowercase();
             if low == "desecrated prefix"
                 || low == "desecrated suffix"
                 || low == "unrevealed desecrated prefix"
@@ -430,8 +563,14 @@ pub(super) fn extract_pass1(
                 continue;
             }
 
+            let starts_adds = low.starts_with("adds ");
+            let has_inc = low.contains("increased");
+            let has_dmg = low.contains("damage");
+            let has_effect = low.contains("effect of");
+            let has_speed = low.contains(" speed");
+
             let val_opt = first_signed_num(&cleaned);
-            let num_v = if low.starts_with("adds ") && low.contains(" to ") {
+            let num_v = if starts_adds && low.contains(" to ") {
                 parse_range_avg(&cleaned)
             } else {
                 val_opt.map_or(0.0, f64::abs)
@@ -450,13 +589,21 @@ pub(super) fn extract_pass1(
                 } else {
                     0.0
                 };
+                if gid <= 2 {
+                    exp_cnt += 1;
+                    if is_p == 1 && is_s == 0 {
+                        n_pref += 1;
+                    } else if is_s == 1 && is_p == 0 {
+                        n_suff += 1;
+                    } else if is_p == is_s {
+                        n_ambig += 1;
+                    }
+                }
                 parsed_mods.push(ParsedMod {
                     skel,
                     gid,
                     num_v,
                     downside: downside_v3,
-                    is_p,
-                    is_s,
                     pob_ratio,
                 });
 
@@ -464,21 +611,44 @@ pub(super) fn extract_pass1(
                 if low.contains("bonded:") || (gid == 5 && low.contains("bonded")) {
                     bonded_rune_count += 1.0;
                 }
-                if low.contains("increased maximum energy shield") && !low.contains("minion") {
-                    inc_max_es_pct += num_v;
-                }
-                if low.contains("increased spirit") {
-                    inc_spirit_pct += num_v;
-                }
-                if low.contains("increased maximum mana") {
-                    inc_mana_pct += num_v;
-                }
-                if low.contains("increased attributes")
-                    || low.contains("increased strength")
-                    || low.contains("increased dexterity")
-                    || low.contains("increased intelligence")
-                {
-                    inc_attr_pct += num_v;
+                if has_inc {
+                    if low.contains("increased maximum energy shield") && !low.contains("minion") {
+                        inc_max_es_pct += num_v;
+                    }
+                    if low.contains("increased spirit") {
+                        inc_spirit_pct += num_v;
+                    }
+                    if low.contains("increased maximum mana") {
+                        inc_mana_pct += num_v;
+                    }
+                    if low.contains("increased attributes")
+                        || low.contains("increased strength")
+                        || low.contains("increased dexterity")
+                        || low.contains("increased intelligence")
+                    {
+                        inc_attr_pct += num_v;
+                    }
+                    if has_dmg && low.contains("increased physical damage") {
+                        has_pct_phys = 1.0;
+                    }
+                    if has_speed
+                        && low.contains("increased attack speed")
+                        && !low.contains("minion")
+                        && !low.contains("allies")
+                    {
+                        has_local_as = 1.0;
+                    }
+                    if low.contains("increased energy shield")
+                        || low.contains("increased maximum energy shield")
+                    {
+                        has_es_pct = 1.0;
+                    }
+                    if low.contains("increased armour") {
+                        has_ar_pct = 1.0;
+                    }
+                    if low.contains("increased evasion") {
+                        has_ev_pct = 1.0;
+                    }
                 }
                 if low.contains("to level of all") && (low.contains("skill") || low.contains("gem"))
                 {
@@ -495,7 +665,8 @@ pub(super) fn extract_pass1(
                 if low.contains("companion") {
                     companion_mod_count += 1.0;
                 }
-                if (low.contains("magnitude of") || low.contains("increased effect of"))
+                if ((has_effect && low.contains("increased effect of"))
+                    || low.contains("magnitude of"))
                     && !low.contains("explicit")
                 {
                     magnitude_effect_sum += num_v;
@@ -522,17 +693,19 @@ pub(super) fn extract_pass1(
                 {
                     exp_mod_mag += v.abs();
                 }
-                if low.contains("effect of socketed")
-                    && let Some(v) = val_opt
-                {
-                    socketed_eff += v.abs();
-                }
-                if (low.contains("effect of prefixes")
-                    || low.contains("effect of suffixes")
-                    || low.contains("effect of small passive"))
-                    && let Some(v) = val_opt
-                {
-                    jewel_ps_eff += v.abs();
+                if has_effect {
+                    if low.contains("effect of socketed")
+                        && let Some(v) = val_opt
+                    {
+                        socketed_eff += v.abs();
+                    }
+                    if (low.contains("effect of prefixes")
+                        || low.contains("effect of suffixes")
+                        || low.contains("effect of small passive"))
+                        && let Some(v) = val_opt
+                    {
+                        jewel_ps_eff += v.abs();
+                    }
                 }
                 if DEAD_MOD_SUBSTRS.iter().any(|dp| low.contains(dp)) {
                     if gid <= 2 {
@@ -545,39 +718,19 @@ pub(super) fn extract_pass1(
                         reduced_req_flag = 1.0;
                     }
                 }
-                if low.starts_with("adds ") && low.contains("physical") {
-                    has_flat_phys = 1.0;
-                }
-                if low.contains("increased physical damage") {
-                    has_pct_phys = 1.0;
-                }
-                if low.starts_with("adds ")
-                    && (low.contains("fire") || low.contains("cold") || low.contains("lightning"))
-                {
-                    has_flat_ele = 1.0;
-                }
-                if low.contains("increased attack speed")
-                    && !low.contains("minion")
-                    && !low.contains("allies")
-                {
-                    has_local_as = 1.0;
+                if starts_adds {
+                    if low.contains("physical") {
+                        has_flat_phys = 1.0;
+                    }
+                    if low.contains("fire") || low.contains("cold") || low.contains("lightning") {
+                        has_flat_ele = 1.0;
+                    }
                 }
                 if low.contains("critical")
                     && (low.contains("chance") || low.contains("bonus"))
                     && !low.contains("taken")
                 {
                     has_local_crit = 1.0;
-                }
-                if low.contains("increased energy shield")
-                    || low.contains("increased maximum energy shield")
-                {
-                    has_es_pct = 1.0;
-                }
-                if low.contains("increased armour") {
-                    has_ar_pct = 1.0;
-                }
-                if low.contains("increased evasion") {
-                    has_ev_pct = 1.0;
                 }
                 if low.contains("block chance") || low.contains("chance to block") {
                     has_block_mod = 1.0;
@@ -602,7 +755,11 @@ pub(super) fn extract_pass1(
             let signed = if downside_v2 { -val.abs() } else { val.abs() };
             let non_player = NON_PLAYER_PHRASES.iter().any(|p| low.contains(p));
 
-            if low.contains("movement speed") && !low.contains("penalty") && !non_player {
+            if has_speed
+                && low.contains("movement speed")
+                && !low.contains("penalty")
+                && !non_player
+            {
                 move_speed += signed;
                 continue;
             }
@@ -653,7 +810,7 @@ pub(super) fn extract_pass1(
                     continue;
                 }
             }
-            if low.contains("increased maximum life") && !non_player {
+            if has_inc && low.contains("increased maximum life") && !non_player {
                 life_pct += signed;
                 continue;
             }
@@ -665,7 +822,7 @@ pub(super) fn extract_pass1(
                 mod_spirit += signed;
                 continue;
             }
-            if low.contains("of armour also applies to elemental damage") {
+            if has_dmg && low.contains("of armour also applies to elemental damage") {
                 armour_to_ele_pct += val.abs();
                 continue;
             }
@@ -706,7 +863,7 @@ pub(super) fn extract_pass1(
                     continue;
                 }
             }
-            if low.contains(" speed") && !non_player {
+            if has_speed && !non_player {
                 if low.contains("attack speed") {
                     attack_speed += signed;
                     attack_cast_speed += signed;
@@ -770,36 +927,42 @@ pub(super) fn extract_pass1(
                 }
                 continue;
             }
-            if low.contains("as extra ") && low.contains("damage") && !non_player {
-                gain_extra_dmg_pct += val.abs();
-                continue;
-            }
-            if low.contains("minion") && low.contains("damage") {
-                minion_dmg_pct += signed;
-                continue;
-            }
-            if low.contains("spell damage") && low.contains("increased") && !non_player {
-                spell_dmg_pct += signed;
-                continue;
-            }
-            if low.contains("elemental damage") && low.contains("increased") && !non_player {
-                ele_dmg_pct += signed;
-                continue;
-            }
-            if low.contains("physical damage") && low.contains("increased") && !non_player {
-                phys_dmg_pct += signed;
-                continue;
-            }
-            if low.starts_with("adds ") && low.contains("damage") {
-                let ravg = parse_range_avg(&cleaned);
-                added_flat_dmg += ravg;
-                if low.contains("physical") {
-                    extra_mod_pdps += ravg;
-                } else if low.contains("fire") || low.contains("cold") || low.contains("lightning")
-                {
-                    extra_mod_edps += ravg;
+            if has_dmg {
+                if low.contains("as extra ") && !non_player {
+                    gain_extra_dmg_pct += val.abs();
+                    continue;
                 }
-                continue;
+                if low.contains("minion") {
+                    minion_dmg_pct += signed;
+                    continue;
+                }
+                if has_inc && !non_player {
+                    if low.contains("spell damage") {
+                        spell_dmg_pct += signed;
+                        continue;
+                    }
+                    if low.contains("elemental damage") {
+                        ele_dmg_pct += signed;
+                        continue;
+                    }
+                    if low.contains("physical damage") {
+                        phys_dmg_pct += signed;
+                        continue;
+                    }
+                }
+                if starts_adds {
+                    let ravg = parse_range_avg(&cleaned);
+                    added_flat_dmg += ravg;
+                    if low.contains("physical") {
+                        extra_mod_pdps += ravg;
+                    } else if low.contains("fire")
+                        || low.contains("cold")
+                        || low.contains("lightning")
+                    {
+                        extra_mod_edps += ravg;
+                    }
+                    continue;
+                }
             }
             if low.contains("additional arrow") || low.contains("additional projectile") {
                 additional_arrow += val.abs();
@@ -845,7 +1008,6 @@ pub(super) fn extract_pass1(
         has_granted_skill = 1.0;
     }
 
-    let exp_cnt = parsed_mods.iter().filter(|m| m.gid <= 2).count();
     let max_aff_v2 = max_affix_cap(rarity_code, cat, &base_low);
     let max_aff = max_aff_v2 + extra_affix_cap_mod;
     let open_aff = if max_aff > 0 {
@@ -1068,6 +1230,9 @@ pub(super) fn extract_pass1(
         granted_skill_names,
         parsed_mods,
         exp_cnt,
+        n_pref,
+        n_suff,
+        n_ambig,
         open_aff,
         ilvl_ge81,
         belt_charms,

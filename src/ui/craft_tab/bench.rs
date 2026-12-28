@@ -3,13 +3,14 @@ use super::bench_ops::{
     bench_orb_is_ineligible, resolve_bench_orb_action,
 };
 use super::bench_refresh::{
-    BenchOrbHandle, VirtualBenchHandles, refresh_bench_orb_buttons, refresh_virtual_bench_in_place,
+    BenchOrbHandle, VirtualBenchHandles, refresh_bench_orb_buttons, refresh_bench_picker_in_place,
+    refresh_virtual_bench_in_place,
 };
 use super::state::{CraftUiState, VirtualBenchOmens};
 use super::{craft_section_header, wrap_craft_scroll_scaled};
 use crate::craft::{DeterministicCraftReport, WeightTable};
 use crate::ui::OverlayUi;
-use crate::ui::format::format_price_ex;
+use crate::ui::format::{format_price_ex, set_css_class};
 use crate::ui::tooltip::TooltipManager;
 use crate::ui::tooltip_content::{
     RichTooltip, explain_virtual_bench_omen, explain_virtual_bench_orb,
@@ -18,7 +19,7 @@ use gtk4::glib;
 use gtk4::pango::EllipsizeMode;
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Button, FlowBox, Grid, Label, Orientation, SelectionMode};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 #[allow(clippy::too_many_arguments)]
@@ -87,8 +88,7 @@ pub(super) fn build_virtual_bench_subtab(
     });
     pob_btn.add_css_class("craft-expand-btn");
     pob_btn.set_sensitive(!pob_loading);
-    tips.attach(
-        &pob_btn,
+    tips.attach_lazy(&pob_btn, || {
         RichTooltip::new(
             "Evaluate Virtual Item in PoB 2",
             "control",
@@ -98,8 +98,8 @@ pub(super) fn build_virtual_bench_subtab(
             "Safe Preview",
             "✓ Runs on your [[virtual_craft_bench|Virtual Bench]] item without replacing your real HUD item\n⚔ Shows exact stat gain or loss before you spend real currency",
         )
-        .keywords(&["virtual_craft_bench", "combo_dps", "ehp", "max_hit"]),
-    );
+        .keywords(&["virtual_craft_bench", "combo_dps", "ehp", "max_hit"])
+    });
     {
         let st_c = Rc::clone(&craft_state);
         let ui_c = ui.clone();
@@ -418,9 +418,11 @@ pub(super) fn build_virtual_bench_subtab(
         status_box: status_box.downgrade(),
         log_hdr: log_hdr.downgrade(),
         log_box: log_box.downgrade(),
+        log_rendered_len: Rc::new(Cell::new(0)),
         orb_handles: orb_handles.clone(),
         tips: tips.clone(),
     };
+    craft_state.borrow_mut().bench_handles = Some(handles.clone());
 
     // Wire Omen toggles in-place (< 0.1 ms: flips .active + updates 12 orb labels/costs!)
     let weak_omens: Vec<(OmenCheckFn, glib::WeakRef<Button>)> =
@@ -442,11 +444,7 @@ pub(super) fn build_virtual_bench_subtab(
             };
             for (chk_fn, bw) in &om_w {
                 if let Some(b) = bw.upgrade() {
-                    if chk_fn(new_omens) {
-                        b.add_css_class("active");
-                    } else {
-                        b.remove_css_class("active");
-                    }
+                    set_css_class(&b, "active", chk_fn(new_omens));
                 }
             }
             if let Some(item) = item_opt.as_ref() {
@@ -504,7 +502,7 @@ pub(super) fn build_virtual_bench_subtab(
                 let mut st = st_c.borrow_mut();
                 st.bench_picker_open = !st.bench_picker_open;
             }
-            refresh_virtual_bench_in_place(&h_c, &st_c, &rep_c, div_rate);
+            refresh_bench_picker_in_place(&h_c, &st_c, &rep_c, div_rate);
         });
     }
     for (orb, btn) in orb_buttons_built {

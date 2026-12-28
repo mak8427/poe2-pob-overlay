@@ -2011,3 +2011,237 @@ Item Level: 82
     assert_eq!(st_mbh.explicit_mods[0].slot, AffixSlot::Prefix);
     assert_eq!((st_mbh.open_prefixes, st_mbh.open_suffixes), (0, 1));
 }
+
+#[test]
+fn r7_1_multiline_hybrid_merger_enforces_eligibility_ilvl_and_veiled_guards() {
+    let mut export = CraftPoolExport::default();
+    export.bases.push(CraftBase {
+        name: "Ruby Ring".into(),
+        item_type: "Ring".into(),
+        tags: vec!["ring".into(), "default".into()],
+        max_prefixes: 3,
+        max_suffixes: 3,
+        ..Default::default()
+    });
+    let mk_mod = |id: &str,
+                  affix: &str,
+                  group: &str,
+                  level: u8,
+                  pool: ModPoolKind,
+                  stats: Vec<&str>,
+                  wkeys: Vec<&str>,
+                  wvals: Vec<u32>| CraftMod {
+        id: id.into(),
+        affix: affix.into(),
+        group: group.into(),
+        name: id.into(),
+        level,
+        pool,
+        stats: stats.into_iter().map(String::from).collect(),
+        weight_keys: wkeys.into_iter().map(String::from).collect(),
+        weight_vals: wvals,
+        mod_tags: vec![],
+        added_tags: vec![],
+        trade_hashes: vec![],
+    };
+    export.mods = vec![
+        // Standalone mods eligible on Ring at low ilvl
+        mk_mod(
+            "RingLife",
+            "Prefix",
+            "IncreasedLife",
+            10,
+            ModPoolKind::Item,
+            vec!["+(10-50) to maximum Life"],
+            vec!["ring"],
+            vec![1000],
+        ),
+        mk_mod(
+            "RingMana",
+            "Prefix",
+            "IncreasedMana",
+            10,
+            ModPoolKind::Item,
+            vec!["+(10-50) to maximum Mana"],
+            vec!["ring"],
+            vec![1000],
+        ),
+        // Ineligible 2-line hybrid (weapon only, NOT ring)
+        mk_mod(
+            "WeaponLifeManaHyb",
+            "Prefix",
+            "WeaponHybrid",
+            1,
+            ModPoolKind::Item,
+            vec!["+(10-50) to maximum Life", "+(10-50) to maximum Mana"],
+            vec!["weapon"],
+            vec![1000],
+        ),
+        // High-ilvl 2-line hybrid (requires ilvl 82; must NOT merge on ilvl 50 ring)
+        mk_mod(
+            "HighIlvlLifeManaHyb",
+            "Prefix",
+            "HighHybrid",
+            82,
+            ModPoolKind::Item,
+            vec!["+(10-50) to maximum Life", "+(10-50) to maximum Mana"],
+            vec!["ring"],
+            vec![1000],
+        ),
+        // Veiled 2-line hybrid (must NOT merge on non-desecrated lines, MUST merge on desecrated)
+        mk_mod(
+            "VeiledLifeManaHyb",
+            "Prefix",
+            "VeiledHybrid",
+            10,
+            ModPoolKind::Veiled,
+            vec!["+(10-50) to maximum Life", "+(10-50) to maximum Mana"],
+            vec!["ring"],
+            vec![1000],
+        ),
+    ];
+    let pool = CraftPool::from_export(export);
+
+    // Non-desecrated iLv 50 Rare Ring: all 3 hybrids must be rejected (ineligible / ilvl / veiled),
+    // leaving 2 separate standalone mods!
+    let plain_ring = "\
+Item Class: Rings
+Rarity: Rare
+Guard Coil
+Ruby Ring
+--------
+Item Level: 50
+--------
++30 to maximum Life
++25 to maximum Mana
+";
+    let st_plain = CraftItemState::parse(plain_ring, Some(&pool));
+    assert_eq!(
+        st_plain.explicit_mods.len(),
+        2,
+        "Ineligible, high-ilvl, and Veiled hybrids must NOT merge non-desecrated lines: {:?}",
+        st_plain
+            .explicit_mods
+            .iter()
+            .map(|m| (&m.mod_id, &m.line))
+            .collect::<Vec<_>>()
+    );
+
+    // Desecrated lines on iLv 50 Rare Ring: Veiled 2-line hybrid IS allowed to merge!
+    let desec_ring = "\
+Item Class: Rings
+Rarity: Rare
+Veil Coil
+Ruby Ring
+--------
+Item Level: 50
+--------
++30 to maximum Life (desecrated)
++25 to maximum Mana (desecrated)
+";
+    let st_desec = CraftItemState::parse(desec_ring, Some(&pool));
+    assert_eq!(
+        st_desec.explicit_mods.len(),
+        1,
+        "Desecrated 2-line Veiled hybrid must merge when both lines are desecrated"
+    );
+    assert_eq!(
+        st_desec.explicit_mods[0].mod_id.as_deref(),
+        Some("VeiledLifeManaHyb")
+    );
+    assert!(st_desec.explicit_mods[0].is_desecrated);
+}
+
+#[test]
+fn r7_6_base_implicit_fallback_gates_corrupted_skips_variant_strips_unscalable() {
+    let mut export = CraftPoolExport::default();
+    export.bases.push(CraftBase {
+        name: "Test Relic Ring".into(),
+        item_type: "Ring".into(),
+        tags: vec!["ring".into(), "default".into()],
+        implicit: "{variant:1}+10 to Strength\n{unscalable}Has +2 to Armour per level\n+15% to Fire Resistance".into(),
+        max_prefixes: 3,
+        max_suffixes: 3,
+        ..Default::default()
+    });
+    let pool = CraftPool::from_export(export);
+
+    // Non-corrupted item without explicit `(implicit)` lines falls back to base implicits,
+    // skipping `{variant:...}` and stripping `{unscalable}`.
+    let uncorrupted = "\
+Item Class: Rings
+Rarity: Normal
+Test Relic Ring
+--------
+Item Level: 82
+";
+    let st_ok = CraftItemState::parse(uncorrupted, Some(&pool));
+    assert_eq!(
+        st_ok.implicit_lines,
+        vec![
+            "Has +2 to Armour per level".to_string(),
+            "+15% to Fire Resistance".to_string(),
+        ]
+    );
+
+    // Corrupted item without `(implicit)` lines must NOT fabricate base implicits (Vaal may have
+    // stripped or replaced the implicit).
+    let corrupted = "\
+Item Class: Rings
+Rarity: Normal
+Test Relic Ring
+--------
+Item Level: 82
+--------
+Corrupted
+";
+    let st_corr = CraftItemState::parse(corrupted, Some(&pool));
+    assert!(
+        st_corr.implicit_lines.is_empty(),
+        "Corrupted item without implicit lines must NOT fall back to base implicits, got {:?}",
+        st_corr.implicit_lines
+    );
+}
+
+#[test]
+fn r7_7_range_match_mod_matches_catalyst_accepts_necrotic() {
+    use super::range_match::mod_matches_catalyst;
+
+    let minion_mod = CraftMod {
+        id: "MinionLife1".into(),
+        affix: "Prefix".into(),
+        group: "MinionLife".into(),
+        name: "Bone".into(),
+        level: 10,
+        pool: ModPoolKind::Item,
+        stats: vec!["Minions have (10-20)% increased maximum Life".into()],
+        weight_keys: vec!["ring".into()],
+        weight_vals: vec![1000],
+        mod_tags: vec!["minion".into()],
+        added_tags: vec![],
+        trade_hashes: vec![],
+    };
+    let fire_mod = CraftMod {
+        id: "FireRes1".into(),
+        affix: "Suffix".into(),
+        group: "FireResistance".into(),
+        name: "of the Whelpling".into(),
+        level: 10,
+        pool: ModPoolKind::Item,
+        stats: vec!["+(10-20)% to Fire Resistance".into()],
+        weight_keys: vec!["ring".into()],
+        weight_vals: vec![1000],
+        mod_tags: vec!["fire".into(), "elemental".into(), "resistance".into()],
+        added_tags: vec![],
+        trade_hashes: vec![],
+    };
+
+    assert!(mod_matches_catalyst(
+        None,
+        &minion_mod,
+        "Necrotic Modifiers"
+    ));
+    assert!(mod_matches_catalyst(None, &minion_mod, "Minion Modifiers"));
+    assert!(!mod_matches_catalyst(None, &fire_mod, "Necrotic Modifiers"));
+    assert!(mod_matches_catalyst(None, &fire_mod, "Fire Modifiers"));
+}

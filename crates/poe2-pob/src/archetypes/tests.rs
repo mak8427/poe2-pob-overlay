@@ -1677,3 +1677,52 @@ Adds 12 to 24 Fire Damage";
         "Cold Damage leech should route to leech"
     );
 }
+
+#[test]
+fn r9_5_dualstring_bow_and_flail_claw_ringmail_classify_before_ring() {
+    let dualstring = "\
+Rarity: Rare
+Storm Song
+Dualstring Bow
+--------
+Physical Damage: 80-150
+Attacks per Second: 1.40
+--------
++3 to Level of all Projectile Skills";
+    let parsed_bow = ParsedDemandItem::from_clipboard(dualstring);
+    assert_eq!(
+        parsed_bow.category, "weapon.bow",
+        "Dualstring Bow must classify as weapon.bow, not accessory.ring"
+    );
+
+    let ringmail = "\
+Rarity: Rare
+Iron Guard
+Ringmail Coat
+--------
+Armour: 420
+--------
++90 to maximum Life";
+    let parsed_mail = ParsedDemandItem::from_clipboard(ringmail);
+    assert_eq!(parsed_mail.category, "armour.chest");
+
+    let flail =
+        "Item Class: Flails\nRarity: Rare\nGrim Flail\nSpiked Flail\n--------\n+50 to Strength";
+    assert_eq!(
+        ParsedDemandItem::from_clipboard(flail).category,
+        "weapon.flail"
+    );
+
+    let claw =
+        "Item Class: Claws\nRarity: Rare\nBlood Talon\nImperial Claw\n--------\n+50 to Dexterity";
+    assert_eq!(
+        ParsedDemandItem::from_clipboard(claw).category,
+        "weapon.claw"
+    );
+
+    let ring = "Rarity: Rare\nVortex Loop\nBreach Ring\n--------\n+50 to maximum Life";
+    assert_eq!(
+        ParsedDemandItem::from_clipboard(ring).category,
+        "accessory.ring"
+    );
+}

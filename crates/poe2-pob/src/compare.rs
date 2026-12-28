@@ -1,9 +1,12 @@
 use crate::archetypes;
 use crate::breakage;
-use crate::bridge::{STAT_FIELDS, f64_map};
+use crate::bridge::f64_map;
+use crate::cache::trim_cached_slot_new_stats;
+use crate::compare_batch::apply_potential_from_slots;
 use crate::guide::{normalize_pob_slot, pick_stage_index};
 use crate::item_parse::{
-    self, is_two_hand_type, is_unidentified_item, parse_clipboard_item_extras, parse_item_header,
+    self, is_two_hand_type, is_unidentified_item, normalize_item_potential_with_runes_detailed,
+    parse_clipboard_item_extras, parse_item_header,
 };
 use crate::scoring::evaluate_slot_with_rotation;
 use crate::tiering;
@@ -182,16 +185,62 @@ impl PobEngine {
                     {
                         mutated = true;
                     }
-                    self.last_active_comparison = Some((item_text.to_string(), cached.clone()));
+                    let arc_out = Arc::new(cached.clone());
+                    self.last_active_comparison =
+                        Some((item_text.to_string(), Arc::clone(&arc_out)));
                     if mutated && let Some(xml_path) = self.loaded_path.clone() {
                         self.cache_insert(&xml_path, mt, item_text.to_string(), &cached);
                     }
-                    self.persist_comparison(Arc::new(cached.clone()));
+                    self.persist_comparison(arc_out);
                     return Ok(cached);
                 }
             }
         }
 
+        let prev_loaded_path = self.loaded_path.clone();
+        let prev_loaded_mtime = self.loaded_mtime;
+        let pre_char_level = (self.character.level > 0).then_some(self.character.level as u32);
+        let inline_potential = if compute_potential {
+            normalize_item_potential_with_runes_detailed(item_text, pre_char_level, None).filter(
+                |(norm_text, _, _)| {
+                    // If Q20 potential is already in compare_cache (e.g. from Trade Page Ranker),
+                    // skip asking Lua to recompute it inline.
+                    let already_cached =
+                        if let (Some(lp), Some(mt)) = (self.loaded_path.as_deref(), loaded_mtime) {
+                            self.cache_stamp_matches(lp, mt)
+                                && self.compare_cache.contains_key(norm_text.as_str())
+                        } else {
+                            false
+                        };
+                    !already_cached
+                },
+            )
+        } else {
+            None
+        };
+
+        let skip_base = !reloaded && !self.last_base_stats.is_empty();
+        let mut rpc_params = json!({
+            "text": item_text,
+            "defaultFields": true,
+            "skipBaseStats": skip_base,
+        });
+        if let Some((ref norm_text, _, expected_used_runes)) = inline_potential {
+            rpc_params["potentialText"] = json!(norm_text);
+            rpc_params["expectedUsedRunes"] = json!(expected_used_runes);
+            let pinned_groups = self.pinned_rotation_groups();
+            if !pinned_groups.is_empty() {
+                rpc_params["pinnedRotationGroups"] = json!(pinned_groups);
+            }
+        }
+        let raw = self.rpc("compare_item_raw", rpc_params)?;
+
+        // Re-read build/profile/stage state AFTER rpc() in case bridge crash recovery reloaded the build.
+        let post_loaded_path = self.loaded_path.clone();
+        let post_loaded_mtime = self.loaded_mtime;
+        let effective_reloaded = reloaded
+            || post_loaded_path != prev_loaded_path
+            || post_loaded_mtime != prev_loaded_mtime;
         let profile = self.active_profile();
         let weights = profile.effective_weights();
         let guide_stage_idx = self.parsed_guide.as_ref().map(|g| {
@@ -201,18 +250,7 @@ impl PobEngine {
                 self.stage_override.or(profile.guide_stage),
             )
         });
-
-        let skip_base = !reloaded && !self.last_base_stats.is_empty();
-        let raw = self.rpc(
-            "compare_item_raw",
-            json!({
-                "text": item_text,
-                "fields": STAT_FIELDS,
-                "skipBaseStats": skip_base,
-            }),
-        )?;
-
-        let xml_path = self.loaded_path.clone().unwrap_or_default();
+        let xml_path = post_loaded_path.unwrap_or_default();
         let build_file = xml_path.to_string_lossy().to_string();
         let build_name = self.active_build_name();
         let elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
@@ -221,33 +259,59 @@ impl PobEngine {
             item_text,
             &raw,
             None,
+            None,
             &profile,
             &weights,
             guide_stage_idx,
             &build_file,
             &build_name,
-            reloaded,
+            effective_reloaded,
             elapsed_ms,
             persist_state,
+            false,
         )?;
 
         if compute_potential {
-            let known_runes = Some(result.item_meta.props.rune_count);
-            self.attach_item_potentials(item_text, known_runes, &mut result.slots);
+            let post_char_level = (self.character.level > 0).then_some(self.character.level as u32);
+            let actual_runes = result.item_meta.props.rune_count;
+            let applied_inline =
+                if let (Some((norm_text, label, expected_used_runes)), Some(pot_raw)) =
+                    (inline_potential.as_ref(), raw.get("potentialResult"))
+                    && actual_runes == *expected_used_runes
+                    && post_char_level == pre_char_level
+                    && let Ok((pot_slots, armour_new, phys_dps_new)) =
+                        self.evaluate_potential_from_raw(pot_raw, norm_text)
+                {
+                    apply_potential_from_slots(
+                        &pot_slots,
+                        armour_new,
+                        phys_dps_new,
+                        label,
+                        &mut result.slots,
+                    );
+                    true
+                } else {
+                    false
+                };
+            if !applied_inline {
+                self.attach_item_potentials(item_text, Some(actual_runes), &mut result.slots);
+            }
             result.elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
         }
 
         if persist_state {
-            self.last_active_comparison = Some((item_text.to_string(), result.clone()));
-            if let Some(mt) = loaded_mtime {
+            let arc_out = Arc::new(result.clone());
+            self.last_active_comparison = Some((item_text.to_string(), Arc::clone(&arc_out)));
+            if let Some(mt) = post_loaded_mtime {
                 self.cache_insert(&xml_path, mt, item_text.to_string(), &result);
             }
-            self.persist_comparison(Arc::new(result.clone()));
+            self.persist_comparison(arc_out);
         }
 
         Ok(result)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_comparison_from_raw(
         &mut self,
@@ -266,6 +330,7 @@ impl PobEngine {
             item_text,
             raw,
             shared_base_stats,
+            None,
             profile,
             weights,
             guide_stage_idx,
@@ -274,6 +339,7 @@ impl PobEngine {
             reloaded,
             elapsed_ms,
             true,
+            false,
         )
     }
 
@@ -283,6 +349,7 @@ impl PobEngine {
         item_text: &str,
         raw: &Value,
         shared_base_stats: Option<&HashMap<String, f64>>,
+        shared_base_skills: Option<&[SharedBaseSkill]>,
         profile: &BuildProfile,
         weights: &ScoringWeights,
         guide_stage_idx: Option<usize>,
@@ -291,19 +358,33 @@ impl PobEngine {
         reloaded: bool,
         elapsed_ms: f64,
         update_base_stats: bool,
+        batch_slim: bool,
     ) -> Result<ComparisonResult, PobError> {
+        let breakage_econ = self.breakage_economy_snapshot();
         let header = parse_item_header(item_text);
-        let base_stats = if let Some(bs) = raw.get("baseStats").filter(|v| v.is_object()) {
-            let parsed = f64_map(bs);
-            if !parsed.is_empty() && update_base_stats {
-                self.last_base_stats = parsed.clone();
-            }
-            parsed
+        let parsed_raw_base_stats = raw
+            .get("baseStats")
+            .filter(|v| v.is_object())
+            .map(f64_map)
+            .filter(|m| !m.is_empty());
+        if let Some(ref parsed) = parsed_raw_base_stats
+            && update_base_stats
+        {
+            self.last_base_stats = parsed.clone();
+        }
+        let owned_base_stats: Option<HashMap<String, f64>> = if batch_slim {
+            parsed_raw_base_stats
+        } else if let Some(parsed) = parsed_raw_base_stats {
+            Some(parsed)
         } else if let Some(sb) = shared_base_stats {
-            sb.clone()
+            Some(sb.clone())
         } else {
-            self.last_base_stats.clone()
+            Some(self.last_base_stats.clone())
         };
+        let base_stats_ref: &HashMap<String, f64> = owned_base_stats
+            .as_ref()
+            .or(shared_base_stats)
+            .unwrap_or(&self.last_base_stats);
 
         let ip = raw.get("itemProps").unwrap_or(&Value::Null);
         let mods_len = ip
@@ -444,7 +525,7 @@ impl PobEngine {
         let raw_req_int = raw.get("reqInt").and_then(|v| v.as_i64());
         let base_ignores_attr = first_comp_ignores
             || (comps.is_empty()
-                && base_stats
+                && base_stats_ref
                     .get("IgnoreAttributeRequirements")
                     .copied()
                     .is_some_and(|v| v > 0.5));
@@ -491,11 +572,16 @@ impl PobEngine {
         let mut guide_match_cache: HashMap<String, Option<GuideItemMatch>> = HashMap::new();
         let mut affix_cache: HashMap<String, Vec<RankedAffix>> = HashMap::new();
 
-        // Pure-Rust cross-build meta demand & per-slot archetype focus (< 0.1 ms, zero Lua calls)
+        // Pure-Rust cross-build meta demand & per-slot archetype focus (< 0.1 ms, zero Lua calls).
+        // Skipped in `batch_slim` mode since Trade Page Ranker doesn't consume item_demand or upgrade_focus.
         let atlas = archetypes::BuildArchetypeAtlas::embedded();
-        let parsed_demand = archetypes::ParsedDemandItem::from_clipboard(item_text);
-        let item_demand = atlas.match_item_to_archetypes(&parsed_demand);
-        let breakage_econ = self.breakage_economy_snapshot();
+        let (parsed_demand, item_demand) = if batch_slim {
+            (None, None)
+        } else {
+            let parsed = archetypes::ParsedDemandItem::from_clipboard(item_text);
+            let demand = atlas.match_item_to_archetypes(&parsed);
+            (Some(parsed), Some(demand))
+        };
         let rot_ctx = self.build_rotation_context();
 
         let mut slots = Vec::with_capacity(comps.len());
@@ -532,8 +618,16 @@ impl PobEngine {
                 }
                 Some(v) if v.is_null() => None,
                 _ => {
-                    if slot_name == "Weapon 1" && is_two_hand_type(&item_meta.item_type) {
-                        if let Some((oh_name, oh_type)) = self.equipped_items.get("Weapon 2") {
+                    let offhand_slot = match slot_name.as_str() {
+                        "Weapon 1" => Some("Weapon 2"),
+                        "Weapon 1 Swap" => Some("Weapon 2 Swap"),
+                        "Weapon 1 Set 3" => Some("Weapon 2 Set 3"),
+                        _ => None,
+                    };
+                    if let Some(oh_slot) = offhand_slot
+                        && is_two_hand_type(&item_meta.item_type)
+                    {
+                        if let Some((oh_name, oh_type)) = self.equipped_items.get(oh_slot) {
                             let bow_quiver = contains_ascii_ci(&item_meta.item_type, "bow")
                                 && !contains_ascii_ci(&item_meta.item_type, "crossbow")
                                 && oh_type.eq_ignore_ascii_case("quiver");
@@ -551,7 +645,7 @@ impl PobEngine {
                 }
             };
 
-            let skills = parse_comp_skills(comp);
+            let skills = parse_comp_skills_with_base(comp, shared_base_skills);
 
             let comp_base_stats_owned = comp
                 .get("baseStats")
@@ -559,7 +653,7 @@ impl PobEngine {
                 .map(f64_map)
                 .filter(|m| !m.is_empty());
             let slot_base_stats: &HashMap<String, f64> =
-                comp_base_stats_owned.as_ref().unwrap_or(&base_stats);
+                comp_base_stats_owned.as_ref().unwrap_or(base_stats_ref);
 
             let norm_slot = normalize_pob_slot(&slot_name);
             let guide_match = guide_match_cache
@@ -710,16 +804,24 @@ impl PobEngine {
             if let Some(sb) = comp_base_stats_owned {
                 eval.slot_base_stats = sb;
             }
-            eval.upgrade_focus = self.cached_archetype_report.as_ref().map(|rep| {
-                atlas.classify_upgrade_focus(
+            eval.upgrade_focus = if let (Some(rep), Some(pd)) = (
+                self.cached_archetype_report.as_ref(),
+                parsed_demand.as_ref(),
+            ) {
+                Some(atlas.classify_upgrade_focus(
                     rep,
-                    &parsed_demand,
+                    pd,
                     eval.deltas.dps_pct,
                     eval.deltas.ehp_pct,
                     eval.deltas.move_speed_pct,
                     eval.deltas.new_aoe_mod - eval.deltas.old_aoe_mod,
-                )
-            });
+                ))
+            } else {
+                None
+            };
+            if batch_slim {
+                trim_cached_slot_new_stats(&mut eval.new_stats);
+            }
             slots.push(eval);
         }
 
@@ -787,8 +889,16 @@ impl PobEngine {
             candidate_raw: item_text.to_string(),
             best_slot_index,
             slots,
-            base_stats,
-            guide_progress: self.current_guide_progress(),
+            base_stats: if batch_slim {
+                HashMap::new()
+            } else {
+                owned_base_stats.unwrap_or_default()
+            },
+            guide_progress: if batch_slim {
+                None
+            } else {
+                self.current_guide_progress()
+            },
             sync_info: self.sync_info(),
             waystone: None,
             price: None,
@@ -796,11 +906,88 @@ impl PobEngine {
             sell_threshold_ex: None,
             sell_hint: None,
             sell_strictness: None,
-            archetype_report: self.cached_archetype_report.clone(),
-            item_demand: Some(item_demand),
+            archetype_report: if batch_slim {
+                None
+            } else {
+                self.cached_archetype_report.clone()
+            },
+            item_demand,
             base_craft_hint: None,
         })
     }
+}
+
+pub(super) struct SharedBaseSkill {
+    pub index: i64,
+    pub name: String,
+    pub is_main: bool,
+    pub include_in_full_dps: bool,
+    pub base_dps: f64,
+    pub base_avg_hit: f64,
+    pub base_ignite_dps: f64,
+    pub base_bleed_dps: f64,
+    pub base_poison_dps: f64,
+    pub base_dot_dps: f64,
+    pub base_speed: f64,
+    pub base_hit_chance: f64,
+    pub base_crit_chance: f64,
+    pub base_crit_multi: f64,
+    pub base_mana_cost: f64,
+    pub base_aoe_mod: f64,
+}
+
+pub(super) fn parse_shared_base_skills(val: &Value) -> Option<Vec<SharedBaseSkill>> {
+    let arr = val.get("baseSkills")?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for sk in arr {
+        out.push(SharedBaseSkill {
+            index: sk.get("index").and_then(|v| v.as_i64()).unwrap_or(0),
+            name: sk
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Skill")
+                .to_string(),
+            is_main: sk.get("isMain").and_then(|v| v.as_bool()).unwrap_or(false),
+            include_in_full_dps: sk
+                .get("includeInFullDPS")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            base_dps: sk.get("baseDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            base_avg_hit: sk.get("baseAvgHit").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            base_ignite_dps: sk
+                .get("baseIgniteDps")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            base_bleed_dps: sk
+                .get("baseBleedDps")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            base_poison_dps: sk
+                .get("basePoisonDps")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            base_dot_dps: sk.get("baseDotDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            base_speed: sk.get("baseSpeed").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            base_hit_chance: sk
+                .get("baseHitChance")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            base_crit_chance: sk
+                .get("baseCritChance")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            base_crit_multi: sk
+                .get("baseCritMulti")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            base_mana_cost: sk
+                .get("baseManaCost")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            base_aoe_mod: sk.get("baseAoeMod").and_then(|v| v.as_f64()).unwrap_or(1.0),
+        });
+    }
+    Some(out)
 }
 
 pub(super) fn resolve_lua_attr_reqs(
@@ -832,12 +1019,29 @@ pub(super) fn resolve_lua_attr_reqs(
 }
 
 pub(super) fn parse_comp_skills(comp: &Value) -> Vec<SkillDelta> {
+    parse_comp_skills_with_base(comp, None)
+}
+
+pub(super) fn parse_comp_skills_with_base(
+    comp: &Value,
+    shared_base: Option<&[SharedBaseSkill]>,
+) -> Vec<SkillDelta> {
     let Some(arr) = comp.get("skills").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
     let mut skills = Vec::with_capacity(arr.len());
-    for sk in arr {
-        let base_dps = sk.get("baseDps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    for (pos, sk) in arr.iter().enumerate() {
+        let index = sk.get("index").and_then(|v| v.as_i64()).unwrap_or(0);
+        let base_ref = shared_base.and_then(|bs| {
+            bs.get(pos)
+                .filter(|b| b.index == index)
+                .or_else(|| bs.iter().find(|b| b.index == index))
+        });
+        let base_dps = sk
+            .get("baseDps")
+            .and_then(|v| v.as_f64())
+            .or_else(|| base_ref.map(|b| b.base_dps))
+            .unwrap_or(0.0);
         let new_dps = sk.get("newDps").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let delta = new_dps - base_dps;
         let pct = if base_dps > 0.0 {
@@ -848,27 +1052,38 @@ pub(super) fn parse_comp_skills(comp: &Value) -> Vec<SkillDelta> {
             0.0
         };
         skills.push(SkillDelta {
-            index: sk.get("index").and_then(|v| v.as_i64()).unwrap_or(0),
+            index,
             name: sk
                 .get("name")
                 .and_then(|v| v.as_str())
+                .or_else(|| base_ref.map(|b| b.name.as_str()))
                 .unwrap_or("Skill")
                 .to_string(),
-            is_main: sk.get("isMain").and_then(|v| v.as_bool()).unwrap_or(false),
+            is_main: sk
+                .get("isMain")
+                .and_then(|v| v.as_bool())
+                .or_else(|| base_ref.map(|b| b.is_main))
+                .unwrap_or(false),
             include_in_full_dps: sk
                 .get("includeInFullDPS")
                 .and_then(|v| v.as_bool())
+                .or_else(|| base_ref.map(|b| b.include_in_full_dps))
                 .unwrap_or(false),
             in_rotation: false,
             base_dps,
             new_dps,
             dps_delta: delta,
             dps_pct: pct,
-            base_avg_hit: sk.get("baseAvgHit").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            base_avg_hit: sk
+                .get("baseAvgHit")
+                .and_then(|v| v.as_f64())
+                .or_else(|| base_ref.map(|b| b.base_avg_hit))
+                .unwrap_or(0.0),
             new_avg_hit: sk.get("newAvgHit").and_then(|v| v.as_f64()).unwrap_or(0.0),
             base_ignite_dps: sk
                 .get("baseIgniteDps")
                 .and_then(|v| v.as_f64())
+                .or_else(|| base_ref.map(|b| b.base_ignite_dps))
                 .unwrap_or(0.0),
             new_ignite_dps: sk
                 .get("newIgniteDps")
@@ -877,6 +1092,7 @@ pub(super) fn parse_comp_skills(comp: &Value) -> Vec<SkillDelta> {
             base_bleed_dps: sk
                 .get("baseBleedDps")
                 .and_then(|v| v.as_f64())
+                .or_else(|| base_ref.map(|b| b.base_bleed_dps))
                 .unwrap_or(0.0),
             new_bleed_dps: sk
                 .get("newBleedDps")
@@ -885,18 +1101,28 @@ pub(super) fn parse_comp_skills(comp: &Value) -> Vec<SkillDelta> {
             base_poison_dps: sk
                 .get("basePoisonDps")
                 .and_then(|v| v.as_f64())
+                .or_else(|| base_ref.map(|b| b.base_poison_dps))
                 .unwrap_or(0.0),
             new_poison_dps: sk
                 .get("newPoisonDps")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0),
-            base_dot_dps: sk.get("baseDotDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            base_dot_dps: sk
+                .get("baseDotDps")
+                .and_then(|v| v.as_f64())
+                .or_else(|| base_ref.map(|b| b.base_dot_dps))
+                .unwrap_or(0.0),
             new_dot_dps: sk.get("newDotDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            base_speed: sk.get("baseSpeed").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            base_speed: sk
+                .get("baseSpeed")
+                .and_then(|v| v.as_f64())
+                .or_else(|| base_ref.map(|b| b.base_speed))
+                .unwrap_or(0.0),
             new_speed: sk.get("newSpeed").and_then(|v| v.as_f64()).unwrap_or(0.0),
             base_hit_chance: sk
                 .get("baseHitChance")
                 .and_then(|v| v.as_f64())
+                .or_else(|| base_ref.map(|b| b.base_hit_chance))
                 .unwrap_or(0.0),
             new_hit_chance: sk
                 .get("newHitChance")
@@ -905,6 +1131,7 @@ pub(super) fn parse_comp_skills(comp: &Value) -> Vec<SkillDelta> {
             base_crit_chance: sk
                 .get("baseCritChance")
                 .and_then(|v| v.as_f64())
+                .or_else(|| base_ref.map(|b| b.base_crit_chance))
                 .unwrap_or(0.0),
             new_crit_chance: sk
                 .get("newCritChance")
@@ -913,6 +1140,7 @@ pub(super) fn parse_comp_skills(comp: &Value) -> Vec<SkillDelta> {
             base_crit_multi: sk
                 .get("baseCritMulti")
                 .and_then(|v| v.as_f64())
+                .or_else(|| base_ref.map(|b| b.base_crit_multi))
                 .unwrap_or(0.0),
             new_crit_multi: sk
                 .get("newCritMulti")
@@ -921,12 +1149,17 @@ pub(super) fn parse_comp_skills(comp: &Value) -> Vec<SkillDelta> {
             base_mana_cost: sk
                 .get("baseManaCost")
                 .and_then(|v| v.as_f64())
+                .or_else(|| base_ref.map(|b| b.base_mana_cost))
                 .unwrap_or(0.0),
             new_mana_cost: sk
                 .get("newManaCost")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0),
-            base_aoe_mod: sk.get("baseAoeMod").and_then(|v| v.as_f64()).unwrap_or(1.0),
+            base_aoe_mod: sk
+                .get("baseAoeMod")
+                .and_then(|v| v.as_f64())
+                .or_else(|| base_ref.map(|b| b.base_aoe_mod))
+                .unwrap_or(1.0),
             new_aoe_mod: sk.get("newAoeMod").and_then(|v| v.as_f64()).unwrap_or(1.0),
         });
     }

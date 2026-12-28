@@ -1,16 +1,14 @@
 use super::pool_index::{
-    CachedPoolIndex, clean_pool_stat_display, matches_essence_query, pool_entry_to_target_spec,
-    pool_kind_label, short_target_label,
+    CachedPoolIndex, pool_entry_to_target_spec, pool_kind_label, short_target_label,
 };
-use super::risk_format::{essence_tier_label, slot_short_code};
+use super::risk_format::slot_short_code;
 use super::state::{CraftPoolFilter, CraftSubTab, CraftUiState, MAX_POOL_ROWS, VirtualBenchOmens};
 use super::{craft_section_header, wrap_craft_scroll_scaled};
 use crate::craft::{
-    AffixSlot, CraftPlanAction, DeterministicCraftReport, EssenceGuaranteeView, ItemRarity,
-    ModPoolKind, WeightTable,
+    AffixSlot, CraftPlanAction, DeterministicCraftReport, ItemRarity, ModPoolKind, WeightTable,
 };
 use crate::ui::OverlayUi;
-use crate::ui::format::clear_box;
+use crate::ui::format::{set_css_class, sync_exclusive_css_class};
 use crate::ui::tooltip::TooltipManager;
 use crate::ui::tooltip_content::{RichTooltip, explain_essence_guarantee, explain_pool_entry};
 use gtk4::glib;
@@ -18,8 +16,12 @@ use gtk4::pango::EllipsizeMode;
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Button, Entry, EventControllerFocus, Label, Orientation};
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
 use std::rc::Rc;
+
+/// Synchronously create the first ~28 visible pool rows so initial paint is instant;
+/// create & bind any remaining rows in 24-row `glib::idle_add_local` chunks.
+const INITIAL_SYNC_POOL_ROWS: usize = 28;
+const IDLE_CHUNK_POOL_ROWS: usize = 24;
 
 struct PoolRowSlot {
     row: glib::WeakRef<GtkBox>,
@@ -32,13 +34,19 @@ struct PoolRowSlot {
     plan_btn: glib::WeakRef<Button>,
     pool_index: Rc<CachedPoolIndex>,
     bound_index: Rc<Cell<Option<usize>>>,
+    bound_in_plan: Cell<bool>,
+    last_side_cls: Cell<Option<&'static str>>,
+    last_blocked: Cell<bool>,
+    last_visible: Cell<bool>,
+    last_blood: Cell<bool>,
+    last_desec: Cell<bool>,
 }
 
 impl PoolRowSlot {
     #[allow(clippy::too_many_arguments)]
     fn create(
         parent: &GtkBox,
-        candidate_raw: &str,
+        candidate_raw: &Rc<str>,
         report: &Rc<DeterministicCraftReport>,
         pool_index: &Rc<CachedPoolIndex>,
         craft_state: &Rc<RefCell<CraftUiState>>,
@@ -116,7 +124,7 @@ impl PoolRowSlot {
                     Ok(true) => {
                         if let Some(b) = pb_w.upgrade() {
                             b.set_label("✓ Plan");
-                            b.add_css_class("active");
+                            set_css_class(&b, "active", true);
                         }
                         ui_c.show_status_toast(&format!("✓ Added {lbl} to Craft Plan"), false);
                     }
@@ -138,7 +146,7 @@ impl PoolRowSlot {
             let bound_c = Rc::clone(&bound_index);
             let st_c = Rc::clone(craft_state);
             let rep_c = Rc::clone(report);
-            let raw_c = candidate_raw.to_string();
+            let raw_c = Rc::clone(candidate_raw);
             let ui_c = ui.clone();
             sim_btn.connect_clicked(move |_| {
                 let Some(entry_idx) = bound_c.get() else {
@@ -210,69 +218,75 @@ impl PoolRowSlot {
             plan_btn: plan_btn.downgrade(),
             pool_index: Rc::clone(pool_index),
             bound_index,
+            bound_in_plan: Cell::new(false),
+            last_side_cls: Cell::new(None),
+            last_blocked: Cell::new(false),
+            last_visible: Cell::new(true),
+            last_blood: Cell::new(false),
+            last_desec: Cell::new(false),
         }
     }
 
     fn bind(&self, entry_idx: usize, in_plan: bool) {
+        let same_entry = self.bound_index.get() == Some(entry_idx);
+        let same_plan = self.bound_in_plan.get() == in_plan;
+        if same_entry && same_plan && self.last_visible.get() {
+            return;
+        }
         self.bound_index.set(Some(entry_idx));
+        self.bound_in_plan.set(in_plan);
         let item = &self.pool_index.all[entry_idx];
         let entry = &item.entry;
         if let Some(row) = self.row.upgrade() {
-            if entry.already_on_item_group {
-                row.add_css_class("blocked");
-            } else {
-                row.remove_css_class("blocked");
+            if self.last_blocked.get() != entry.already_on_item_group {
+                set_css_class(&row, "blocked", entry.already_on_item_group);
+                self.last_blocked.set(entry.already_on_item_group);
             }
-            row.set_visible(true);
-        }
-        if let Some(slot_l) = self.slot_l.upgrade() {
-            let (slot_code, side_cls) = slot_short_code(entry.slot);
-            if slot_l.text().as_str() != slot_code {
-                slot_l.set_text(slot_code);
-            }
-            slot_l.remove_css_class("affix-pre");
-            slot_l.remove_css_class("affix-suf");
-            if let Some(c) = side_cls {
-                slot_l.add_css_class(c);
+            if !self.last_visible.get() {
+                row.set_visible(true);
+                self.last_visible.set(true);
             }
         }
-        if let Some(tier_l) = self.tier_l.upgrade() {
-            let tier_txt = if entry.best_tier_rank > 0 && entry.total_tiers > 0 {
-                if entry.worst_tier_rank > entry.best_tier_rank {
-                    format!(
-                        "T{}-T{}/{}",
-                        entry.best_tier_rank, entry.worst_tier_rank, entry.total_tiers
-                    )
-                } else {
-                    format!("T{}/{}", entry.best_tier_rank, entry.total_tiers)
+        if !same_entry {
+            if let Some(slot_l) = self.slot_l.upgrade() {
+                let (slot_code, side_cls) = slot_short_code(entry.slot);
+                if slot_l.text().as_str() != slot_code {
+                    slot_l.set_text(slot_code);
                 }
-            } else {
-                format!("{}t", entry.rollable_tiers)
-            };
-            if tier_l.text().as_str() != tier_txt {
-                tier_l.set_text(&tier_txt);
+                if self.last_side_cls.get() != side_cls {
+                    sync_exclusive_css_class(&slot_l, &["affix-pre", "affix-suf"], side_cls);
+                    self.last_side_cls.set(side_cls);
+                }
             }
-        }
-        if let Some(ilv_l) = self.ilv_l.upgrade() {
-            let ilv_txt = if entry.min_ilvl < entry.best_ilvl {
-                format!("iLv {}-{}", entry.min_ilvl, entry.best_ilvl)
-            } else {
-                format!("iLv {}", entry.best_ilvl)
-            };
-            if ilv_l.text().as_str() != ilv_txt {
-                ilv_l.set_text(&ilv_txt);
+            if let Some(tier_l) = self.tier_l.upgrade()
+                && tier_l.text().as_str() != item.tier_label
+            {
+                tier_l.set_text(&item.tier_label);
             }
-        }
-        if let Some(stat_l) = self.stat_l.upgrade()
-            && stat_l.text().as_str() != item.clean_stat
-        {
-            stat_l.set_text(&item.clean_stat);
-        }
-        if let Some(bt) = self.blood_tag.upgrade() {
-            bt.set_visible(entry.pool == ModPoolKind::Bloodmarked);
-        }
-        if let Some(dt) = self.desec_tag.upgrade() {
-            dt.set_visible(entry.pool == ModPoolKind::Veiled);
+            if let Some(ilv_l) = self.ilv_l.upgrade()
+                && ilv_l.text().as_str() != item.ilvl_label
+            {
+                ilv_l.set_text(&item.ilvl_label);
+            }
+            if let Some(stat_l) = self.stat_l.upgrade()
+                && stat_l.text().as_str() != item.clean_stat
+            {
+                stat_l.set_text(&item.clean_stat);
+            }
+            let is_blood = entry.pool == ModPoolKind::Bloodmarked;
+            if self.last_blood.get() != is_blood {
+                if let Some(bt) = self.blood_tag.upgrade() {
+                    bt.set_visible(is_blood);
+                }
+                self.last_blood.set(is_blood);
+            }
+            let is_desec = entry.pool == ModPoolKind::Veiled;
+            if self.last_desec.get() != is_desec {
+                if let Some(dt) = self.desec_tag.upgrade() {
+                    dt.set_visible(is_desec);
+                }
+                self.last_desec.set(is_desec);
+            }
         }
         if let Some(pb) = self.plan_btn.upgrade() {
             let is_bloodmarked = entry.pool == ModPoolKind::Bloodmarked;
@@ -286,20 +300,43 @@ impl PoolRowSlot {
             if pb.label().as_deref() != Some(lbl) {
                 pb.set_label(lbl);
             }
-            pb.set_sensitive(!is_bloodmarked);
-            if in_plan && !is_bloodmarked {
-                pb.add_css_class("active");
-            } else {
-                pb.remove_css_class("active");
+            let want_sens = !is_bloodmarked;
+            if pb.is_sensitive() != want_sens {
+                pb.set_sensitive(want_sens);
             }
+            set_css_class(&pb, "active", in_plan && !is_bloodmarked);
         }
     }
 
     fn hide(&self) {
         self.bound_index.set(None);
-        if let Some(row) = self.row.upgrade() {
-            row.set_visible(false);
+        if self.last_visible.get() {
+            if let Some(row) = self.row.upgrade() {
+                row.set_visible(false);
+            }
+            self.last_visible.set(false);
         }
+    }
+}
+
+/// Persistent handles for Essence rows inside `essences_box` so filtering toggles row
+/// visibility in-place instead of `clear_box` + rebuilding every Essence widget per keystroke.
+struct EssencesViewCache {
+    usable_hdr: Option<glib::WeakRef<Label>>,
+    other_hdr: Option<glib::WeakRef<Label>>,
+    empty_lbl: glib::WeakRef<Label>,
+    rows: Vec<(usize, glib::WeakRef<GtkBox>)>,
+}
+
+fn entry_in_plan(selected: &[(String, AffixSlot)], group: &str, slot: AffixSlot) -> bool {
+    selected
+        .iter()
+        .any(|(g, s)| *s == slot && g.eq_ignore_ascii_case(group))
+}
+
+fn cancel_idle_batch(idle_id: &Rc<RefCell<Option<glib::SourceId>>>) {
+    if let Some(id) = idle_id.borrow_mut().take() {
+        id.remove();
     }
 }
 
@@ -384,15 +421,22 @@ pub(super) fn build_pool_and_essences_subtab(
                 "Lists guaranteed Essences for this base split by usable rarity."
             }
         };
-        tips.attach(
-            &btn,
-            RichTooltip::new(flbl, "control", tip_summary)
-                .section(
-                    "Pool Actions",
-                    "⚒ Click **[+Plan]** to target a mod, or **[+Sim]** to add it to the [[virtual_craft_bench|Virtual Bench]].",
-                )
-                .keywords(&["ilvl_breakpoints", "bloodmarked", "desecrated_mods", "crystallisation"]),
-        );
+        let flbl_tip = flbl;
+        tips.attach_dynamic(&btn, move || {
+            Some(
+                RichTooltip::new(flbl_tip.clone(), "control", tip_summary)
+                    .section(
+                        "Pool Actions",
+                        "⚒ Click **[+Plan]** to target a mod, or **[+Sim]** to add it to the [[virtual_craft_bench|Virtual Bench]].",
+                    )
+                    .keywords(&[
+                        "ilvl_breakpoints",
+                        "bloodmarked",
+                        "desecrated_mods",
+                        "crystallisation",
+                    ]),
+            )
+        });
         controls.append(&btn);
         filter_btns.push((fid, cnt, btn));
     }
@@ -406,8 +450,7 @@ pub(super) fn build_pool_and_essences_subtab(
     if !initial_query.is_empty() {
         search_entry.set_text(initial_query);
     }
-    tips.attach(
-        &search_entry,
+    tips.attach_lazy(&search_entry, || {
         RichTooltip::new(
             "Filter Legal Mod Pool & Essences",
             "control",
@@ -417,8 +460,8 @@ pub(super) fn build_pool_and_essences_subtab(
             "Examples",
             "• **life**, **fire res**, **speed**, **chaos**, **prefix**, **suffix**\n✦ Checks [[ilvl_breakpoints|iLvl unlocks]] and [[mod_tier|tier ranges]] for this exact base",
         )
-        .keywords(&["ilvl_breakpoints", "mod_tier"]),
-    );
+        .keywords(&["ilvl_breakpoints", "mod_tier"])
+    });
     {
         let focus_ctrl = EventControllerFocus::new();
         let ui_f = ui.clone();
@@ -452,7 +495,25 @@ pub(super) fn build_pool_and_essences_subtab(
     list_box.append(&essences_box);
 
     let pool_slots: Rc<RefCell<Vec<PoolRowSlot>>> = Rc::new(RefCell::new(Vec::new()));
-    let raw_owned = candidate_raw.to_string();
+    let essences_cache: Rc<RefCell<Option<EssencesViewCache>>> = Rc::new(RefCell::new(None));
+    let raw_shared: Rc<str> = Rc::from(candidate_raw);
+    // Shared debounce + idle-chunk handles cancelled on filter click, search edit, AND unmap!
+    let debounce_id: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let idle_batch_id: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+
+    // R10-5: Cancel pending debounce & idle row-chunk timers immediately when search_entry unmaps.
+    {
+        let deb_u = Rc::clone(&debounce_id);
+        let idle_u = Rc::clone(&idle_batch_id);
+        search_entry.connect_unmap(move |_| {
+            if let Some(id) = deb_u.borrow_mut().take() {
+                id.remove();
+            }
+            if let Some(id) = idle_u.borrow_mut().take() {
+                id.remove();
+            }
+        });
+    }
 
     update_pool_or_essences_view(
         &pool_rows_box,
@@ -460,7 +521,9 @@ pub(super) fn build_pool_and_essences_subtab(
         &essences_box,
         &count_lbl,
         &pool_slots,
-        &raw_owned,
+        &essences_cache,
+        &idle_batch_id,
+        &raw_shared,
         &report,
         &pool_index,
         initial_filter,
@@ -469,9 +532,6 @@ pub(super) fn build_pool_and_essences_subtab(
         &ui,
         tips,
     );
-
-    // Shared debounce handle cancelled on BOTH filter-pill click and new search typing!
-    let debounce_id: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
 
     // Filter pills update ONLY reusable rows / essences in place (keeps Entry focus!)
     let weak_btns: Vec<(CraftPoolFilter, usize, glib::WeakRef<Button>)> = filter_btns
@@ -483,9 +543,11 @@ pub(super) fn build_pool_and_essences_subtab(
         let rep_c = Rc::clone(&report);
         let idx_c = Rc::clone(&pool_index);
         let slots_c = Rc::clone(&pool_slots);
+        let ess_cache_c = Rc::clone(&essences_cache);
+        let idle_c = Rc::clone(&idle_batch_id);
         let tips_c = tips.clone();
         let ui_c = ui.clone();
-        let raw_c = raw_owned.clone();
+        let raw_c = Rc::clone(&raw_shared);
         let pool_w = pool_rows_box.downgrade();
         let empty_w = empty_lbl.downgrade();
         let ess_w = essences_box.downgrade();
@@ -503,17 +565,9 @@ pub(super) fn build_pool_and_essences_subtab(
             };
             for (other_id, other_cnt, bw) in &btns_w {
                 if let Some(b) = bw.upgrade() {
-                    if *other_id == fid {
-                        b.add_css_class("active");
-                        b.remove_css_class("empty");
-                    } else {
-                        b.remove_css_class("active");
-                        if *other_cnt == 0 {
-                            b.add_css_class("empty");
-                        } else {
-                            b.remove_css_class("empty");
-                        }
-                    }
+                    let is_act = *other_id == fid;
+                    set_css_class(&b, "active", is_act);
+                    set_css_class(&b, "empty", !is_act && *other_cnt == 0);
                 }
             }
             if let (Some(pb), Some(el), Some(eb), Some(cl)) = (
@@ -523,8 +577,21 @@ pub(super) fn build_pool_and_essences_subtab(
                 cnt_w.upgrade(),
             ) {
                 update_pool_or_essences_view(
-                    &pb, &el, &eb, &cl, &slots_c, &raw_c, &rep_c, &idx_c, fid, &query, &st_c,
-                    &ui_c, &tips_c,
+                    &pb,
+                    &el,
+                    &eb,
+                    &cl,
+                    &slots_c,
+                    &ess_cache_c,
+                    &idle_c,
+                    &raw_c,
+                    &rep_c,
+                    &idx_c,
+                    fid,
+                    &query,
+                    &st_c,
+                    &ui_c,
+                    &tips_c,
                 );
             }
         });
@@ -536,9 +603,11 @@ pub(super) fn build_pool_and_essences_subtab(
         let rep_c = Rc::clone(&report);
         let idx_c = Rc::clone(&pool_index);
         let slots_c = Rc::clone(&pool_slots);
+        let ess_cache_c = Rc::clone(&essences_cache);
+        let idle_c = Rc::clone(&idle_batch_id);
         let tips_c = tips.clone();
         let ui_c = ui;
-        let raw_c = raw_owned;
+        let raw_c = raw_shared;
         let pool_w = pool_rows_box.downgrade();
         let empty_w = empty_lbl.downgrade();
         let ess_w = essences_box.downgrade();
@@ -555,10 +624,12 @@ pub(super) fn build_pool_and_essences_subtab(
             let rep_t = Rc::clone(&rep_c);
             let idx_t = Rc::clone(&idx_c);
             let slots_t = Rc::clone(&slots_c);
+            let ess_cache_t = Rc::clone(&ess_cache_c);
+            let idle_t = Rc::clone(&idle_c);
             let st_t = Rc::clone(&st_c);
             let tips_t = tips_c.clone();
             let ui_t = ui_c.clone();
-            let raw_t = raw_c.clone();
+            let raw_t = Rc::clone(&raw_c);
             let pool_t = pool_w.clone();
             let empty_t = empty_w.clone();
             let ess_t = ess_w.clone();
@@ -583,6 +654,8 @@ pub(super) fn build_pool_and_essences_subtab(
                             &eb,
                             &cl,
                             &slots_t,
+                            &ess_cache_t,
+                            &idle_t,
                             &raw_t,
                             &rep_t,
                             &idx_t,
@@ -608,7 +681,9 @@ fn update_pool_or_essences_view(
     essences_box: &GtkBox,
     count_lbl: &Label,
     pool_slots: &Rc<RefCell<Vec<PoolRowSlot>>>,
-    candidate_raw: &str,
+    essences_cache: &Rc<RefCell<Option<EssencesViewCache>>>,
+    idle_batch_id: &Rc<RefCell<Option<glib::SourceId>>>,
+    candidate_raw: &Rc<str>,
     report: &Rc<DeterministicCraftReport>,
     pool_index: &Rc<CachedPoolIndex>,
     filter: CraftPoolFilter,
@@ -617,18 +692,21 @@ fn update_pool_or_essences_view(
     ui: &OverlayUi,
     tips: &TooltipManager,
 ) {
-    // R14-15: Dismiss any open tooltip before rebinding/hiding pool rows or rebuilding Essences.
+    // Cancel any in-flight idle chunker before rebinding or switching views.
+    cancel_idle_batch(idle_batch_id);
+    // R14-15: Dismiss any open tooltip before rebinding/hiding pool rows or toggling Essences.
     tips.hide_all();
 
     if filter == CraftPoolFilter::Essences {
         pool_rows_box.set_visible(false);
         empty_lbl.set_visible(false);
-        clear_box(essences_box);
-        populate_essences_rows(
+        update_essences_view(
             essences_box,
             count_lbl,
+            essences_cache,
             candidate_raw,
             report,
+            pool_index,
             query,
             craft_state,
             ui,
@@ -668,34 +746,81 @@ fn update_pool_or_essences_view(
         ));
     }
 
-    let existing_plan_keys: HashSet<(String, AffixSlot)> = craft_state
+    // MAX_TARGETS == 4: tiny linear scan replaces HashSet allocation & lowercasing!
+    let selected_targets: Vec<(String, AffixSlot)> = craft_state
         .borrow()
         .selected_targets
         .iter()
-        .map(|t| (t.group.to_ascii_lowercase(), t.affix_type))
+        .map(|t| (t.group.clone(), t.affix_type))
         .collect();
 
-    let mut slots = pool_slots.borrow_mut();
-    while slots.len() < shown {
-        slots.push(PoolRowSlot::create(
-            pool_rows_box,
-            candidate_raw,
-            report,
-            pool_index,
-            craft_state,
-            ui,
-            tips,
-        ));
-    }
+    // Synchronously bind all already-created slots + create up to `INITIAL_SYNC_POOL_ROWS`
+    // immediately so the first visible screen paints with zero delay.
+    let sync_limit = {
+        let mut slots = pool_slots.borrow_mut();
+        let target_sync = shown.min(slots.len().max(INITIAL_SYNC_POOL_ROWS));
+        while slots.len() < target_sync {
+            slots.push(PoolRowSlot::create(
+                pool_rows_box,
+                candidate_raw,
+                report,
+                pool_index,
+                craft_state,
+                ui,
+                tips,
+            ));
+        }
+        for (i, &entry_idx) in matched_indices.iter().take(target_sync).enumerate() {
+            let item = &pool_index.all[entry_idx];
+            let in_plan = entry_in_plan(&selected_targets, &item.entry.group, item.entry.slot);
+            slots[i].bind(entry_idx, in_plan);
+        }
+        for slot in slots.iter().skip(shown) {
+            slot.hide();
+        }
+        target_sync
+    };
 
-    for (i, &entry_idx) in matched_indices.iter().take(shown).enumerate() {
-        let item = &pool_index.all[entry_idx];
-        let in_plan =
-            existing_plan_keys.contains(&(item.entry.group.to_ascii_lowercase(), item.entry.slot));
-        slots[i].bind(entry_idx, in_plan);
-    }
-    for slot in slots.iter().skip(shown) {
-        slot.hide();
+    if sync_limit < shown {
+        let pool_w = pool_rows_box.downgrade();
+        let slots_c = Rc::clone(pool_slots);
+        let raw_c = Rc::clone(candidate_raw);
+        let rep_c = Rc::clone(report);
+        let idx_c = Rc::clone(pool_index);
+        let st_c = Rc::clone(craft_state);
+        let ui_c = ui.clone();
+        let tips_c = tips.clone();
+        let idle_clear = Rc::clone(idle_batch_id);
+        let mut cursor = sync_limit;
+        let id = glib::idle_add_local(move || {
+            let Some(pb) = pool_w.upgrade() else {
+                *idle_clear.borrow_mut() = None;
+                return glib::ControlFlow::Break;
+            };
+            let end = (cursor + IDLE_CHUNK_POOL_ROWS).min(shown);
+            {
+                let mut slots = slots_c.borrow_mut();
+                while slots.len() < end {
+                    slots.push(PoolRowSlot::create(
+                        &pb, &raw_c, &rep_c, &idx_c, &st_c, &ui_c, &tips_c,
+                    ));
+                }
+                for (i, &entry_idx) in matched_indices[cursor..end].iter().enumerate() {
+                    let item = &idx_c.all[entry_idx];
+                    let in_plan =
+                        entry_in_plan(&selected_targets, &item.entry.group, item.entry.slot);
+                    slots[cursor + i].bind(entry_idx, in_plan);
+                }
+            }
+            cursor = end;
+            if cursor >= shown {
+                *idle_clear.borrow_mut() = None;
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+        *idle_batch_id.borrow_mut() = Some(id);
     }
 }
 
@@ -722,55 +847,29 @@ pub(super) fn resolve_essence_crystallisation_side(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn populate_essences_rows(
+fn build_essences_cache(
     list_box: &GtkBox,
-    count_lbl: &Label,
-    candidate_raw: &str,
+    candidate_raw: &Rc<str>,
     report: &Rc<DeterministicCraftReport>,
-    query: &str,
+    pool_index: &Rc<CachedPoolIndex>,
     craft_state: &Rc<RefCell<CraftUiState>>,
     ui: &OverlayUi,
     tips: &TooltipManager,
-) {
-    // Quiet 1-line `.subtitle` explainer (NO heavy gold box!)
-    count_lbl.set_text(
-        "Magic to Rare (Lesser/Normal/Greater): +1 guaranteed mod, 0 random. Rare Only (Perfect/Corrupted): swaps 1 mod (pair with Crystallisation).",
-    );
+) -> EssencesViewCache {
+    let empty_lbl = Label::new(Some("No Essences match this base and filter."));
+    empty_lbl.set_xalign(0.0);
+    empty_lbl.add_css_class("subtitle");
+    empty_lbl.set_visible(false);
+    list_box.append(&empty_lbl);
 
-    let filtered: Vec<&EssenceGuaranteeView> = report
-        .available_essences
-        .iter()
-        .filter(|e| matches_essence_query(e, query))
-        .collect();
-    if filtered.is_empty() {
-        let empty = Label::new(Some("No Essences match this base and filter."));
-        empty.set_xalign(0.0);
-        empty.add_css_class("subtitle");
-        list_box.append(&empty);
-        return;
-    }
+    let mut usable_hdr: Option<glib::WeakRef<Label>> = None;
+    let mut other_hdr: Option<glib::WeakRef<Label>> = None;
+    let mut rows: Vec<(usize, glib::WeakRef<GtkBox>)> =
+        Vec::with_capacity(pool_index.essences.len());
 
-    let mut usable: Vec<&EssenceGuaranteeView> = filtered
-        .iter()
-        .copied()
-        .filter(|e| e.applies_to_current_rarity)
-        .collect();
-    let mut other: Vec<&EssenceGuaranteeView> = filtered
-        .into_iter()
-        .filter(|e| !e.applies_to_current_rarity)
-        .collect();
-    usable.sort_by(|a, b| a.essence_name.cmp(&b.essence_name));
-    other.sort_by(|a, b| a.essence_name.cmp(&b.essence_name));
-
-    for (heading, items) in [
-        ("USABLE NOW (CURRENT RARITY)", usable),
-        ("OTHER RARITY", other),
-    ] {
-        if items.is_empty() {
-            continue;
-        }
-        list_box.append(&craft_section_header(
-            &format!("{heading} ({})", items.len()),
+    let make_ess_hdr = |heading: &'static str, count: usize| {
+        let lbl = craft_section_header(
+            &format!("{heading} ({count})"),
             RichTooltip::new(
                 heading,
                 "mechanic",
@@ -782,69 +881,91 @@ fn populate_essences_rows(
             )
             .keywords(&["crystallisation", "magic_item", "rare_item"]),
             tips,
-        ));
-        for ess in items {
-            let row = GtkBox::new(Orientation::Horizontal, 6);
-            row.add_css_class("craft-ess-row");
-            if !ess.applies_to_current_rarity {
-                row.add_css_class("dim");
-            }
+        );
+        list_box.append(&lbl);
+        lbl
+    };
 
-            let (slot_code, side_cls) = slot_short_code(ess.mod_slot);
-            let slot_l = Label::new(Some(slot_code));
-            slot_l.add_css_class("affix-kind");
-            if let Some(c) = side_cls {
-                slot_l.add_css_class(c);
-            }
-            slot_l.set_valign(Align::Center);
-            row.append(&slot_l);
+    let usable_total = pool_index
+        .essences
+        .iter()
+        .filter(|e| e.applies_to_current_rarity)
+        .count();
+    let other_total = pool_index.essences.len() - usable_total;
 
-            let name_l = Label::new(Some(&ess.essence_name));
-            name_l.set_xalign(0.0);
-            name_l.set_width_chars(24);
-            name_l.set_ellipsize(EllipsizeMode::End);
-            name_l.add_css_class("tbl-new");
-            row.append(&name_l);
+    let mut emitted_usable_hdr = false;
+    let mut emitted_other_hdr = false;
 
-            let clean_ess_stat = clean_pool_stat_display(&ess.guaranteed_stat);
-            let stat_l = Label::new(Some(&clean_ess_stat));
-            stat_l.set_xalign(0.0);
-            stat_l.set_hexpand(true);
-            stat_l.set_ellipsize(EllipsizeMode::End);
-            stat_l.set_max_width_chars(38);
-            stat_l.add_css_class("advice-text");
-            row.append(&stat_l);
+    for (idx_pos, indexed) in pool_index.essences.iter().enumerate() {
+        if indexed.applies_to_current_rarity && !emitted_usable_hdr {
+            emitted_usable_hdr = true;
+            usable_hdr =
+                Some(make_ess_hdr("USABLE NOW (CURRENT RARITY)", usable_total).downgrade());
+        } else if !indexed.applies_to_current_rarity && !emitted_other_hdr {
+            emitted_other_hdr = true;
+            other_hdr = Some(make_ess_hdr("OTHER RARITY", other_total).downgrade());
+        }
 
-            let tier_lbl = essence_tier_label(ess.tier);
-            let tag_l = Label::new(Some(tier_lbl));
-            tag_l.add_css_class("subtitle");
-            tag_l.set_valign(Align::Center);
-            row.append(&tag_l);
+        let ess = &report.available_essences[indexed.essence_idx];
+        let row = GtkBox::new(Orientation::Horizontal, 6);
+        row.add_css_class("craft-ess-row");
+        if !ess.applies_to_current_rarity {
+            row.add_css_class("dim");
+        }
 
-            if let Some(first_mid) = ess.mod_ids.first() {
-                let sim_btn = Button::with_label("+Sim");
-                sim_btn.add_css_class("craft-mini-btn");
-                sim_btn.set_valign(Align::Center);
-                let mid = first_mid.clone();
-                let ename = ess.essence_name.clone();
-                let etier = ess.tier;
-                let eslot = ess.mod_slot;
-                let st_c = Rc::clone(craft_state);
-                let rep_c = Rc::clone(report);
-                let raw_c = candidate_raw.to_string();
-                let ui_c = ui.clone();
-                sim_btn.connect_clicked(move |_| {
-                    let res_msg = {
-                        let mut st = st_c.borrow_mut();
-                        st.ensure_bench_initialized(&raw_c, &rep_c);
-                        let omens = st.bench_omens;
-                        let pool_c = st.pool.clone();
-                        let wt_c = st.weights.clone();
-                        let econ_c = st.economy.clone();
-                        if let (Some(b), Some(p)) = (st.bench.as_mut(), pool_c.as_deref()) {
-                            let matched_action = if etier.is_rare_only()
-                                && b.item.rarity == ItemRarity::Rare
-                            {
+        let (slot_code, side_cls) = slot_short_code(ess.mod_slot);
+        let slot_l = Label::new(Some(slot_code));
+        slot_l.add_css_class("affix-kind");
+        if let Some(c) = side_cls {
+            slot_l.add_css_class(c);
+        }
+        slot_l.set_valign(Align::Center);
+        row.append(&slot_l);
+
+        let name_l = Label::new(Some(&ess.essence_name));
+        name_l.set_xalign(0.0);
+        name_l.set_width_chars(24);
+        name_l.set_ellipsize(EllipsizeMode::End);
+        name_l.add_css_class("tbl-new");
+        row.append(&name_l);
+
+        let stat_l = Label::new(Some(&indexed.clean_stat));
+        stat_l.set_xalign(0.0);
+        stat_l.set_hexpand(true);
+        stat_l.set_ellipsize(EllipsizeMode::End);
+        stat_l.set_max_width_chars(38);
+        stat_l.add_css_class("advice-text");
+        row.append(&stat_l);
+
+        let tier_lbl = indexed.tier_label;
+        let tag_l = Label::new(Some(tier_lbl));
+        tag_l.add_css_class("subtitle");
+        tag_l.set_valign(Align::Center);
+        row.append(&tag_l);
+
+        if let Some(first_mid) = ess.mod_ids.first() {
+            let sim_btn = Button::with_label("+Sim");
+            sim_btn.add_css_class("craft-mini-btn");
+            sim_btn.set_valign(Align::Center);
+            let mid = first_mid.clone();
+            let ename = ess.essence_name.clone();
+            let etier = ess.tier;
+            let eslot = ess.mod_slot;
+            let st_c = Rc::clone(craft_state);
+            let rep_c = Rc::clone(report);
+            let raw_c = Rc::clone(candidate_raw);
+            let ui_c = ui.clone();
+            sim_btn.connect_clicked(move |_| {
+                let res_msg = {
+                    let mut st = st_c.borrow_mut();
+                    st.ensure_bench_initialized(&raw_c, &rep_c);
+                    let omens = st.bench_omens;
+                    let pool_c = st.pool.clone();
+                    let wt_c = st.weights.clone();
+                    let econ_c = st.economy.clone();
+                    if let (Some(b), Some(p)) = (st.bench.as_mut(), pool_c.as_deref()) {
+                        let matched_action =
+                            if etier.is_rare_only() && b.item.rarity == ItemRarity::Rare {
                                 let crystallisation =
                                     resolve_essence_crystallisation_side(omens, eslot);
                                 Some(CraftPlanAction::PerfectEssence {
@@ -861,62 +982,163 @@ fn populate_essences_rows(
                                 None
                             };
 
-                            if let Some(action) = matched_action {
-                                let fallback_wt;
-                                let wt_ref = match wt_c.as_deref() {
-                                    Some(w) => w,
-                                    None => {
-                                        fallback_wt = WeightTable::builtin_clean_room();
-                                        &fallback_wt
-                                    }
-                                };
-                                match b.apply_action(&action, p, wt_ref, econ_c.as_deref()) {
-                                    Ok(res) => {
-                                        let msg = format!("✓ {}", res.summary);
-                                        st.bench_status = Some((res.summary, false));
-                                        st.cancel_bench_pob_eval();
-                                        st.sub_tab = CraftSubTab::VirtualBench;
-                                        Ok(msg)
-                                    }
-                                    Err(e) => Err(e.to_string()),
+                        if let Some(action) = matched_action {
+                            let fallback_wt;
+                            let wt_ref = match wt_c.as_deref() {
+                                Some(w) => w,
+                                None => {
+                                    fallback_wt = WeightTable::builtin_clean_room();
+                                    &fallback_wt
                                 }
-                            } else {
-                                match b.add_what_if_mod(&mid, 0.75, p) {
-                                    Ok(()) => {
-                                        st.bench_status =
-                                            Some((format!("Simulated {ename}"), false));
-                                        st.cancel_bench_pob_eval();
-                                        st.sub_tab = CraftSubTab::VirtualBench;
-                                        Ok(format!("✓ Added {ename} mod to Virtual Bench"))
-                                    }
-                                    Err(e) => Err(e.to_string()),
+                            };
+                            match b.apply_action(&action, p, wt_ref, econ_c.as_deref()) {
+                                Ok(res) => {
+                                    let msg = format!("✓ {}", res.summary);
+                                    st.bench_status = Some((res.summary, false));
+                                    st.cancel_bench_pob_eval();
+                                    st.sub_tab = CraftSubTab::VirtualBench;
+                                    Ok(msg)
                                 }
+                                Err(e) => Err(e.to_string()),
                             }
                         } else {
-                            Err("Craft pool still loading.".to_string())
+                            match b.add_what_if_mod(&mid, 0.75, p) {
+                                Ok(()) => {
+                                    st.bench_status = Some((format!("Simulated {ename}"), false));
+                                    st.cancel_bench_pob_eval();
+                                    st.sub_tab = CraftSubTab::VirtualBench;
+                                    Ok(format!("✓ Added {ename} mod to Virtual Bench"))
+                                }
+                                Err(e) => Err(e.to_string()),
+                            }
                         }
-                    };
-                    match res_msg {
-                        Ok(m) => {
-                            ui_c.show_status_toast(&m, false);
-                            ui_c.rerender_craft_panel();
-                        }
-                        Err(e) => ui_c.show_status_toast(&e, true),
+                    } else {
+                        Err("Craft pool still loading.".to_string())
                     }
-                });
-                row.append(&sim_btn);
-            }
-
-            let e_name = ess.essence_name.clone();
-            let e_stat = clean_ess_stat;
-            let e_note = ess.note.clone();
-            let applies = ess.applies_to_current_rarity;
-            tips.attach_dynamic(&row, move || {
-                Some(explain_essence_guarantee(
-                    &e_name, tier_lbl, &e_stat, applies, &e_note,
-                ))
+                };
+                match res_msg {
+                    Ok(m) => {
+                        ui_c.show_status_toast(&m, false);
+                        ui_c.rerender_craft_panel();
+                    }
+                    Err(e) => ui_c.show_status_toast(&e, true),
+                }
             });
-            list_box.append(&row);
+            row.append(&sim_btn);
+        }
+
+        let rep_t = Rc::clone(report);
+        let idx_t = Rc::clone(pool_index);
+        tips.attach_dynamic(&row, move || {
+            let ind = idx_t.essences.get(idx_pos)?;
+            let e = rep_t.available_essences.get(ind.essence_idx)?;
+            Some(explain_essence_guarantee(
+                &e.essence_name,
+                ind.tier_label,
+                &ind.clean_stat,
+                e.applies_to_current_rarity,
+                &e.note,
+            ))
+        });
+        rows.push((idx_pos, row.downgrade()));
+        list_box.append(&row);
+    }
+
+    EssencesViewCache {
+        usable_hdr,
+        other_hdr,
+        empty_lbl: empty_lbl.downgrade(),
+        rows,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_essences_view(
+    list_box: &GtkBox,
+    count_lbl: &Label,
+    essences_cache: &Rc<RefCell<Option<EssencesViewCache>>>,
+    candidate_raw: &Rc<str>,
+    report: &Rc<DeterministicCraftReport>,
+    pool_index: &Rc<CachedPoolIndex>,
+    query: &str,
+    craft_state: &Rc<RefCell<CraftUiState>>,
+    ui: &OverlayUi,
+    tips: &TooltipManager,
+) {
+    // Quiet 1-line `.subtitle` explainer (NO heavy gold box!)
+    count_lbl.set_text(
+        "Magic to Rare (Lesser/Normal/Greater): +1 guaranteed mod, 0 random. Rare Only (Perfect/Corrupted): swaps 1 mod (pair with Crystallisation).",
+    );
+
+    let mut cache_ref = essences_cache.borrow_mut();
+    let cache = cache_ref.get_or_insert_with(|| {
+        build_essences_cache(
+            list_box,
+            candidate_raw,
+            report,
+            pool_index,
+            craft_state,
+            ui,
+            tips,
+        )
+    });
+
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut usable_shown = 0usize;
+    let mut other_shown = 0usize;
+    for (idx_pos, row_w) in &cache.rows {
+        let ind = &pool_index.essences[*idx_pos];
+        let matched = tokens.is_empty()
+            || tokens
+                .iter()
+                .all(|tok| ind.search_haystack.contains(tok.as_str()));
+        if matched {
+            if ind.applies_to_current_rarity {
+                usable_shown += 1;
+            } else {
+                other_shown += 1;
+            }
+        }
+        if let Some(row) = row_w.upgrade()
+            && row.is_visible() != matched
+        {
+            row.set_visible(matched);
+        }
+    }
+
+    if let Some(uh) = cache.usable_hdr.as_ref().and_then(|w| w.upgrade()) {
+        let show = usable_shown > 0;
+        if uh.is_visible() != show {
+            uh.set_visible(show);
+        }
+        if show {
+            let txt = format!("USABLE NOW (CURRENT RARITY) ({usable_shown})");
+            if uh.text().as_str() != txt {
+                uh.set_text(&txt);
+            }
+        }
+    }
+    if let Some(oh) = cache.other_hdr.as_ref().and_then(|w| w.upgrade()) {
+        let show = other_shown > 0;
+        if oh.is_visible() != show {
+            oh.set_visible(show);
+        }
+        if show {
+            let txt = format!("OTHER RARITY ({other_shown})");
+            if oh.text().as_str() != txt {
+                oh.set_text(&txt);
+            }
+        }
+    }
+    if let Some(el) = cache.empty_lbl.upgrade() {
+        let empty = usable_shown == 0 && other_shown == 0;
+        if el.is_visible() != empty {
+            el.set_visible(empty);
         }
     }
 }

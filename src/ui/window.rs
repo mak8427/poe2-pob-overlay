@@ -1,5 +1,8 @@
 use super::render::{should_use_on_demand_keyboard, tab_index};
-use super::{ActiveTab, ENDCAP_PX_ONE_LINE, ENDCAP_PX_TWO_LINE, OverlayUi, UiAction, UiState};
+use super::{
+    ActiveTab, ENDCAP_PX_ONE_LINE, ENDCAP_PX_TWO_LINE, OverlayUi, UiAction, UiState,
+    set_layer_anchor_if_changed, set_layer_margin_if_changed,
+};
 use crate::config::UiConfig;
 use crate::focus_watch::{FocusContext, FocusSnapshot};
 use crate::ui::assets::{self, set_icon};
@@ -24,6 +27,7 @@ use gtk4::{
 use gtk4_layer_shell::{Edge, KeyboardMode, LayerShell};
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::mpsc;
 
 pub(super) fn flip_anchor_horizontal(anchor: &str) -> &'static str {
     match anchor.trim() {
@@ -44,7 +48,7 @@ pub(super) fn dock_flip_glyph(anchor: &str) -> &'static str {
 /// Engraved PoE 2 divider (vector `divider-ornate.svg`, 260×9) or the plain CSS hairline when the
 /// asset cache is unavailable. Returns `(widget, optional Picture)` so live scaling can resize it.
 pub(super) fn ornate_divider(scale: f64) -> (Widget, Option<Picture>) {
-    if assets::asset_path(assets::DIVIDER_ORNATE).is_some() {
+    if assets::is_materialized() {
         let pic = assets::picture_widget(
             assets::DIVIDER_ORNATE,
             scale_px(260, scale, 180),
@@ -219,11 +223,20 @@ pub(super) fn apply_window_layout(
     craft_expanded: bool,
 ) {
     let target_w = effective_card_width(cfg, eff_scale, mon, craft_expanded);
-    card.set_size_request(target_w, -1);
-    win.set_default_size(target_w, -1);
-    win.queue_resize();
+    let width_changed = card.width_request() != target_w || win.default_width() != target_w;
+    if card.width_request() != target_w {
+        card.set_size_request(target_w, -1);
+    }
+    if win.default_width() != target_w {
+        win.set_default_size(target_w, -1);
+    }
+    if width_changed {
+        win.queue_resize();
+    }
 
-    let measured_card_h = if !craft_expanded {
+    let is_top_docked =
+        cfg.pos_x.is_none() && cfg.pos_y.is_none() && !cfg.anchor.starts_with("bottom");
+    let measured_card_h = if !craft_expanded && win.is_visible() && !is_top_docked {
         let (min_w, _, _, _) = card.measure(Orientation::Horizontal, -1);
         let (min_h, nat_h, _, _) = card.measure(Orientation::Vertical, target_w.max(min_w));
         nat_h.max(min_h)
@@ -244,66 +257,53 @@ pub(super) fn apply_window_layout(
         return;
     }
 
-    for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
-        win.set_anchor(edge, false);
-        win.set_margin(edge, 0);
-    }
+    let (a_top, a_bot, a_left, a_right, m_top, m_bot, m_left, m_right) =
+        if cfg.pos_x.is_some() && cfg.pos_y.is_some() {
+            (true, false, true, false, resolved_y, 0, resolved_x, 0)
+        } else {
+            let eff_margin_x = if craft_expanded && mon.width > 0 {
+                cfg.margin_x.min((mon.width - target_w).max(0))
+            } else {
+                cfg.margin_x
+            };
+            let eff_margin_y = if craft_expanded && mon.height > 0 {
+                cfg.margin_y.min((mon.height - est_h).max(0))
+            } else {
+                cfg.margin_y
+            };
+            match cfg.anchor.as_str() {
+                "top-left" => (true, false, true, false, eff_margin_y, 0, eff_margin_x, 0),
+                "bottom-left" => (false, true, true, false, 0, eff_margin_y, eff_margin_x, 0),
+                "bottom-right" => (false, true, false, true, 0, eff_margin_y, 0, eff_margin_x),
+                _ => (true, false, false, true, eff_margin_y, 0, 0, eff_margin_x),
+            }
+        };
 
-    if cfg.pos_x.is_some() && cfg.pos_y.is_some() {
-        win.set_anchor(Edge::Top, true);
-        win.set_anchor(Edge::Left, true);
-        win.set_margin(Edge::Left, resolved_x);
-        win.set_margin(Edge::Top, resolved_y);
-    } else {
-        let eff_margin_x = if craft_expanded && mon.width > 0 {
-            cfg.margin_x.min((mon.width - target_w).max(0))
-        } else {
-            cfg.margin_x
-        };
-        let eff_margin_y = if craft_expanded && mon.height > 0 {
-            cfg.margin_y.min((mon.height - est_h).max(0))
-        } else {
-            cfg.margin_y
-        };
-        match cfg.anchor.as_str() {
-            "top-left" => {
-                win.set_anchor(Edge::Top, true);
-                win.set_anchor(Edge::Left, true);
-                win.set_margin(Edge::Top, eff_margin_y);
-                win.set_margin(Edge::Left, eff_margin_x);
-            }
-            "bottom-left" => {
-                win.set_anchor(Edge::Bottom, true);
-                win.set_anchor(Edge::Left, true);
-                win.set_margin(Edge::Bottom, eff_margin_y);
-                win.set_margin(Edge::Left, eff_margin_x);
-            }
-            "bottom-right" => {
-                win.set_anchor(Edge::Bottom, true);
-                win.set_anchor(Edge::Right, true);
-                win.set_margin(Edge::Bottom, eff_margin_y);
-                win.set_margin(Edge::Right, eff_margin_x);
-            }
-            _ => {
-                win.set_anchor(Edge::Top, true);
-                win.set_anchor(Edge::Right, true);
-                win.set_margin(Edge::Top, eff_margin_y);
-                win.set_margin(Edge::Right, eff_margin_x);
-            }
-        }
-    }
+    set_layer_anchor_if_changed(win, Edge::Top, a_top);
+    set_layer_anchor_if_changed(win, Edge::Bottom, a_bot);
+    set_layer_anchor_if_changed(win, Edge::Left, a_left);
+    set_layer_anchor_if_changed(win, Edge::Right, a_right);
+    set_layer_margin_if_changed(win, Edge::Top, m_top);
+    set_layer_margin_if_changed(win, Edge::Bottom, m_bot);
+    set_layer_margin_if_changed(win, Edge::Left, m_left);
+    set_layer_margin_if_changed(win, Edge::Right, m_right);
 
     let want_pinned_mon = cfg
         .monitor
         .as_deref()
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
-    if want_pinned_mon {
-        win.set_monitor(explicit_monitor);
+    let want_mon = if want_pinned_mon {
+        explicit_monitor
     } else {
-        win.set_monitor(None);
+        None
+    };
+    if win.monitor().as_ref() != want_mon {
+        win.set_monitor(want_mon);
     }
 }
+
+type PendingPinPersist = ((i32, i32), mpsc::Sender<UiAction>);
 
 impl OverlayUi {
     pub(super) fn apply_layer_keyboard_mode(
@@ -364,6 +364,7 @@ impl OverlayUi {
             st.blockers_box.set_visible(false);
             st.divider_widget.set_visible(false);
             st.kpi_box.set_visible(false);
+            st.hero_kpi_box.set_visible(false);
             st.nav_spacer.set_visible(false);
             st.nav_equip_btn.set_visible(false);
             st.slot_lbl.set_visible(false);
@@ -507,24 +508,39 @@ impl OverlayUi {
         collapsed
     }
 
+    /// Shared teardown helper (R10-2): cancels all pending transient UI timers and any
+    /// in-flight `after_paint` resize pin, returning `(had_pin, optional SetPosition persist)`.
+    pub(super) fn cancel_transient_timers_and_pin(
+        st: &mut UiState,
+    ) -> (bool, Option<PendingPinPersist>) {
+        if let Some(id) = st.hide_timer.take() {
+            id.remove();
+        }
+        if let Some(id) = st.focus_hide_timer.take() {
+            id.remove();
+        }
+        if let Some(id) = st.scale_rerender_timer.take() {
+            id.remove();
+        }
+        if let Some(id) = st.summary_profit_timer.take() {
+            id.remove();
+        }
+        if let Some(id) = st.scale_persist_timer.take() {
+            id.remove();
+        }
+        let had_pin = super::resize::cancel_pending_resize_pin(st);
+        let pin_persist = if had_pin && st.ui_cfg.pos_x.is_some() && st.ui_cfg.pos_y.is_some() {
+            Some((st.hud_origin.get(), st.action_tx.clone()))
+        } else {
+            None
+        };
+        (had_pin, pin_persist)
+    }
+
     pub fn hide(&self) {
         let (win, tips, drag_grip, resize_grip, collapsed, interrupted, had_pin, pin_persist) = {
             let mut st = self.state.borrow_mut();
-            if let Some(id) = st.hide_timer.take() {
-                id.remove();
-            }
-            if let Some(id) = st.focus_hide_timer.take() {
-                id.remove();
-            }
-            if let Some(id) = st.scale_rerender_timer.take() {
-                id.remove();
-            }
-            let had_pin = super::resize::cancel_pending_resize_pin(&mut st);
-            let pin_persist = if had_pin && st.ui_cfg.pos_x.is_some() && st.ui_cfg.pos_y.is_some() {
-                Some((st.hud_origin.get(), st.action_tx.clone()))
-            } else {
-                None
-            };
+            let (had_pin, pin_persist) = Self::cancel_transient_timers_and_pin(&mut st);
             st.hovered = false;
             st.dragging = false;
             let interrupted = st.resize_drag.take().map(|_| {
@@ -682,49 +698,60 @@ impl OverlayUi {
             snap.css_provider
                 .load_from_data(&scale_cached_base_css(&snap.base_css, eff_scale));
         }
-        snap.div_widget
-            .set_visible(!snap.is_t3 && !snap.item_chrome_hidden);
-        if let Some(pic) = snap.div_pic {
-            pic.set_size_request(scale_px(260, eff_scale, 180), scale_px(9, eff_scale, 6));
+        let show_div = !snap.is_t3 && !snap.item_chrome_hidden;
+        if snap.div_widget.is_visible() != show_div {
+            snap.div_widget.set_visible(show_div);
         }
-        if let Some(corners) = snap.corner_icons {
-            let cpx = scale_px(14, eff_scale, 10);
-            let names = corner_asset_names(snap.corner_is_poe2);
-            for (img, name) in corners.iter().zip(names.iter()) {
-                img.set_visible(!snap.is_t3);
-                img.set_pixel_size(cpx);
-                if snap.corner_theme_changed {
-                    set_icon(img, name);
+        if snap.layout_scale_changed || snap.css_changed {
+            if let Some(pic) = snap.div_pic {
+                pic.set_size_request(scale_px(260, eff_scale, 180), scale_px(9, eff_scale, 6));
+            }
+            if let Some(corners) = snap.corner_icons {
+                let cpx = scale_px(14, eff_scale, 10);
+                let names = corner_asset_names(snap.corner_is_poe2);
+                for (img, name) in corners.iter().zip(names.iter()) {
+                    if img.is_visible() != !snap.is_t3 {
+                        img.set_visible(!snap.is_t3);
+                    }
+                    if img.pixel_size() != cpx {
+                        img.set_pixel_size(cpx);
+                    }
+                    if snap.corner_theme_changed {
+                        set_icon(img, name);
+                    }
                 }
             }
+            let cap_px = scale_px(
+                if snap.two_line {
+                    ENDCAP_PX_TWO_LINE
+                } else {
+                    ENDCAP_PX_ONE_LINE
+                },
+                eff_scale,
+                22,
+            );
+            if snap.endcap_l.pixel_size() != cap_px {
+                snap.endcap_l.set_pixel_size(cap_px);
+            }
+            if snap.endcap_r.pixel_size() != cap_px {
+                snap.endcap_r.set_pixel_size(cap_px);
+            }
+            let set_px_if_changed = |img: &Image, px: i32| {
+                if img.pixel_size() != px {
+                    img.set_pixel_size(px);
+                }
+            };
+            set_px_if_changed(&snap.drag_grip_icon, scale_px(13, eff_scale, 10));
+            set_px_if_changed(&snap.vs_icon, scale_px(13, eff_scale, 10));
+            set_px_if_changed(&snap.maps_icon, scale_px(12, eff_scale, 10));
+            set_px_if_changed(&snap.pin_icon, scale_px(12, eff_scale, 10));
+            set_px_if_changed(&snap.sync_icon, scale_px(13, eff_scale, 10));
+            set_px_if_changed(&snap.nav_price_icon, scale_px(12, eff_scale, 10));
+            set_px_if_changed(&snap.nav_craft_icon, scale_px(12, eff_scale, 10));
+            set_px_if_changed(&snap.price_pill_icon, scale_px(14, eff_scale, 11));
+            set_px_if_changed(&snap.price_pill_warn, scale_px(12, eff_scale, 10));
+            set_px_if_changed(&snap.resize_grip_icon, scale_px(12, eff_scale, 10));
         }
-        let cap_px = scale_px(
-            if snap.two_line {
-                ENDCAP_PX_TWO_LINE
-            } else {
-                ENDCAP_PX_ONE_LINE
-            },
-            eff_scale,
-            22,
-        );
-        snap.endcap_l.set_pixel_size(cap_px);
-        snap.endcap_r.set_pixel_size(cap_px);
-        snap.drag_grip_icon
-            .set_pixel_size(scale_px(13, eff_scale, 10));
-        snap.vs_icon.set_pixel_size(scale_px(13, eff_scale, 10));
-        snap.maps_icon.set_pixel_size(scale_px(12, eff_scale, 10));
-        snap.pin_icon.set_pixel_size(scale_px(12, eff_scale, 10));
-        snap.sync_icon.set_pixel_size(scale_px(13, eff_scale, 10));
-        snap.nav_price_icon
-            .set_pixel_size(scale_px(12, eff_scale, 10));
-        snap.nav_craft_icon
-            .set_pixel_size(scale_px(12, eff_scale, 10));
-        snap.price_pill_icon
-            .set_pixel_size(scale_px(14, eff_scale, 11));
-        snap.price_pill_warn
-            .set_pixel_size(scale_px(12, eff_scale, 10));
-        snap.resize_grip_icon
-            .set_pixel_size(scale_px(12, eff_scale, 10));
         apply_window_layout(
             &snap.win,
             &snap.card,
@@ -860,15 +887,9 @@ impl OverlayUi {
     // Focus loss suspends the current comparison even when unpinned. An explicit
     // close clears this flag, and a standalone drawer has no item to restore.
     fn suspend_for_focus_loss(st: &mut UiState) -> (ApplicationWindow, TooltipManager) {
-        if let Some(id) = st.hide_timer.take() {
-            id.remove();
-        }
-        if super::resize::cancel_pending_resize_pin(st)
-            && st.ui_cfg.pos_x.is_some()
-            && st.ui_cfg.pos_y.is_some()
-        {
-            let (x, y) = st.hud_origin.get();
-            let _ = st.action_tx.send(UiAction::SetPosition { x, y });
+        let (_had_pin, pin_persist) = Self::cancel_transient_timers_and_pin(st);
+        if let Some(((x, y), tx)) = pin_persist {
+            let _ = tx.send(UiAction::SetPosition { x, y });
         }
         st.hovered = false;
         st.hidden_by_focus_loss = st.current_result.is_some();
@@ -1215,18 +1236,28 @@ impl OverlayUi {
                         && !st2.tips.is_any_hovered()
                     {
                         st2.hovered = false;
+                        let (had_pin, pin_persist) =
+                            Self::cancel_transient_timers_and_pin(&mut st2);
                         let collapsed = Self::collapse_all_drawers_in_state(&mut st2);
                         Self::clear_tab_panels(&mut st2);
                         Self::evict_craft_heavy_payloads(&mut st2, true);
                         st2.chrome_rendered = false;
-                        Some((st2.win.clone(), st2.tips.clone(), collapsed))
+                        Some((
+                            st2.win.clone(),
+                            st2.tips.clone(),
+                            collapsed || had_pin,
+                            pin_persist,
+                        ))
                     } else {
                         None
                     }
                 };
-                if let Some((win, tips, collapsed)) = to_hide {
-                    if collapsed {
+                if let Some((win, tips, need_width_refresh, pin_persist)) = to_hide {
+                    if need_width_refresh {
                         ui_c.refresh_window_width_only();
+                    }
+                    if let Some(((x, y), tx)) = pin_persist {
+                        let _ = tx.send(UiAction::SetPosition { x, y });
                     }
                     tips.hide_all();
                     if gtk4_layer_shell::is_supported() && win.is_layer_window() {

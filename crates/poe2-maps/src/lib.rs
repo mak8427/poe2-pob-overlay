@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Endgame Mapping Suite for Path of Exile 2.
 //!
 //! - [`regex`]: Build-aware `<= 250`-byte PoE 2 Stash & Vendor regex compiler.

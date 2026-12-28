@@ -499,7 +499,10 @@ fn parse_poe2_build_stage_with_map(
     string_ids: &HashMap<String, i64>,
     compact_stage_name: bool,
 ) -> Result<(String, u8, ParsedGuideStage), HttpClientError> {
-    let val: Value = serde_json::from_str(raw)?;
+    let val: Value = serde_json::from_str(raw).map_err(|source| HttpClientError::Json {
+        context: "PoE2 .build file contains invalid JSON",
+        source,
+    })?;
     let full_name = val
         .get("name")
         .and_then(|v| v.as_str())
@@ -607,7 +610,13 @@ pub(super) fn parse_poe2_build_dir_with_map(
     let mut parsed_stages: Vec<(u8, usize, String, ParsedGuideStage)> = Vec::new();
     let mut guide_title: Option<String> = None;
 
-    for entry in fs::read_dir(dir)?.flatten() {
+    for entry in fs::read_dir(dir)
+        .map_err(|source| HttpClientError::Io {
+            context: format!("Cannot read .build directory at {dir:?}"),
+            source,
+        })?
+        .flatten()
+    {
         let path = entry.path();
         if !path.is_file() {
             continue;

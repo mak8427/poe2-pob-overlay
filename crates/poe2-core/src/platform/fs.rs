@@ -76,23 +76,47 @@ pub fn atomic_write_file_with(
     bytes: &[u8],
     opts: AtomicWriteOptions,
 ) -> io::Result<()> {
-    if opts.create_parents
-        && let Some(parent) = path.parent()
+    if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         #[cfg(unix)]
-        if opts.owner_only {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)?;
-        } else {
-            fs::create_dir_all(parent)?;
+        let parent_existed = parent.symlink_metadata().is_ok();
+
+        if opts.create_parents {
+            #[cfg(unix)]
+            if opts.owner_only {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            } else {
+                fs::create_dir_all(parent)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(parent)?;
+            }
         }
-        #[cfg(not(unix))]
-        {
-            fs::create_dir_all(parent)?;
+
+        // Tighten newly created parent dirs and pre-existing app-owned `poe2-pob-overlay*`
+        // directories to `0o700` without touching shared system directories like `/tmp`.
+        #[cfg(unix)]
+        if opts.owner_only {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let is_app_dir = parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("poe2-pob-overlay"));
+            let created_now = opts.create_parents && !parent_existed;
+            if (created_now || is_app_dir)
+                && let Ok(meta) = fs::symlink_metadata(parent)
+                && meta.file_type().is_dir()
+                && meta.uid() == crate::platform::process::current_euid()
+                && (meta.permissions().mode() & 0o777) != 0o700
+            {
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+            }
         }
     }
 

@@ -15,6 +15,9 @@ pub use fs::{
 };
 pub use fs_lock::FileLock;
 pub use memory::{configure_glibc_allocator, trim_process_heap};
+#[cfg(unix)]
+pub use process::{current_euid, unix_stream_peer_uid};
+pub use time::local_civil_to_utc_epoch_near;
 
 #[cfg(test)]
 mod tests {
@@ -123,6 +126,51 @@ mod tests {
         let _ = std_fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn private_atomic_write_tightens_existing_app_parent_dir_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = test_temp_dir("private_parent");
+        let app_dir = root.join("poe2-pob-overlay-test");
+        std_fs::create_dir_all(&app_dir).unwrap();
+        std_fs::set_permissions(&app_dir, std_fs::Permissions::from_mode(0o755)).unwrap();
+
+        let other_dir = root.join("shared_other_dir");
+        std_fs::create_dir_all(&other_dir).unwrap();
+        std_fs::set_permissions(&other_dir, std_fs::Permissions::from_mode(0o755)).unwrap();
+
+        atomic_write_file_with(
+            &app_dir.join("session.json"),
+            b"secret",
+            AtomicWriteOptions::PRIVATE,
+        )
+        .expect("write into existing app dir");
+        atomic_write_file_with(
+            &other_dir.join("session.json"),
+            b"secret",
+            AtomicWriteOptions::PRIVATE,
+        )
+        .expect("write into existing non-app dir");
+
+        let app_mode = std_fs::metadata(&app_dir).unwrap().permissions().mode() & 0o777;
+        let other_mode = std_fs::metadata(&other_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            app_mode, 0o700,
+            "existing poe2-pob-overlay* dir owned by current_euid must be tightened to 0700"
+        );
+        assert_eq!(
+            other_mode, 0o755,
+            "existing non-app directory must not have its permissions modified"
+        );
+        assert_eq!(
+            current_euid(),
+            std::os::unix::fs::MetadataExt::uid(&std_fs::metadata(&app_dir).unwrap())
+        );
+
+        let _ = std_fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn time_days_from_civil_and_local_utc_round_trip() {
         assert_eq!(time::days_from_civil(1970, 1, 1), 0);
@@ -138,17 +186,40 @@ mod tests {
         );
         assert_eq!(time::local_civil_to_utc_epoch(2025, 13, 1, 0, 0, 0), None);
         assert_eq!(time::local_civil_to_utc_epoch(2025, 6, 15, 24, 0, 0), None);
+        assert_eq!(
+            local_civil_to_utc_epoch_near(1969, 12, 31, 23, 59, 59, 0),
+            None
+        );
+        assert_eq!(
+            local_civil_to_utc_epoch_near(2025, 13, 1, 0, 0, 0, 1_700_000_000),
+            None
+        );
 
         let now = time::now_epoch_secs();
         assert!(now > 1_700_000_000);
         let (y, m, d, hh, mm, ss) =
             time::utc_epoch_to_local_civil(now).expect("utc_epoch_to_local_civil for now");
-        let round_trip = time::local_civil_to_utc_epoch(y, m, d, hh, mm, ss)
-            .expect("local_civil_to_utc_epoch round-trip");
+        let round_trip = local_civil_to_utc_epoch_near(y, m, d, hh, mm, ss, now)
+            .expect("local_civil_to_utc_epoch_near round-trip");
         assert_eq!(
             round_trip, now,
-            "local_civil_to_utc_epoch(utc_epoch_to_local_civil(now)) must round-trip exactly"
+            "local_civil_to_utc_epoch_near(utc_epoch_to_local_civil(now), now) must round-trip exactly"
         );
+
+        // Sweep every hour of 2024 (including any local DST fall-back repeated hour) to verify
+        // `local_civil_to_utc_epoch_near` disambiguates repeated civil hours via `ref_epoch`.
+        let jan1_2024: u64 = 1_704_067_200;
+        for h in 0..8784u64 {
+            let epoch = jan1_2024 + h * 3600 + 1800;
+            let (yy, mm, dd, hr, mn, sc) =
+                time::utc_epoch_to_local_civil(epoch).expect("utc_epoch_to_local_civil 2024");
+            let recovered = local_civil_to_utc_epoch_near(yy, mm, dd, hr, mn, sc, epoch + 60)
+                .expect("local_civil_to_utc_epoch_near 2024");
+            assert_eq!(
+                recovered, epoch,
+                "failed to disambiguate {yy:04}-{mm:02}-{dd:02} {hr:02}:{mn:02}:{sc:02} near {epoch}"
+            );
+        }
     }
 
     #[test]
@@ -214,5 +285,13 @@ mod tests {
         let init_handle = process::ProcessHandle::for_pid(1);
         assert_eq!(init_handle.pid(), 1);
         assert!(!init_handle.send_sigkill());
+
+        #[cfg(unix)]
+        {
+            let (a, b) = std::os::unix::net::UnixStream::pair().expect("UnixStream::pair");
+            let me = current_euid();
+            assert_eq!(unix_stream_peer_uid(&a), Some(me));
+            assert_eq!(unix_stream_peer_uid(&b), Some(me));
+        }
     }
 }

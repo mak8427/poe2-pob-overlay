@@ -88,7 +88,7 @@ pub(crate) fn explain_waystone_kpi(kpi_label: &str, ws: &WaystoneReport) -> Rich
 pub(crate) fn explain_price_kpi(kpi_label: &str, p: &PriceEstimate) -> RichTooltip {
     let rate = p.divine_ex_rate;
     let lbl = kpi_label.to_ascii_uppercase();
-    let is_offline = p.source == PriceSource::OfflineModel;
+    let is_offline = p.source.is_offline();
     if lbl.starts_with("QUICK-SELL") {
         if is_offline {
             RichTooltip::new(
@@ -747,7 +747,7 @@ pub(crate) fn explain_price_pill(res: &ComparisonResult, is_sell: bool) -> RichT
     };
 
     if p.loading {
-        if p.ok && p.source == PriceSource::OfflineModel {
+        if p.ok && p.source.is_offline() {
             let mut tip = RichTooltip::new(
                 format!("Offline Estimate: ~{fair} (Checking Live…)"),
                 "pricing",
@@ -830,7 +830,7 @@ pub(crate) fn explain_price_pill(res: &ComparisonResult, is_sell: bool) -> RichT
         .keywords(&["roll_floor", "same_base"]);
     }
 
-    let is_offline = p.source == PriceSource::OfflineModel;
+    let is_offline = p.source.is_offline();
     let sell_info = p.sellability.as_ref();
     let title = if is_sell {
         format!("SELL! Worth {tilde}{fair}")

@@ -18,15 +18,16 @@ use crate::ui::format::{
     DEEP_TAB_MAX_H, PriceCertainty, VisualDecision, canonical_decision, classify_price_certainty,
     clear_box, decision_of, diff_eval_vs_baseline, fmt_pct, format_price_pill_text,
     is_offline_estimate, is_rate_limited_price, is_sell_callout_threshold, item_display_name,
-    item_title_lines, pct_delta, sell_decision_of, slot_family, slots_compatible, visual_decision,
+    item_title_lines, pct_delta, sell_decision_of, set_css_class, slot_family, slots_compatible,
+    sync_exclusive_css_class, visual_decision,
 };
 use crate::ui::scaling::{scale_px, scaled_scroll_max_height};
 use crate::ui::tabs::{
     build_base_hint_strip, build_breakdown_body, build_full_pob_body, build_guide_body,
-    build_hero_kpis, build_meta_demand_strip, build_price_body, build_price_kpis,
-    build_summary_body, build_tablet_relic_body, build_tablet_relic_kpis, build_waystone_body,
-    build_waystone_kpis, should_show_base_craft_hint, should_show_meta_demand,
-    summary_has_craft_callout,
+    build_meta_demand_strip, build_price_body, build_price_kpis, build_summary_body,
+    build_tablet_relic_body, build_tablet_relic_kpis, build_waystone_body, build_waystone_kpis,
+    should_show_base_craft_hint, should_show_meta_demand, summary_has_craft_callout,
+    update_hero_kpi_slots,
 };
 use crate::ui::tooltip_content::{RichTooltip, explain_prop_chip};
 use gtk4::prelude::*;
@@ -435,45 +436,61 @@ impl OverlayUi {
             st,
             plate_override.unwrap_or_else(|| plate_variant(rarity.as_str())),
         );
-        let norm = match rarity {
-            ItemRarity::Unique => Some("unique"),
-            ItemRarity::Rare => Some("rare"),
-            ItemRarity::Magic => Some("magic"),
-            ItemRarity::Currency => Some("currency"),
-            ItemRarity::Gem => Some("gem"),
-            _ => None,
+        let norm = if rarity.is_unique_like() {
+            Some("unique")
+        } else {
+            match rarity {
+                ItemRarity::Rare => Some("rare"),
+                ItemRarity::Magic => Some("magic"),
+                ItemRarity::Currency => Some("currency"),
+                ItemRarity::Gem => Some("gem"),
+                _ => None,
+            }
         };
         if st.current_rarity.as_deref() == norm {
             return;
         }
-        for c in ["unique", "rare", "magic", "currency", "gem"] {
-            st.title_lbl.remove_css_class(c);
-            st.base_lbl.remove_css_class(c);
-        }
-        if let Some(cls) = norm {
-            st.title_lbl.add_css_class(cls);
-            st.base_lbl.add_css_class(cls);
-        }
+        sync_exclusive_css_class(
+            &st.title_lbl,
+            &["unique", "rare", "magic", "currency", "gem"],
+            norm,
+        );
+        sync_exclusive_css_class(
+            &st.base_lbl,
+            &["unique", "rare", "magic", "currency", "gem"],
+            norm,
+        );
         st.current_rarity = norm.map(str::to_string);
     }
 
     /// PoE 2 Trade header text: stacked `NAME` over `BASE TYPE` (two-line plate) or a single
     /// centered line; endcap filigree scales with the plate height and active UI scale.
     fn set_title_lines(st: &mut UiState, name: &str, base: Option<&str>) {
-        st.title_lbl.set_text(name);
+        if st.title_lbl.text().as_str() != name {
+            st.title_lbl.set_text(name);
+        }
         let base = base.map(str::trim).filter(|b| !b.is_empty());
-        st.base_lbl.set_visible(base.is_some());
-        st.base_lbl.set_text(base.unwrap_or(""));
-        let base_px = if base.is_some() {
-            st.plate.add_css_class("plate-two-line");
+        let has_base = base.is_some();
+        if st.base_lbl.is_visible() != has_base {
+            st.base_lbl.set_visible(has_base);
+        }
+        let base_str = base.unwrap_or("");
+        if st.base_lbl.text().as_str() != base_str {
+            st.base_lbl.set_text(base_str);
+        }
+        set_css_class(&st.plate, "plate-two-line", has_base);
+        let base_px = if has_base {
             ENDCAP_PX_TWO_LINE
         } else {
-            st.plate.remove_css_class("plate-two-line");
             ENDCAP_PX_ONE_LINE
         };
         let px = scale_px(base_px, st.eff_scale, 22);
-        st.endcap_l.set_pixel_size(px);
-        st.endcap_r.set_pixel_size(px);
+        if st.endcap_l.pixel_size() != px {
+            st.endcap_l.set_pixel_size(px);
+        }
+        if st.endcap_r.pixel_size() != px {
+            st.endcap_r.set_pixel_size(px);
+        }
     }
 
     /// Populates the item properties strip with individually hoverable `.prop-chip` labels
@@ -525,11 +542,7 @@ impl OverlayUi {
         let is_sell = res.price.as_ref().is_some_and(|p| {
             is_sell_callout_threshold(res.price_only, active_decision, p, sell_thresh)
         });
-        if is_sell {
-            btn.add_css_class("tab-price-sell");
-        } else {
-            btn.remove_css_class("tab-price-sell");
-        }
+        set_css_class(btn, "tab-price-sell", is_sell);
     }
 
     pub(super) fn update_craft_tab_worthy_class(st: &UiState, res: &ComparisonResult) {
@@ -554,7 +567,7 @@ impl OverlayUi {
                     crate::craft::assess_build_craft_worth(
                         &rep.item,
                         &rep.base_hint,
-                        rep.craftable,
+                        !rep.next_moves.is_empty(),
                         Some(raw_decision.as_str()),
                         Some(raw_eval.deltas.dps_pct),
                         Some(raw_eval.deltas.ehp_pct),
@@ -570,20 +583,12 @@ impl OverlayUi {
                 cached_worth,
             )
         };
-        if worthy {
-            btn.add_css_class("tab-craft-worthy");
-        } else {
-            btn.remove_css_class("tab-craft-worthy");
-        }
+        set_css_class(btn, "tab-craft-worthy", worthy);
     }
 
     fn set_nav_active_idx(st: &UiState, active_idx: usize) {
         for (i, b) in st.nav_tab_btns.iter().enumerate() {
-            if i == active_idx {
-                b.add_css_class("active");
-            } else {
-                b.remove_css_class("active");
-            }
+            set_css_class(b, "active", i == active_idx);
         }
     }
 
@@ -697,22 +702,14 @@ impl OverlayUi {
         for b in &st.nav_tab_btns {
             b.set_visible(true);
         }
-        if is_sell {
-            st.nav_tab_btns[4].add_css_class("tab-price-sell");
-        } else {
-            st.nav_tab_btns[4].remove_css_class("tab-price-sell");
-        }
+        set_css_class(&st.nav_tab_btns[4], "tab-price-sell", is_sell);
         Self::set_nav_active_classes(st, active_tab, false);
 
         st.nav_spacer.set_visible(true);
         st.nav_equip_btn.set_visible(true);
         Self::set_btn_label_if_changed(&st.nav_equip_btn, eq_label);
         st.nav_equip_btn.set_sensitive(eq_sensitive);
-        st.nav_equip_btn.remove_css_class("primary");
-        st.nav_equip_btn.remove_css_class("done");
-        if let Some(cls) = eq_class {
-            st.nav_equip_btn.add_css_class(cls);
-        }
+        sync_exclusive_css_class(&st.nav_equip_btn, &["primary", "done"], eq_class);
     }
 
     pub(super) fn clear_tab_panels(st: &mut UiState) {
@@ -1023,7 +1020,7 @@ impl OverlayUi {
                         crate::craft::assess_build_craft_worth(
                             &rep.item,
                             &rep.base_hint,
-                            rep.craftable,
+                            !rep.next_moves.is_empty(),
                             Some(raw_decision.as_str()),
                             Some(raw_eval.deltas.dps_pct),
                             Some(raw_eval.deltas.ehp_pct),
@@ -1125,10 +1122,6 @@ impl OverlayUi {
         };
 
         st.price_pill_btn.set_visible(true);
-        st.price_pill_btn.remove_css_class("price-sell");
-        st.price_pill_btn.remove_css_class("price-loading");
-        st.price_pill_btn.remove_css_class("price-offline");
-        st.price_pill_btn.remove_css_class("price-miss");
         st.price_pill_warn.set_visible(false);
 
         let sell_thresh = res.sell_threshold_ex.unwrap_or(30.0);
@@ -1144,10 +1137,10 @@ impl OverlayUi {
         };
 
         if p.loading {
-            st.price_pill_btn.add_css_class("price-loading");
-            if offline_est {
-                st.price_pill_btn.add_css_class("price-offline");
-            }
+            set_css_class(&st.price_pill_btn, "price-loading", true);
+            set_css_class(&st.price_pill_btn, "price-offline", offline_est);
+            set_css_class(&st.price_pill_btn, "price-sell", false);
+            set_css_class(&st.price_pill_btn, "price-miss", false);
             if p.ok && p.fair_ex.is_finite() && p.fair_ex > 0.0 {
                 set_currency_orb(
                     &st.price_pill_icon,
@@ -1168,16 +1161,23 @@ impl OverlayUi {
             } else {
                 set_icon(&st.price_pill_icon, ICON_PRICE);
             }
-            st.price_pill_lbl.set_text(&pill_txt);
+            if st.price_pill_lbl.text().as_str() != pill_txt {
+                st.price_pill_lbl.set_text(&pill_txt);
+            }
             return;
         }
 
         if is_rate_limited_price(p) {
-            st.price_pill_btn.add_css_class("price-miss");
+            set_css_class(&st.price_pill_btn, "price-loading", false);
+            set_css_class(&st.price_pill_btn, "price-offline", false);
+            set_css_class(&st.price_pill_btn, "price-sell", false);
+            set_css_class(&st.price_pill_btn, "price-miss", true);
             set_icon(&st.price_pill_icon, ICON_PRICE);
             set_icon(&st.price_pill_warn, ICON_CERT_ORANGE);
             st.price_pill_warn.set_visible(true);
-            st.price_pill_lbl.set_text(&pill_txt);
+            if st.price_pill_lbl.text().as_str() != pill_txt {
+                st.price_pill_lbl.set_text(&pill_txt);
+            }
         } else if p.ok {
             let cert = classify_price_certainty(p);
             set_icon(&st.price_pill_warn, cert_icon(cert.level));
@@ -1189,15 +1189,18 @@ impl OverlayUi {
                 &st.cdn_warm,
             );
 
-            if offline_est {
-                st.price_pill_btn.add_css_class("price-offline");
+            set_css_class(&st.price_pill_btn, "price-loading", false);
+            set_css_class(&st.price_pill_btn, "price-miss", false);
+            set_css_class(&st.price_pill_btn, "price-offline", offline_est);
+            set_css_class(&st.price_pill_btn, "price-sell", is_sell);
+            if st.price_pill_lbl.text().as_str() != pill_txt {
+                st.price_pill_lbl.set_text(&pill_txt);
             }
-            if is_sell {
-                st.price_pill_btn.add_css_class("price-sell");
-            }
-            st.price_pill_lbl.set_text(&pill_txt);
         } else {
-            st.price_pill_btn.add_css_class("price-miss");
+            set_css_class(&st.price_pill_btn, "price-loading", false);
+            set_css_class(&st.price_pill_btn, "price-offline", false);
+            set_css_class(&st.price_pill_btn, "price-sell", false);
+            set_css_class(&st.price_pill_btn, "price-miss", true);
             set_icon(&st.price_pill_icon, ICON_PRICE);
             set_icon(&st.price_pill_warn, ICON_CERT_RED);
             st.price_pill_warn.set_visible(true);
@@ -1380,24 +1383,18 @@ impl OverlayUi {
         st.divider_widget
             .set_visible(!crate::ui::theme::is_t3_theme(&st.ui_cfg));
         st.kpi_box.set_visible(true);
+        st.hero_kpi_box.set_visible(false);
         Self::clear_maps_panel(&mut st);
 
         // Sync button reflects live syncing state (icon-only; never clobber in-flight indicator)
-        if syncing {
-            st.sync_btn.add_css_class("active");
-            st.sync_btn.set_sensitive(false);
-        } else {
-            st.sync_btn.remove_css_class("active");
-            st.sync_btn.set_sensitive(true);
-        }
+        set_css_class(&st.sync_btn, "active", syncing);
+        st.sync_btn.set_sensitive(!syncing);
 
         // VS baseline button state
-        if baseline_a.is_some() {
-            st.vs_btn.add_css_class("vs-active");
-            st.vs_lbl.set_text("VS ★");
-        } else {
-            st.vs_btn.remove_css_class("vs-active");
-            st.vs_lbl.set_text("VS");
+        set_css_class(&st.vs_btn, "vs-active", baseline_a.is_some());
+        let vs_txt = if baseline_a.is_some() { "VS ★" } else { "VS" };
+        if st.vs_lbl.text().as_str() != vs_txt {
+            st.vs_lbl.set_text(vs_txt);
         }
 
         // History steppers
@@ -2173,9 +2170,11 @@ impl OverlayUi {
             }
         }
 
-        // ── 5. KPI strip ──
+        // ── 5. KPI strip (persistent in-place HeroKpiSlots — zero widget teardown / SlotEvaluation clone) ──
         clear_box(&st.kpi_box);
-        build_hero_kpis(&st.kpi_box, eval, &tips);
+        st.kpi_box.set_visible(false);
+        st.hero_kpi_box.set_visible(true);
+        update_hero_kpi_slots(&st.hero_kpi_slots, eval);
 
         // ── 6. Tabs + Equip (in-place update on persistent buttons) ──
         let sell_thresh = res.sell_threshold_ex.unwrap_or(30.0);
@@ -2241,7 +2240,7 @@ impl OverlayUi {
                 crate::craft::assess_build_craft_worth(
                     &rep.item,
                     &rep.base_hint,
-                    rep.craftable,
+                    !rep.next_moves.is_empty(),
                     Some(raw_decision.as_str()),
                     Some(raw_eval.deltas.dps_pct),
                     Some(raw_eval.deltas.ehp_pct),

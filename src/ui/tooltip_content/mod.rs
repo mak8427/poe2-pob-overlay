@@ -111,12 +111,25 @@ impl RichTooltip {
         if self.category == "control" {
             return None;
         }
-        for key in self.all_keyword_keys() {
-            if let Some(idx) = lookup_glossary_index(key)
-                && let Some(u) = glossary_entry_at(idx).wiki
-            {
+        let wiki_for_raw = |raw: &str| -> Option<&'static str> {
+            let idx = lookup_glossary_index(raw)?;
+            glossary_entry_at(idx).wiki
+        };
+        if let Some(u) = extract_inline_keys(&self.summary).find_map(wiki_for_raw) {
+            return Some(u);
+        }
+        for sec in &self.sections {
+            if let Some(u) = extract_inline_keys(&sec.body).find_map(wiki_for_raw) {
                 return Some(u);
             }
+        }
+        if let Some(n) = &self.note
+            && let Some(u) = extract_inline_keys(n).find_map(wiki_for_raw)
+        {
+            return Some(u);
+        }
+        if let Some(u) = self.keywords.iter().copied().find_map(wiki_for_raw) {
+            return Some(u);
         }
         default_wiki_url_for_category(self.category)
     }
@@ -136,6 +149,7 @@ impl RichTooltip {
 
     /// Collects all unique valid glossary keys referenced anywhere in this tooltip (inline
     /// `[[key]]` links first, then explicit `self.keywords`), preserving display order.
+    #[cfg(test)]
     pub(crate) fn all_keyword_keys(&self) -> Vec<&'static str> {
         let mut out: Vec<&'static str> = Vec::new();
         let mut push_key = |raw: &str| {
@@ -167,19 +181,20 @@ impl RichTooltip {
 
 /// Parsed inline text with plain text, Pango markup, and exact UTF-8 byte spans for every valid
 /// `[[key|Label]]` link so `pango::Layout::xy_to_index` can hit-test hovered inline keywords.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedRichText {
     /// Populated in `#[cfg(test)]` for exact plain-text assertions; left empty (`String::new()`,
     /// zero heap allocation) in production builds where only `markup` and `links` byte ranges are used.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub plain_text: String,
     pub markup: String,
     pub links: Vec<(std::ops::Range<usize>, &'static str)>,
 }
 
 /// Appends Pango-escaped text directly into `out` in contiguous slices (zero intermediate Strings).
+#[cfg(test)]
 #[inline]
-fn push_escaped_pango(s: &str, out: &mut String) {
+pub(crate) fn push_escaped_pango(s: &str, out: &mut String) {
     let bytes = s.as_bytes();
     let mut copy_start = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
@@ -225,19 +240,19 @@ fn extract_inline_keys(mut text: &str) -> impl Iterator<Item = &str> {
 
 /// Plain-text byte offset tracker: tracks only `usize` in production (zero heap allocation),
 /// and also builds `plain_text: String` under `#[cfg(test)]` for exact plain-text assertions.
+#[cfg(test)]
 struct PlainTracker {
     len: usize,
-    #[cfg(test)]
     buf: String,
 }
 
+#[cfg(test)]
 impl PlainTracker {
     #[inline]
-    fn new(_cap: usize) -> Self {
+    fn new(cap: usize) -> Self {
         Self {
             len: 0,
-            #[cfg(test)]
-            buf: String::with_capacity(_cap),
+            buf: String::with_capacity(cap),
         }
     }
 
@@ -249,26 +264,19 @@ impl PlainTracker {
     #[inline]
     fn push_str(&mut self, s: &str) {
         self.len += s.len();
-        #[cfg(test)]
         self.buf.push_str(s);
     }
 
     #[inline]
     fn into_string(self) -> String {
-        #[cfg(test)]
-        {
-            self.buf
-        }
-        #[cfg(not(test))]
-        {
-            String::new()
-        }
+        self.buf
     }
 }
 
 /// Appends plain text with `**bold**` markers converted into Pango bold markup (`<b>...</b>` or
 /// `<span foreground="…" weight="bold">...</span>`) while advancing `plain` free of raw asterisks
 /// so Pango layout byte indices match `links` exactly.
+#[cfg(test)]
 fn push_text_with_bold(
     seg: &str,
     plain: &mut PlainTracker,
@@ -327,6 +335,7 @@ fn push_text_with_bold(
 /// Links for which `is_interactive(canonical_key)` returns `false` (for example ancestor keys
 /// already open in the stack, or any key at `MAX_DEPTH`) render as plain escaped text with no
 /// underline span and are omitted from `links`.
+#[cfg(test)]
 pub(crate) fn parse_rich_text_styled<F: FnMut(&str) -> bool>(
     text: &str,
     kw_fg_hex: &str,
@@ -392,7 +401,7 @@ pub(crate) fn parse_rich_text_styled<F: FnMut(&str) -> bool>(
 }
 
 /// Parses `[[key]]` / `[[key|Display]]` links and plain `<b>` bold emphasis into Pango markup.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn parse_rich_text_filtered<F: FnMut(&str) -> bool>(
     text: &str,
     kw_fg_hex: &str,
@@ -404,7 +413,7 @@ pub(crate) fn parse_rich_text_filtered<F: FnMut(&str) -> bool>(
 
 /// Parses `[[key]]` / `[[key|Display]]` links and `**bold**` emphasis into Pango markup plus
 /// exact plain-text UTF-8 byte ranges for inline hover hit-testing (all valid links interactive).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn parse_rich_text(
     text: &str,
     kw_fg_hex: &str,

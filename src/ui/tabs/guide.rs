@@ -209,7 +209,11 @@ pub(crate) fn build_guide_body(
             src_entry.set_text(&initial_txt);
         }
         src_entry.set_sensitive(!state_snap.loading);
-        tips.attach(&src_entry, explain_control("guide_source_entry", None));
+        tips.attach_lazy_key(
+            &src_entry,
+            |k| explain_control(k, None),
+            "guide_source_entry",
+        );
 
         // Grant Wayland layer-shell keyboard input on Entry focus (same proven pattern as Price tab).
         {
@@ -248,7 +252,7 @@ pub(crate) fn build_guide_body(
         load_btn.add_css_class("price-action-btn");
         load_btn.set_valign(Align::Center);
         load_btn.set_sensitive(!state_snap.loading);
-        tips.attach(&load_btn, explain_control("guide_load", None));
+        tips.attach_lazy_key(&load_btn, |k| explain_control(k, None), "guide_load");
         {
             let entry_w = src_entry.downgrade();
             let gs_c = Rc::clone(&guide_state);
@@ -278,7 +282,7 @@ pub(crate) fn build_guide_body(
         paste_btn.add_css_class("hdr-btn");
         paste_btn.add_css_class("price-action-btn");
         paste_btn.set_sensitive(!state_snap.loading);
-        tips.attach(&paste_btn, explain_control("guide_paste_load", None));
+        tips.attach_lazy_key(&paste_btn, |k| explain_control(k, None), "guide_paste_load");
         {
             let ui_c = ui.clone();
             let slots_c = slots_vec.clone();
@@ -298,7 +302,7 @@ pub(crate) fn build_guide_body(
         let refresh_btn = Button::with_label("↻ Refresh");
         refresh_btn.add_css_class("hdr-btn");
         refresh_btn.set_sensitive(has_any_source && !state_snap.loading);
-        tips.attach(&refresh_btn, explain_control("guide_refresh", None));
+        tips.attach_lazy_key(&refresh_btn, |k| explain_control(k, None), "guide_refresh");
         {
             let ui_c = ui.clone();
             let slots_c = slots_vec.clone();
@@ -313,7 +317,7 @@ pub(crate) fn build_guide_body(
         clear_btn.add_css_class("hdr-btn");
         clear_btn
             .set_sensitive((has_any_source || state_snap.error.is_some()) && !state_snap.loading);
-        tips.attach(&clear_btn, explain_control("guide_clear", None));
+        tips.attach_lazy_key(&clear_btn, |k| explain_control(k, None), "guide_clear");
         {
             let ui_c = ui.clone();
             clear_btn.connect_clicked(move |_| {
@@ -389,7 +393,7 @@ pub(crate) fn build_guide_body(
             auto_btn.add_css_class("active");
         }
         auto_btn.set_sensitive(!state_snap.loading);
-        tips.attach(&auto_btn, explain_control("guide_stage_auto", None));
+        tips.attach_lazy_key(&auto_btn, |k| explain_control(k, None), "guide_stage_auto");
         {
             let ui_c = ui.clone();
             let slots_c = slots_vec.clone();
@@ -455,7 +459,7 @@ pub(crate) fn build_guide_body(
                 nbtn.add_css_class("active");
             }
             nbtn.set_valign(Align::Center);
-            tips.attach(&nbtn, explain_control("guide_notes_toggle", None));
+            tips.attach_lazy_key(&nbtn, |k| explain_control(k, None), "guide_notes_toggle");
             {
                 let gs_c = Rc::clone(&guide_state);
                 let ui_c = ui.clone();

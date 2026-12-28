@@ -1,17 +1,17 @@
 use crate::cli::{prepare_sock_dir, run_sync_unlocked, runtime_sock_path};
 use crate::config::{PriceConfig, SyncConfig, config_path};
-use crate::platform::trim_process_heap;
 use crate::pob::{PobEngine, is_poe_item, parse_item_header};
 use crate::price::{PriceService, SellStrictness};
-use crate::runtime::{DaemonRuntime, SocketGuard};
-use crate::types::{
-    self, ComparisonResult, GuideProgress, ItemMeta, PriceEstimate, PriceQueryOptions,
+use crate::runtime::{DaemonRuntime, LazyWorkerPool, SocketGuard, maybe_trim_process_heap};
+use crate::types::{ComparisonResult, GuideProgress, ItemMeta, PriceEstimate, PriceQueryOptions};
+use crate::workers::{
+    DaemonCraftState, PriceDispatcher, attach_base_craft_hint, panic_payload_message,
 };
-use crate::workers::attach_base_craft_hint;
 use crate::{
     MAX_SOCKET_CONNS, MAX_SOCKET_REQ_BYTES, UiEvent, lock_engine, sync, watch_file_stamp,
     worker_stack_medium, worker_stack_small,
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
@@ -21,6 +21,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[derive(Serialize)]
+struct ComparisonEnvelopeRef<'a> {
+    #[serde(flatten)]
+    result: &'a ComparisonResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tablet_relic: Option<&'a crate::maps::TabletRelicReport>,
+}
 
 const GUIDE_FETCH_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 
@@ -56,6 +64,7 @@ pub(crate) fn spawn_background_guide_fetch_with_item(
     else {
         return;
     };
+    let fetch_gen = lease.generation();
 
     rt.ui.send(UiEvent::GuideStatus {
         loading: true,
@@ -67,6 +76,7 @@ pub(crate) fn spawn_background_guide_fetch_with_item(
         }),
         error: None,
         stage_manual: None,
+        generation: Some(fetch_gen),
     });
 
     let trimmed_thread = trimmed.clone();
@@ -75,23 +85,156 @@ pub(crate) fn spawn_background_guide_fetch_with_item(
         .name("guide-fetch".to_string())
         .stack_size(worker_stack_medium())
         .spawn(move || {
-            let trimmed = trimmed_thread;
-            let lease = lease;
-            match crate::guide::fetch_guide_unlocked(&trimmed, force) {
-                Ok(fetched) => {
-                    if !lease.is_current() {
-                        return;
+            let trimmed_panic = trimmed_thread.clone();
+            let rt_panic = rt_thread.clone();
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let trimmed = trimmed_thread;
+                let lease = lease;
+                match crate::guide::fetch_guide_unlocked(&trimmed, force) {
+                    Ok(fetched) => {
+                        if !lease.is_current() {
+                            return;
+                        }
+                        let applied = {
+                            let mut eng = lock_engine(&engine);
+                            let desired = eng
+                                .active_profile()
+                                .guide_source
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            let still_desired = desired.as_deref() == Some(trimmed.as_str());
+                            if !still_desired {
+                                if lease.is_current() {
+                                    rt_thread.ui.send(UiEvent::GuideStatus {
+                                        loading: false,
+                                        source: None,
+                                        status: None,
+                                        error: None,
+                                        stage_manual: None,
+                                        generation: Some(fetch_gen),
+                                    });
+                                }
+                                return;
+                            }
+                            if !lease.is_current() {
+                                return;
+                            }
+                            if !force
+                                && eng.loaded_guide_source().map(str::trim) == Some(trimmed.as_str())
+                                && eng.current_guide_progress().is_some()
+                            {
+                                let gp = eng.current_guide_progress();
+                                let stage_manual = eng.active_profile().guide_stage.is_some();
+                                let refreshed =
+                                    eng.mutate_and_reevaluate_cached(&candidate_raw, |_| {});
+                                let matches = if !candidate_raw.is_empty() {
+                                    slots
+                                        .iter()
+                                        .map(|s| {
+                                            (s.clone(), eng.evaluate_slot_guide_match(s, &candidate_raw))
+                                        })
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                Ok((gp, matches, stage_manual, refreshed))
+                            } else {
+                                let mut apply_err: Option<String> = None;
+                                let refreshed =
+                                    eng.mutate_and_reevaluate_cached(&candidate_raw, |eng| {
+                                        if let Err(e) =
+                                            eng.apply_fetched_guide_opts(&trimmed, fetched, !force)
+                                        {
+                                            apply_err = Some(e.to_string());
+                                        }
+                                    });
+                                match apply_err {
+                                    None => {
+                                        rt_thread.guide_fetch.clear_failure(&trimmed);
+                                        let gp = eng.current_guide_progress();
+                                        let stage_manual =
+                                            eng.active_profile().guide_stage.is_some();
+                                        let matches = if !candidate_raw.is_empty() {
+                                            slots
+                                                .iter()
+                                                .map(|s| {
+                                                    (
+                                                        s.clone(),
+                                                        eng.evaluate_slot_guide_match(
+                                                            s,
+                                                            &candidate_raw,
+                                                        ),
+                                                    )
+                                                })
+                                                .collect()
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        Ok((gp, matches, stage_manual, refreshed))
+                                    }
+                                    Some(err_str) => {
+                                        eprintln!(
+                                            "Warning: failed to apply fetched guide {trimmed}: {err_str}"
+                                        );
+                                        rt_thread.guide_fetch.record_failure(&trimmed);
+                                        Err(err_str)
+                                    }
+                                }
+                            }
+                        };
+                        if !lease.is_current() {
+                            return;
+                        }
+                        match applied {
+                            Ok((Some(gp), slot_matches, stage_manual, refreshed)) => {
+                                rt_thread.ui.send(UiEvent::GuideUpdate {
+                                    guide_progress: Some(gp),
+                                    slot_matches,
+                                    candidate_raw,
+                                    stage_manual: Some(stage_manual),
+                                    refreshed: refreshed.map(Box::new),
+                                    generation: Some(fetch_gen),
+                                });
+                            }
+                            Ok((None, _, _, _)) => {
+                                rt_thread.ui.send(UiEvent::GuideStatus {
+                                    loading: false,
+                                    source: Some(trimmed),
+                                    status: None,
+                                    error: Some(
+                                        "Guide loaded but contained no passive tree, skills, or gear."
+                                            .to_string(),
+                                    ),
+                                    stage_manual: None,
+                                    generation: Some(fetch_gen),
+                                });
+                            }
+                            Err(err_msg) => {
+                                rt_thread.ui.send(UiEvent::GuideStatus {
+                                    loading: false,
+                                    source: Some(trimmed),
+                                    status: None,
+                                    error: Some(err_msg),
+                                    stage_manual: None,
+                                    generation: Some(fetch_gen),
+                                });
+                            }
+                        }
                     }
-                    let applied = {
-                        let mut eng = lock_engine(&engine);
-                        let desired = eng
-                            .active_profile()
-                            .guide_source
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        let still_desired = desired.as_deref() == Some(trimmed.as_str());
+                    Err(e) => {
+                        if !lease.is_current() {
+                            return;
+                        }
+                        let still_desired = {
+                            let eng = lock_engine(&engine);
+                            eng.active_profile()
+                                .guide_source
+                                .as_deref()
+                                .map(str::trim)
+                                == Some(trimmed.as_str())
+                        };
                         if !still_desired {
                             if lease.is_current() {
                                 rt_thread.ui.send(UiEvent::GuideStatus {
@@ -100,6 +243,7 @@ pub(crate) fn spawn_background_guide_fetch_with_item(
                                     status: None,
                                     error: None,
                                     stage_manual: None,
+                                    generation: Some(fetch_gen),
                                 });
                             }
                             return;
@@ -107,136 +251,38 @@ pub(crate) fn spawn_background_guide_fetch_with_item(
                         if !lease.is_current() {
                             return;
                         }
-                        if !force
-                            && eng.loaded_guide_source().map(str::trim) == Some(trimmed.as_str())
-                            && eng.current_guide_progress().is_some()
-                        {
-                            let gp = eng.current_guide_progress();
-                            let stage_manual = eng.active_profile().guide_stage.is_some();
-                            let refreshed =
-                                eng.mutate_and_reevaluate_cached(&candidate_raw, |_| {});
-                            let matches = if !candidate_raw.is_empty() {
-                                slots
-                                    .iter()
-                                    .map(|s| (s.clone(), eng.evaluate_slot_guide_match(s, &candidate_raw)))
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            };
-                            Ok((gp, matches, stage_manual, refreshed))
-                        } else {
-                            let mut apply_err: Option<String> = None;
-                            let refreshed =
-                                eng.mutate_and_reevaluate_cached(&candidate_raw, |eng| {
-                                    if let Err(e) =
-                                        eng.apply_fetched_guide_opts(&trimmed, fetched, !force)
-                                    {
-                                        apply_err = Some(e.to_string());
-                                    }
-                                });
-                            match apply_err {
-                                None => {
-                                    rt_thread.guide_fetch.clear_failure(&trimmed);
-                                    let gp = eng.current_guide_progress();
-                                    let stage_manual = eng.active_profile().guide_stage.is_some();
-                                    let matches = if !candidate_raw.is_empty() {
-                                        slots
-                                            .iter()
-                                            .map(|s| {
-                                                (s.clone(), eng.evaluate_slot_guide_match(s, &candidate_raw))
-                                            })
-                                            .collect()
-                                    } else {
-                                        Vec::new()
-                                    };
-                                    Ok((gp, matches, stage_manual, refreshed))
-                                }
-                                Some(err_str) => {
-                                    eprintln!(
-                                        "Warning: failed to apply fetched guide {trimmed}: {err_str}"
-                                    );
-                                    rt_thread.guide_fetch.record_failure(&trimmed);
-                                    Err(err_str)
-                                }
-                            }
-                        }
-                    };
-                    if !lease.is_current() {
-                        return;
-                    }
-                    match applied {
-                        Ok((Some(gp), slot_matches, stage_manual, refreshed)) => {
-                            rt_thread.ui.send(UiEvent::GuideUpdate {
-                                guide_progress: Some(gp),
-                                slot_matches,
-                                candidate_raw,
-                                stage_manual: Some(stage_manual),
-                                refreshed: refreshed.map(Box::new),
-                            });
-                        }
-                        Ok((None, _, _, _)) => {
-                            rt_thread.ui.send(UiEvent::GuideStatus {
-                                loading: false,
-                                source: Some(trimmed),
-                                status: None,
-                                error: Some(
-                                    "Guide loaded but contained no passive tree, skills, or gear."
-                                        .to_string(),
-                                ),
-                                stage_manual: None,
-                            });
-                        }
-                        Err(err_msg) => {
-                            rt_thread.ui.send(UiEvent::GuideStatus {
-                                loading: false,
-                                source: Some(trimmed),
-                                status: None,
-                                error: Some(err_msg),
-                                stage_manual: None,
-                            });
-                        }
+                        let err_msg = e.to_string();
+                        eprintln!(
+                            "Warning: background guide fetch failed for {trimmed}: {err_msg}"
+                        );
+                        rt_thread.guide_fetch.record_failure(&trimmed);
+                        rt_thread.ui.send(UiEvent::GuideStatus {
+                            loading: false,
+                            source: Some(trimmed),
+                            status: None,
+                            error: Some(err_msg),
+                            stage_manual: None,
+                            generation: Some(fetch_gen),
+                        });
                     }
                 }
-                Err(e) => {
-                    if !lease.is_current() {
-                        return;
-                    }
-                    let still_desired = {
-                        let eng = lock_engine(&engine);
-                        eng.active_profile()
-                            .guide_source
-                            .as_deref()
-                            .map(str::trim)
-                            == Some(trimmed.as_str())
-                    };
-                    if !still_desired {
-                        if lease.is_current() {
-                            rt_thread.ui.send(UiEvent::GuideStatus {
-                                loading: false,
-                                source: None,
-                                status: None,
-                                error: None,
-                                stage_manual: None,
-                            });
-                        }
-                        return;
-                    }
-                    if !lease.is_current() {
-                        return;
-                    }
-                    let err_msg = e.to_string();
-                    eprintln!("Warning: background guide fetch failed for {trimmed}: {err_msg}");
-                    rt_thread.guide_fetch.record_failure(&trimmed);
-                    rt_thread.ui.send(UiEvent::GuideStatus {
+            }));
+            if let Err(payload) = run {
+                let msg = panic_payload_message(payload.as_ref());
+                eprintln!("Error: guide-fetch panicked for {trimmed_panic}: {msg}");
+                rt_panic.guide_fetch.record_failure(&trimmed_panic);
+                if rt_panic.guide_fetch.is_current(fetch_gen) {
+                    rt_panic.ui.send(UiEvent::GuideStatus {
                         loading: false,
-                        source: Some(trimmed),
+                        source: Some(trimmed_panic),
                         status: None,
-                        error: Some(err_msg),
+                        error: Some(format!("Guide loader failed: {msg}")),
                         stage_manual: None,
+                        generation: Some(fetch_gen),
                     });
                 }
             }
-            trim_process_heap();
+            maybe_trim_process_heap();
         });
     if let Err(e) = spawned {
         eprintln!("Warning: failed to spawn background guide fetch thread: {e}");
@@ -246,6 +292,7 @@ pub(crate) fn spawn_background_guide_fetch_with_item(
             status: None,
             error: Some(format!("Failed to start guide loader: {e}")),
             stage_manual: None,
+            generation: Some(fetch_gen),
         });
     }
 }
@@ -255,10 +302,14 @@ pub(crate) fn reload_config_and_notify_ui(
     price_svc: Option<&PriceService>,
     rt: &DaemonRuntime,
 ) -> bool {
+    if !eng.config_stamp_changed() {
+        return false;
+    }
     let prev_ui = eng.config.ui.clone();
     let prev_src = eng.loaded_guide_source().map(str::to_string);
-    let prev_stage = eng.current_guide_progress().map(|g| g.active_stage_index);
+    let prev_stage = eng.current_guide_stage_index();
     if eng.reload_config_if_changed() {
+        rt.bump_config_revision();
         rt.live_sync.publish_config(&eng.config);
         if let Some(svc) = price_svc {
             svc.update_config(&eng.config.price);
@@ -267,9 +318,9 @@ pub(crate) fn reload_config_and_notify_ui(
             rt.ui.send(UiEvent::ReloadUiConfig(eng.config.ui.clone()));
         }
         let new_src = eng.loaded_guide_source().map(str::to_string);
-        let new_gp = eng.current_guide_progress();
-        let new_stage = new_gp.as_ref().map(|g| g.active_stage_index);
+        let new_stage = eng.current_guide_stage_index();
         if new_src != prev_src || new_stage != prev_stage {
+            let new_gp = eng.current_guide_progress();
             let stage_manual = eng.active_profile().guide_stage.is_some();
             rt.ui.send(UiEvent::GuideUpdate {
                 guide_progress: new_gp,
@@ -277,6 +328,7 @@ pub(crate) fn reload_config_and_notify_ui(
                 candidate_raw: String::new(),
                 stage_manual: Some(stage_manual),
                 refreshed: None,
+                generation: None,
             });
         }
         true
@@ -293,17 +345,21 @@ pub(crate) fn sync_engine_after_ui_self_persist(
     price_svc: Option<&PriceService>,
     rt: &DaemonRuntime,
 ) -> bool {
+    if !eng.config_stamp_changed() {
+        return false;
+    }
     let prev_src = eng.loaded_guide_source().map(str::to_string);
-    let prev_stage = eng.current_guide_progress().map(|g| g.active_stage_index);
+    let prev_stage = eng.current_guide_stage_index();
     if eng.reload_config_if_changed() {
+        rt.bump_config_revision();
         rt.live_sync.publish_config(&eng.config);
         if let Some(svc) = price_svc {
             svc.update_config(&eng.config.price);
         }
         let new_src = eng.loaded_guide_source().map(str::to_string);
-        let new_gp = eng.current_guide_progress();
-        let new_stage = new_gp.as_ref().map(|g| g.active_stage_index);
+        let new_stage = eng.current_guide_stage_index();
         if new_src != prev_src || new_stage != prev_stage {
+            let new_gp = eng.current_guide_progress();
             let stage_manual = eng.active_profile().guide_stage.is_some();
             rt.ui.send(UiEvent::GuideUpdate {
                 guide_progress: new_gp,
@@ -311,6 +367,7 @@ pub(crate) fn sync_engine_after_ui_self_persist(
                 candidate_raw: String::new(),
                 stage_manual: Some(stage_manual),
                 refreshed: None,
+                generation: None,
             });
         }
         true
@@ -362,12 +419,10 @@ pub(crate) fn resolve_active_league_cached(
     resolved
 }
 
-pub(crate) fn resolve_active_league(
+pub(crate) fn resolve_active_league_no_reload(
     eng: &mut PobEngine,
     price_svc: Option<&PriceService>,
-    rt: &DaemonRuntime,
 ) -> String {
-    reload_config_and_notify_ui(eng, price_svc, rt);
     if let Some(ref l) = eng.config.price.league {
         let trimmed = l.trim();
         if !trimmed.is_empty() {
@@ -388,6 +443,15 @@ pub(crate) fn resolve_active_league(
         sync_shared_economy_into(eng, psvc, &out);
     }
     out
+}
+
+pub(crate) fn resolve_active_league(
+    eng: &mut PobEngine,
+    price_svc: Option<&PriceService>,
+    rt: &DaemonRuntime,
+) -> String {
+    reload_config_and_notify_ui(eng, price_svc, rt);
+    resolve_active_league_no_reload(eng, price_svc)
 }
 
 pub(crate) fn attach_sell_policy(
@@ -412,7 +476,7 @@ pub(crate) fn attach_sell_policy(
     };
     let sd = price_svc.evaluate_sell(
         false,
-        Some(types::SlotDecision::Bad),
+        Some(crate::types::SlotDecision::Bad),
         &dummy_est,
         wealth.as_ref(),
         Some(price_cfg),
@@ -449,8 +513,9 @@ fn handle_control_connection(
     mut stream: UnixStream,
     engine: Arc<Mutex<PobEngine>>,
     price_svc: Arc<PriceService>,
-    craft_svc: Arc<Mutex<crate::craft::CraftService>>,
+    craft_svc: Arc<Mutex<DaemonCraftState>>,
     last_base_stats: Arc<Mutex<std::collections::HashMap<String, f64>>>,
+    price_dispatcher: PriceDispatcher,
     rt: DaemonRuntime,
 ) {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -534,7 +599,7 @@ fn handle_control_connection(
     let out_bytes: Vec<u8> = match action {
         "ping" => {
             let (v, pending_guide) = {
-                let mut eng = lock_engine(&engine);
+                let mut eng = rt.lock_engine_foreground(&engine);
                 reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
                 let v = eng.ping();
                 let pending = eng.pending_remote_guide_source();
@@ -661,7 +726,7 @@ fn handle_control_connection(
             let item_text = req.get("item_text").and_then(|v| v.as_str()).unwrap_or("");
             let slot = req.get("slot").and_then(|v| v.as_str()).unwrap_or("");
             let (v, equip_notify) = {
-                let mut eng = lock_engine(&engine);
+                let mut eng = rt.lock_engine_foreground(&engine);
                 match eng.equip_item(item_text, slot) {
                     Ok(v) => {
                         let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(true);
@@ -712,7 +777,10 @@ fn handle_control_connection(
                 let force_refresh = force_param.unwrap_or(!cfg_reloaded);
 
                 match desired_src {
-                    None => ReloadPlan::Cleared,
+                    None => {
+                        rt.guide_fetch.invalidate();
+                        ReloadPlan::Cleared
+                    }
                     Some(desired) => {
                         let already_loaded = !force_refresh
                             && eng.loaded_guide_source().map(str::trim) == Some(desired.as_str())
@@ -740,23 +808,25 @@ fn handle_control_connection(
                             candidate_raw: String::new(),
                             stage_manual: Some(sm),
                             refreshed: None,
+                            generation: None,
                         });
                     }
                     json!({ "ok": true, "guide": gp })
                 }
                 ReloadPlan::Cleared => {
-                    rt.guide_fetch.invalidate();
                     rt.ui.send(UiEvent::GuideUpdate {
                         guide_progress: None,
                         slot_matches: Vec::new(),
                         candidate_raw: String::new(),
                         stage_manual: Some(false),
                         refreshed: None,
+                        generation: None,
                     });
                     json!({ "ok": true, "guide": Value::Null })
                 }
                 ReloadPlan::Fetch { desired, force } => {
                     let lease = rt.guide_fetch.begin_rpc_fetch(&desired, force);
+                    let fetch_gen = lease.generation();
                     rt.ui.send(UiEvent::GuideStatus {
                         loading: true,
                         source: Some(desired.clone()),
@@ -767,6 +837,7 @@ fn handle_control_connection(
                         }),
                         error: None,
                         stage_manual: None,
+                        generation: Some(fetch_gen),
                     });
                     // Perform ALL network HTTP and file I/O completely unlocked!
                     let resp = match crate::guide::fetch_guide_unlocked(&desired, force) {
@@ -824,6 +895,7 @@ fn handle_control_connection(
                                                 candidate_raw: String::new(),
                                                 stage_manual: Some(sm),
                                                 refreshed: None,
+                                                generation: Some(fetch_gen),
                                             });
                                         }
                                         json!({ "ok": true, "guide": gp })
@@ -839,6 +911,7 @@ fn handle_control_connection(
                                                         .to_string(),
                                                 ),
                                                 stage_manual: None,
+                                                generation: Some(fetch_gen),
                                             });
                                         }
                                         json!({ "ok": true, "guide": Value::Null })
@@ -852,6 +925,7 @@ fn handle_control_connection(
                                                     status: None,
                                                     error: Some(msg.clone()),
                                                     stage_manual: None,
+                                                    generation: Some(fetch_gen),
                                                 });
                                             } else {
                                                 rt.ui.send(UiEvent::GuideStatus {
@@ -860,6 +934,7 @@ fn handle_control_connection(
                                                     status: None,
                                                     error: None,
                                                     stage_manual: None,
+                                                    generation: Some(fetch_gen),
                                                 });
                                             }
                                         }
@@ -889,6 +964,7 @@ fn handle_control_connection(
                                             status: None,
                                             error: Some(msg.clone()),
                                             stage_manual: None,
+                                            generation: Some(fetch_gen),
                                         });
                                     } else {
                                         rt.ui.send(UiEvent::GuideStatus {
@@ -897,6 +973,7 @@ fn handle_control_connection(
                                             status: None,
                                             error: None,
                                             stage_manual: None,
+                                            generation: Some(fetch_gen),
                                         });
                                     }
                                 }
@@ -904,7 +981,7 @@ fn handle_control_connection(
                             json!({ "ok": false, "error": msg })
                         }
                     };
-                    trim_process_heap();
+                    maybe_trim_process_heap();
                     resp
                 }
             };
@@ -929,7 +1006,7 @@ fn handle_control_connection(
                 br#"{"ok":false,"error":"missing item_text"}"#.to_vec()
             } else {
                 let (price_cfg, league, pending_guide) = {
-                    let mut eng = lock_engine(&engine);
+                    let mut eng = rt.lock_engine_foreground(&engine);
                     reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
                     let cfg = eng.config.price.clone();
                     let league = req
@@ -939,7 +1016,7 @@ fn handle_control_connection(
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
                         .unwrap_or_else(|| {
-                            resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt)
+                            resolve_active_league_no_reload(&mut eng, Some(price_svc.as_ref()))
                         });
                     let pending = eng.pending_remote_guide_source();
                     (cfg, league, pending)
@@ -977,10 +1054,10 @@ fn handle_control_connection(
             let show_ui = req.get("show_ui").and_then(|v| v.as_bool()).unwrap_or(true);
             if crate::maps::is_tablet_or_relic(item_text) {
                 let (price_cfg, league, sync_info, build_name, archetype_report) = {
-                    let mut eng = lock_engine(&engine);
+                    let mut eng = rt.lock_engine_foreground(&engine);
                     reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
                     let cfg = eng.config.price.clone();
-                    let lg = resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt);
+                    let lg = resolve_active_league_no_reload(&mut eng, Some(price_svc.as_ref()));
                     (
                         cfg,
                         lg,
@@ -1023,15 +1100,16 @@ fn handle_control_connection(
                         archetype_report,
                         ..Default::default()
                     };
-                    let envelope = types::ComparisonEnvelope {
-                        result: res.clone(),
-                        tablet_relic: Some(tr_report.clone()),
+                    let envelope = ComparisonEnvelopeRef {
+                        result: &res,
+                        tablet_relic: Some(&tr_report),
                     };
                     let bytes = serde_json::to_vec(&envelope).unwrap_or_else(|e| {
                         serde_json::to_vec(&json!({ "ok": false, "error": e.to_string() }))
                             .unwrap_or_default()
                     });
                     if show_ui {
+                        price_dispatcher.cancel_pending();
                         rt.ui.send(UiEvent::TabletRelicScanned {
                             raw_text: item_text.to_string(),
                             report: Box::new(tr_report),
@@ -1049,7 +1127,7 @@ fn handle_control_connection(
                 br#"{"ok":false,"ignored":true}"#.to_vec()
             } else {
                 let (mut res, price_cfg, league, pending_guide) = {
-                    let mut eng = lock_engine(&engine);
+                    let mut eng = rt.lock_engine_foreground(&engine);
                     reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
                     let pre_league =
                         resolve_league_with_hint(&eng.config.price, eng.cached_character_league());
@@ -1058,17 +1136,25 @@ fn handle_control_connection(
                     let price_cfg = eng.config.price.clone();
                     let league = if !res.character.last_league.trim().is_empty() {
                         let lg = resolve_league_with_hint(&price_cfg, &res.character.last_league);
-                        sync_shared_economy_into(&mut eng, price_svc.as_ref(), &lg);
+                        if !lg.eq_ignore_ascii_case(&pre_league) {
+                            sync_shared_economy_into(&mut eng, price_svc.as_ref(), &lg);
+                        }
                         lg
                     } else {
-                        resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt)
+                        let lg = resolve_active_league_no_reload(&mut eng, None);
+                        if !lg.eq_ignore_ascii_case(&pre_league) {
+                            sync_shared_economy_into(&mut eng, price_svc.as_ref(), &lg);
+                        }
+                        lg
                     };
                     let pending = eng.pending_remote_guide_source();
                     (res, price_cfg, league, pending)
                 };
                 if !res.base_stats.is_empty() {
-                    *last_base_stats.lock().unwrap_or_else(|e| e.into_inner()) =
-                        res.base_stats.clone();
+                    let mut guard = last_base_stats.lock().unwrap_or_else(|e| e.into_inner());
+                    if res.reloaded_build || guard.is_empty() {
+                        *guard = res.base_stats.clone();
+                    }
                 }
                 if let Some(src) = pending_guide {
                     spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
@@ -1097,6 +1183,7 @@ fn handle_control_connection(
                         .unwrap_or_default()
                 });
                 if show_ui {
+                    price_dispatcher.cancel_pending();
                     rt.ui.send(UiEvent::Show {
                         result: Box::new(res),
                         price_gen: None,
@@ -1118,8 +1205,9 @@ fn handle_control_connection(
 pub(crate) fn spawn_control_socket(
     engine: Arc<Mutex<PobEngine>>,
     price_svc: Arc<PriceService>,
-    craft_svc: Arc<Mutex<crate::craft::CraftService>>,
+    craft_svc: Arc<Mutex<DaemonCraftState>>,
     last_base_stats: Arc<Mutex<std::collections::HashMap<String, f64>>>,
+    price_dispatcher: PriceDispatcher,
     rt: DaemonRuntime,
 ) {
     let sock_path = runtime_sock_path();
@@ -1145,16 +1233,36 @@ pub(crate) fn spawn_control_socket(
                     return;
                 }
             };
+            let Some(guard) = SocketGuard::from_bound_path(sock_path.clone()) else {
+                eprintln!(
+                    "control-socket: bound path {:?} is missing or not a Unix socket; aborting",
+                    sock_path
+                );
+                drop(listener);
+                return;
+            };
             if let Err(e) = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)) {
-                eprintln!("warning: failed to chmod 0600 {:?}: {e}", sock_path);
+                eprintln!(
+                    "error: failed to chmod 0600 {:?}: {e}; refusing to listen",
+                    sock_path
+                );
+                drop(listener);
+                drop(guard);
+                return;
             }
-            if let Some(guard) = SocketGuard::from_bound_path(sock_path.clone())
-                && !rt.register_socket_guard_unless_shutdown(guard)
-            {
+            if !rt.register_socket_guard_unless_shutdown(guard) {
                 drop(listener);
                 return;
             }
             println!("poe2-pob-overlay listening on {:?}", sock_path);
+
+            let worker_pool = LazyWorkerPool::new(
+                "socket-conn",
+                worker_stack_medium(),
+                MAX_SOCKET_CONNS,
+                Duration::from_secs(30),
+                rt.shutdown.clone(),
+            );
 
             loop {
                 if rt.shutdown.is_requested() {
@@ -1175,6 +1283,15 @@ pub(crate) fn spawn_control_socket(
                 if rt.shutdown.is_requested() {
                     break;
                 }
+                #[cfg(unix)]
+                if let Some(peer_uid) = poe2_core::platform::unix_stream_peer_uid(&stream)
+                    && peer_uid != poe2_core::platform::current_euid()
+                {
+                    eprintln!(
+                        "control-socket: rejecting connection from unexpected peer UID {peer_uid}"
+                    );
+                    continue;
+                }
                 let Some(permit) = rt.socket_permits.try_acquire(MAX_SOCKET_CONNS) else {
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
                     let _ = stream.write_all(
@@ -1186,16 +1303,13 @@ pub(crate) fn spawn_control_socket(
                 let psvc = price_svc.clone();
                 let csvc = craft_svc.clone();
                 let lbs = last_base_stats.clone();
+                let pdisp = price_dispatcher.clone();
                 let conn_rt = rt.clone();
-                let spawned = thread::Builder::new()
-                    .name("socket-conn".to_string())
-                    .stack_size(worker_stack_medium())
-                    .spawn(move || {
-                        let _permit = permit;
-                        handle_control_connection(stream, eng, psvc, csvc, lbs, conn_rt);
-                    });
-                if let Err(e) = spawned {
-                    eprintln!("control-socket: failed to spawn connection thread: {e}");
+                if let Err(e) = worker_pool.execute(move || {
+                    let _permit = permit;
+                    handle_control_connection(stream, eng, psvc, csvc, lbs, pdisp, conn_rt);
+                }) {
+                    eprintln!("control-socket: failed to dispatch connection worker: {e}");
                 }
             }
         });
@@ -1287,7 +1401,7 @@ pub(crate) fn start_client_log_watcher(
                 if !settings.auto_sync {
                     open_reader = None;
                     pending_reason = None;
-                    if rt.shutdown.wait_timeout(Duration::from_secs(2)) {
+                    if rt.live_sync.wait_for_change(seen_rev, &rt.shutdown) {
                         break;
                     }
                     continue;
@@ -1404,7 +1518,7 @@ pub(crate) fn start_client_log_watcher(
                             }
                         }
                         last_sync = Some(Instant::now());
-                        trim_process_heap();
+                        maybe_trim_process_heap();
                     }
                 }
             }

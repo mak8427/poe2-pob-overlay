@@ -8,11 +8,12 @@ mod robust_stats;
 #[cfg(test)]
 mod tests;
 
-#[allow(unused_imports)]
-pub(crate) use extract_clipboard::{is_ignored_special_mod, parse_inline_req_level};
 pub use features::ItemFeatures;
-pub use market_blend::estimate_market_price;
-pub(crate) use metric_model::warm_learned_metric_model;
+pub use market_blend::{
+    estimate_market_price, estimate_market_price_owned, estimate_market_price_owned_with_scratch,
+    estimate_market_price_with_scratch,
+};
+pub use market_filter::EstScratch;
 pub use poe2_core::fmt::{format_age_hours, format_price_ex};
 pub use poe2_core::item_text::map_item_class_to_category;
 

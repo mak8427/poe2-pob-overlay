@@ -566,3 +566,92 @@ fn v4_parser_rejects_malformed_tree_bounds_and_cycles() {
     assert!(!check(mk_split(0, 1, 2, 0, -1, -1), 1));
     assert!(check(mk_split(0, 1, 2, 0, -1, -1), 2));
 }
+
+#[test]
+fn r5_3_explicit_trenchant_enchanter_headers_route_to_pure_exp_not_ench() {
+    let clip = "\
+Item Class: Bows
+Rarity: Rare
+Storm Horn
+Gemini Bow
+--------
+Item Level: 82
+--------
+{ Enchant Modifier — Attack }
+10% increased Attack Speed (enchant)
+--------
+{ Implicit Modifier — Attack }
+Bow Attacks fire an additional Arrow (implicit)
+--------
+{ Prefix Modifier \"Trenchant\" (Tier: 2) — Damage, Physical }
+145(135-154)% increased Physical Damage
+{ Prefix Modifier \"Enchanter's\" (Tier: 1) — Mana }
++85(80-95) to maximum Mana
+{ Suffix Modifier \"of Enchanting\" (Tier: 3) — Speed }
+18(16-19)% increased Attack Speed
+{ Fractured Prefix Modifier \"Trenchant\" (Tier: 1) — Damage, Physical }
+Adds 20(18-22) to 38(35-40) Physical Damage
+{ Desecrated Suffix Modifier \"of Enchanting\" (Tier: 2) — Critical }
++25(22-28)% to Critical Damage Bonus
+{ Forgemarked Prefix Modifier \"Enchanter's\" (Tier: 1) — Elemental }
+Adds 15(12-18) to 30(28-34) Fire Damage
+{ Rune Modifier }
+20% increased Physical Damage (rune)";
+
+    let ext = extract_v3_from_clipboard(clip, "weapon.bow", "Rare", "Storm Horn", "Gemini Bow")
+        .expect("bow extract");
+    assert_eq!(
+        ext.pure_exp_mods,
+        vec![
+            "145% increased Physical Damage",
+            "+85 to maximum Mana",
+            "18% increased Attack Speed",
+        ],
+        "Trenchant / Enchanter's / of Enchanting explicit headers must route to pure_exp_mods"
+    );
+    assert_eq!(ext.ench_mods, vec!["10% increased Attack Speed (enchant)"]);
+    assert_eq!(
+        ext.imp_mods,
+        vec!["Bow Attacks fire an additional Arrow (implicit)"]
+    );
+    assert_eq!(
+        ext.frac_mods,
+        vec!["Adds 20 to 38 Physical Damage", "Adds 15 to 30 Fire Damage",]
+    );
+    assert_eq!(ext.desec_mods, vec!["+25% to Critical Damage Bonus"]);
+    assert_eq!(ext.rune_mods, vec!["20% increased Physical Damage (rune)"]);
+    assert!(ext.is_forgemarked);
+}
+
+#[test]
+fn r5_7b_9b_and_p10_2_trade_forgemarked_jewel_sockets_and_fast_ref_divine() {
+    let ref_fast = model_ref_divine_ex().expect("fast header ref_divine_ex");
+    let m = model_v3().expect("model loads");
+    assert_eq!(ref_fast.to_bits(), m.ref_divine_ex.to_bits());
+
+    // Forgemarked domain/flag + all 4 jewel socket markers must match bit-for-bit between JSON & DTO
+    let item_val = serde_json::json!({
+        "name": "Ember Guard",
+        "baseType": "Silk Robe",
+        "ilvl": 82,
+        "frameType": 2,
+        "identified": true,
+        "sockets": [
+            { "type": "S" },
+            { "type": "jewel" },
+            { "type": "J" },
+            { "attr": "J" },
+            { "sColour": "J" }
+        ],
+        "explicitMods": [
+            { "description": "+110 to maximum Life", "flags": { "forgemarked": true } },
+            { "description": "+40% to Fire Resistance", "domain": "forgemarked" },
+            "30% increased Energy Shield"
+        ]
+    });
+    let dto: TradeFetchItemDto = serde_json::from_value(item_val.clone()).unwrap();
+    let p_val = evaluate_v3_from_trade_json(&item_val, "armour.chest").unwrap();
+    let p_dto = evaluate_v3_from_trade_item_dto(&dto, "armour.chest", V3EvalMode::Full).unwrap();
+    assert_eq!(p_dto.q50_ln.to_bits(), p_val.q50_ln.to_bits());
+    assert_eq!(p_dto.nat_q50_ln.to_bits(), p_val.nat_q50_ln.to_bits());
+}

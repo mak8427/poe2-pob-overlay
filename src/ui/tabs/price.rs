@@ -705,13 +705,18 @@ fn build_comps_section(
 
     for comp in shown {
         let is_rejected = comp.rejected_reason.is_some();
-        let row = GtkBox::new(Orientation::Vertical, 1);
+        let row = GtkBox::new(Orientation::Horizontal, 6);
         row.add_css_class("comp-row");
         if is_rejected {
             row.add_css_class("comp-rejected");
         } else if comp.is_instant {
             row.add_css_class("comp-instant");
         }
+
+        // Non-overlapping info box owns the listing tooltip while the optional `↗` button
+        // sits as a sibling on the right (R10-4: no nested tooltip triggers).
+        let info_box = GtkBox::new(Orientation::Vertical, 1);
+        info_box.set_hexpand(true);
 
         let top = GtkBox::new(Orientation::Horizontal, 6);
 
@@ -759,33 +764,7 @@ fn build_comps_section(
         age_lbl.set_hexpand(true);
         age_lbl.set_xalign(1.0);
         top.append(&age_lbl);
-
-        if let Some(url) = comp
-            .listing_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|u| !u.is_empty())
-        {
-            let open_btn = Button::with_label("↗");
-            open_btn.add_css_class("comp-open-btn");
-            open_btn.set_valign(Align::Center);
-            open_btn.set_focusable(false);
-            tips.attach(
-                &open_btn,
-                RichTooltip::new(
-                    "Inspect Exact Listing on Trade",
-                    "control",
-                    "Opens this specific seller's listing on the official PoE 2 Trade site so you can view its full mods, rolls, sockets, and buyout.",
-                )
-                .keywords(&["instant_buyout", "fair_value"]),
-            );
-            let url_owned = url.to_string();
-            let ui_open = ui.clone();
-            open_btn.connect_clicked(move |_| ui_open.request_open_url(url_owned.clone()));
-            top.append(&open_btn);
-        }
-
-        row.append(&top);
+        info_box.append(&top);
 
         let stat_line = match (comp.base_type.trim(), comp.summary.trim()) {
             ("", "") => None,
@@ -799,7 +778,7 @@ fn build_comps_section(
             sl.set_xalign(0.0);
             sl.set_wrap(true);
             sl.set_max_width_chars(62);
-            row.append(&sl);
+            info_box.append(&sl);
         }
 
         if let Some(reason) = comp
@@ -813,11 +792,39 @@ fn build_comps_section(
             rl.set_xalign(0.0);
             rl.set_wrap(true);
             rl.set_max_width_chars(62);
-            row.append(&rl);
+            info_box.append(&rl);
         }
 
         let comp_owned = comp.clone();
-        tips.attach_dynamic(&row, move || Some(explain_comp_listing(&comp_owned, rate)));
+        tips.attach_dynamic(&info_box, move || {
+            Some(explain_comp_listing(&comp_owned, rate))
+        });
+        row.append(&info_box);
+
+        if let Some(url) = comp
+            .listing_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            let open_btn = Button::with_label("↗");
+            open_btn.add_css_class("comp-open-btn");
+            open_btn.set_valign(Align::Start);
+            open_btn.set_focusable(false);
+            tips.attach_lazy(&open_btn, || {
+                RichTooltip::new(
+                    "Inspect Exact Listing on Trade",
+                    "control",
+                    "Opens this specific seller's listing on the official PoE 2 Trade site so you can view its full mods, rolls, sockets, and buyout.",
+                )
+                .keywords(&["instant_buyout", "fair_value"])
+            });
+            let url_owned = url.to_string();
+            let ui_open = ui.clone();
+            open_btn.connect_clicked(move |_| ui_open.request_open_url(url_owned.clone()));
+            row.append(&open_btn);
+        }
+
         list_box.append(&row);
     }
 
@@ -874,7 +881,7 @@ pub(crate) fn build_price_body(
         fetch_btn.add_css_class("equip-btn");
         fetch_btn.add_css_class("price-action-btn");
         fetch_btn.add_css_class("trade-btn");
-        tips.attach(&fetch_btn, explain_control("act_reprice", None));
+        tips.attach_lazy_key(&fetch_btn, |k| explain_control(k, None), "act_reprice");
         let raw_c = res.candidate_raw.clone();
         let ui_fetch = ui.clone();
         fetch_btn.connect_clicked(move |_| {
@@ -1136,7 +1143,7 @@ pub(crate) fn build_price_body(
                 trade_btn.add_css_class("equip-btn");
                 trade_btn.add_css_class("price-trade-btn");
                 trade_btn.add_css_class("trade-btn");
-                tips.attach(&trade_btn, explain_control("act_open_trade", None));
+                tips.attach_lazy_key(&trade_btn, |k| explain_control(k, None), "act_open_trade");
                 let url_owned = url.to_string();
                 let ui_open = ui.clone();
                 trade_btn.connect_clicked(move |_| ui_open.request_open_url(url_owned.clone()));
@@ -1831,7 +1838,7 @@ pub(crate) fn build_price_body(
         if draft_snap.same_base {
             base_btn.add_css_class("filter-pill-on");
         }
-        tips.attach(&base_btn, explain_control("opt_same_base", None));
+        tips.attach_lazy_key(&base_btn, |k| explain_control(k, None), "opt_same_base");
         {
             let draft_c = Rc::clone(&draft_store);
             let raw_c = res.candidate_raw.clone();
@@ -1856,7 +1863,7 @@ pub(crate) fn build_price_body(
         if draft_snap.instant_only {
             inst_btn.add_css_class("filter-pill-on");
         }
-        tips.attach(&inst_btn, explain_control("opt_instant", None));
+        tips.attach_lazy_key(&inst_btn, |k| explain_control(k, None), "opt_instant");
         {
             let draft_c = Rc::clone(&draft_store);
             let raw_c = res.candidate_raw.clone();
@@ -1881,7 +1888,7 @@ pub(crate) fn build_price_body(
         if draft_snap.match_corrupted {
             corr_btn.add_css_class("filter-pill-on");
         }
-        tips.attach(&corr_btn, explain_control("opt_corrupted", None));
+        tips.attach_lazy_key(&corr_btn, |k| explain_control(k, None), "opt_corrupted");
         {
             let draft_c = Rc::clone(&draft_store);
             let raw_c = res.candidate_raw.clone();
@@ -1908,7 +1915,7 @@ pub(crate) fn build_price_body(
         let roll_lbl = Label::new(Some("Roll:"));
         roll_lbl.add_css_class("price-opt-lbl");
         roll_lbl.set_valign(Align::Center);
-        tips.attach(&roll_lbl, explain_control("opt_roll", None));
+        tips.attach_lazy_key(&roll_lbl, |k| explain_control(k, None), "opt_roll");
         opt_row.append(&roll_lbl);
 
         const ROLL_STEPS: [(f64, &str); 3] = [(0.75, "75%"), (0.85, "85%"), (0.95, "95%")];
@@ -1929,7 +1936,7 @@ pub(crate) fn build_price_body(
             if i == active_roll_idx {
                 rb.add_css_class("filter-pill-on");
             }
-            tips.attach(&rb, explain_control("opt_roll", None));
+            tips.attach_lazy_key(&rb, |k| explain_control(k, None), "opt_roll");
             opt_row.append(&rb);
             roll_btns.push((ratio, rb));
         }
@@ -2003,7 +2010,7 @@ pub(crate) fn build_price_body(
     reprice_btn.add_css_class("price-action-btn");
     reprice_btn.add_css_class("trade-btn");
     reprice_btn.set_valign(Align::Center);
-    tips.attach(&reprice_btn, explain_control("act_reprice", None));
+    tips.attach_lazy_key(&reprice_btn, |k| explain_control(k, None), "act_reprice");
     {
         let ui_c = ui.clone();
         let raw_c = res.candidate_raw.clone();
@@ -2027,7 +2034,7 @@ pub(crate) fn build_price_body(
         trade_btn.add_css_class("price-trade-btn");
         trade_btn.add_css_class("trade-btn");
         trade_btn.set_valign(Align::Center);
-        tips.attach(&trade_btn, explain_control("act_open_trade", None));
+        tips.attach_lazy_key(&trade_btn, |k| explain_control(k, None), "act_open_trade");
         let url_owned = url.to_string();
         let raw_open = res.candidate_raw.clone();
         let league_open = p.league.clone();

@@ -10,7 +10,9 @@ use super::pool_index::{
     pool_entry_to_target_spec, short_target_label, suggest_extra_targets_from_index,
 };
 use super::risk_format::{item_can_be_locked, slot_short_code};
-use super::state::{CraftEvalContext, CraftPoolFilter, CraftSubTab, CraftUiState, PinnedCraftPlan};
+use super::state::{
+    CraftEvalContext, CraftPoolFilter, CraftSubTab, CraftUiState, PinnedCraftPlan, PlanLeftHandle,
+};
 use super::{
     craft_section_header, provenance_tip_summary, provenance_ui_meta, wrap_craft_scroll_scaled,
 };
@@ -29,6 +31,44 @@ use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Button, Grid, Label, Orientation};
 use std::cell::RefCell;
 use std::rc::Rc;
+
+/// Refreshes ONLY the mounted Plan & Risk left column in-place (P9-8), returning `true` when
+/// the WeakRef is live and matches `expected_raw` (or `None` to match any mounted plan).
+pub(crate) fn try_refresh_plan_left_in_place(
+    craft_state: &Rc<RefCell<CraftUiState>>,
+    expected_raw: Option<&str>,
+    ui: OverlayUi,
+) -> bool {
+    let handle = {
+        let st = craft_state.borrow();
+        let Some(ref h) = st.plan_left_box else {
+            return false;
+        };
+        if let Some(raw) = expected_raw
+            && h.candidate_raw != raw
+        {
+            return false;
+        }
+        h.clone()
+    };
+    let Some(left_box) = handle.left_box.upgrade() else {
+        return false;
+    };
+    handle.tips.hide_all();
+    populate_plan_left_column(
+        &left_box,
+        &handle.candidate_raw,
+        &handle.slot_name,
+        handle.report,
+        handle.eval_ctx,
+        &handle.wallet,
+        handle.div_rate,
+        ui,
+        Rc::clone(craft_state),
+        &handle.tips,
+    );
+    true
+}
 
 #[allow(clippy::too_many_arguments)]
 fn populate_plan_left_column(
@@ -90,8 +130,7 @@ fn populate_plan_left_column(
     let pick_btn = Button::with_label("+ Pick from Pool");
     pick_btn.add_css_class("craft-mini-btn");
     pick_btn.set_valign(Align::Center);
-    tips.attach(
-        &pick_btn,
+    tips.attach_lazy(&pick_btn, || {
         RichTooltip::new(
             "Pick Target Mods from Pool",
             "control",
@@ -101,8 +140,8 @@ fn populate_plan_left_column(
             "Tip",
             "⚒ Select up to **4 targets** for the [[craft_mdp_plan|Craft Planner]] to optimize together.",
         )
-        .keywords(&["craft_mdp_plan"]),
-    );
+        .keywords(&["craft_mdp_plan"])
+    });
     {
         let st_c = Rc::clone(&craft_state);
         let ui_c = ui.clone();
@@ -322,8 +361,7 @@ fn populate_plan_left_column(
     });
     solve_btn.add_css_class("craft-expand-btn");
     solve_btn.set_sensitive(!plan_loading && !selected_targets.is_empty() && report.craftable);
-    tips.attach(
-        &solve_btn,
+    tips.attach_lazy(&solve_btn, || {
         RichTooltip::new(
             "Solve Multi-Step Craft Plan",
             "control",
@@ -333,8 +371,8 @@ fn populate_plan_left_column(
             "What You Get",
             "⚒ Optimal [[craft_mdp_plan|branching recipe]] with Hit and Miss recovery steps\n◈ 10,000-trial [[mc_percentiles|cost percentiles]] (p10 / p50 / p90) and [[budget_survival_dp|budget odds]]",
         )
-        .keywords(&["craft_mdp_plan", "mc_percentiles", "budget_survival_dp"]),
-    );
+        .keywords(&["craft_mdp_plan", "mc_percentiles", "budget_survival_dp"])
+    });
     {
         let ui_c = ui.clone();
         let st_c = Rc::clone(&craft_state);
@@ -461,8 +499,7 @@ fn populate_plan_left_column(
 
         let bench_btn = Button::with_label("Test in Virtual Bench");
         bench_btn.add_css_class("drawer-act-btn");
-        tips.attach(
-            &bench_btn,
+        tips.attach_lazy(&bench_btn, || {
             RichTooltip::new(
                 "Test Plan in Virtual Bench",
                 "control",
@@ -472,8 +509,8 @@ fn populate_plan_left_column(
                 "Why Test First",
                 "⚒ Roll real PoE 2 mod pools with **50-step Undo** and zero currency spent\n⚔ Run **PoB Diff** to check live [[combo_dps|DPS]] and [[ehp|EHP]] changes",
             )
-            .keywords(&["virtual_craft_bench", "combo_dps", "ehp"]),
-        );
+            .keywords(&["virtual_craft_bench", "combo_dps", "ehp"])
+        });
         {
             let st_c = Rc::clone(&craft_state);
             let rep_c = Rc::clone(&report);
@@ -496,8 +533,7 @@ fn populate_plan_left_column(
             "Pin Plan to Compact"
         });
         pin_btn.add_css_class("craft-expand-btn");
-        tips.attach(
-            &pin_btn,
+        tips.attach_lazy(&pin_btn, || {
             RichTooltip::new(
                 "Pin Plan to Compact Craft",
                 "control",
@@ -507,8 +543,8 @@ fn populate_plan_left_column(
                 "Mid-Craft Tracking",
                 "✓ Detects added or removed mods each time you copy this item\n⚒ Shows **Hit**, **Miss**, or **Bricked** and your next [[craft_mdp_plan|plan step]]",
             )
-            .keywords(&["craft_mdp_plan"]),
-        );
+            .keywords(&["craft_mdp_plan"])
+        });
         {
             let st_c = Rc::clone(&craft_state);
             let plan_c = Rc::clone(plan);
@@ -578,6 +614,16 @@ pub(super) fn build_plan_and_risk_subtab(
     // ── Left Column (~55%): Targets, Solve Controls, Craft-vs-Buy, 10k MC Bar, Recipe ──
     let left = GtkBox::new(Orientation::Vertical, 4);
     left.set_hexpand(true);
+    craft_state.borrow_mut().plan_left_box = Some(PlanLeftHandle {
+        left_box: left.downgrade(),
+        candidate_raw: candidate_raw.to_string(),
+        slot_name: slot_name.to_string(),
+        report: Rc::clone(&report),
+        eval_ctx,
+        wallet: wallet.clone(),
+        div_rate,
+        tips: tips.clone(),
+    });
     populate_plan_left_column(
         &left,
         candidate_raw,

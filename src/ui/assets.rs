@@ -358,7 +358,18 @@ fn emblem_index(name: &str) -> Option<usize> {
 /// Corruption, Abyssal Desecration, Liquid Emotion Anoint, Elemental Ward, Life/ES Vitality),
 /// otherwise the matching category emblem.
 pub(crate) fn tooltip_emblem_for(category: &str, title: &str) -> &'static str {
-    let low = title.to_ascii_lowercase();
+    let mut stack = [0u8; 128];
+    let owned: String;
+    let low: &str = if title.len() <= stack.len() {
+        for (dst, &src) in stack[..title.len()].iter_mut().zip(title.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        // Lowercasing ASCII uppercase bytes in valid UTF-8 always preserves UTF-8 validity.
+        std::str::from_utf8(&stack[..title.len()]).unwrap_or("")
+    } else {
+        owned = title.to_ascii_lowercase();
+        &owned
+    };
     if low.contains("whittl")
         || low.contains("erasure")
         || low.contains("sinistral")
@@ -513,13 +524,52 @@ pub(crate) fn materialize_into(dir: &Path) -> io::Result<usize> {
     Ok(written)
 }
 
+/// Deterministic manifest stamp covering [`CACHE_SUBDIR`], asset count, and exact embedded
+/// content bytes (FNV-1a 64-bit) so warm startups validate the entire SVG cache with a single
+/// small file read instead of opening and reading all 51 SVGs.
+fn asset_manifest_stamp() -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (name, bytes) in ASSETS {
+        for &b in name.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        for &b in *bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xfe;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("v1:{CACHE_SUBDIR}:{}:{h:016x}\n", ASSETS.len())
+}
+
 /// Lazily materialized asset directory (once per process). `None` if the cache is unusable.
 fn asset_dir() -> Option<&'static Path> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
         let dir = cache_root()?.join(APP_CACHE_DIR).join(CACHE_SUBDIR);
+        let manifest_path = dir.join(".manifest");
+        let stamp = asset_manifest_stamp();
+        if fs::read_to_string(&manifest_path)
+            .ok()
+            .is_some_and(|s| s == stamp)
+            && dir.join(ASSETS[0].0).is_file()
+            && dir.join(ASSETS[ASSETS.len() - 1].0).is_file()
+        {
+            return Some(dir);
+        }
         match materialize_into(&dir) {
-            Ok(_) => Some(dir),
+            Ok(_) => {
+                let _ = atomic_write_file_with(
+                    &manifest_path,
+                    stamp.as_bytes(),
+                    AtomicWriteOptions::CACHE,
+                );
+                Some(dir)
+            }
             Err(e) => {
                 eprintln!(
                     "[assets] cannot materialize HUD assets into {}: {e}",
@@ -532,15 +582,27 @@ fn asset_dir() -> Option<&'static Path> {
     .as_deref()
 }
 
-/// Absolute path of a materialized asset (only for known embedded names).
+/// Fast check whether the embedded SVG asset cache is materialized and usable.
+pub(crate) fn is_materialized() -> bool {
+    asset_dir().is_some()
+}
+
+/// Absolute path of a materialized asset (only for known embedded names). Lazily repairs a
+/// single missing file if it was deleted after the `.manifest` stamp was written.
 pub(crate) fn asset_path(name: &str) -> Option<PathBuf> {
-    embedded(name)?;
+    let bytes = embedded(name)?;
     let p = asset_dir()?.join(name);
-    p.is_file().then_some(p)
+    if p.is_file() {
+        return Some(p);
+    }
+    atomic_write_file_with(&p, bytes, AtomicWriteOptions::CACHE)
+        .ok()
+        .and_then(|()| p.is_file().then_some(p))
 }
 
 /// RFC 3986 `file://` URI with every byte outside the unreserved set (and `/`) percent-encoded,
 /// so it is safe inside a GTK CSS `url("…")` string.
+#[cfg(test)]
 pub(crate) fn file_uri(path: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -571,11 +633,6 @@ pub(crate) fn file_uri(path: &Path) -> String {
         out.push_str(s);
     }
     out
-}
-
-/// Escaped `file:///…` URI for GTK4 CSS `background-image: url("…")`.
-pub(crate) fn asset_uri(name: &str) -> Option<String> {
-    asset_path(name).map(|p| file_uri(&p))
 }
 
 thread_local! {
@@ -702,7 +759,7 @@ pub(crate) fn currency_orb_for(ex: f64, divine_ex_rate: f64) -> &'static str {
 /// Header plate accent for an item rarity (`waystone` is passed explicitly by the caller).
 pub(crate) fn plate_variant(rarity: &str) -> &'static str {
     let trimmed = rarity.trim();
-    if trimmed.eq_ignore_ascii_case("unique") {
+    if trimmed.eq_ignore_ascii_case("unique") || trimmed.eq_ignore_ascii_case("relic") {
         "unique"
     } else if trimmed.eq_ignore_ascii_case("rare") {
         "rare"
@@ -750,6 +807,32 @@ pub(crate) fn validate_cdn_url(url: &str) -> Option<&'static str> {
     };
     if !path.bytes().all(safe) {
         return None;
+    }
+    // Validate every `%XX` escape: require two ASCII hex digits and reject encoded `.`, `/`,
+    // `\`, and ASCII control bytes (< 0x20 or 0x7F) to block percent-encoded path traversal.
+    let pbytes = path.as_bytes();
+    let mut i = 0;
+    while i < pbytes.len() {
+        if pbytes[i] == b'%' {
+            let (Some(&h1), Some(&h2)) = (pbytes.get(i + 1), pbytes.get(i + 2)) else {
+                return None;
+            };
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            let decoded = (hex(h1)? << 4) | hex(h2)?;
+            if decoded < 0x20 || decoded == 0x7F || matches!(decoded, b'.' | b'/' | b'\\') {
+                return None;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
     }
     if path
         .split('/')
@@ -1202,6 +1285,8 @@ mod tests {
     #[test]
     fn variants_and_orbs_map_sensibly() {
         assert_eq!(plate_variant("Unique"), "unique");
+        assert_eq!(plate_variant("Relic"), "unique");
+        assert_eq!(plate_variant(" RELIC "), "unique");
         assert_eq!(plate_variant(" RARE "), "rare");
         assert_eq!(plate_variant("Magic"), "magic");
         assert_eq!(plate_variant("Normal"), "currency");
@@ -1256,6 +1341,16 @@ mod tests {
             "https://assets.poe.ninja/a.webp#frag",
             "https://assets.poe.ninja/a b.webp",
             "https://assets.poe.ninja/a\\b.webp",
+            "https://assets.poe.ninja/%2e%2e/etc/passwd.png",
+            "https://assets.poe.ninja/%2E/a.png",
+            "https://assets.poe.ninja/a%2fb.png",
+            "https://assets.poe.ninja/a%2Fb.png",
+            "https://assets.poe.ninja/a%5cb.png",
+            "https://assets.poe.ninja/a%00b.png",
+            "https://assets.poe.ninja/a%0Ab.png",
+            "https://assets.poe.ninja/a%7fb.png",
+            "https://assets.poe.ninja/a%2.png",
+            "https://assets.poe.ninja/a%ZZ.png",
             "https://assets.poe.ninja/a.svg",
             "https://assets.poe.ninja/a.webp.exe",
             "https://assets.poe.ninja/",

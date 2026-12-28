@@ -21,21 +21,24 @@ impl Poe2M3Model {
         stride: usize,
         target: u32,
     ) -> Option<usize> {
-        let mut lo = 0usize;
-        let mut hi = count;
-        while lo < hi {
-            let mid = lo + ((hi - lo) >> 1);
-            let off = base + mid * stride;
-            let k = read_u32(self.blob, off);
-            if k < target {
-                lo = mid + 1;
-            } else if k > target {
-                hi = mid;
-            } else {
-                return Some(off);
-            }
+        if count == 0 {
+            return None;
         }
-        None
+        let mut lo = 0usize;
+        let mut len = count;
+        while len > 1 {
+            let half = len >> 1;
+            let mid = lo + half;
+            let k = read_u32(self.blob, base + mid * stride);
+            lo = core::hint::select_unpredictable(k <= target, mid, lo);
+            len -= half;
+        }
+        let off = base + lo * stride;
+        if read_u32(self.blob, off) == target {
+            Some(off)
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -61,19 +64,24 @@ impl Poe2M3Model {
     }
 
     /// Resolves Magic (`Cruel Gemini Bow of the Lynx`) & Normal (`Superior/Exceptional Gemini Bow`)
-    /// clipboard base names back to canonical lowercase PoB 2 base name using longest-first scan.
-    pub(super) fn normalize_base_name(&self, raw_base: &str) -> String {
-        let mut s = raw_base.trim().to_lowercase();
-        if s.is_empty() {
-            return s;
+    /// clipboard base names back to canonical lowercase PoB 2 base name + `BaseInfo` in a single lookup.
+    pub(super) fn resolve_base_name_and_info(&self, raw_base: &str) -> (String, Option<BaseInfo>) {
+        let trimmed = raw_base.trim();
+        if trimmed.is_empty() {
+            return (String::new(), None);
         }
+        let mut s = trimmed.to_lowercase();
+        let mut cur = s.as_str();
         for pref in ["superior ", "exceptional ", "synthesised ", "corrupted "] {
-            if let Some(rest) = s.strip_prefix(pref) {
-                s = rest.trim().to_string();
+            if let Some(rest) = cur.strip_prefix(pref) {
+                cur = rest.trim();
             }
         }
-        if self.lookup_base(&s).is_some() {
-            return s;
+        if cur.len() != s.len() {
+            s = cur.to_string();
+        }
+        if let Some(bi) = self.lookup_base(&s) {
+            return (s, Some(bi));
         }
         if !self.base_names_blob.is_empty() {
             for slice in self.base_names_blob.split(|&b| b == 0) {
@@ -83,11 +91,19 @@ impl Poe2M3Model {
                 if let Ok(bn) = std::str::from_utf8(slice)
                     && s.contains(bn)
                 {
-                    return bn.to_string();
+                    let bi = self.lookup_base(bn);
+                    return (bn.to_string(), bi);
                 }
             }
         }
-        s
+        (s, None)
+    }
+
+    /// Resolves Magic (`Cruel Gemini Bow of the Lynx`) & Normal (`Superior/Exceptional Gemini Bow`)
+    /// clipboard base names back to canonical lowercase PoB 2 base name using longest-first scan.
+    #[cfg(test)]
+    pub(super) fn normalize_base_name(&self, raw_base: &str) -> String {
+        self.resolve_base_name_and_info(raw_base).0
     }
 
     #[inline]

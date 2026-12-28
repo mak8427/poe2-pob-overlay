@@ -14,19 +14,22 @@
 
 use crate::config::UiConfig;
 use crate::ui::assets;
-use crate::ui::scaling::{MonitorMetrics, resolved_window_top_left, scale_px};
+use crate::ui::format::set_css_class;
+use crate::ui::scaling::{MonitorMetrics, clamp_window_pos, docked_top_left, scale_px};
 use crate::ui::theme::is_software_cairo_renderer;
 use crate::ui::tooltip_content::{
-    RichTooltip, canonical_glossary_key, glossary_tooltip, parse_rich_text_styled,
+    RichTooltip, canonical_glossary_key, glossary_short_label, glossary_tooltip,
 };
-use crate::ui::tooltip_style::{eu5_bold_markup_color, eu5_keyword_markup_colors};
+#[cfg(test)]
+use crate::ui::tooltip_content::{parse_rich_text_styled, push_escaped_pango};
+use crate::ui::tooltip_style::{TooltipPangoColors, eu5_tooltip_pango_colors};
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, Entry, EventControllerMotion,
-    GestureClick, Label, Orientation, Popover, PositionType, ProgressBar, Widget,
+    GestureClick, Image, Label, Orientation, Popover, PositionType, ProgressBar, Widget,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::borrow::Cow;
@@ -70,6 +73,8 @@ const DEPTH_CSS_CLASSES: [&str; MAX_DEPTH] =
 
 enum TooltipSource {
     Static(RichTooltip),
+    LazyFn(fn() -> RichTooltip),
+    LazyKey(fn(&'static str) -> RichTooltip, &'static str),
     Dynamic(Box<dyn Fn() -> Option<RichTooltip>>),
 }
 
@@ -79,6 +84,7 @@ struct RootTrigger {
     source: TooltipSource,
 }
 
+#[cfg(test)]
 enum RenderedTooltipText {
     /// Text contains no `[[key]]` or `**bold**` markers -> use `Label::set_text` directly
     /// (zero allocations, skips GMarkup XML parsing and PangoAttrList construction).
@@ -89,32 +95,9 @@ enum RenderedTooltipText {
     },
 }
 
-/// Appends Pango-escaped text directly into `out` in contiguous slices (zero intermediate Strings).
-fn push_escaped_pango(s: &str, out: &mut String) {
-    let bytes = s.as_bytes();
-    let mut copy_start = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        let esc = match b {
-            b'&' => "&amp;",
-            b'<' => "&lt;",
-            b'>' => "&gt;",
-            b'"' => "&quot;",
-            b'\'' => "&apos;",
-            _ => continue,
-        };
-        if copy_start < i {
-            out.push_str(&s[copy_start..i]);
-        }
-        out.push_str(esc);
-        copy_start = i + 1;
-    }
-    if copy_start < s.len() {
-        out.push_str(&s[copy_start..]);
-    }
-}
-
 /// Fast single-pass Pango markup renderer for bold-only text (`**...**` with no `[[key]]` links),
 /// avoiding `plain_text` allocation, intermediate `escape_pango` Strings, and `links` Vec.
+#[cfg(test)]
 fn render_bold_only_markup(seg: &str, bold_fg_hex: Option<&str>) -> String {
     let mut markup = String::with_capacity(seg.len() + 48);
     let mut rest = seg;
@@ -152,6 +135,7 @@ fn render_bold_only_markup(seg: &str, bold_fg_hex: Option<&str>) -> String {
 /// - Neither `[[` nor `**` -> `Plain` (`Label::set_text`, zero allocations, skips GMarkup XML).
 /// - Bold-only (`**` without `[[`) -> single-pass `render_bold_only_markup` (no `links` / `plain`).
 /// - Contains `[[` -> delegates to `parse_rich_text_styled` for inline keyword hit-testing.
+#[cfg(test)]
 fn render_tooltip_text<F: FnMut(&str) -> bool>(
     text: &str,
     kw_fg_hex: &str,
@@ -179,6 +163,159 @@ fn render_tooltip_text<F: FnMut(&str) -> bool>(
     RenderedTooltipText::Markup {
         markup: parsed.markup,
         links: parsed.links,
+    }
+}
+
+/// Direct `pango::AttrList` output for tooltip labels (P9-5): bypasses XML escaping and GMarkup
+/// parsing completely while producing exact UTF-8 byte ranges for inline keyword hit-testing.
+enum RenderedPangoText {
+    Plain,
+    Styled {
+        plain: String,
+        attrs: pango::AttrList,
+        links: Vec<(Range<usize>, &'static str)>,
+    },
+}
+
+fn push_bold_segment_attrs(
+    seg: &str,
+    plain: &mut String,
+    attrs: &pango::AttrList,
+    bold_fg: (u16, u16, u16),
+) {
+    if seg.is_empty() {
+        return;
+    }
+    if !seg.contains("**") {
+        plain.push_str(seg);
+        return;
+    }
+    let mut rest = seg;
+    while let Some(open) = rest.find("**") {
+        let before = &rest[..open];
+        if !before.is_empty() {
+            plain.push_str(before);
+        }
+        let after = &rest[open + 2..];
+        if let Some(close) = after.find("**") {
+            let bold_txt = &after[..close];
+            let start = plain.len() as u32;
+            plain.push_str(bold_txt);
+            let end = plain.len() as u32;
+            if end > start {
+                let mut w = pango::AttrInt::new_weight(pango::Weight::Bold);
+                w.set_start_index(start);
+                w.set_end_index(end);
+                attrs.insert(w);
+
+                let mut fg = pango::AttrColor::new_foreground(bold_fg.0, bold_fg.1, bold_fg.2);
+                fg.set_start_index(start);
+                fg.set_end_index(end);
+                attrs.insert(fg);
+            }
+            rest = &after[close + 2..];
+        } else {
+            plain.push_str("**");
+            rest = after;
+        }
+    }
+    if !rest.is_empty() {
+        plain.push_str(rest);
+    }
+}
+
+fn render_tooltip_pango_attrs<F: FnMut(&str) -> bool>(
+    text: &str,
+    colors: TooltipPangoColors,
+    mut is_interactive: F,
+) -> RenderedPangoText {
+    let has_links = text.contains("[[");
+    if !has_links && !text.contains("**") {
+        return RenderedPangoText::Plain;
+    }
+    let mut plain = String::with_capacity(text.len());
+    let attrs = pango::AttrList::new();
+    let mut links: Vec<(Range<usize>, &'static str)> = Vec::new();
+
+    if !has_links {
+        push_bold_segment_attrs(text, &mut plain, &attrs, colors.bold_fg);
+        return RenderedPangoText::Styled {
+            plain,
+            attrs,
+            links,
+        };
+    }
+
+    let mut rest = text;
+    while let Some(open) = rest.find("[[") {
+        let prefix = &rest[..open];
+        push_bold_segment_attrs(prefix, &mut plain, &attrs, colors.bold_fg);
+
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("]]") else {
+            push_bold_segment_attrs(&rest[open..], &mut plain, &attrs, colors.bold_fg);
+            rest = "";
+            break;
+        };
+        let token = &after[..close];
+        let (raw_key, custom_lbl) = match token.split_once('|') {
+            Some((k, l)) => (k.trim(), Some(l.trim())),
+            None => (token.trim(), None),
+        };
+        if let Some(canon) = canonical_glossary_key(raw_key) {
+            let display = custom_lbl
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| glossary_short_label(canon));
+            let start = plain.len();
+            plain.push_str(display);
+            let end = plain.len();
+            if is_interactive(canon) && end > start {
+                links.push((start..end, canon));
+                let s = start as u32;
+                let e = end as u32;
+
+                let mut fg = pango::AttrColor::new_foreground(
+                    colors.kw_fg.0,
+                    colors.kw_fg.1,
+                    colors.kw_fg.2,
+                );
+                fg.set_start_index(s);
+                fg.set_end_index(e);
+                attrs.insert(fg);
+
+                let mut ul = pango::AttrInt::new_underline(pango::Underline::Low);
+                ul.set_start_index(s);
+                ul.set_end_index(e);
+                attrs.insert(ul);
+
+                let mut ul_c = pango::AttrColor::new_underline_color(
+                    colors.kw_ul.0,
+                    colors.kw_ul.1,
+                    colors.kw_ul.2,
+                );
+                ul_c.set_start_index(s);
+                ul_c.set_end_index(e);
+                attrs.insert(ul_c);
+
+                let mut w = pango::AttrInt::new_weight(pango::Weight::Semibold);
+                w.set_start_index(s);
+                w.set_end_index(e);
+                attrs.insert(w);
+            }
+        } else {
+            let fallback = custom_lbl.filter(|s| !s.is_empty()).unwrap_or(raw_key);
+            plain.push_str(fallback);
+        }
+        rest = &after[close + 2..];
+    }
+    if !rest.is_empty() {
+        push_bold_segment_attrs(rest, &mut plain, &attrs, colors.bold_fg);
+    }
+
+    RenderedPangoText::Styled {
+        plain,
+        attrs,
+        links,
     }
 }
 
@@ -343,6 +480,74 @@ pub(crate) fn clamp_tooltip_width(natural_w: i32, scale: f64, mon: MonitorMetric
 /// updates `TooltipState.cfg`, or `hud_origin` populated away from `(0, 0)`). For bottom-docked
 /// HUDs that have NOT been dragged horizontally away from their docked X edge, recomputes the
 /// vertical origin from live `(host_w, host_h)` so dynamic height changes stay aligned.
+/// `Copy` snapshot of tooltip layout geometry & Pango colors so opening a tooltip never
+/// clones `UiConfig`'s heap Strings.
+#[derive(Debug, Clone, Copy)]
+struct TooltipGeoSnap {
+    width: i32,
+    margin_x: i32,
+    margin_y: i32,
+    pos_x: Option<i32>,
+    pos_y: Option<i32>,
+    anchor: &'static str,
+    colors: TooltipPangoColors,
+}
+
+impl TooltipGeoSnap {
+    fn from_cfg(cfg: &UiConfig) -> Self {
+        let anchor = match cfg.anchor.trim() {
+            "top-left" => "top-left",
+            "bottom-left" => "bottom-left",
+            "bottom-right" => "bottom-right",
+            _ => "top-right",
+        };
+        Self {
+            width: cfg.width,
+            margin_x: cfg.margin_x,
+            margin_y: cfg.margin_y,
+            pos_x: cfg.pos_x,
+            pos_y: cfg.pos_y,
+            anchor,
+            colors: eu5_tooltip_pango_colors(cfg),
+        }
+    }
+
+    fn resolve_live_hud_origin(
+        self,
+        hud_origin: (i32, i32),
+        host_w: i32,
+        host_h: i32,
+        mon: MonitorMetrics,
+        is_layer_free_positioned: bool,
+    ) -> (i32, i32) {
+        if is_layer_free_positioned || (self.pos_x.is_some() && self.pos_y.is_some()) {
+            return hud_origin;
+        }
+        let docked = if let (Some(x), Some(y)) = (self.pos_x, self.pos_y) {
+            clamp_window_pos(x, y, host_w, host_h, mon)
+        } else {
+            docked_top_left(
+                self.anchor,
+                self.margin_x,
+                self.margin_y,
+                host_w,
+                host_h,
+                mon,
+            )
+        };
+        let is_bottom = self.anchor == "bottom-left" || self.anchor == "bottom-right";
+        if is_bottom && (hud_origin.0 - docked.0).abs() <= 4 {
+            return docked;
+        }
+        if hud_origin != (0, 0) || docked == (0, 0) {
+            hud_origin
+        } else {
+            docked
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_live_hud_origin(
     cfg: &UiConfig,
     hud_origin: (i32, i32),
@@ -351,20 +556,13 @@ pub(crate) fn resolve_live_hud_origin(
     mon: MonitorMetrics,
     is_layer_free_positioned: bool,
 ) -> (i32, i32) {
-    if is_layer_free_positioned || (cfg.pos_x.is_some() && cfg.pos_y.is_some()) {
-        return hud_origin;
-    }
-    let docked = resolved_window_top_left(cfg, host_w, host_h, mon);
-    let anchor = cfg.anchor.trim();
-    let is_bottom = anchor == "bottom-left" || anchor == "bottom-right";
-    if is_bottom && (hud_origin.0 - docked.0).abs() <= 4 {
-        return docked;
-    }
-    if hud_origin != (0, 0) || docked == (0, 0) {
-        hud_origin
-    } else {
-        docked
-    }
+    TooltipGeoSnap::from_cfg(cfg).resolve_live_hud_origin(
+        hud_origin,
+        host_w,
+        host_h,
+        mon,
+        is_layer_free_positioned,
+    )
 }
 
 /// Computes lock-bar progress fraction `0.0..=1.0` from elapsed ms: smooth under GPU renderers
@@ -505,21 +703,16 @@ fn hit_test_inline_keyword(
     find_link_at_byte_index(links, inside, index)
 }
 
-fn apply_tooltip_monitor(win: &ApplicationWindow, cfg: &UiConfig) {
+fn apply_tooltip_monitor(win: &ApplicationWindow, monitor_name: Option<&str>) {
     if !gtk4_layer_shell::is_supported() || !win.is_layer_window() {
         return;
     }
     let Some(display) = gdk::Display::default() else {
         return;
     };
-    let want = cfg
-        .monitor
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let Some(want_conn) = want {
+    let want = monitor_name.map(str::trim).filter(|s| !s.is_empty());
+    let found = want.and_then(|want_conn| {
         let monitors = display.monitors();
-        let mut found: Option<gdk::Monitor> = None;
         for i in 0..monitors.n_items() {
             if let Some(obj) = monitors.item(i)
                 && let Ok(mon) = obj.downcast::<gdk::Monitor>()
@@ -527,35 +720,46 @@ fn apply_tooltip_monitor(win: &ApplicationWindow, cfg: &UiConfig) {
                     .connector()
                     .is_some_and(|c| c.eq_ignore_ascii_case(want_conn))
             {
-                found = Some(mon);
-                break;
+                return Some(mon);
             }
         }
+        None
+    });
+    if win.monitor().as_ref() != found.as_ref() {
         win.set_monitor(found.as_ref());
-    } else {
-        win.set_monitor(None);
     }
 }
 
-fn populate_lock_pill(pill: &GtkBox, locked: bool, scale: f64) {
-    while let Some(child) = pill.first_child() {
-        pill.remove(&child);
+/// Creates the persistent `lock_pill` with its icon + label once so transitioning from
+/// `Locking…` to `Locked` at 450 ms toggles visibility/text/CSS in-place (zero child teardown).
+fn create_lock_pill(locked: bool, scale: f64) -> (GtkBox, Image, Label) {
+    let pill = GtkBox::new(Orientation::Horizontal, 3);
+    pill.add_css_class("eu5-tip-lock-pill");
+    pill.set_valign(Align::Start);
+    pill.set_halign(Align::End);
+    let icon = assets::icon_widget(assets::ICON_LOCK, scale_px(11, scale, 9));
+    icon.set_valign(Align::Center);
+    icon.set_visible(locked);
+    let lbl = Label::new(Some(if locked { "Locked" } else { "Locking…" }));
+    lbl.set_valign(Align::Center);
+    pill.append(&icon);
+    pill.append(&lbl);
+    pill.add_css_class(if locked { "locked" } else { "locking" });
+    (pill, icon, lbl)
+}
+
+fn update_lock_pill_locked(pill: &GtkBox, icon: Option<&Image>, lbl: Option<&Label>) {
+    set_css_class(pill, "locking", false);
+    set_css_class(pill, "locked", true);
+    if let Some(ico) = icon
+        && !ico.is_visible()
+    {
+        ico.set_visible(true);
     }
-    if locked {
-        pill.remove_css_class("locking");
-        pill.add_css_class("locked");
-        let icon = assets::icon_widget(assets::ICON_LOCK, scale_px(11, scale, 9));
-        icon.set_valign(Align::Center);
-        let lbl = Label::new(Some("Locked"));
-        lbl.set_valign(Align::Center);
-        pill.append(&icon);
-        pill.append(&lbl);
-    } else {
-        pill.remove_css_class("locked");
-        pill.add_css_class("locking");
-        let lbl = Label::new(Some("Locking…"));
-        lbl.set_valign(Align::Center);
-        pill.append(&lbl);
+    if let Some(l) = lbl
+        && l.text().as_str() != "Locked"
+    {
+        l.set_text("Locked");
     }
 }
 
@@ -595,6 +799,8 @@ struct TooltipSlot {
     card: Option<glib::WeakRef<GtkBox>>,
     lock_bar: Option<glib::WeakRef<ProgressBar>>,
     lock_pill: Option<glib::WeakRef<GtkBox>>,
+    lock_icon: Option<glib::WeakRef<Image>>,
+    lock_lbl: Option<glib::WeakRef<Label>>,
     footer_lbl: Option<glib::WeakRef<Label>>,
     chip_buttons: Vec<(&'static str, glib::WeakRef<Button>)>,
     lock_tick: Option<gtk4::TickCallbackId>,
@@ -622,6 +828,8 @@ impl TooltipSlot {
             card: None,
             lock_bar: None,
             lock_pill: None,
+            lock_icon: None,
+            lock_lbl: None,
             footer_lbl: None,
             chip_buttons: Vec::new(),
             lock_tick: None,
@@ -694,6 +902,8 @@ struct BuiltCard {
     card: GtkBox,
     lock_bar: ProgressBar,
     lock_pill: GtkBox,
+    lock_icon: Image,
+    lock_lbl: Label,
     footer_lbl: Label,
     chip_buttons: Vec<(&'static str, glib::WeakRef<Button>)>,
 }
@@ -786,22 +996,27 @@ impl TooltipManager {
     }
 
     /// Updates UI config, effective scale, and active monitor metrics (called on config reload,
-    /// resize, or monitor switch).
+    /// resize, or monitor switch). Only walks tooltip windows when pinned monitor changes.
     pub(crate) fn update_context(&self, cfg: &UiConfig, scale: f64, mon: MonitorMetrics) {
         let wins: Vec<ApplicationWindow> = {
             let Ok(mut st) = self.inner.try_borrow_mut() else {
                 return;
             };
+            let monitor_changed = st.cfg.monitor != cfg.monitor;
             st.cfg = cfg.clone();
             st.scale = scale;
             st.mon = mon;
-            st.slots
-                .iter()
-                .filter_map(|s| s.layer_win.clone())
-                .collect()
+            if monitor_changed {
+                st.slots
+                    .iter()
+                    .filter_map(|s| s.layer_win.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            }
         };
         for win in wins {
-            apply_tooltip_monitor(&win, cfg);
+            apply_tooltip_monitor(&win, cfg.monitor.as_deref());
         }
     }
 
@@ -840,6 +1055,24 @@ impl TooltipManager {
     /// left-click button behavior).
     pub(crate) fn attach(&self, widget: &impl IsA<Widget>, tip: RichTooltip) {
         self.attach_source(widget.as_ref(), TooltipSource::Static(tip));
+    }
+
+    /// Attaches a zero-capture lazy tooltip builder (`fn() -> RichTooltip`) that constructs
+    /// `RichTooltip` only if the user actually hovers or middle-clicks `widget`.
+    #[allow(dead_code)]
+    pub(crate) fn attach_lazy(&self, widget: &impl IsA<Widget>, f: fn() -> RichTooltip) {
+        self.attach_source(widget.as_ref(), TooltipSource::LazyFn(f));
+    }
+
+    /// Attaches a zero-capture keyed lazy tooltip builder (`fn(&'static str) -> RichTooltip`)
+    /// so static glossary/control/column tooltips allocate zero Strings until hovered.
+    pub(crate) fn attach_lazy_key(
+        &self,
+        widget: &impl IsA<Widget>,
+        f: fn(&'static str) -> RichTooltip,
+        key: &'static str,
+    ) {
+        self.attach_source(widget.as_ref(), TooltipSource::LazyKey(f, key));
     }
 
     /// Attaches a dynamically built [`RichTooltip`] to `widget`, calling `builder()` on hover or
@@ -1005,11 +1238,19 @@ impl TooltipManager {
             if w.root().is_none() || !w.is_mapped() {
                 return;
             }
-            // Static tooltips pass by reference with zero deep-clone; dynamic builders run
+            // Static tooltips pass by reference with zero deep-clone; lazy/dynamic builders run
             // completely outside RefCell borrow!
             match &trigger.source {
                 TooltipSource::Static(tip) => {
                     mgr.open_slot(0, trigger_id, None, tip, w, false);
+                }
+                TooltipSource::LazyFn(f) => {
+                    let tip = f();
+                    mgr.open_slot(0, trigger_id, None, &tip, w, false);
+                }
+                TooltipSource::LazyKey(f, key) => {
+                    let tip = f(key);
+                    mgr.open_slot(0, trigger_id, None, &tip, w, false);
                 }
                 TooltipSource::Dynamic(builder) => {
                     if let Some(tip) = builder() {
@@ -1073,6 +1314,14 @@ impl TooltipManager {
         match &trigger.source {
             TooltipSource::Static(tip) => {
                 self.open_slot(0, trigger_id, None, tip, widget, true);
+            }
+            TooltipSource::LazyFn(f) => {
+                let tip = f();
+                self.open_slot(0, trigger_id, None, &tip, widget, true);
+            }
+            TooltipSource::LazyKey(f, key) => {
+                let tip = f(key);
+                self.open_slot(0, trigger_id, None, &tip, widget, true);
             }
             TooltipSource::Dynamic(builder) => {
                 if let Some(tip) = builder() {
@@ -1529,7 +1778,7 @@ impl TooltipManager {
                 mgr.lock_slot(depth);
                 glib::ControlFlow::Break
             } else {
-                if (frac - last_frac.get()).abs() > 1e-4 {
+                if (frac - last_frac.get()).abs() > 0.004 {
                     last_frac.set(frac);
                     if let Some(bar) = bar_w.and_then(|w| w.upgrade()) {
                         bar.set_fraction(frac);
@@ -1560,11 +1809,10 @@ impl TooltipManager {
         if depth >= MAX_DEPTH {
             return;
         }
-        let (old_tick, card_w, bar_w, pill_w, footer_w, scale) = {
+        let (old_tick, card_w, bar_w, pill_w, ico_w, lbl_w, footer_w) = {
             let Ok(mut st) = self.inner.try_borrow_mut() else {
                 return;
             };
-            let scale = st.scale;
             let slot = &mut st.slots[depth];
             if !slot.visible {
                 return;
@@ -1573,15 +1821,16 @@ impl TooltipManager {
             slot.locked = true;
             let old_tick = slot.lock_tick.take();
             if was_locked {
-                (old_tick, None, None, None, None, scale)
+                (old_tick, None, None, None, None, None, None)
             } else {
                 (
                     old_tick,
                     slot.card.clone(),
                     slot.lock_bar.clone(),
                     slot.lock_pill.clone(),
+                    slot.lock_icon.clone(),
+                    slot.lock_lbl.clone(),
                     slot.footer_lbl.clone(),
-                    scale,
                 )
             }
         };
@@ -1597,7 +1846,9 @@ impl TooltipManager {
             bar.set_fraction(1.0);
         }
         if let Some(pill) = pill_w.and_then(|w| w.upgrade()) {
-            populate_lock_pill(&pill, true, scale);
+            let ico = ico_w.and_then(|w| w.upgrade());
+            let lbl = lbl_w.and_then(|w| w.upgrade());
+            update_lock_pill_locked(&pill, ico.as_ref(), lbl.as_ref());
         }
         if let Some(footer) = footer_w.and_then(|w| w.upgrade()) {
             footer.set_text(if depth + 1 >= MAX_DEPTH {
@@ -1693,6 +1944,8 @@ impl TooltipManager {
                 slot.card = None;
                 slot.lock_bar = None;
                 slot.lock_pill = None;
+                slot.lock_icon = None;
+                slot.lock_lbl = None;
                 slot.footer_lbl = None;
                 slot.chip_buttons.clear();
                 if d == 0
@@ -1755,16 +2008,32 @@ impl TooltipManager {
         depth: usize,
         tip: &RichTooltip,
         start_locked: bool,
-        cfg: &UiConfig,
+        colors: TooltipPangoColors,
         scale: f64,
         active_keys: &[Option<&'static str>; MAX_DEPTH],
         breadcrumb: &str,
     ) -> BuiltCard {
-        let (kw_fg, kw_ul) = eu5_keyword_markup_colors(cfg);
-        let bold_fg = eu5_bold_markup_color(cfg);
         let ancestor_end = (depth + 1).min(active_keys.len());
         let ancestors = &active_keys[..ancestor_end];
         let allow_nested = depth + 1 < MAX_DEPTH;
+
+        let apply_rich_label =
+            |lbl: &Label, text: &str| match render_tooltip_pango_attrs(text, colors, |key| {
+                allow_nested && !ancestors.contains(&Some(key))
+            }) {
+                RenderedPangoText::Plain => lbl.set_text(text),
+                RenderedPangoText::Styled {
+                    plain,
+                    attrs,
+                    links,
+                } => {
+                    lbl.set_text(&plain);
+                    lbl.set_attributes(Some(&attrs));
+                    if !links.is_empty() && allow_nested {
+                        attach_inline_keyword_hover(lbl, links, depth, self.clone());
+                    }
+                }
+            };
 
         let card = GtkBox::new(Orientation::Vertical, 0);
         card.add_css_class("eu5-tip-card");
@@ -1823,11 +2092,7 @@ impl TooltipManager {
         title_lbl.set_valign(Align::Center);
         title_row.append(&title_lbl);
 
-        let lock_pill = GtkBox::new(Orientation::Horizontal, 3);
-        lock_pill.add_css_class("eu5-tip-lock-pill");
-        lock_pill.set_valign(Align::Start);
-        lock_pill.set_halign(Align::End);
-        populate_lock_pill(&lock_pill, start_locked, scale);
+        let (lock_pill, lock_icon, lock_lbl) = create_lock_pill(start_locked, scale);
         title_row.append(&lock_pill);
         hdr.append(&title_row);
 
@@ -1863,17 +2128,7 @@ impl TooltipManager {
         if !tip.summary.trim().is_empty() {
             let sum_lbl = Label::new(None);
             sum_lbl.add_css_class("eu5-tip-summary");
-            match render_tooltip_text(&tip.summary, kw_fg, kw_ul, Some(bold_fg), |key| {
-                allow_nested && !ancestors.contains(&Some(key))
-            }) {
-                RenderedTooltipText::Plain => sum_lbl.set_text(&tip.summary),
-                RenderedTooltipText::Markup { markup, links } => {
-                    sum_lbl.set_markup(&markup);
-                    if !links.is_empty() && allow_nested {
-                        attach_inline_keyword_hover(&sum_lbl, links, depth, self.clone());
-                    }
-                }
-            }
+            apply_rich_label(&sum_lbl, &tip.summary);
             sum_lbl.set_wrap(true);
             sum_lbl.set_wrap_mode(pango::WrapMode::WordChar);
             sum_lbl.set_max_width_chars(MAX_LABEL_WIDTH_CHARS);
@@ -1923,17 +2178,7 @@ impl TooltipManager {
                 }
                 let row_lbl = Label::new(None);
                 row_lbl.add_css_class("eu5-tip-row-lbl");
-                match render_tooltip_text(phrase.body, kw_fg, kw_ul, Some(bold_fg), |key| {
-                    allow_nested && !ancestors.contains(&Some(key))
-                }) {
-                    RenderedTooltipText::Plain => row_lbl.set_text(phrase.body),
-                    RenderedTooltipText::Markup { markup, links } => {
-                        row_lbl.set_markup(&markup);
-                        if !links.is_empty() && allow_nested {
-                            attach_inline_keyword_hover(&row_lbl, links, depth, self.clone());
-                        }
-                    }
-                }
+                apply_rich_label(&row_lbl, phrase.body);
                 row_lbl.set_wrap(true);
                 row_lbl.set_wrap_mode(pango::WrapMode::WordChar);
                 row_lbl.set_max_width_chars(if phrase.icon.is_some() { 37 } else { 40 });
@@ -1969,17 +2214,7 @@ impl TooltipManager {
 
             let note_lbl = Label::new(None);
             note_lbl.add_css_class("eu5-tip-note-lbl");
-            match render_tooltip_text(note_text, kw_fg, kw_ul, Some(bold_fg), |key| {
-                allow_nested && !ancestors.contains(&Some(key))
-            }) {
-                RenderedTooltipText::Plain => note_lbl.set_text(note_text),
-                RenderedTooltipText::Markup { markup, links } => {
-                    note_lbl.set_markup(&markup);
-                    if !links.is_empty() && allow_nested {
-                        attach_inline_keyword_hover(&note_lbl, links, depth, self.clone());
-                    }
-                }
-            }
+            apply_rich_label(&note_lbl, note_text);
             note_lbl.set_wrap(true);
             note_lbl.set_wrap_mode(pango::WrapMode::WordChar);
             note_lbl.set_max_width_chars(37);
@@ -2075,6 +2310,8 @@ impl TooltipManager {
             card,
             lock_bar,
             lock_pill,
+            lock_icon,
+            lock_lbl,
             footer_lbl,
             chip_buttons,
         }
@@ -2084,7 +2321,7 @@ impl TooltipManager {
         &self,
         app: &Application,
         depth: usize,
-        cfg: &UiConfig,
+        monitor_name: Option<&str>,
     ) -> ApplicationWindow {
         let win = ApplicationWindow::builder()
             .application(app)
@@ -2100,7 +2337,7 @@ impl TooltipManager {
         win.set_exclusive_zone(-1);
         win.set_anchor(Edge::Top, true);
         win.set_anchor(Edge::Left, true);
-        apply_tooltip_monitor(&win, cfg);
+        apply_tooltip_monitor(&win, monitor_name);
 
         {
             let mgr_w = Rc::downgrade(&self.inner);
@@ -2169,6 +2406,8 @@ impl TooltipManager {
                     slot.card = None;
                     slot.lock_bar = None;
                     slot.lock_pill = None;
+                    slot.lock_icon = None;
+                    slot.lock_lbl = None;
                     slot.footer_lbl = None;
                     slot.chip_buttons.clear();
                     true
@@ -2245,7 +2484,8 @@ impl TooltipManager {
         struct OpenSnapshot {
             app: Option<Application>,
             host_win: Option<ApplicationWindow>,
-            cfg: UiConfig,
+            geo: TooltipGeoSnap,
+            new_win_monitor: Option<String>,
             scale: f64,
             mon: MonitorMetrics,
             hud_origin: (i32, i32),
@@ -2330,10 +2570,15 @@ impl TooltipManager {
 
             let old_close_timer = st.close_timer.take();
             let host_win = st.host_win.upgrade();
-            let cfg = st.cfg.clone();
+            let geo = TooltipGeoSnap::from_cfg(&st.cfg);
             let scale = st.scale;
             let mon = st.mon;
             let hud_origin = st.hud_origin.get();
+            let cfg_monitor_if_needed = if use_layer_shell && st.slots[depth].layer_win.is_none() {
+                st.cfg.monitor.clone()
+            } else {
+                None
+            };
 
             let slot = &mut st.slots[depth];
             slot.generation = slot.generation.wrapping_add(1);
@@ -2355,7 +2600,8 @@ impl TooltipManager {
             OpenSnapshot {
                 app,
                 host_win,
-                cfg,
+                geo,
+                new_win_monitor: cfg_monitor_if_needed,
                 scale,
                 mon,
                 hud_origin,
@@ -2398,13 +2644,13 @@ impl TooltipManager {
             depth,
             tip,
             start_locked,
-            &snap.cfg,
+            snap.geo.colors,
             snap.scale,
             &snap.active_keys,
             &snap.breadcrumb,
         );
 
-        let fallback_host_w = scale_px(snap.cfg.width.clamp(400, 660), snap.scale, 320);
+        let fallback_host_w = scale_px(snap.geo.width.clamp(400, 660), snap.scale, 320);
         let fallback_tip_w = clamp_tooltip_width(0, snap.scale, snap.mon);
 
         if use_layer_shell {
@@ -2417,16 +2663,18 @@ impl TooltipManager {
                 return;
             }
             let win_is_new = snap.existing_win.is_none();
-            let win = snap
-                .existing_win
-                .unwrap_or_else(|| self.create_layer_window(&app, depth, &snap.cfg));
+            let win = snap.existing_win.unwrap_or_else(|| {
+                self.create_layer_window(&app, depth, snap.new_win_monitor.as_deref())
+            });
 
             win.set_child(Some(&built.card));
 
             let (min_w, nat_w, _, _) = built.card.measure(Orientation::Horizontal, -1);
             let meas_w = clamp_tooltip_width(nat_w, snap.scale, snap.mon).max(min_w);
             built.card.set_size_request(meas_w, -1);
-            win.set_default_size(meas_w, -1);
+            if win.default_width() != meas_w {
+                win.set_default_size(meas_w, -1);
+            }
             let (_, nat_h, _, _) = built.card.measure(Orientation::Vertical, meas_w);
             let meas_h = nat_h.max(72);
 
@@ -2451,8 +2699,7 @@ impl TooltipManager {
                             && !w.is_anchor(Edge::Bottom)
                             && !w.is_anchor(Edge::Right)
                     });
-                    let (hx, hy) = resolve_live_hud_origin(
-                        &snap.cfg,
+                    let (hx, hy) = snap.geo.resolve_live_hud_origin(
                         snap.hud_origin,
                         hw,
                         hh,
@@ -2511,8 +2758,12 @@ impl TooltipManager {
                 snap.mon,
             );
 
-            win.set_margin(Edge::Left, x);
-            win.set_margin(Edge::Top, y);
+            if win.margin(Edge::Left) != x {
+                win.set_margin(Edge::Left, x);
+            }
+            if win.margin(Edge::Top) != y {
+                win.set_margin(Edge::Top, y);
+            }
 
             // R14-15: Close Wayland layer-shell tooltip automatically if anchor widget unmaps.
             let unmap_sig = {
@@ -2557,6 +2808,8 @@ impl TooltipManager {
                     slot.card = Some(built.card.downgrade());
                     slot.lock_bar = Some(built.lock_bar.downgrade());
                     slot.lock_pill = Some(built.lock_pill.downgrade());
+                    slot.lock_icon = Some(built.lock_icon.downgrade());
+                    slot.lock_lbl = Some(built.lock_lbl.downgrade());
                     slot.footer_lbl = Some(built.footer_lbl.downgrade());
                     slot.chip_buttons = built.chip_buttons;
                     None
@@ -2571,7 +2824,9 @@ impl TooltipManager {
             if depth == 0 {
                 anchor_widget.add_css_class("eu5-kw-active");
             }
-            win.present();
+            if !win.is_visible() {
+                win.present();
+            }
         } else {
             // Non-autohiding Popover fallback (X11 / headless Broadway).
             if !anchor_widget.is_mapped() {
@@ -2592,7 +2847,8 @@ impl TooltipManager {
                     .filter(|&h| h > 0)
                     .unwrap_or(320);
                 let (hx, _) =
-                    resolve_live_hud_origin(&snap.cfg, snap.hud_origin, hw, hh, snap.mon, false);
+                    snap.geo
+                        .resolve_live_hud_origin(snap.hud_origin, hw, hh, snap.mon, false);
                 hx + hw / 2 >= snap.mon.width.max(1) / 2
             } else {
                 snap.parent_placed_left
@@ -2688,6 +2944,8 @@ impl TooltipManager {
                     slot.card = Some(built.card.downgrade());
                     slot.lock_bar = Some(built.lock_bar.downgrade());
                     slot.lock_pill = Some(built.lock_pill.downgrade());
+                    slot.lock_icon = Some(built.lock_icon.downgrade());
+                    slot.lock_lbl = Some(built.lock_lbl.downgrade());
                     slot.footer_lbl = Some(built.footer_lbl.downgrade());
                     slot.chip_buttons = built.chip_buttons;
                     None
@@ -2745,13 +3003,12 @@ fn attach_inline_keyword_hover(
             -1000.0f64,
         ));
         motion.connect_motion(move |ctrl, x, y| {
-            // Coalesce 1000 Hz gaming-mouse motion floods to <= 60 Hz / >= 2px delta so Pango
-            // `xy_to_index` layout hit-testing never stalls fast cursor sweeps.
+            // Coalesce 1000 Hz gaming-mouse motion floods to <= 83 Hz AND skip sub-1.5px jitter
+            // independently so fast cursor sweeps never trigger 1000 Hz Pango `xy_to_index`.
             let now = Instant::now();
             let (prev_t, prev_x, prev_y) = last_probe.get();
-            if now.duration_since(prev_t) < Duration::from_millis(16)
-                && (x - prev_x).abs() < 2.0
-                && (y - prev_y).abs() < 2.0
+            if now.duration_since(prev_t) < Duration::from_millis(12)
+                || ((x - prev_x).abs() < 1.5 && (y - prev_y).abs() < 1.5)
             {
                 return;
             }
@@ -3168,6 +3425,37 @@ mod tests {
                     assert_eq!(links, ref_parsed.links, "{key} links mismatch");
                 } else {
                     assert!(ref_parsed.links.is_empty(), "{key} missed links");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_pango_attrlist_renderer_matches_reference_plain_and_links() {
+        let colors = eu5_tooltip_pango_colors(&UiConfig::default());
+        let samples = [
+            "Plain text with <angle> & \"quotes\" 'apos' and no markup.",
+            "Bold-only **emphasis & <tag>** plus unclosed **tail.",
+            "Pair [[armour]] with [[block|Block Chance]] and **bold & <tag>** for slams.",
+            "Unclosed **bold and unclosed [[armour tail",
+            "Unknown [[not_a_real_key]] and [[not_a_real_key|Custom Label]]",
+            "Multiple **bold** spans & [[life]] + [[energy_shield]] + [[armour]].",
+        ];
+        for text in samples {
+            for allow_armour in [true, false] {
+                let reference =
+                    parse_rich_text_styled(text, "#88b4e6", "#4a6b94", Some("#e3cfa0"), |k| {
+                        allow_armour || k != "armour"
+                    });
+                match render_tooltip_pango_attrs(text, colors, |k| allow_armour || k != "armour") {
+                    RenderedPangoText::Plain => {
+                        assert!(reference.links.is_empty(), "missed links for {text}");
+                        assert_eq!(text, reference.plain_text);
+                    }
+                    RenderedPangoText::Styled { plain, links, .. } => {
+                        assert_eq!(plain, reference.plain_text, "plain mismatch for {text}");
+                        assert_eq!(links, reference.links, "links mismatch for {text}");
+                    }
                 }
             }
         }

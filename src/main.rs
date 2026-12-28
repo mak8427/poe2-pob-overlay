@@ -8,10 +8,11 @@ mod trade_http;
 mod ui;
 mod workers;
 
-#[allow(unused_imports)]
-use poe2_core::{affix, config, item_text, platform, types};
+#[cfg(test)]
+use poe2_core::affix;
+use poe2_core::{config, platform, types};
 use poe2_craft as craft;
-pub use poe2_maps as maps;
+use poe2_maps as maps;
 use poe2_pob as pob;
 use poe2_pob::{guide, sync};
 use poe2_price as price;
@@ -36,7 +37,7 @@ mod characterization_tests;
 
 pub(crate) use daemon::{
     attach_sell_policy, default_price_options, reload_config_and_notify_ui, resolve_active_league,
-    resolve_league_with_hint, spawn_background_guide_fetch,
+    resolve_active_league_no_reload, resolve_league_with_hint, spawn_background_guide_fetch,
 };
 pub(crate) use workers::PriceDispatcher;
 
@@ -48,12 +49,12 @@ use crate::pob::PobEngine;
 use crate::price::PriceService;
 use crate::runtime::{
     BenchPobTag, CraftPlanTag, CraftTag, DaemonGenerations, DaemonRuntime, DoctorTag, Generation,
-    PriceTag, ProfitVerifyTag, ShutdownSignal, SummaryProfitTag, UiDispatcher,
+    GuideFetchTag, PriceTag, ProfitVerifyTag, ShutdownSignal, SummaryProfitTag, UiDispatcher,
 };
 use crate::types::{ComparisonResult, GuideItemMatch, GuideProgress, PriceEstimate};
 use crate::ui::{OverlayUi, UiAction};
 use crate::workers::{
-    DaemonMapSession, DaemonWallet, spawn_craft_worker, spawn_doctor_worker,
+    DaemonCraftState, DaemonMapSession, DaemonWallet, spawn_craft_worker, spawn_doctor_worker,
     spawn_map_session_poller, spawn_price_worker, spawn_profit_verify_worker,
     spawn_ui_action_worker,
 };
@@ -127,6 +128,7 @@ pub(crate) enum UiEvent {
         candidate_raw: String,
         stage_manual: Option<bool>,
         refreshed: Option<Box<ComparisonResult>>,
+        generation: Option<Generation<GuideFetchTag>>,
     },
     GuideStatus {
         loading: bool,
@@ -134,6 +136,7 @@ pub(crate) enum UiEvent {
         status: Option<String>,
         error: Option<String>,
         stage_manual: Option<bool>,
+        generation: Option<Generation<GuideFetchTag>>,
     },
     PresetUpdate {
         preset: String,
@@ -245,19 +248,22 @@ struct UiShell {
 
 thread_local! {
     static UI_SHELL: RefCell<Option<UiShell>> = const { RefCell::new(None) };
+    static UI_RUNTIME: RefCell<Option<(ShutdownSignal, DaemonGenerations)>> = const { RefCell::new(None) };
 }
 
 fn handle_ui_event_on_gtk_thread(ev: UiEvent, shutdown: &ShutdownSignal, gens: &DaemonGenerations) {
     if let UiEvent::Shutdown(reason) = ev {
         eprintln!("Shutting down cleanly: {reason}");
         shutdown.request();
-        UI_SHELL.with(|cell| {
-            if let Some(shell) = cell.borrow_mut().as_mut() {
-                shell.ui.hide();
-                shell.hold_guard = None;
-                shell.app.quit();
-            }
-        });
+        let shell = UI_SHELL.with(|cell| cell.borrow_mut().take());
+        if let Some(mut shell) = shell {
+            shell.ui.hide();
+            drop(shell.hold_guard.take());
+            shell.app.quit();
+        }
+        return;
+    }
+    if shutdown.is_requested() {
         return;
     }
     let ui = UI_SHELL.with(|cell| cell.borrow().as_ref().map(|s| s.ui.clone()));
@@ -286,20 +292,36 @@ fn handle_ui_event_on_gtk_thread(ev: UiEvent, shutdown: &ShutdownSignal, gens: &
             candidate_raw,
             stage_manual,
             refreshed,
-        } => ui.show_guide_update(
-            guide_progress,
-            slot_matches,
-            &candidate_raw,
-            stage_manual,
-            refreshed.map(|b| *b),
-        ),
+            generation,
+        } => {
+            if let Some(g) = generation
+                && !gens.guide_fetch.is_current(g)
+            {
+                return;
+            }
+            ui.show_guide_update(
+                guide_progress,
+                slot_matches,
+                &candidate_raw,
+                stage_manual,
+                refreshed.map(|b| *b),
+            )
+        }
         UiEvent::GuideStatus {
             loading,
             source,
             status,
             error,
             stage_manual,
-        } => ui.show_guide_status(loading, source, status, error, stage_manual),
+            generation,
+        } => {
+            if let Some(g) = generation
+                && !gens.guide_fetch.is_current(g)
+            {
+                return;
+            }
+            ui.show_guide_status(loading, source, status, error, stage_manual)
+        }
         UiEvent::PresetUpdate { preset, refreshed } => {
             ui.apply_preset_update(preset, refreshed.map(|b| *b))
         }
@@ -420,12 +442,14 @@ fn handle_ui_event_on_gtk_thread(ev: UiEvent, shutdown: &ShutdownSignal, gens: &
     }
 }
 
-fn make_gtk_ui_dispatcher(shutdown: ShutdownSignal, gens: DaemonGenerations) -> UiDispatcher {
+fn make_gtk_ui_dispatcher() -> UiDispatcher {
     UiDispatcher::new(move |ev| {
-        let shutdown = shutdown.clone();
-        let gens = gens.clone();
         glib::MainContext::default().invoke(move || {
-            handle_ui_event_on_gtk_thread(ev, &shutdown, &gens);
+            UI_RUNTIME.with(|cell| {
+                if let Some((shutdown, gens)) = cell.borrow().as_ref() {
+                    handle_ui_event_on_gtk_thread(ev, shutdown, gens);
+                }
+            });
         });
     })
 }
@@ -538,7 +562,10 @@ fn main() {
 
     // Configure glibc malloc arenas & GSK renderer BEFORE GTK4 initializes or any
     // threads spawn (strictly single-threaded here -> sound to call `mallopt` / `env::set_var`).
-    platform::configure_glibc_allocator();
+    // SAFETY: called strictly single-threaded at process startup before GTK init or thread spawns.
+    unsafe {
+        platform::configure_glibc_allocator();
+    }
     let (boot_cfg, _) = AppConfig::load_or_create();
     let env_overlay_gsk = env::var("POE2_OVERLAY_GSK_RENDERER").ok();
     if let Some(rend) = resolve_effective_gsk_renderer(env_overlay_gsk.as_deref(), &boot_cfg.ui) {
@@ -551,7 +578,10 @@ fn main() {
 
     let shutdown = ShutdownSignal::new();
     let gens = DaemonGenerations::default();
-    let ui_dispatcher = make_gtk_ui_dispatcher(shutdown.clone(), gens.clone());
+    UI_RUNTIME.with(|cell| {
+        *cell.borrow_mut() = Some((shutdown.clone(), gens.clone()));
+    });
+    let ui_dispatcher = make_gtk_ui_dispatcher();
     let runtime = DaemonRuntime::new(shutdown, gens, ui_dispatcher);
 
     let app = Application::builder()
@@ -648,13 +678,23 @@ fn main() {
                     PriceService::warm_cache_async(price_svc.clone(), boot_league.clone());
                 }
 
-                let (engine, bridge_killer) = match PobEngine::new() {
+                let pre_killer = crate::pob::BridgeKiller::new();
+                rt_init.register_bridge_killer(pre_killer.clone());
+                if rt_init.shutdown.is_requested() {
+                    pre_killer.shutdown_and_kill();
+                    return;
+                }
+                let (engine, bridge_killer) = match PobEngine::new_with_killer(pre_killer) {
                     Ok(e) => {
                         let killer = e.bridge_killer();
                         (Arc::new(Mutex::new(e)), killer)
                     }
                     Err(err) => {
+                        if rt_init.shutdown.is_requested() {
+                            return;
+                        }
                         eprintln!("Fatal: failed to initialize PoB 2 engine: {err:#}");
+                        rt_init.cleanup();
                         std::process::exit(1);
                     }
                 };
@@ -704,6 +744,7 @@ fn main() {
                         status: None,
                         error: None,
                         stage_manual: Some(init_stage_manual),
+                        generation: None,
                     });
                 }
                 if let Some(src) = pending_guide {
@@ -780,7 +821,7 @@ fn main() {
                     rt_init.clone(),
                 );
 
-                let craft_svc = Arc::new(Mutex::new(crate::craft::CraftService::new()));
+                let craft_svc = Arc::new(Mutex::new(DaemonCraftState::new()));
                 let wallet = Arc::new(Mutex::new(DaemonWallet::default()));
                 let profit_verify_tx =
                     spawn_profit_verify_worker(engine.clone(), price_svc.clone(), rt_init.clone());
@@ -827,16 +868,30 @@ fn main() {
                 trade_http::spawn_trade_http_server(
                     engine.clone(),
                     price_svc.clone(),
-                    price_dispatcher,
+                    price_dispatcher.clone(),
                     rt_init.clone(),
                     trade_port,
                 );
-                spawn_control_socket(engine, price_svc, craft_svc, last_base_stats, rt_init);
+                spawn_control_socket(
+                    engine,
+                    price_svc,
+                    craft_svc,
+                    last_base_stats,
+                    price_dispatcher,
+                    rt_init,
+                );
                 // Reclaim transient cold-startup TOML/JSON/XML parse heap pages back to the OS.
                 platform::trim_process_heap();
             })
         {
             eprintln!("Fatal: failed to spawn daemon-init thread: {err}");
+            UI_SHELL.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+            UI_RUNTIME.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+            rt_activate.cleanup();
             std::process::exit(1);
         }
     });
@@ -847,6 +902,9 @@ fn main() {
         .unwrap_or("poe2-pob-overlay");
     app.run_with_args(&[prog]);
     UI_SHELL.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    UI_RUNTIME.with(|cell| {
         *cell.borrow_mut() = None;
     });
     runtime.cleanup();

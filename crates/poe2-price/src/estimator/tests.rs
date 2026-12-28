@@ -26,8 +26,7 @@ fn two_step_core_theil_sen_slope(logs: &[f64], quals: &[f64], max_slope: f64, tr
 
 fn robust_half_mads(res: &[f64], floor: f64) -> (f64, f64, f64, f64) {
     let mut sort_buf = Vec::with_capacity(res.len());
-    let mut dev_buf = Vec::with_capacity(res.len());
-    robust_half_mads_scratch(res, floor, &mut sort_buf, &mut dev_buf)
+    robust_half_mads_scratch(res, floor, &mut sort_buf)
 }
 
 fn sample_boots(ms: f64, life: f64, res: f64, es: f64) -> ItemFeatures {
@@ -587,19 +586,29 @@ fn metric_knn_v051_json_parses_cleanly_and_is_compact() {
     );
     let model = learned_metric_model().expect("metric_knn_v051.json must parse cleanly");
     assert!(model.ref_divine_ex > 10.0 && model.ref_divine_ex.is_finite());
+    let fitted_count = model.categories.iter().flatten().count();
     assert!(
-        model.categories.len() >= 25,
-        "Expected >=25 fitted categories, got {}",
-        model.categories.len()
+        fitted_count >= 25,
+        "Expected >=25 fitted categories, got {fitted_count}"
     );
-    assert!(model.global.metric_denom > 0.0 && model.global.sigma_res > 0.15);
-    for (cat, cm) in &model.categories {
+    assert!(
+        model.global.metric_norm.iter().copied().sum::<f64>() > 0.0
+            && model.global.sigma_res > 0.15
+    );
+    for (idx, cm) in model
+        .categories
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| m.as_ref().map(|cm| (i, cm)))
+    {
         assert!(
-            cm.intercept.is_finite() && cm.sigma_res > 0.15 && cm.metric_denom > 0.0,
-            "Invalid category model for {cat}"
+            cm.intercept.is_finite()
+                && cm.sigma_res > 0.15
+                && cm.metric_norm.iter().copied().sum::<f64>() > 0.0,
+            "Invalid category model at index {idx}"
         );
         assert!(cm.beta_raw.iter().all(|v| v.is_finite()));
-        assert!(cm.metric_raw.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!(cm.metric_norm.iter().all(|v| v.is_finite() && *v >= 0.0));
     }
     // Verify quarterstaff normalizes cleanly to weapon.warstaff
     let qstaff = model.category_model("weapon.quarterstaff");
@@ -2620,4 +2629,327 @@ fn stale_dump_tab_monopolies_and_non_equipment_never_hijack_estimate() {
         "Waystone comps at 15-18 Ex must not shrink toward Rare global prior, got {:.2} Ex",
         est_ws.fair_ex
     );
+}
+
+#[test]
+fn r5_1_stale_10d_dump_tab_decays_upward_while_cheap_ceiling_binds() {
+    let rates = CurrencyRates {
+        divine_ex: 100.0,
+        chaos_ex: 3.0,
+    };
+    let mut target = sample_boots(30.0, 95.0, 80.0, 120.0);
+    // Synthetic v3 prior anchored cleanly at 50 Ex
+    target.v3_pred = Some(crate::model_v3::V3Prediction {
+        q10_ln: 18.0_f64.ln(),
+        q25_ln: 30.0_f64.ln(),
+        q50_ln: 50.0_f64.ln(),
+        q75_ln: 80.0_f64.ln(),
+        q90_ln: 130.0_f64.ln(),
+        nat_q50_ln: 50.0_f64.ln(),
+        cat_sigma: 0.45,
+        family_sigma: 0.0,
+        ref_divine_ex: 100.0,
+        lin_h_total: 0.0,
+    });
+
+    // 1) 4 stale 10-day-old Instant Buyout asks at 500 Ex (10x above prior):
+    // With uncapped age_ev = 240h (> 144h), `is_fresh_or_instant == false` and
+    // `evidence_mass = exp(-(240-72)/36) ~= 0.0094`, so `live_weight` stays tiny (< 0.05)
+    // and the 50 Ex prior is NEVER hijacked upward!
+    let stale_upward: Vec<MarketListing> = (0..4)
+        .map(|i| {
+            mk_listing(
+                500.0,
+                &format!("stale_hi_{i}"),
+                true,
+                false,
+                240.0,
+                target.clone(),
+            )
+        })
+        .collect();
+    let est_stale_up =
+        estimate_market_price(&target, &stale_upward, &rates, &EstimatorParams::default());
+    assert!(est_stale_up.ok);
+    assert!(
+        est_stale_up.live_weight < 0.05 && est_stale_up.fair_ex < 65.0,
+        "4 stale 10d Instant 500 Ex asks must not hijack 50 Ex prior: fair={:.2}, lam={:.4}",
+        est_stale_up.fair_ex,
+        est_stale_up.live_weight
+    );
+
+    // 2) Single stale 10-day-old Instant Buyout ask at 500 Ex (above prior):
+    // `n_gate_mass = n_fresh_mass = 0.0` -> zero upward hijack.
+    let single_stale_up = vec![mk_listing(
+        500.0,
+        "single_stale_hi",
+        true,
+        false,
+        240.0,
+        target.clone(),
+    )];
+    let est_single_up = estimate_market_price(
+        &target,
+        &single_stale_up,
+        &rates,
+        &EstimatorParams::default(),
+    );
+    assert!(
+        est_single_up.live_weight < 0.01 && est_single_up.fair_ex < 55.0,
+        "Single stale 10d Instant ask above prior must get ~0 weight: fair={:.2}, lam={:.4}",
+        est_single_up.fair_ex,
+        est_single_up.live_weight
+    );
+
+    // 3) Single stale 10-day-old Instant Buyout ask at 10 Ex (BELOW 50 Ex prior):
+    // Because it is buyable right now (`live_below_prior == true`), `n_gate_mass = n_mass_ceiling`
+    // and `is_instant && live_below_prior` holds, so it meaningfully pulls the prior downward!
+    let single_stale_down = vec![mk_listing(
+        10.0,
+        "single_stale_lo",
+        true,
+        false,
+        240.0,
+        target.clone(),
+    )];
+    let est_single_down = estimate_market_price(
+        &target,
+        &single_stale_down,
+        &rates,
+        &EstimatorParams::default(),
+    );
+    assert!(
+        est_single_down.live_weight > 0.25 && est_single_down.fair_ex < 35.0,
+        "Single stale 10d cheap Instant Buyout below prior must still act as ceiling: fair={:.2}, lam={:.4}",
+        est_single_down.fair_ex,
+        est_single_down.live_weight
+    );
+}
+
+#[test]
+fn r5_4_unidentified_item_sellability_has_zero_dominating_share() {
+    let rates = CurrencyRates::default();
+    let unid_target = ItemFeatures {
+        category: "armour.boots".to_string(),
+        base_type: "Expert Silk Slippers".to_string(),
+        ilvl: 82,
+        unidentified: true,
+        ..Default::default()
+    };
+    // Comps are high-stat identified boots priced at 10–12 Ex; because target is Unidentified
+    // (0 visible mods), sellability must NOT treat identified comps as dominating it.
+    let strong_comp = sample_boots(35.0, 120.0, 110.0, 200.0);
+    let listings: Vec<MarketListing> = (0..6)
+        .map(|i| {
+            mk_listing(
+                10.0 + (i as f64) * 0.4,
+                &format!("s_{i}"),
+                true,
+                false,
+                4.0,
+                strong_comp.clone(),
+            )
+        })
+        .collect();
+    let est = estimate_market_price(&unid_target, &listings, &rates, &EstimatorParams::default());
+    assert!(est.ok);
+    let sell = est.sellability.expect("sellability should be populated");
+    assert_eq!(
+        sell.dominating_front_count, 0,
+        "Unidentified item must not have dominating_front_count > 0"
+    );
+    assert!(
+        sell.dominating_share.abs() < 1e-9,
+        "Unidentified item must have dominating_share == 0.0, got {}",
+        sell.dominating_share
+    );
+    assert!(
+        (est.fair_ex - 11.0).abs() < 2.0,
+        "Unidentified item must not run Rare quality extrapolation, got fair={:.2}",
+        est.fair_ex
+    );
+}
+
+#[test]
+fn r5_7a_and_r5_9a_trade_json_and_dto_dedup_fractured_desecrated_and_j_socket() {
+    let item_val = json!({
+        "baseType": "Expert Silk Slippers",
+        "frameType": 2,
+        "ilvl": 82,
+        "identified": true,
+        "extended": { "category": "armour", "subcategories": ["boots"] },
+        "sockets": [
+            { "type": "S" },
+            { "type": "J" },
+            { "type": "jewel" }
+        ],
+        "fracturedMods": ["+90 to maximum Life (fractured)"],
+        "desecratedMods": ["+35% to Fire Resistance (desecrated)"],
+        "explicitMods": [
+            "+90 to maximum Life",
+            "+35% to Fire Resistance",
+            "30% increased Movement Speed"
+        ]
+    });
+
+    let f_json = ItemFeatures::from_trade_json(&item_val, "armour.boots");
+    assert_eq!(
+        f_json.sockets, 1,
+        "type: J and jewel sockets must be excluded"
+    );
+    assert!(
+        (f_json.life - 90.0).abs() < 1e-6,
+        "Fractured life mod duplicated in explicitMods must not double-count, got {}",
+        f_json.life
+    );
+    assert!(
+        (f_json.total_ele_res - 35.0).abs() < 1e-6,
+        "Desecrated res mod duplicated in explicitMods must not double-count, got {}",
+        f_json.total_ele_res
+    );
+    assert!((f_json.move_speed - 30.0).abs() < 1e-6);
+    // 3 unique explicit/fractured/desecrated mods on a 6-affix Rare -> 3 open affixes
+    assert!(
+        (f_json.open_affixes - 3.0).abs() < 1e-6,
+        "Expected 3 open affixes after dedup, got {}",
+        f_json.open_affixes
+    );
+
+    let dto: crate::model_v3::TradeFetchItemDto =
+        serde_json::from_value(item_val).expect("deserialize TradeFetchItemDto");
+    let f_dto = ItemFeatures::from_trade_item_dto(&dto, "armour.boots");
+    assert_eq!(f_dto.sockets, 1);
+    assert!((f_dto.life - 90.0).abs() < 1e-6);
+    assert!((f_dto.total_ele_res - 35.0).abs() < 1e-6);
+    assert!((f_dto.move_speed - 30.0).abs() < 1e-6);
+    assert!((f_dto.open_affixes - 3.0).abs() < 1e-6);
+}
+
+#[test]
+fn r5_8_unrevealed_desecrated_adv_header_not_double_counted() {
+    // Advanced copy (`Ctrl+Alt+C`) emits `{ Desecrated Prefix Modifier }` immediately above
+    // `Desecrated Prefix` — must count as 1 used affix, NOT 2!
+    let adv_clip = "\
+Item Class: Boots
+Rarity: Rare
+Grim Stride
+Expert Silk Slippers
+--------
+Item Level: 82
+--------
+{ Prefix Modifier \"Cheetah's\" (Tier: 1) }
+30% increased Movement Speed
+{ Prefix Modifier \"Vigorous\" (Tier: 2) }
++85 to maximum Life
+{ Desecrated Prefix Modifier }
+Desecrated Prefix
+{ Suffix Modifier \"of the Magma\" (Tier: 2) }
++38% to Fire Resistance
+";
+    let feat = ItemFeatures::from_clipboard_light(adv_clip);
+    // 4 total used affixes (3 normal + 1 unrevealed desecrated) out of 6 -> 2 open affixes
+    assert!(
+        (feat.open_affixes - 2.0).abs() < 1e-6,
+        "Desecrated adv header + placeholder must count once (expect 2 open affixes), got {}",
+        feat.open_affixes
+    );
+
+    // Without advanced header, a bare `Desecrated Prefix` line must still count as 1 used affix.
+    let plain_clip = "\
+Item Class: Boots
+Rarity: Rare
+Grim Stride
+Expert Silk Slippers
+--------
+Item Level: 82
+--------
+30% increased Movement Speed
++85 to maximum Life
+Desecrated Prefix
++38% to Fire Resistance
+";
+    let feat_plain = ItemFeatures::from_clipboard_light(plain_clip);
+    assert!(
+        (feat_plain.open_affixes - 2.0).abs() < 1e-6,
+        "Plain clipboard with 3 mods + 1 bare Desecrated Prefix must have 2 open affixes, got {}",
+        feat_plain.open_affixes
+    );
+}
+
+#[test]
+fn p3_owned_and_scratch_variants_match_estimate_market_price_exactly() {
+    let rates = CurrencyRates::default();
+    let params = EstimatorParams::default();
+    let target = sample_boots(30.0, 95.0, 85.0, 140.0);
+    let listings: Vec<MarketListing> = (0..12)
+        .map(|i| {
+            mk_listing(
+                40.0 + (i as f64) * 3.5,
+                &format!("acct_{i}"),
+                i % 2 == 0,
+                i == 11,
+                1.0 + (i as f64) * 2.0,
+                sample_boots(30.0, 80.0 + (i as f64) * 3.0, 75.0, 130.0),
+            )
+        })
+        .collect();
+
+    let out_ref = estimate_market_price(&target, &listings, &rates, &params);
+    let mut scratch = EstScratch::new();
+    let out_scratch1 =
+        estimate_market_price_with_scratch(&target, &listings, &rates, &params, &mut scratch);
+    let out_scratch2 =
+        estimate_market_price_with_scratch(&target, &listings, &rates, &params, &mut scratch);
+    let out_owned = estimate_market_price_owned(&target, listings, &rates, &params);
+
+    for other in [&out_scratch1, &out_scratch2, &out_owned] {
+        assert_eq!(out_ref.ok, other.ok);
+        assert!((out_ref.quick_sell_ex - other.quick_sell_ex).abs() < 1e-12);
+        assert!((out_ref.fair_ex - other.fair_ex).abs() < 1e-12);
+        assert!((out_ref.patient_ex - other.patient_ex).abs() < 1e-12);
+        assert_eq!(out_ref.confidence_pct, other.confidence_pct);
+        assert_eq!(out_ref.comp_count, other.comp_count);
+        assert_eq!(out_ref.comps.len(), other.comps.len());
+        assert_eq!(out_ref.histogram.len(), other.histogram.len());
+    }
+}
+
+#[test]
+fn p3_robust_half_mads_zero_sort_merge_matches_naive() {
+    let cases: &[&[f64]] = &[
+        &[1.0],
+        &[1.0, 5.0],
+        &[0.0, 1.0, 10.0],
+        &[-3.0, 0.5, 0.5, 2.0],
+        &[-5.0, -1.0, 0.0, 0.2, 0.2, 1.5, 9.0],
+        &[-10.0, -4.0, -2.0, -1.0, 0.0, 0.5, 1.0, 2.5, 6.0, 20.0],
+    ];
+    for &xs in cases {
+        let (med, sig_all, sig_l, sig_r) = robust_half_mads(xs, 0.14);
+        let mut s = xs.to_vec();
+        s.sort_by(f64::total_cmp);
+        let mid = s.len() / 2;
+        let expected_med = if s.len() % 2 == 1 {
+            s[mid]
+        } else {
+            0.5 * (s[mid - 1] + s[mid])
+        };
+        let mut devs: Vec<f64> = s.iter().map(|&v| (v - expected_med).abs()).collect();
+        devs.sort_by(f64::total_cmp);
+        let expected_med_abs = if devs.len() % 2 == 1 {
+            devs[mid]
+        } else {
+            0.5 * (devs[mid - 1] + devs[mid])
+        };
+        let expected_sig_all = (1.4826 * expected_med_abs).max(0.14);
+        assert!(
+            (med - expected_med).abs() < 1e-12,
+            "med mismatch for {xs:?}"
+        );
+        assert!(
+            (sig_all - expected_sig_all).abs() < 1e-12,
+            "sig_all mismatch for {xs:?}: got {sig_all}, expected {expected_sig_all}"
+        );
+        assert!(sig_l >= 0.14 && sig_r >= 0.14);
+    }
 }

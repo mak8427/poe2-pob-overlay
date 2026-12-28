@@ -45,15 +45,17 @@ use crate::ui::scaling::{
     detect_layer_drag_coord_model, effective_scale, resolved_window_top_left, scale_px,
     user_scale_bounds_for_auto,
 };
-use crate::ui::tabs::{GuideUiState, PriceDraft, PriceQueueUiState};
+use crate::ui::tabs::{
+    GuideUiState, HeroKpiSlot, PriceDraft, PriceQueueUiState, new_hero_kpi_slots,
+};
 use crate::ui::theme::{
     base_css_cache_key, build_unscaled_base_css, is_poe2_theme, scale_cached_base_css,
 };
 use crate::ui::tooltip::TooltipManager;
 use crate::ui::tooltip_content::{
-    RichTooltip, explain_control, explain_footer, explain_item_plate, explain_maps_header_btn,
-    explain_price_pill, explain_slot_badge, explain_subtitle, explain_verdict,
-    explain_verdict_hint,
+    RichTooltip, explain_control, explain_footer, explain_hero_kpi, explain_item_plate,
+    explain_maps_header_btn, explain_price_pill, explain_slot_badge, explain_subtitle,
+    explain_verdict, explain_verdict_hint,
 };
 use gtk4::gdk;
 use gtk4::glib;
@@ -66,9 +68,10 @@ use gtk4::{
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use render::any_drawer_expanded_for;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::mpsc;
 use window::{
     apply_window_layout, corner_asset_names, dock_flip_glyph, effective_card_width, ornate_divider,
@@ -263,6 +266,8 @@ struct UiState {
     corner_icons: Option<[Image; 4]>,
     corner_is_poe2: bool,
     kpi_box: GtkBox,
+    hero_kpi_box: GtkBox,
+    hero_kpi_slots: [HeroKpiSlot; 4],
     nav_row: GtkBox,
     nav_tab_btns: [Button; 6],
     nav_price_icon: Image,
@@ -396,13 +401,25 @@ pub struct OverlayUi {
     state: Rc<RefCell<UiState>>,
 }
 
-fn set_layer_anchor_if_changed(win: &ApplicationWindow, edge: Edge, want: bool) {
+impl OverlayUi {
+    #[inline]
+    fn downgrade(&self) -> Weak<RefCell<UiState>> {
+        Rc::downgrade(&self.state)
+    }
+
+    #[inline]
+    fn upgrade(w: &Weak<RefCell<UiState>>) -> Option<Self> {
+        w.upgrade().map(|state| Self { state })
+    }
+}
+
+pub(super) fn set_layer_anchor_if_changed(win: &ApplicationWindow, edge: Edge, want: bool) {
     if win.is_anchor(edge) != want {
         win.set_anchor(edge, want);
     }
 }
 
-fn set_layer_margin_if_changed(win: &ApplicationWindow, edge: Edge, val: i32) {
+pub(super) fn set_layer_margin_if_changed(win: &ApplicationWindow, edge: Edge, val: i32) {
     if win.margin(edge) != val {
         win.set_margin(edge, val);
     }
@@ -490,7 +507,8 @@ impl OverlayUi {
         let drag_grip_icon = icon_widget(ICON_DRAG_GRIP, scale_px(13, eff_scale, 10));
         drag_grip_icon.set_halign(Align::Center);
         drag_grip.append(&drag_grip_icon);
-        tips.attach(&drag_grip, explain_control("drag", None));
+        let explain_ctrl = |k: &'static str| explain_control(k, None);
+        tips.attach_lazy_key(&drag_grip, explain_ctrl, "drag");
 
         let badge_lbl = Label::new(Some("PoB 2"));
         badge_lbl.add_css_class("verdict");
@@ -507,7 +525,7 @@ impl OverlayUi {
         let hist_prev_btn = Button::with_label("‹");
         hist_prev_btn.add_css_class("hist-btn");
         hist_prev_btn.set_valign(Align::Center);
-        tips.attach(&hist_prev_btn, explain_control("hist_prev", None));
+        tips.attach_lazy_key(&hist_prev_btn, explain_ctrl, "hist_prev");
         hist_prev_btn.set_visible(false);
 
         let hist_lbl = Label::new(Some("1/1"));
@@ -518,7 +536,7 @@ impl OverlayUi {
         let hist_next_btn = Button::with_label("›");
         hist_next_btn.add_css_class("hist-btn");
         hist_next_btn.set_valign(Align::Center);
-        tips.attach(&hist_next_btn, explain_control("hist_next", None));
+        tips.attach_lazy_key(&hist_next_btn, explain_ctrl, "hist_next");
         hist_next_btn.set_visible(false);
         hist_box.append(&hist_prev_btn);
         hist_box.append(&hist_lbl);
@@ -539,7 +557,7 @@ impl OverlayUi {
         vs_btn.set_child(Some(&vs_row));
         vs_btn.add_css_class("hdr-btn");
         vs_btn.set_valign(Align::Center);
-        tips.attach(&vs_btn, explain_control("vs", None));
+        tips.attach_lazy_key(&vs_btn, explain_ctrl, "vs");
 
         let maps_btn = Button::new();
         let maps_icon = icon_widget(ICON_MAPS, scale_px(12, eff_scale, 10));
@@ -553,7 +571,7 @@ impl OverlayUi {
         dock_btn.add_css_class("hdr-btn");
         dock_btn.add_css_class("dock-btn");
         dock_btn.set_valign(Align::Center);
-        tips.attach(&dock_btn, explain_control("dock", None));
+        tips.attach_lazy_key(&dock_btn, explain_ctrl, "dock");
 
         let pin_btn = Button::new();
         let pin_icon = icon_widget(ICON_PIN, scale_px(12, eff_scale, 10));
@@ -561,7 +579,7 @@ impl OverlayUi {
         pin_btn.add_css_class("hdr-btn");
         pin_btn.add_css_class("icon-only");
         pin_btn.set_valign(Align::Center);
-        tips.attach(&pin_btn, explain_control("pin", None));
+        tips.attach_lazy_key(&pin_btn, explain_ctrl, "pin");
 
         let sync_btn = Button::new();
         let sync_icon = icon_widget(ICON_SYNC, scale_px(13, eff_scale, 10));
@@ -569,17 +587,17 @@ impl OverlayUi {
         sync_btn.add_css_class("hdr-btn");
         sync_btn.add_css_class("icon-only");
         sync_btn.set_valign(Align::Center);
-        tips.attach(&sync_btn, explain_control("sync", None));
+        tips.attach_lazy_key(&sync_btn, explain_ctrl, "sync");
 
         let compact_btn = Button::with_label(if cfg.compact_default { "⊞" } else { "⊟" });
         compact_btn.add_css_class("hdr-btn");
         compact_btn.set_valign(Align::Center);
-        tips.attach(&compact_btn, explain_control("compact", None));
+        tips.attach_lazy_key(&compact_btn, explain_ctrl, "compact");
 
         let close_btn = Button::with_label("×");
         close_btn.add_css_class("close-btn");
         close_btn.set_valign(Align::Center);
-        tips.attach(&close_btn, explain_control("close", None));
+        tips.attach_lazy_key(&close_btn, explain_ctrl, "close");
 
         ctrl_box.append(&vs_btn);
         ctrl_box.append(&maps_btn);
@@ -718,11 +736,21 @@ impl OverlayUi {
         div_widget.set_visible(!is_t3);
         card.append(&div_widget);
 
-        // 5. KPI strip (always visible)
+        // 5. KPI strip (persistent HeroKpiSlots for equipment; dynamic kpi_box for waystone/price/scanner)
         let kpi_box = GtkBox::new(Orientation::Horizontal, 0);
         kpi_box.add_css_class("kpi-strip");
         kpi_box.set_homogeneous(true);
         card.append(&kpi_box);
+
+        let hero_kpi_box = GtkBox::new(Orientation::Horizontal, 0);
+        hero_kpi_box.add_css_class("kpi-strip");
+        hero_kpi_box.set_homogeneous(true);
+        hero_kpi_box.set_visible(false);
+        let hero_kpi_slots = new_hero_kpi_slots();
+        for slot in &hero_kpi_slots {
+            hero_kpi_box.append(&slot.root);
+        }
+        card.append(&hero_kpi_box);
 
         // 6. Tabs + Equip (persistent widgets created once; never torn down on tab switch or PriceUpdate!)
         let nav_row = GtkBox::new(Orientation::Horizontal, 1);
@@ -758,11 +786,12 @@ impl OverlayUi {
             b.add_css_class("tab-btn");
             nav_row.append(b);
         }
-        tips.attach(&nav_tab_btns[1], explain_control("tab_breakdown", None));
-        tips.attach(&nav_tab_btns[2], explain_control("tab_full_pob", None));
-        tips.attach(&nav_tab_btns[3], explain_control("tab_guide", None));
-        tips.attach(&nav_tab_btns[4], explain_control("tab_price", None));
-        tips.attach(&nav_tab_btns[5], explain_control("tab_craft", None));
+        let explain_ctrl = |k: &'static str| explain_control(k, None);
+        tips.attach_lazy_key(&nav_tab_btns[1], explain_ctrl, "tab_breakdown");
+        tips.attach_lazy_key(&nav_tab_btns[2], explain_ctrl, "tab_full_pob");
+        tips.attach_lazy_key(&nav_tab_btns[3], explain_ctrl, "tab_guide");
+        tips.attach_lazy_key(&nav_tab_btns[4], explain_ctrl, "tab_price");
+        tips.attach_lazy_key(&nav_tab_btns[5], explain_ctrl, "tab_craft");
 
         let nav_spacer = GtkBox::new(Orientation::Horizontal, 0);
         nav_spacer.set_hexpand(true);
@@ -812,7 +841,7 @@ impl OverlayUi {
 
         let corner_is_poe2 = is_poe2_theme(cfg);
         let corner_names = corner_asset_names(corner_is_poe2);
-        let corner_icons = if assets::asset_uri(corner_names[0]).is_some() {
+        let corner_icons = if assets::is_materialized() {
             let cpx = scale_px(14, eff_scale, 10);
             let specs = [
                 (corner_names[0], Align::Start, Align::Start, 2, 0, 1, 0),
@@ -915,6 +944,8 @@ impl OverlayUi {
                 corner_icons,
                 corner_is_poe2,
                 kpi_box,
+                hero_kpi_box,
+                hero_kpi_slots,
                 nav_row,
                 nav_tab_btns: nav_tab_btns.clone(),
                 nav_price_icon,
@@ -1207,9 +1238,48 @@ impl OverlayUi {
             }
         }
 
+        // Persistent Hero KPI hover tooltips (P9-1: wired once via Weak<RefCell<UiState>>,
+        // zero SlotEvaluation cloning on Ctrl+C).
+        for slot_idx in 0..4 {
+            let root = ui.state.borrow().hero_kpi_slots[slot_idx].root.clone();
+            let state_w = ui.downgrade();
+            tips.attach_dynamic(&root, move || {
+                let state_rc = state_w.upgrade()?;
+                let st = state_rc.try_borrow().ok()?;
+                let res = st.current_result.as_ref()?;
+                if !res.ok || res.slots.is_empty() || res.price_only || res.waystone.is_some() {
+                    return None;
+                }
+                let raw_eval = &res.slots[st.selected_slot.min(res.slots.len() - 1)];
+                let effective: Cow<'_, crate::types::SlotEvaluation> =
+                    if let Some((ref a_res, a_slot_idx)) = st.baseline_a
+                        && !res.candidate_raw.is_empty()
+                        && res.candidate_raw != a_res.candidate_raw
+                        && let Some(pinned_a) = a_res.slots.get(a_slot_idx)
+                        && let Some(matched_a) = a_res
+                            .slots
+                            .iter()
+                            .find(|sa| sa.slot.eq_ignore_ascii_case(&raw_eval.slot))
+                            .or_else(|| {
+                                slots_compatible(&pinned_a.slot, &raw_eval.slot).then_some(pinned_a)
+                            })
+                    {
+                        let a_name = item_display_name(a_res);
+                        Cow::Owned(diff_eval_vs_baseline(raw_eval, matched_a, &a_name))
+                    } else {
+                        Cow::Borrowed(raw_eval)
+                    };
+                let lbl = st.hero_kpi_slots[slot_idx].label.text();
+                if lbl.trim().is_empty() {
+                    return None;
+                }
+                Some(explain_hero_kpi(lbl.as_str(), effective.as_ref()))
+            });
+        }
+
         // ── Drag-to-move (grip + ornate header plate) with 2-tick Wayland gate & 3px threshold ──
         let drag_model = detect_layer_drag_coord_model();
-        let wire_drag_handle = |target: &GtkBox, ui_ref: OverlayUi| {
+        let wire_drag_handle = |target: &GtkBox, ui_weak: Weak<RefCell<UiState>>| {
             let drag = GestureDrag::new();
             drag.set_button(1);
             let remaining_ticks = Rc::new(Cell::new(0_u8));
@@ -1220,7 +1290,7 @@ impl OverlayUi {
             let pre_drag_pos = Rc::new(Cell::new((None::<i32>, None::<i32>)));
 
             {
-                let ui_b = ui_ref.clone();
+                let ui_b = ui_weak.clone();
                 let moved_b = Rc::clone(&moved_any);
                 let ticks_b = Rc::clone(&remaining_ticks);
                 let det_b = Rc::clone(&detached);
@@ -1228,6 +1298,9 @@ impl OverlayUi {
                 let sxy_b = Rc::clone(&start_xy);
                 let pre_b = Rc::clone(&pre_drag_pos);
                 drag.connect_drag_begin(move |_, start_x, start_y| {
+                    let Some(ui_b) = OverlayUi::upgrade(&ui_b) else {
+                        return;
+                    };
                     moved_b.set(false);
                     ticks_b.set(0);
                     det_b.set(false);
@@ -1252,7 +1325,7 @@ impl OverlayUi {
                 });
             }
             {
-                let ui_u = ui_ref.clone();
+                let ui_u = ui_weak.clone();
                 let moved_u = Rc::clone(&moved_any);
                 let ticks_u = Rc::clone(&remaining_ticks);
                 let det_u = Rc::clone(&detached);
@@ -1267,6 +1340,9 @@ impl OverlayUi {
                     if !det_u.get() && off_x.hypot(off_y) < 3.0 {
                         return;
                     }
+                    let Some(ui_u) = OverlayUi::upgrade(&ui_u) else {
+                        return;
+                    };
                     let step_info = {
                         let Ok(mut st) = ui_u.state.try_borrow_mut() else {
                             return;
@@ -1374,7 +1450,7 @@ impl OverlayUi {
                 });
             }
             {
-                let ui_e = ui_ref.clone();
+                let ui_e = ui_weak.clone();
                 let moved_e = Rc::clone(&moved_any);
                 let ticks_e = Rc::clone(&remaining_ticks);
                 let det_e = Rc::clone(&detached);
@@ -1382,6 +1458,9 @@ impl OverlayUi {
                     ticks_e.set(0);
                     det_e.set(false);
                     let was_moved = moved_e.replace(false);
+                    let Some(ui_e) = OverlayUi::upgrade(&ui_e) else {
+                        return;
+                    };
                     let (tips_c, grip, tip_ctx, persist) = {
                         let Ok(mut st) = ui_e.state.try_borrow_mut() else {
                             return;
@@ -1416,7 +1495,7 @@ impl OverlayUi {
                 });
             }
             {
-                let ui_c = ui_ref;
+                let ui_c = ui_weak;
                 let moved_c = Rc::clone(&moved_any);
                 let ticks_c = Rc::clone(&remaining_ticks);
                 let det_c = Rc::clone(&detached);
@@ -1425,6 +1504,9 @@ impl OverlayUi {
                     ticks_c.set(0);
                     let was_moved = moved_c.replace(false);
                     det_c.set(false);
+                    let Some(ui_c) = OverlayUi::upgrade(&ui_c) else {
+                        return;
+                    };
                     let (tips_c, grip, restore_ctx) = {
                         let Ok(mut st) = ui_c.state.try_borrow_mut() else {
                             return;
@@ -1452,16 +1534,18 @@ impl OverlayUi {
             }
             target.add_controller(drag);
         };
-        wire_drag_handle(&drag_grip, ui.clone());
-        wire_drag_handle(&plate, ui.clone());
+        wire_drag_handle(&drag_grip, ui.downgrade());
+        wire_drag_handle(&plate, ui.downgrade());
 
         // Double-click drag grip snaps back cleanly to docked corner.
         {
             let dbl = GestureClick::new();
             dbl.set_button(1);
-            let ui_d = ui.clone();
+            let ui_d = ui.downgrade();
             dbl.connect_released(move |_, n_press, _, _| {
-                if n_press == 2 {
+                if n_press == 2
+                    && let Some(ui_d) = OverlayUi::upgrade(&ui_d)
+                {
                     ui_d.reset_to_dock();
                 }
             });
@@ -1478,12 +1562,15 @@ impl OverlayUi {
         {
             let scroll = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
             scroll.set_propagation_phase(gtk4::PropagationPhase::Capture);
-            let ui_sc = ui.clone();
+            let ui_sc = ui.downgrade();
             scroll.connect_scroll(move |ctrl, _dx, dy| {
                 let state = ctrl.current_event_state();
                 if !state.contains(gdk::ModifierType::CONTROL_MASK) || dy.abs() < 1e-6 {
                     return glib::Propagation::Proceed;
                 }
+                let Some(ui_sc) = OverlayUi::upgrade(&ui_sc) else {
+                    return glib::Propagation::Proceed;
+                };
                 if ui_sc.state.borrow().resize_drag.is_some() {
                     return glib::Propagation::Stop;
                 }
@@ -1511,19 +1598,25 @@ impl OverlayUi {
 
         // Monitor / resolution change listeners so window & fonts re-adapt automatically!
         if let Some(display) = gdk::Display::default() {
-            let state_w = Rc::downgrade(&ui.state);
+            let state_w = ui.downgrade();
             display.monitors().connect_items_changed(move |_, _, _, _| {
-                if let Some(state_rc) = state_w.upgrade() {
-                    OverlayUi { state: state_rc }.refresh_monitor_scaling();
+                if let Some(ui_m) = OverlayUi::upgrade(&state_w) {
+                    ui_m.refresh_monitor_scaling();
                 }
             });
         }
         {
-            let ui_r = ui.clone();
+            let ui_r = ui.downgrade();
             win.connect_realize(move |w| {
+                let Some(ui_now) = OverlayUi::upgrade(&ui_r) else {
+                    return;
+                };
                 if let Some(surf) = w.surface() {
                     let ui_e = ui_r.clone();
                     surf.connect_enter_monitor(move |_, mon| {
+                        let Some(ui_e) = OverlayUi::upgrade(&ui_e) else {
+                            return;
+                        };
                         ui_e.refresh_monitor_scaling();
                         let old_watch = {
                             let Ok(mut st) = ui_e.state.try_borrow_mut() else {
@@ -1541,10 +1634,10 @@ impl OverlayUi {
                         {
                             prev_mon.disconnect(old_sig);
                         }
-                        let state_w = Rc::downgrade(&ui_e.state);
+                        let state_w = ui_e.downgrade();
                         let sig_id = mon.connect_geometry_notify(move |_| {
-                            if let Some(state_rc) = state_w.upgrade() {
-                                OverlayUi { state: state_rc }.refresh_monitor_scaling();
+                            if let Some(ui_m) = OverlayUi::upgrade(&state_w) {
+                                ui_m.refresh_monitor_scaling();
                             }
                         });
                         if let Ok(mut st) = ui_e.state.try_borrow_mut() {
@@ -1554,57 +1647,90 @@ impl OverlayUi {
                         }
                     });
                 }
-                ui_r.refresh_monitor_scaling();
+                ui_now.refresh_monitor_scaling();
             });
         }
 
         // Keep the daemon window alive across monitor unplug / DPMS / compositor close events.
         {
-            let ui_c = ui.clone();
+            let ui_c = ui.downgrade();
             win.connect_close_request(move |_| {
-                ui_c.hide();
+                if let Some(ui_c) = OverlayUi::upgrade(&ui_c) {
+                    ui_c.hide();
+                }
                 glib::Propagation::Stop
             });
         }
 
         // Close button
         {
-            let ui_c = ui.clone();
-            close_btn.connect_clicked(move |_| ui_c.hide());
+            let ui_c = ui.downgrade();
+            close_btn.connect_clicked(move |_| {
+                if let Some(ui_c) = OverlayUi::upgrade(&ui_c) {
+                    ui_c.hide();
+                }
+            });
         }
         // History steppers
         {
-            let ui_c = ui.clone();
-            hist_prev_btn.connect_clicked(move |_| ui_c.step_history(-1));
+            let ui_c = ui.downgrade();
+            hist_prev_btn.connect_clicked(move |_| {
+                if let Some(ui_c) = OverlayUi::upgrade(&ui_c) {
+                    ui_c.step_history(-1);
+                }
+            });
         }
         {
-            let ui_c = ui.clone();
-            hist_next_btn.connect_clicked(move |_| ui_c.step_history(1));
+            let ui_c = ui.downgrade();
+            hist_next_btn.connect_clicked(move |_| {
+                if let Some(ui_c) = OverlayUi::upgrade(&ui_c) {
+                    ui_c.step_history(1);
+                }
+            });
         }
         // Baseline A vs B toggle
         {
-            let ui_c = ui.clone();
-            vs_btn.connect_clicked(move |_| ui_c.toggle_baseline_a());
+            let ui_c = ui.downgrade();
+            vs_btn.connect_clicked(move |_| {
+                if let Some(ui_c) = OverlayUi::upgrade(&ui_c) {
+                    ui_c.toggle_baseline_a();
+                }
+            });
         }
         // Maps & Session header drawer toggle
         {
-            let ui_c = ui.clone();
-            maps_btn.connect_clicked(move |_| ui_c.toggle_maps_drawer());
+            let ui_c = ui.downgrade();
+            maps_btn.connect_clicked(move |_| {
+                if let Some(ui_c) = OverlayUi::upgrade(&ui_c) {
+                    ui_c.toggle_maps_drawer();
+                }
+            });
         }
         // 1-click Dock Position Flip (Left <-> Right)
         {
-            let ui_c = ui.clone();
-            dock_btn.connect_clicked(move |_| ui_c.flip_dock());
+            let ui_c = ui.downgrade();
+            dock_btn.connect_clicked(move |_| {
+                if let Some(ui_c) = OverlayUi::upgrade(&ui_c) {
+                    ui_c.flip_dock();
+                }
+            });
         }
         // Pin toggle
         {
-            let ui_c = ui.clone();
-            pin_btn.connect_clicked(move |_| ui_c.toggle_pin());
+            let ui_c = ui.downgrade();
+            pin_btn.connect_clicked(move |_| {
+                if let Some(ui_c) = OverlayUi::upgrade(&ui_c) {
+                    ui_c.toggle_pin();
+                }
+            });
         }
         // Sync button (icon-only; dims & marks active while syncing)
         {
-            let ui_c = ui.clone();
+            let ui_c = ui.downgrade();
             sync_btn.connect_clicked(move |btn| {
+                let Some(ui_c) = OverlayUi::upgrade(&ui_c) else {
+                    return;
+                };
                 let tx = {
                     let mut st = ui_c.state.borrow_mut();
                     if st.syncing {
@@ -1620,17 +1746,25 @@ impl OverlayUi {
         }
         // Compact toggle
         {
-            let ui_c = ui.clone();
-            compact_btn.connect_clicked(move |_| ui_c.toggle_compact());
+            let ui_c = ui.downgrade();
+            compact_btn.connect_clicked(move |_| {
+                if let Some(ui_c) = OverlayUi::upgrade(&ui_c) {
+                    ui_c.toggle_compact();
+                }
+            });
         }
         // Clickable async Price Pill: auto-pin HUD & jump to Price tab
         {
-            let ui_c = ui.clone();
-            price_pill_btn.connect_clicked(move |_| ui_c.open_price_tab_pinned());
+            let ui_c = ui.downgrade();
+            price_pill_btn.connect_clicked(move |_| {
+                if let Some(ui_c) = OverlayUi::upgrade(&ui_c) {
+                    ui_c.open_price_tab_pinned();
+                }
+            });
         }
         // Persistent nav_row tooltips (dynamic for tab 0 and Equip) & click handlers (wired ONCE!)
         {
-            let state_w = Rc::downgrade(&ui.state);
+            let state_w = ui.downgrade();
             tips.attach_dynamic(&nav_tab_btns[0], move || {
                 let state_rc = state_w.upgrade()?;
                 let st = state_rc.try_borrow().ok()?;
@@ -1652,7 +1786,7 @@ impl OverlayUi {
             });
         }
         {
-            let state_w = Rc::downgrade(&ui.state);
+            let state_w = ui.downgrade();
             tips.attach_dynamic(&nav_equip_btn, move || {
                 let state_rc = state_w.upgrade()?;
                 let st = state_rc.try_borrow().ok()?;
@@ -1680,8 +1814,11 @@ impl OverlayUi {
             });
         }
         for (tab_id, btn) in ALL_TABS.into_iter().zip(nav_tab_btns.iter()) {
-            let ui_c = ui.clone();
+            let ui_c = ui.downgrade();
             btn.connect_clicked(move |_| {
+                let Some(ui_c) = OverlayUi::upgrade(&ui_c) else {
+                    return;
+                };
                 let (changed, collapsed_width, maps_was_open, entered_craft) = {
                     let mut s = ui_c.state.borrow_mut();
                     let was_maps = s.maps_state.borrow().open;
@@ -1710,8 +1847,11 @@ impl OverlayUi {
             });
         }
         {
-            let ui_c = ui.clone();
+            let ui_c = ui.downgrade();
             nav_equip_btn.connect_clicked(move |btn| {
+                let Some(ui_c) = OverlayUi::upgrade(&ui_c) else {
+                    return;
+                };
                 let req = {
                     let mut st_b = ui_c.state.borrow_mut();
                     if st_b.in_flight_equips > 0 {
@@ -1743,8 +1883,11 @@ impl OverlayUi {
         // Hover to pause auto-hide (and allow on-demand keyboard input only when Entry widgets exist)
         let motion = EventControllerMotion::new();
         {
-            let ui_e = ui.clone();
+            let ui_e = ui.downgrade();
             motion.connect_enter(move |_, _, _| {
+                let Some(ui_e) = OverlayUi::upgrade(&ui_e) else {
+                    return;
+                };
                 let (win, has_entries) = {
                     let Ok(mut st) = ui_e.state.try_borrow_mut() else {
                         return;
@@ -1759,8 +1902,11 @@ impl OverlayUi {
             });
         }
         {
-            let ui_l = ui.clone();
+            let ui_l = ui.downgrade();
             motion.connect_leave(move |_| {
+                let Some(ui_l) = OverlayUi::upgrade(&ui_l) else {
+                    return;
+                };
                 let (win, has_entries) = {
                     let Ok(mut st) = ui_l.state.try_borrow_mut() else {
                         return;
@@ -1781,9 +1927,12 @@ impl OverlayUi {
         {
             let key_ctrl = EventControllerKey::new();
             key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
-            let ui_k = ui.clone();
+            let ui_k = ui.downgrade();
             key_ctrl.connect_key_pressed(move |_, key, _, _| {
-                if key == gdk::Key::Escape && ui_k.collapse_any_drawer_if_expanded() {
+                if key == gdk::Key::Escape
+                    && let Some(ui_k) = OverlayUi::upgrade(&ui_k)
+                    && ui_k.collapse_any_drawer_if_expanded()
+                {
                     return glib::Propagation::Stop;
                 }
                 glib::Propagation::Proceed

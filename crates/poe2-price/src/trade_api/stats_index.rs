@@ -3,12 +3,13 @@ use super::{STATS_CACHE_TTL_SECS, TradeApiError};
 use crate::estimator::ItemFeatures;
 use poe2_core::config::cache_dir;
 use poe2_core::item_text::{
-    clean_mod_line, first_signed_num as first_signed_number, strip_ascii_suffix_ci,
-    strip_bracket_markup, strip_bracket_markup_into,
+    MOD_TAG_SUFFIXES, clean_mod_line_fast, first_signed_num as first_signed_number,
+    strip_ascii_suffix_ci, strip_bracket_markup_into,
 };
 use poe2_core::text::{contains_ascii_ci, strip_ascii_prefix_ci};
 use poe2_core::types::ItemHeader;
 use serde::Deserialize;
+use serde::de::DeserializeSeed;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::fs::File;
@@ -16,6 +17,26 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
+
+#[derive(Clone, Copy)]
+enum StatsGroupKind {
+    Explicit,
+    Implicit,
+    Pseudo,
+    Other,
+}
+
+impl StatsGroupKind {
+    #[inline]
+    fn from_id(gid: &str) -> Self {
+        match gid {
+            "explicit" => Self::Explicit,
+            "implicit" => Self::Implicit,
+            "pseudo" => Self::Pseudo,
+            _ => Self::Other,
+        }
+    }
+}
 
 struct CowStrVisitor;
 
@@ -87,20 +108,6 @@ fn de_has_non_null_option<'de, D: serde::Deserializer<'de>>(
 }
 
 #[derive(Deserialize)]
-struct RawStatsPayload<'a> {
-    #[serde(borrow, default)]
-    result: Vec<RawStatsGroup<'a>>,
-}
-
-#[derive(Deserialize)]
-struct RawStatsGroup<'a> {
-    #[serde(borrow, default, deserialize_with = "de_opt_cow_str")]
-    id: Option<Cow<'a, str>>,
-    #[serde(borrow, default)]
-    entries: Vec<RawStatsEntry<'a>>,
-}
-
-#[derive(Deserialize)]
 struct RawStatsEntry<'a> {
     #[serde(borrow, default, deserialize_with = "de_opt_cow_str")]
     id: Option<Cow<'a, str>>,
@@ -114,16 +121,241 @@ struct RawStatsEntry<'a> {
     has_option: bool,
 }
 
+struct StatsStreamState {
+    builder: TradeStatsBuilder,
+    pseudo_life: Option<Box<str>>,
+    pseudo_ele_res: Option<Box<str>>,
+    pseudo_chaos_res: Option<Box<str>>,
+    pseudo_attrs: Option<Box<str>>,
+    total_entries: usize,
+    has_explicit_group: bool,
+    has_result_array: bool,
+}
+
+impl StatsStreamState {
+    #[inline]
+    fn ingest_entry(&mut self, kind: StatsGroupKind, id: Option<&str>, text: Option<&str>) {
+        match kind {
+            StatsGroupKind::Explicit => {
+                if let (Some(id), Some(text)) = (id, text) {
+                    self.builder.insert_explicit_canonical(id, text);
+                    if strip_local_suffix(&self.builder.disp_buf).is_some() {
+                        self.builder.insert_local_explicit_entry(id, text);
+                    } else if strip_jewel_suffix(&self.builder.disp_buf).is_some() {
+                        self.builder.insert_jewel_explicit_entry(id, text);
+                    }
+                }
+            }
+            StatsGroupKind::Pseudo => {
+                if let Some(id) = id {
+                    update_pseudo_from_entry(
+                        id,
+                        text.unwrap_or(""),
+                        &mut self.builder.disp_buf,
+                        &mut self.pseudo_life,
+                        &mut self.pseudo_ele_res,
+                        &mut self.pseudo_chaos_res,
+                        &mut self.pseudo_attrs,
+                    );
+                }
+            }
+            StatsGroupKind::Implicit => {
+                if let (Some(id), Some(text)) = (id, text) {
+                    self.builder.insert_entry_and_maybe_implicit(id, text, true);
+                }
+            }
+            StatsGroupKind::Other => {
+                if let (Some(id), Some(text)) = (id, text) {
+                    self.builder
+                        .insert_entry_and_maybe_implicit(id, text, false);
+                }
+            }
+        }
+    }
+}
+
+struct EntriesStreamSeed<'a> {
+    state: &'a mut StatsStreamState,
+    kind: StatsGroupKind,
+}
+
+impl<'de> DeserializeSeed<'de> for EntriesStreamSeed<'_> {
+    type Value = usize;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct Vis<'a> {
+            state: &'a mut StatsStreamState,
+            kind: StatsGroupKind,
+        }
+        impl<'de> serde::de::Visitor<'de> for Vis<'_> {
+            type Value = usize;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a sequence of stat entries")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut count = 0usize;
+                while let Some(entry) = seq.next_element::<RawStatsEntry<'de>>()? {
+                    count += 1;
+                    self.state.total_entries += 1;
+                    if matches!(self.kind, StatsGroupKind::Explicit) {
+                        self.state.has_explicit_group = true;
+                    }
+                    if entry.has_option {
+                        continue;
+                    }
+                    self.state
+                        .ingest_entry(self.kind, entry.id.as_deref(), entry.text.as_deref());
+                }
+                Ok(count)
+            }
+        }
+        deserializer.deserialize_seq(Vis {
+            state: self.state,
+            kind: self.kind,
+        })
+    }
+}
+
+struct GroupStreamSeed<'a>(&'a mut StatsStreamState);
+
+impl<'de> DeserializeSeed<'de> for GroupStreamSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct Vis<'a>(&'a mut StatsStreamState);
+        impl<'de> serde::de::Visitor<'de> for Vis<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a stat group object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                let mut kind: Option<StatsGroupKind> = None;
+                let mut deferred: Vec<(Option<String>, Option<String>, bool)> = Vec::new();
+                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                    match k.as_ref() {
+                        "id" => {
+                            let gid = map.next_value::<Option<Cow<'de, str>>>()?;
+                            let resolved = StatsGroupKind::from_id(gid.as_deref().unwrap_or(""));
+                            kind = Some(resolved);
+                            if !deferred.is_empty() {
+                                if matches!(resolved, StatsGroupKind::Explicit) {
+                                    self.0.has_explicit_group = true;
+                                }
+                                for (id, text, has_opt) in deferred.drain(..) {
+                                    if !has_opt {
+                                        self.0.ingest_entry(
+                                            resolved,
+                                            id.as_deref(),
+                                            text.as_deref(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        "entries" => {
+                            if let Some(k_resolved) = kind {
+                                let _ = map.next_value_seed(EntriesStreamSeed {
+                                    state: self.0,
+                                    kind: k_resolved,
+                                })?;
+                            } else {
+                                // Rare JSON key ordering where `"entries"` precedes `"id"`:
+                                let raw_entries: Vec<RawStatsEntry<'de>> = map.next_value()?;
+                                for entry in raw_entries {
+                                    self.0.total_entries += 1;
+                                    deferred.push((
+                                        entry.id.map(Cow::into_owned),
+                                        entry.text.map(Cow::into_owned),
+                                        entry.has_option,
+                                    ));
+                                }
+                            }
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                if !deferred.is_empty() {
+                    let resolved = kind.unwrap_or(StatsGroupKind::Other);
+                    if matches!(resolved, StatsGroupKind::Explicit) {
+                        self.0.has_explicit_group = true;
+                    }
+                    for (id, text, has_opt) in deferred {
+                        if !has_opt {
+                            self.0
+                                .ingest_entry(resolved, id.as_deref(), text.as_deref());
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+        deserializer.deserialize_map(Vis(self.0))
+    }
+}
+
+struct ResultSeqSeed<'a>(&'a mut StatsStreamState);
+
+impl<'de> DeserializeSeed<'de> for ResultSeqSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct Vis<'a>(&'a mut StatsStreamState);
+        impl<'de> serde::de::Visitor<'de> for Vis<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a sequence of stat groups")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                self.0.has_result_array = true;
+                while seq.next_element_seed(GroupStreamSeed(self.0))?.is_some() {}
+                Ok(())
+            }
+        }
+        deserializer.deserialize_seq(Vis(self.0))
+    }
+}
+
+struct StatsRootSeed<'a>(&'a mut StatsStreamState);
+
+impl<'de> DeserializeSeed<'de> for StatsRootSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct Vis<'a>(&'a mut StatsStreamState);
+        impl<'de> serde::de::Visitor<'de> for Vis<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a GGG trade2 stats root object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                    if k.as_ref() == "result" {
+                        map.next_value_seed(ResultSeqSeed(self.0))?;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(())
+            }
+        }
+        deserializer.deserialize_map(Vis(self.0))
+    }
+}
+
 /// Indexed lookup table built from GGG's `/api/trade2/data/stats` payload.
-/// Internal tables are stored in a compact contiguous arena behind `Arc` so cloning on every
-/// `Ctrl+C` is O(1) (~100 ns, zero table copies).
+/// Internal tables and resolved pseudo stat IDs live inside `Arc<TradeStatsTables>` so
+/// cloning on every `Ctrl+C` is O(1) with zero heap allocations.
 #[derive(Debug, Clone)]
 pub struct TradeStatsIndex {
     tables: Arc<TradeStatsTables>,
-    pub pseudo_life: Option<String>,
-    pub pseudo_ele_res: Option<String>,
-    pub pseudo_chaos_res: Option<String>,
-    pub pseudo_attrs: Option<String>,
     pub loaded_from_api: bool,
 }
 
@@ -325,6 +557,10 @@ fn fill_missing_builtin_stats(builder: &mut TradeStatsBuilder) {
             .get(&builder.key_arena, &builder.norm_buf)
             .is_none()
             && builder
+                .by_norm
+                .get(&builder.key_arena, &builder.uns_buf)
+                .is_none()
+            && builder
                 .by_unsigned
                 .get(&builder.key_arena, &builder.uns_buf)
                 .is_none()
@@ -348,6 +584,10 @@ fn fill_missing_builtin_stats(builder: &mut TradeStatsBuilder) {
                 .local_norm
                 .get(&builder.key_arena, &builder.norm_buf)
                 .is_none()
+                && builder
+                    .local_norm
+                    .get(&builder.key_arena, &builder.uns_buf)
+                    .is_none()
                 && builder
                     .local_unsigned
                     .get(&builder.key_arena, &builder.uns_buf)
@@ -374,6 +614,10 @@ fn fill_missing_builtin_stats(builder: &mut TradeStatsBuilder) {
                 .get(&builder.key_arena, &builder.norm_buf)
                 .is_none()
                 && builder
+                    .jewel_norm
+                    .get(&builder.key_arena, &builder.uns_buf)
+                    .is_none()
+                && builder
                     .jewel_unsigned
                     .get(&builder.key_arena, &builder.uns_buf)
                     .is_none()
@@ -388,52 +632,78 @@ fn update_pseudo_from_entry(
     id: &str,
     raw_text: &str,
     disp_buf: &mut String,
-    pseudo_life: &mut Option<String>,
-    pseudo_ele_res: &mut Option<String>,
-    pseudo_chaos_res: &mut Option<String>,
-    pseudo_attrs: &mut Option<String>,
+    pseudo_life: &mut Option<Box<str>>,
+    pseudo_ele_res: &mut Option<Box<str>>,
+    pseudo_chaos_res: &mut Option<Box<str>>,
+    pseudo_attrs: &mut Option<Box<str>>,
 ) {
     strip_bracket_markup_into(raw_text, disp_buf);
     if id == "pseudo.pseudo_total_life" {
-        *pseudo_life = Some(id.to_string());
+        *pseudo_life = Some(id.into());
     } else if pseudo_life.as_deref() != Some("pseudo.pseudo_total_life")
         && (contains_ascii_ci(disp_buf, "total maximum life")
             || contains_ascii_ci(disp_buf, "total to maximum life"))
     {
-        pseudo_life.get_or_insert_with(|| id.to_string());
+        pseudo_life.get_or_insert_with(|| id.into());
     } else if id == "pseudo.pseudo_total_elemental_resistance" {
-        *pseudo_ele_res = Some(id.to_string());
+        *pseudo_ele_res = Some(id.into());
     } else if pseudo_ele_res.as_deref() != Some("pseudo.pseudo_total_elemental_resistance")
         && contains_ascii_ci(disp_buf, "total elemental resistance")
     {
-        pseudo_ele_res.get_or_insert_with(|| id.to_string());
+        pseudo_ele_res.get_or_insert_with(|| id.into());
     } else if id == "pseudo.pseudo_total_chaos_resistance" {
-        *pseudo_chaos_res = Some(id.to_string());
+        *pseudo_chaos_res = Some(id.into());
     } else if pseudo_chaos_res.as_deref() != Some("pseudo.pseudo_total_chaos_resistance")
         && (contains_ascii_ci(disp_buf, "total chaos resistance")
             || contains_ascii_ci(disp_buf, "total to chaos resistance"))
     {
-        pseudo_chaos_res.get_or_insert_with(|| id.to_string());
+        pseudo_chaos_res.get_or_insert_with(|| id.into());
     } else if id == "pseudo.pseudo_total_attributes" {
-        *pseudo_attrs = Some(id.to_string());
+        *pseudo_attrs = Some(id.into());
     } else if pseudo_attrs.as_deref() != Some("pseudo.pseudo_total_attributes")
         && (contains_ascii_ci(disp_buf, "total attributes")
             || contains_ascii_ci(disp_buf, "total to attributes")
             || contains_ascii_ci(disp_buf, "total to all attributes"))
     {
-        pseudo_attrs.get_or_insert_with(|| id.to_string());
+        pseudo_attrs.get_or_insert_with(|| id.into());
     }
 }
 
 struct BuiltTradeStats {
     builder: TradeStatsBuilder,
-    pseudo_life: Option<String>,
-    pseudo_ele_res: Option<String>,
-    pseudo_chaos_res: Option<String>,
-    pseudo_attrs: Option<String>,
+    pseudo_life: Option<Box<str>>,
+    pseudo_ele_res: Option<Box<str>>,
+    pseudo_chaos_res: Option<Box<str>>,
+    pseudo_attrs: Option<Box<str>>,
+    has_explicit_group: bool,
 }
 
 impl TradeStatsIndex {
+    #[inline]
+    pub fn pseudo_life(&self) -> Option<&str> {
+        self.tables.pseudo_life.as_deref()
+    }
+
+    #[inline]
+    pub fn pseudo_ele_res(&self) -> Option<&str> {
+        self.tables.pseudo_ele_res.as_deref()
+    }
+
+    #[inline]
+    pub fn pseudo_chaos_res(&self) -> Option<&str> {
+        self.tables.pseudo_chaos_res.as_deref()
+    }
+
+    #[inline]
+    pub fn pseudo_attrs(&self) -> Option<&str> {
+        self.tables.pseudo_attrs.as_deref()
+    }
+
+    #[inline]
+    pub(super) fn has_explicit_group(&self) -> bool {
+        self.tables.has_explicit_group
+    }
+
     /// Built-in PoE 2 stat IDs so filter construction & offline tests always work cleanly even
     /// before `/api/trade2/data/stats` has been downloaded.
     pub fn builtin_fallback() -> Self {
@@ -455,115 +725,61 @@ impl TradeStatsIndex {
                     builder.insert_jewel_explicit_entry(id, text);
                 }
                 Self {
-                    tables: builder.finish(),
-                    pseudo_life: Some("pseudo.pseudo_total_life".to_string()),
-                    pseudo_ele_res: Some("pseudo.pseudo_total_elemental_resistance".to_string()),
-                    pseudo_chaos_res: Some("pseudo.pseudo_total_chaos_resistance".to_string()),
-                    pseudo_attrs: Some("pseudo.pseudo_total_attributes".to_string()),
+                    tables: builder.finish(
+                        Some("pseudo.pseudo_total_life".into()),
+                        Some("pseudo.pseudo_total_elemental_resistance".into()),
+                        Some("pseudo.pseudo_total_chaos_resistance".into()),
+                        Some("pseudo.pseudo_total_attributes".into()),
+                        true,
+                    ),
                     loaded_from_api: false,
                 }
             })
             .clone()
     }
 
-    /// Parses GGG's `/api/trade2/data/stats` JSON string directly via zero-copy borrowed serde
-    /// structs (uses `serde_json`'s fastest `StrRead` path and avoids an ~8 MB `Value` DOM).
+    /// Parses GGG's `/api/trade2/data/stats` JSON string directly via single-pass streaming
+    /// `DeserializeSeed` (zero `serde_json::Value` DOM and zero intermediate group/entry `Vec`s).
     pub fn from_stats_str(raw: &str) -> Option<Self> {
         let built = Self::build_from_stats_str(raw)?;
         Some(Self {
-            tables: built.builder.finish(),
-            pseudo_life: built.pseudo_life,
-            pseudo_ele_res: built.pseudo_ele_res,
-            pseudo_chaos_res: built.pseudo_chaos_res,
-            pseudo_attrs: built.pseudo_attrs,
+            tables: built.builder.finish(
+                built.pseudo_life,
+                built.pseudo_ele_res,
+                built.pseudo_chaos_res,
+                built.pseudo_attrs,
+                built.has_explicit_group,
+            ),
             loaded_from_api: true,
         })
     }
 
     fn build_from_stats_str(raw: &str) -> Option<BuiltTradeStats> {
-        let payload: RawStatsPayload<'_> = serde_json::from_str(raw).ok()?;
-        if payload.result.is_empty() {
+        let est = (raw.len() / 160).clamp(16, 5000);
+        let mut state = StatsStreamState {
+            builder: TradeStatsBuilder::new(est),
+            pseudo_life: None,
+            pseudo_ele_res: None,
+            pseudo_chaos_res: None,
+            pseudo_attrs: None,
+            total_entries: 0,
+            has_explicit_group: false,
+            has_result_array: false,
+        };
+        let mut de = serde_json::Deserializer::from_str(raw);
+        StatsRootSeed(&mut state).deserialize(&mut de).ok()?;
+        de.end().ok()?;
+        if !state.has_result_array || state.total_entries == 0 {
             return None;
         }
-
-        let total_entries: usize = payload.result.iter().map(|g| g.entries.len()).sum();
-        let mut builder = TradeStatsBuilder::new(total_entries);
-        let mut pseudo_life = None;
-        let mut pseudo_ele_res = None;
-        let mut pseudo_chaos_res = None;
-        let mut pseudo_attrs = None;
-
-        // First pass: non-explicit, non-pseudo groups as lower priority
-        for group in &payload.result {
-            let gid = group.id.as_deref().unwrap_or("");
-            if gid == "explicit" || gid == "pseudo" {
-                continue;
-            }
-            let is_implicit = gid == "implicit";
-            for entry in &group.entries {
-                if entry.has_option {
-                    continue;
-                }
-                if let (Some(id), Some(text)) = (entry.id.as_deref(), entry.text.as_deref()) {
-                    builder.insert_entry_and_maybe_implicit(id, text, is_implicit);
-                }
-            }
-        }
-
-        // Second pass: explicit group overwrites non-explicit only + populates `(Local)` explicit map
-        for group in &payload.result {
-            if group.id.as_deref().unwrap_or("") != "explicit" {
-                continue;
-            }
-            for entry in &group.entries {
-                if entry.has_option {
-                    continue;
-                }
-                if let (Some(id), Some(text)) = (entry.id.as_deref(), entry.text.as_deref()) {
-                    builder.insert_explicit_canonical(id, text);
-                    if strip_local_suffix(&builder.disp_buf).is_some() {
-                        builder.insert_local_explicit_entry(id, text);
-                    } else if strip_jewel_suffix(&builder.disp_buf).is_some() {
-                        builder.insert_jewel_explicit_entry(id, text);
-                    }
-                }
-            }
-        }
-
-        fill_missing_builtin_stats(&mut builder);
-
-        // Third pass: exact pseudo stat IDs strictly from the API `pseudo` group
-        for group in &payload.result {
-            if group.id.as_deref().unwrap_or("") != "pseudo" {
-                continue;
-            }
-            for entry in &group.entries {
-                if entry.has_option {
-                    continue;
-                }
-                let Some(id) = entry.id.as_deref() else {
-                    continue;
-                };
-                let text = entry.text.as_deref().unwrap_or("");
-                update_pseudo_from_entry(
-                    id,
-                    text,
-                    &mut builder.disp_buf,
-                    &mut pseudo_life,
-                    &mut pseudo_ele_res,
-                    &mut pseudo_chaos_res,
-                    &mut pseudo_attrs,
-                );
-            }
-        }
-
-        // `payload` drops here before `builder.finish()` runs, slashing peak transient heap!
+        fill_missing_builtin_stats(&mut state.builder);
         Some(BuiltTradeStats {
-            builder,
-            pseudo_life,
-            pseudo_ele_res,
-            pseudo_chaos_res,
-            pseudo_attrs,
+            builder: state.builder,
+            pseudo_life: state.pseudo_life,
+            pseudo_ele_res: state.pseudo_ele_res,
+            pseudo_chaos_res: state.pseudo_chaos_res,
+            pseudo_attrs: state.pseudo_attrs,
+            has_explicit_group: state.has_explicit_group,
         })
     }
 
@@ -578,11 +794,15 @@ impl TradeStatsIndex {
             .iter()
             .filter_map(|g| g.get("entries").and_then(Value::as_array).map(Vec::len))
             .sum();
+        if total_entries == 0 {
+            return None;
+        }
         let mut builder = TradeStatsBuilder::new(total_entries);
-        let mut pseudo_life = None;
-        let mut pseudo_ele_res = None;
-        let mut pseudo_chaos_res = None;
-        let mut pseudo_attrs = None;
+        let mut pseudo_life: Option<Box<str>> = None;
+        let mut pseudo_ele_res: Option<Box<str>> = None;
+        let mut pseudo_chaos_res: Option<Box<str>> = None;
+        let mut pseudo_attrs: Option<Box<str>> = None;
+        let mut has_explicit_group = false;
 
         let has_non_null_option = |entry: &Value| entry.get("option").is_some_and(|v| !v.is_null());
 
@@ -618,6 +838,9 @@ impl TradeStatsIndex {
                 continue;
             }
             if let Some(entries) = group.get("entries").and_then(Value::as_array) {
+                if !entries.is_empty() {
+                    has_explicit_group = true;
+                }
                 for entry in entries {
                     if has_non_null_option(entry) {
                         continue;
@@ -669,11 +892,13 @@ impl TradeStatsIndex {
         }
 
         Some(Self {
-            tables: builder.finish(),
-            pseudo_life,
-            pseudo_ele_res,
-            pseudo_chaos_res,
-            pseudo_attrs,
+            tables: builder.finish(
+                pseudo_life,
+                pseudo_ele_res,
+                pseudo_chaos_res,
+                pseudo_attrs,
+                has_explicit_group,
+            ),
             loaded_from_api: true,
         })
     }
@@ -712,6 +937,14 @@ impl TradeStatsIndex {
         }
         if unsigned == "#% increased spirit" && cat.eq_ignore_ascii_case("armour.chest") {
             return Some(("explicit.stat_1416406066", "#% increased Spirit"));
+        }
+        if unsigned == "#% increased duration" {
+            if cat.eq_ignore_ascii_case("flask.charm") {
+                return Some(("explicit.stat_2541588185", "#% increased Duration"));
+            }
+            if cat.eq_ignore_ascii_case("flask") || strip_ascii_prefix_ci(cat, "flask.").is_some() {
+                return Some(("explicit.stat_1256719186", "#% increased Duration"));
+            }
         }
         if cat.eq_ignore_ascii_case("jewel")
             && let Some(jewel_hit) = self.tables.lookup_pair(
@@ -752,17 +985,29 @@ impl TradeStatsIndex {
 
     /// Maps any raw PoE 2 clipboard modifier line to `(stat_id, display_template)`.
     pub fn lookup_mod(&self, raw_mod_line: &str) -> Option<(String, String)> {
-        let mut clean_buf = String::new();
-        let mut norm_buf = String::new();
-        normalize_mod_template_into(raw_mod_line, &mut clean_buf, &mut norm_buf);
-        if norm_buf.is_empty() {
+        let mut b_stack = [0u8; 256];
+        let mut c_stack = [0u8; 256];
+        let mut n_stack = [0u8; 256];
+        let mut b_heap = String::new();
+        let mut c_heap = String::new();
+        let mut n_heap = String::new();
+        let norm = normalize_mod_template_stack(
+            raw_mod_line,
+            &mut b_stack,
+            &mut c_stack,
+            &mut n_stack,
+            &mut b_heap,
+            &mut c_heap,
+            &mut n_heap,
+        );
+        if norm.is_empty() {
             return None;
         }
         self.tables
             .lookup_pair(
                 &self.tables.by_norm,
                 &self.tables.by_unsigned_fallback,
-                &norm_buf,
+                norm,
             )
             .map(|(id, disp)| (id.to_string(), disp.to_string()))
     }
@@ -777,50 +1022,172 @@ impl TradeStatsIndex {
         raw_mod_line: &str,
         category: &str,
     ) -> Option<(String, String)> {
-        let mut clean_buf = String::new();
-        let mut norm_buf = String::new();
-        normalize_mod_template_into(raw_mod_line, &mut clean_buf, &mut norm_buf);
-        self.lookup_norm_for_category_ref(&norm_buf, category)
+        let mut b_stack = [0u8; 256];
+        let mut c_stack = [0u8; 256];
+        let mut n_stack = [0u8; 256];
+        let mut b_heap = String::new();
+        let mut c_heap = String::new();
+        let mut n_heap = String::new();
+        let norm = normalize_mod_template_stack(
+            raw_mod_line,
+            &mut b_stack,
+            &mut c_stack,
+            &mut n_stack,
+            &mut b_heap,
+            &mut c_heap,
+            &mut n_heap,
+        );
+        self.lookup_norm_for_category_ref(norm, category)
             .map(|(id, disp)| (id.to_string(), disp.to_string()))
     }
 
     /// Maps a PoE 2 `(implicit)` clipboard modifier line strictly to an `implicit.*` stat ID.
     #[allow(dead_code)]
     pub fn lookup_implicit_mod(&self, raw_mod_line: &str) -> Option<(String, String)> {
-        let mut clean_buf = String::new();
-        let mut norm_buf = String::new();
-        normalize_mod_template_into(raw_mod_line, &mut clean_buf, &mut norm_buf);
-        self.lookup_implicit_norm_ref(&norm_buf)
+        let mut b_stack = [0u8; 256];
+        let mut c_stack = [0u8; 256];
+        let mut n_stack = [0u8; 256];
+        let mut b_heap = String::new();
+        let mut c_heap = String::new();
+        let mut n_heap = String::new();
+        let norm = normalize_mod_template_stack(
+            raw_mod_line,
+            &mut b_stack,
+            &mut c_stack,
+            &mut n_stack,
+            &mut b_heap,
+            &mut c_heap,
+            &mut n_heap,
+        );
+        self.lookup_implicit_norm_ref(norm)
             .map(|(id, disp)| (id.to_string(), disp.to_string()))
     }
 }
 
-/// Buffer-reusing mirror of `item_text::clean_mod_line` that avoids heap allocation when the
-/// line contains neither `[` nor `(` (the common case for >95% of trade stats & clipboard mods),
-/// and additionally strips PoE 2 `(forgemarked)` tags.
+/// Zero-allocation mirror of `item_text::clean_mod_line` that borrows directly when no `[` or
+/// inline `(` remains after stripping trailing `MOD_TAG_SUFFIXES`, and reuses `buf` via
+/// stack-backed `clean_mod_line_fast` otherwise.
 pub(super) fn clean_mod_line_cow<'a>(line: &'a str, buf: &'a mut String) -> &'a str {
     let trimmed = line.trim();
     if !trimmed.as_bytes().iter().any(|&b| b == b'[' || b == b'(') {
         return trimmed;
     }
-    let mut s = clean_mod_line(trimmed);
-    if s.contains('[') {
-        s = strip_bracket_markup(&s);
-    }
-    loop {
-        let trimmed_end = s.trim_end();
-        if let Some(rest) = strip_ascii_suffix_ci(trimmed_end, "(forgemarked)") {
-            let new_len = rest.trim_end().len();
-            s.truncate(new_len);
-            s = clean_mod_line(&s);
-        } else {
-            let new_len = trimmed_end.len();
-            s.truncate(new_len);
-            break;
+    // Fast borrow path when no `[` exists and stripping trailing tags leaves no `(`:
+    if !trimmed.contains('[') {
+        let mut s = trimmed;
+        if s.ends_with(')') {
+            loop {
+                let mut stripped = false;
+                for tag in MOD_TAG_SUFFIXES {
+                    if let Some(rest) = strip_ascii_suffix_ci(s, tag) {
+                        s = rest.trim_end();
+                        stripped = true;
+                    }
+                }
+                if !stripped || !s.ends_with(')') {
+                    break;
+                }
+            }
+        }
+        if !s.contains('(') {
+            return s.trim();
         }
     }
-    *buf = s;
+    let mut b_stack = [0u8; 256];
+    let mut c_stack = [0u8; 256];
+    let mut b_heap = String::new();
+    let mut c_heap = String::new();
+    let cleaned = clean_mod_line_fast(
+        trimmed,
+        &mut b_stack,
+        &mut c_stack,
+        &mut b_heap,
+        &mut c_heap,
+    );
+    buf.clear();
+    buf.push_str(cleaned);
     buf.as_str()
+}
+
+/// Stack-backed single-pass normalization for lines `<= 256` ASCII bytes, falling back to `heap`
+/// only for long or non-ASCII lines.
+fn normalize_cleaned_stack<'a>(
+    cleaned: &str,
+    stack: &'a mut [u8; 256],
+    heap: &'a mut String,
+) -> &'a str {
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return "";
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() <= stack.len() && trimmed.is_ascii() {
+        let mut len = 0usize;
+        let mut i = 0usize;
+        let mut prev_space = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_digit() {
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_digit()
+                        || (bytes[i] == b'.'
+                            && i + 1 < bytes.len()
+                            && bytes[i + 1].is_ascii_digit()))
+                {
+                    i += 1;
+                }
+                stack[len] = b'#';
+                len += 1;
+                prev_space = false;
+                continue;
+            }
+            if b.is_ascii_whitespace() {
+                if !prev_space && len > 0 {
+                    stack[len] = b' ';
+                    len += 1;
+                    prev_space = true;
+                }
+                i += 1;
+                continue;
+            }
+            stack[len] = b.to_ascii_lowercase();
+            len += 1;
+            prev_space = false;
+            i += 1;
+        }
+        while len > 0 && stack[len - 1] == b' ' {
+            len -= 1;
+        }
+        let mut s = std::str::from_utf8(&stack[..len]).unwrap_or("");
+        if let Some(rest) = strip_ascii_suffix_ci(s, " (global)") {
+            s = rest.trim_end();
+        }
+        if s == "has # charm slots" || s == "# charm slots" || s == "+# charm slots" {
+            s = &s[..s.len() - 1];
+        }
+        return s;
+    }
+    normalize_cleaned_into(trimmed, heap);
+    heap.as_str()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn normalize_mod_template_stack<'a>(
+    line: &'a str,
+    b_stack: &'a mut [u8; 256],
+    c_stack: &'a mut [u8; 256],
+    n_stack: &'a mut [u8; 256],
+    b_heap: &'a mut String,
+    c_heap: &'a mut String,
+    n_heap: &'a mut String,
+) -> &'a str {
+    let trimmed = line.trim();
+    let cleaned = if !trimmed.as_bytes().iter().any(|&b| b == b'[' || b == b'(') {
+        trimmed
+    } else {
+        clean_mod_line_fast(trimmed, b_stack, c_stack, b_heap, c_heap)
+    };
+    normalize_cleaned_stack(cleaned, n_stack, n_heap)
 }
 
 /// Normalizes an already-cleaned mod line into `out` in a single pass (no pre-scan, zero extra alloc).
@@ -891,15 +1258,6 @@ pub(super) fn normalize_cleaned_into(cleaned: &str, out: &mut String) {
 pub(super) fn normalize_mod_template_into(line: &str, clean_buf: &mut String, out: &mut String) {
     let cleaned = clean_mod_line_cow(line, clean_buf);
     normalize_cleaned_into(cleaned, out);
-}
-
-/// Normalizes a PoE 2 mod line by replacing numeric values with `#` and lowercasing.
-#[allow(dead_code)]
-pub fn normalize_mod_template(line: &str) -> String {
-    let mut clean_buf = String::new();
-    let mut out = String::with_capacity(line.len());
-    normalize_mod_template_into(line, &mut clean_buf, &mut out);
-    out
 }
 
 /// Parses the midpoint of any numeric `A to B` range in `low` (e.g. `"adds 10 to 20 fire damage"`,
@@ -1014,14 +1372,20 @@ pub(crate) fn load_cached_trade_stats_with_age() -> Option<(TradeStatsIndex, Opt
     }
     let raw_str = String::from_utf8(raw).ok()?;
     let built = TradeStatsIndex::build_from_stats_str(&raw_str)?;
+    // Require a non-empty `explicit` group before accepting the disk cache (R6-10).
+    if !built.has_explicit_group {
+        return None;
+    }
     // Free the ~1 MB raw JSON buffer BEFORE `builder.finish()` allocates the final arena!
     drop(raw_str);
     let idx = TradeStatsIndex {
-        tables: built.builder.finish(),
-        pseudo_life: built.pseudo_life,
-        pseudo_ele_res: built.pseudo_ele_res,
-        pseudo_chaos_res: built.pseudo_chaos_res,
-        pseudo_attrs: built.pseudo_attrs,
+        tables: built.builder.finish(
+            built.pseudo_life,
+            built.pseudo_ele_res,
+            built.pseudo_chaos_res,
+            built.pseudo_attrs,
+            built.has_explicit_group,
+        ),
         loaded_from_api: true,
     };
     Some((idx, age))

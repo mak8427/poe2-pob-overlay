@@ -13,18 +13,59 @@ use gtk4::cairo;
 use gtk4::pango::EllipsizeMode;
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Button, DrawingArea, Label, Orientation};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// Precomputed `Copy` metrics for the 10k-trial MC cost bar (P9-4), avoiding cloning
+/// `McVerificationReport` into the draw closure or recomputing sanitized percentiles per frame.
+#[derive(Debug, Clone, Copy)]
+struct McBarMetrics {
+    p10: f64,
+    p25: f64,
+    p50: f64,
+    p75: f64,
+    p90: f64,
+    mean: f64,
+    budget_ex: f64,
+    has_budget: bool,
+    prob_within_budget: f64,
+    max_val: f64,
+}
+
+impl McBarMetrics {
+    fn from_report(mc: &McVerificationReport, budget_ex: f64) -> Self {
+        let has_budget = budget_ex.is_finite() && budget_ex > 0.0;
+        let p10 = sanitize_f64(mc.p10_ex).max(0.0);
+        let p25 = sanitize_f64(mc.p25_ex).max(p10);
+        let p50 = sanitize_f64(mc.p50_ex).max(p25);
+        let p75 = sanitize_f64(mc.p75_ex).max(p50);
+        let p90 = sanitize_f64(mc.p90_ex).max(p75);
+        let mean = sanitize_f64(mc.mean_ex).max(0.0);
+        let max_val = p90
+            .max(mean)
+            .max(if has_budget { budget_ex } else { 0.0 })
+            .max(1.0)
+            * 1.12;
+        Self {
+            p10,
+            p25,
+            p50,
+            p75,
+            p90,
+            mean,
+            budget_ex,
+            has_budget,
+            prob_within_budget: mc.prob_within_budget,
+            max_val,
+        }
+    }
+}
 
 /// Draws the 52px Cairo 10,000-trial Concrete MC Cost Distribution Bar:
 /// track, `p10..p90` whisker with end ticks & labels, centered `p25..p75` IQR gradient bar,
 /// solid gold `p50` diamond, hollow `mean` circle (offset above bar with stem when overlapping `p50`),
 /// dashed Budget Cap vertical line (green/amber/crimson), and crisp in-canvas labels.
-fn draw_mc_distribution_bar(
-    cr: &cairo::Context,
-    width: i32,
-    height: i32,
-    mc: &McVerificationReport,
-    budget_ex: f64,
-) {
+fn draw_mc_distribution_bar(cr: &cairo::Context, width: i32, height: i32, m: McBarMetrics) {
     let w = width.max(60) as f64;
     let h = height.max(36) as f64;
     let pad_l = 12.0;
@@ -32,20 +73,7 @@ fn draw_mc_distribution_bar(
     let track_w = (w - pad_l - pad_r).max(20.0);
     let cy = h * 0.56;
 
-    let has_budget = budget_ex.is_finite() && budget_ex > 0.0;
-    let p10 = sanitize_f64(mc.p10_ex).max(0.0);
-    let p25 = sanitize_f64(mc.p25_ex).max(p10);
-    let p50 = sanitize_f64(mc.p50_ex).max(p25);
-    let p75 = sanitize_f64(mc.p75_ex).max(p50);
-    let p90 = sanitize_f64(mc.p90_ex).max(p75);
-    let mean = sanitize_f64(mc.mean_ex).max(0.0);
-
-    let max_val = p90
-        .max(mean)
-        .max(if has_budget { budget_ex } else { 0.0 })
-        .max(1.0)
-        * 1.12;
-    let map_x = |v: f64| -> f64 { pad_l + (v.clamp(0.0, max_val) / max_val) * track_w };
+    let map_x = |v: f64| -> f64 { pad_l + (v.clamp(0.0, m.max_val) / m.max_val) * track_w };
 
     // 1. Subtle horizontal background track
     cr.set_source_rgba(1.0, 1.0, 1.0, 0.07);
@@ -53,8 +81,8 @@ fn draw_mc_distribution_bar(
     let _ = cr.fill();
 
     // 2. p10..p90 whisker line + end ticks
-    let x10 = map_x(p10);
-    let x90 = map_x(p90);
+    let x10 = map_x(m.p10);
+    let x90 = map_x(m.p90);
     cr.set_source_rgba(0.78, 0.66, 0.42, 0.65);
     cr.set_line_width(1.6);
     cr.move_to(x10, cy);
@@ -69,8 +97,8 @@ fn draw_mc_distribution_bar(
     let _ = cr.stroke();
 
     // 3. p25..p75 IQR burnished-gold gradient bar (centered on midpoint even when p25 == p75)
-    let x25 = map_x(p25);
-    let x75 = map_x(p75);
+    let x25 = map_x(m.p25);
+    let x75 = map_x(m.p75);
     let iqr_w = (x75 - x25).max(3.0);
     let iqr_mid = (x25 + x75) * 0.5;
     let iqr_left = (iqr_mid - iqr_w * 0.5).clamp(pad_l, pad_l + track_w - iqr_w);
@@ -86,11 +114,11 @@ fn draw_mc_distribution_bar(
     let _ = cr.stroke();
 
     // 4. Dashed Budget Cap vertical line (green >=70%, amber >=35%, crimson <35%)
-    let xb_opt = if has_budget {
-        let xb = map_x(budget_ex);
-        let (r, g, b) = if mc.prob_within_budget >= 0.70 {
+    let xb_opt = if m.has_budget {
+        let xb = map_x(m.budget_ex);
+        let (r, g, b) = if m.prob_within_budget >= 0.70 {
             (0.48, 0.83, 0.42)
-        } else if mc.prob_within_budget >= 0.35 {
+        } else if m.prob_within_budget >= 0.35 {
             (0.94, 0.71, 0.24)
         } else {
             (0.91, 0.45, 0.42)
@@ -107,8 +135,8 @@ fn draw_mc_distribution_bar(
         None
     };
 
-    let xm = map_x(mean);
-    let x50 = map_x(p50);
+    let xm = map_x(m.mean);
+    let x50 = map_x(m.p50);
 
     // 5. Hollow `mean` circle (offset above bar with 1px stem when close to `p50` diamond)
     let mean_cy = if (xm - x50).abs() < 11.0 {
@@ -271,8 +299,7 @@ pub(super) fn build_craft_vs_buy_strip(
     buy_btn.add_css_class("trade-shop-btn");
     buy_btn.set_valign(Align::Center);
     buy_btn.set_sensitive(has_hashes);
-    tips.attach(
-        &buy_btn,
+    tips.attach_lazy(&buy_btn, || {
         RichTooltip::new(
             "Open Trade2 Buy-Similar Search",
             "control",
@@ -282,8 +309,8 @@ pub(super) fn build_craft_vs_buy_strip(
             "Before You Craft",
             "◈ Compare [[craft_vs_buy_trade|Craft vs Buy]] market prices before spending orbs\n✦ Filters automatically by item category, iLvl, and mapped target stats",
         )
-        .keywords(&["craft_vs_buy_trade", "instant_buyout"]),
-    );
+        .keywords(&["craft_vs_buy_trade", "instant_buyout"])
+    });
     {
         let itype = item.item_type.clone();
         let bname = item.base_name.clone();
@@ -332,6 +359,7 @@ pub(super) fn build_mc_distribution_section(
     div_rate: f64,
     tips: &TooltipManager,
 ) {
+    let mc_rc = Rc::new(mc.clone());
     let hdr = craft_section_header(
         &format!("10,000-TRIAL COST SIMULATION ({:.1} ms)", mc.elapsed_ms),
         explain_craft_mc_bar(mc, budget_ex, div_rate),
@@ -344,12 +372,42 @@ pub(super) fn build_mc_distribution_section(
     area.set_content_height(52);
     area.set_hexpand(true);
     {
-        let mc_draw = mc.clone();
-        area.set_draw_func(move |_da, cr, w, h| {
-            draw_mc_distribution_bar(cr, w, h, &mc_draw, budget_ex);
+        struct CachedMcSurface {
+            key: (i32, i32, i32),
+            surface: cairo::ImageSurface,
+        }
+        let metrics = McBarMetrics::from_report(mc, budget_ex);
+        let surface_cache: RefCell<Option<CachedMcSurface>> = RefCell::new(None);
+        area.set_draw_func(move |da, cr, w, h| {
+            let sf = da.scale_factor().max(1);
+            let key = (w, h, sf);
+            let mut cache = surface_cache.borrow_mut();
+            let needs_render = cache.as_ref().is_none_or(|c| c.key != key);
+            if needs_render {
+                let pw = (w.max(1)).saturating_mul(sf);
+                let ph = (h.max(1)).saturating_mul(sf);
+                if let Ok(surf) = cairo::ImageSurface::create(cairo::Format::ARgb32, pw, ph) {
+                    surf.set_device_scale(sf as f64, sf as f64);
+                    if let Ok(surf_cr) = cairo::Context::new(&surf) {
+                        draw_mc_distribution_bar(&surf_cr, w, h, metrics);
+                        *cache = Some(CachedMcSurface { key, surface: surf });
+                    }
+                }
+            }
+            if let Some(ref c) = *cache {
+                let _ = cr.set_source_surface(&c.surface, 0.0, 0.0);
+                let _ = cr.paint();
+            } else {
+                draw_mc_distribution_bar(cr, w, h, metrics);
+            }
         });
     }
-    tips.attach(&area, explain_craft_mc_bar(mc, budget_ex, div_rate));
+    {
+        let mc_t = Rc::clone(&mc_rc);
+        tips.attach_dynamic(&area, move || {
+            Some(explain_craft_mc_bar(&mc_t, budget_ex, div_rate))
+        });
+    }
     container.append(&area);
 
     let caption = format_mc_distribution_caption(mc, budget_ex, div_rate);
@@ -357,7 +415,12 @@ pub(super) fn build_mc_distribution_section(
     cap_l.set_xalign(0.0);
     cap_l.set_ellipsize(EllipsizeMode::End);
     cap_l.add_css_class("subtitle");
-    tips.attach(&cap_l, explain_craft_mc_bar(mc, budget_ex, div_rate));
+    {
+        let mc_t = mc_rc;
+        tips.attach_dynamic(&cap_l, move || {
+            Some(explain_craft_mc_bar(&mc_t, budget_ex, div_rate))
+        });
+    }
     container.append(&cap_l);
 
     if let Some(ref gap_warn) = mc.gap_warning {

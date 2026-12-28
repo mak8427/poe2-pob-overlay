@@ -39,7 +39,6 @@ pub enum BridgeError {
     },
     Codec(serde_json::Error),
     Rpc {
-        #[allow(dead_code)]
         method: String,
         message: String,
     },
@@ -51,9 +50,12 @@ pub enum BridgeError {
         method: String,
         stderr: String,
     },
+    RecoveryFailed {
+        source: Box<PobError>,
+        stderr: String,
+    },
+    Shutdown,
     NotStarted,
-    #[allow(dead_code)]
-    InvalidResponse(String),
 }
 
 impl fmt::Display for BridgeError {
@@ -92,8 +94,11 @@ impl fmt::Display for BridgeError {
                 f,
                 "PoB 2 LuaJIT bridge exited repeatedly during recovery on '{method}'{stderr}"
             ),
+            Self::RecoveryFailed { source, stderr } => {
+                write!(f, "PoB 2 LuaJIT bridge recovery failed: {source}{stderr}")
+            }
+            Self::Shutdown => f.write_str("PoB 2 LuaJIT bridge is shutting down"),
             Self::NotStarted => f.write_str("PoB 2 LuaJIT bridge stdout missing"),
-            Self::InvalidResponse(msg) => f.write_str(msg),
         }
     }
 }
@@ -103,14 +108,15 @@ impl std::error::Error for BridgeError {
         match self {
             Self::Spawn { source, .. } | Self::Io { source, .. } => Some(source),
             Self::Codec(source) => Some(source),
+            Self::RecoveryFailed { source, .. } => Some(source.as_ref()),
             Self::RestartRequired
             | Self::Exited { .. }
             | Self::Timeout { .. }
             | Self::Rpc { .. }
             | Self::UnsafeRetryOnMutation { .. }
             | Self::RepeatedCrash { .. }
-            | Self::NotStarted
-            | Self::InvalidResponse(_) => None,
+            | Self::Shutdown
+            | Self::NotStarted => None,
         }
     }
 }
@@ -124,27 +130,39 @@ impl From<serde_json::Error> for BridgeError {
 /// Owned emergency `SIGKILL` handle for a [`PobEngine`]'s active LuaJIT bridge child.
 ///
 /// Uses PID-reuse-safe [`ProcessHandle::send_sigkill`] under an internal mutex (cleared before
-/// `Child::wait()` reaps the child), eliminating process-global bridge state.
+/// `Child::wait()` reaps the child), eliminating process-global bridge state. Once sealed via
+/// [`Self::shutdown_and_kill`], no future `start_bridge()` call can leave an orphan child alive.
 #[derive(Debug, Clone, Default)]
-pub struct BridgeKiller(Arc<Mutex<Option<ProcessHandle>>>);
+pub struct BridgeKiller(Arc<Mutex<(Option<ProcessHandle>, bool)>>);
 
 impl BridgeKiller {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub(crate) fn set(&self, handle: ProcessHandle) {
+    pub fn is_sealed(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).1
+    }
+
+    /// Atomically installs `handle` unless this killer has already been sealed for shutdown.
+    /// Returns `false` when sealed so the caller must immediately kill and reap the newly spawned child.
+    pub(crate) fn try_install(&self, handle: ProcessHandle) -> bool {
         let old_handle = {
             let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            guard.replace(handle)
+            if guard.1 {
+                return false;
+            }
+            guard.0.replace(handle)
         };
         drop(old_handle);
+        true
     }
 
     pub(crate) fn pid(&self) -> Option<u32> {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .0
             .as_ref()
             .map(ProcessHandle::pid)
     }
@@ -152,9 +170,19 @@ impl BridgeKiller {
     pub(crate) fn clear(&self) {
         let old_handle = {
             let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            guard.take()
+            guard.0.take()
         };
         drop(old_handle);
+    }
+
+    /// Seals this killer permanently so no new LuaJIT bridge can be installed, and immediately
+    /// sends `SIGKILL` to any currently running bridge process.
+    pub fn shutdown_and_kill(&self) {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 = true;
+        if let Some(ref handle) = guard.0 {
+            let _ = handle.send_sigkill();
+        }
     }
 
     /// PID-reuse-proof emergency `SIGKILL` for daemon shutdown when `Mutex<PobEngine>` is
@@ -162,13 +190,13 @@ impl BridgeKiller {
     /// when `pidfd_open` is unsupported while the mutex prevents `kill_bridge()` from reaping.
     pub fn kill_emergency(&self) {
         let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref handle) = *guard {
+        if let Some(ref handle) = guard.0 {
             let _ = handle.send_sigkill();
         }
     }
 }
 
-pub(crate) type StdinWriteReq = (Vec<u8>, mpsc::SyncSender<std::io::Result<()>>);
+pub(crate) type StdinWriteReq = (Vec<u8>, mpsc::SyncSender<(std::io::Result<()>, Vec<u8>)>);
 
 struct RecoveryGuard(Arc<AtomicBool>);
 
@@ -189,7 +217,7 @@ pub(crate) fn spawn_stdin_writer(mut stdin: ChildStdin) -> mpsc::Sender<StdinWri
             while let Ok((bytes, ack_tx)) = rx.recv() {
                 let res = stdin.write_all(&bytes).and_then(|_| stdin.flush());
                 let broken = res.is_err();
-                let _ = ack_tx.send(res);
+                let _ = ack_tx.send((res, bytes));
                 if broken {
                     break;
                 }
@@ -459,6 +487,9 @@ impl PobEngine {
 
     pub(crate) fn start_bridge(&mut self) -> Result<(), BridgeError> {
         self.kill_bridge();
+        if self.bridge_killer.is_sealed() {
+            return Err(BridgeError::Shutdown);
+        }
         let (abs_pob_dir, lua_path, lua_cpath) = bridge_lua_env(&self.pob_dir);
         let abs_bridge_lua = resolve_abs_path(&self.bridge_lua);
 
@@ -476,6 +507,15 @@ impl PobEngine {
                 path: abs_bridge_lua,
                 source,
             })?;
+
+        if !self
+            .bridge_killer
+            .try_install(ProcessHandle::for_pid(child.id()))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(BridgeError::Shutdown);
+        }
 
         let stderr_ring = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_RING_CAP)));
         if let Some(stderr) = child.stderr.take() {
@@ -555,7 +595,6 @@ impl PobEngine {
         self.stderr_ring = stderr_ring;
         self.stdin_tx = child.stdin.take().map(spawn_stdin_writer);
         self.stdout_rx = Some(stdout_rx);
-        self.bridge_killer.set(ProcessHandle::for_pid(child.id()));
         self.child = Some(child);
         Ok(())
     }
@@ -564,34 +603,52 @@ impl PobEngine {
         &self,
         payload: Vec<u8>,
         deadline: Instant,
-    ) -> std::result::Result<(), std::io::Error> {
+    ) -> (std::result::Result<(), std::io::Error>, Option<Vec<u8>>) {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "stdin write timed out",
-            ));
+            return (
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "stdin write timed out",
+                )),
+                Some(payload),
+            );
         }
         let Some(tx) = self.stdin_tx.as_ref() else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "no stdin",
-            ));
+            return (
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "no stdin",
+                )),
+                Some(payload),
+            );
         };
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        tx.send((payload, ack_tx)).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stdin writer closed")
-        })?;
+        if let Err(mpsc::SendError((returned, _))) = tx.send((payload, ack_tx)) {
+            return (
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "stdin writer closed",
+                )),
+                Some(returned),
+            );
+        }
         match ack_rx.recv_timeout(remaining) {
-            Ok(res) => res,
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "stdin write timed out",
-            )),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "stdin writer exited",
-            )),
+            Ok((res, buf)) => (res, Some(buf)),
+            Err(mpsc::RecvTimeoutError::Timeout) => (
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "stdin write timed out",
+                )),
+                None,
+            ),
+            Err(mpsc::RecvTimeoutError::Disconnected) => (
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "stdin writer exited",
+                )),
+                None,
+            ),
         }
     }
 
@@ -605,6 +662,9 @@ impl PobEngine {
     ) -> Result<(Value, bool), BridgeError> {
         let mut restarted = false;
         if self.child.is_none() {
+            if self.bridge_killer.is_sealed() {
+                return Err(BridgeError::Shutdown);
+            }
             if !is_no_build_method(method) {
                 return Err(BridgeError::RestartRequired);
             }
@@ -613,13 +673,13 @@ impl PobEngine {
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.rpc_write_buf.clear();
-        serde_json::to_writer(&mut self.rpc_write_buf, &RpcRequest { id, method, params })?;
-        self.rpc_write_buf.push(b'\n');
-        let payload = self.rpc_write_buf.clone();
-        if self.rpc_write_buf.capacity() > SHRINK_BUF_THRESHOLD {
-            self.rpc_write_buf = Vec::with_capacity(2048);
+        let mut payload = std::mem::take(&mut self.rpc_write_buf);
+        if payload.capacity() == 0 {
+            payload.reserve(2048);
         }
+        payload.clear();
+        serde_json::to_writer(&mut payload, &RpcRequest { id, method, params })?;
+        payload.push(b'\n');
 
         let timeout = if method == "load_build_xml" || method == "load_build_code" {
             Duration::from_secs(LOAD_BUILD_TIMEOUT_SECS)
@@ -628,10 +688,15 @@ impl PobEngine {
         };
         let mut deadline = Instant::now() + timeout;
 
-        let write_res = self.write_rpc_payload_timed(payload.clone(), deadline);
+        let (write_res, returned_buf) = self.write_rpc_payload_timed(payload, deadline);
 
         if let Err(we) = write_res {
             if we.kind() == std::io::ErrorKind::TimedOut {
+                if let Some(buf) = returned_buf
+                    && buf.capacity() <= SHRINK_BUF_THRESHOLD
+                {
+                    self.rpc_write_buf = buf;
+                }
                 self.kill_bridge();
                 let stderr = self.recent_stderr_summary();
                 return Err(BridgeError::Timeout {
@@ -643,13 +708,33 @@ impl PobEngine {
             // If caller needs a build loaded, kill the dead bridge and let rpc() boot + reload ONCE
             // instead of booting LuaJIT twice.
             if !is_no_build_method(method) {
+                if let Some(buf) = returned_buf
+                    && buf.capacity() <= SHRINK_BUF_THRESHOLD
+                {
+                    self.rpc_write_buf = buf;
+                }
                 self.kill_bridge();
                 return Err(BridgeError::RestartRequired);
             }
+            let retry_payload = match returned_buf {
+                Some(buf) => buf,
+                None => {
+                    let mut fresh = Vec::with_capacity(2048);
+                    serde_json::to_writer(&mut fresh, &RpcRequest { id, method, params })?;
+                    fresh.push(b'\n');
+                    fresh
+                }
+            };
             self.start_bridge()?;
             restarted = true;
             deadline = Instant::now() + timeout;
-            if let Err(source) = self.write_rpc_payload_timed(payload, deadline) {
+            let (retry_res, retry_buf) = self.write_rpc_payload_timed(retry_payload, deadline);
+            if let Some(buf) = retry_buf
+                && buf.capacity() <= SHRINK_BUF_THRESHOLD
+            {
+                self.rpc_write_buf = buf;
+            }
+            if let Err(source) = retry_res {
                 self.kill_bridge();
                 let stderr = self.recent_stderr_summary();
                 return Err(BridgeError::Io {
@@ -657,6 +742,12 @@ impl PobEngine {
                     source,
                     stderr,
                 });
+            }
+        } else if let Some(buf) = returned_buf {
+            if buf.capacity() <= SHRINK_BUF_THRESHOLD {
+                self.rpc_write_buf = buf;
+            } else {
+                self.rpc_write_buf = Vec::with_capacity(2048);
             }
         }
 
@@ -765,15 +856,26 @@ impl PobEngine {
                     Ok(self.rpc_raw(method, &params).map(|(v, _)| v)?)
                 })();
                 drop(_recovery_guard);
-                res.map_err(|e2| {
-                    let s = e2.to_string();
-                    let suffix = if s.contains("[stderr:") {
-                        format!(" ({s})")
-                    } else {
-                        let detail = self.recent_stderr_summary();
-                        format!(" ({s}){detail}")
-                    };
-                    BridgeError::Exited { stderr: suffix }
+                res.map_err(|e2| match e2 {
+                    PobError::Bridge(
+                        be @ (BridgeError::Rpc { .. }
+                        | BridgeError::Timeout { .. }
+                        | BridgeError::Spawn { .. }
+                        | BridgeError::RepeatedCrash { .. }
+                        | BridgeError::Shutdown),
+                    ) => be,
+                    other => {
+                        let s = other.to_string();
+                        let stderr = if s.contains("[stderr:") {
+                            String::new()
+                        } else {
+                            self.recent_stderr_summary()
+                        };
+                        BridgeError::RecoveryFailed {
+                            source: Box::new(other),
+                            stderr,
+                        }
+                    }
                 })
             }
             Err(e) => Err(e),
@@ -909,5 +1011,58 @@ mod tests {
         };
         assert!(exited.source().is_none());
         assert!(exited.to_string().contains("exited unexpectedly"));
+
+        let recovery = BridgeError::RecoveryFailed {
+            source: Box::new(PobError::Invalid("missing xml".to_string())),
+            stderr: " [stderr: oops]".to_string(),
+        };
+        assert!(recovery.source().is_some());
+        assert!(recovery.to_string().contains("missing xml"));
+
+        let shutdown = BridgeError::Shutdown;
+        assert!(shutdown.source().is_none());
+        assert!(shutdown.to_string().contains("shutting down"));
+    }
+
+    #[test]
+    fn bridge_killer_shutdown_and_kill_seals_and_rejects_future_installs() {
+        let killer = BridgeKiller::new();
+        assert!(!killer.is_sealed());
+
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn dummy sleep child");
+        let pid = child.id();
+        assert!(killer.try_install(ProcessHandle::for_pid(pid)));
+        assert_eq!(killer.pid(), Some(pid));
+
+        killer.shutdown_and_kill();
+        assert!(killer.is_sealed());
+        let status = child.wait().expect("reap killed child");
+        assert!(
+            !status.success(),
+            "shutdown_and_kill must SIGKILL the installed child"
+        );
+        killer.clear();
+
+        // Any subsequent try_install after sealing must be rejected atomically
+        let mut child2 = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn second dummy sleep child");
+        let installed = killer.try_install(ProcessHandle::for_pid(child2.id()));
+        let _ = child2.kill();
+        let _ = child2.wait();
+        assert!(
+            !installed,
+            "sealed BridgeKiller must reject future handle installs"
+        );
     }
 }

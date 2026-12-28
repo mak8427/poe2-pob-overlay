@@ -3,11 +3,144 @@ use poe2_core::text::strip_ascii_prefix_ci;
 use poe2_core::url::curl_escape_cfg;
 use std::borrow::Cow;
 use std::fmt::Write as _;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::IpAddr;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::thread;
 
 const MAX_GUIDE_REDIRECTS: usize = 5;
+const MAX_GUIDE_HTTP_STDOUT_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_CURL_STDERR_BYTES: u64 = 64 * 1024;
+
+pub(crate) fn run_curl_bounded(
+    cmd: &mut Command,
+    stdin_data: Option<&[u8]>,
+    max_stdout: u64,
+    max_stderr: u64,
+    context: &str,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), HttpClientError> {
+    cmd.stdin(if stdin_data.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(HttpClientError::Spawn)?;
+
+    if let Some(data) = stdin_data {
+        let write_res = if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(data)
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "curl stdin unavailable",
+            ))
+        };
+        if let Err(source) = write_res {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(HttpClientError::Io {
+                context: format!("Failed to write curl stdin for {context}"),
+                source,
+            });
+        }
+    }
+
+    let stderr_handle = child.stderr.take().map(|err_pipe| {
+        thread::Builder::new()
+            .name("curl-stderr".to_string())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let res = err_pipe.take(max_stderr + 1).read_to_end(&mut buf);
+                (res, buf)
+            })
+    });
+
+    let mut stdout_buf = Vec::new();
+    let stdout_res = match child.stdout.take() {
+        Some(out_pipe) => out_pipe.take(max_stdout + 1).read_to_end(&mut stdout_buf),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "curl stdout unavailable",
+        )),
+    };
+
+    if let Err(source) = stdout_res {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(Ok(h)) = stderr_handle {
+            let _ = h.join();
+        }
+        return Err(HttpClientError::Io {
+            context: format!("Failed to read curl stdout for {context}"),
+            source,
+        });
+    }
+
+    if stdout_buf.len() as u64 > max_stdout {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(Ok(h)) = stderr_handle {
+            let _ = h.join();
+        }
+        return Err(HttpClientError::MalformedResponse(
+            "curl response exceeded maximum allowed size",
+        ));
+    }
+
+    let stderr_buf = match stderr_handle {
+        Some(Ok(h)) => match h.join() {
+            Ok((Ok(_), buf)) => buf,
+            Ok((Err(source), _)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(HttpClientError::Io {
+                    context: format!("Failed to read curl stderr for {context}"),
+                    source,
+                });
+            }
+            Err(_) => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+
+    if stderr_buf.len() as u64 > max_stderr {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(HttpClientError::MalformedResponse(
+            "curl stderr exceeded maximum allowed size",
+        ));
+    }
+
+    let status = child.wait().map_err(|source| HttpClientError::Io {
+        context: format!("Failed waiting for curl on {context}"),
+        source,
+    })?;
+    Ok((status, stdout_buf, stderr_buf))
+}
+
+fn validate_curl_headers(headers: &[(&str, &str)]) -> Result<(), HttpClientError> {
+    for &(k, v) in headers {
+        if k.is_empty()
+            || k.starts_with('@')
+            || k.chars()
+                .any(|c| c == ':' || c.is_whitespace() || c.is_control())
+        {
+            return Err(HttpClientError::Parse(format!(
+                "invalid HTTP header name: {k:?}"
+            )));
+        }
+        if v.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+            return Err(HttpClientError::Parse(format!(
+                "invalid HTTP header value for {k:?}"
+            )));
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn parse_curl_dump(
     stdout: &str,
@@ -153,8 +286,11 @@ fn curl_single_hop(
     url: &str,
     headers: &[(&str, &str)],
 ) -> Result<(u16, Option<String>, String), HttpClientError> {
+    validate_curl_headers(headers)?;
+
     let mut cmd = Command::new("curl");
     cmd.args([
+        "-q",
         "-sS",
         "-g",
         "--max-redirs",
@@ -175,50 +311,38 @@ fn curl_single_hop(
         "\n%{http_code}",
     ]);
 
-    let use_stdin_cfg = !headers.is_empty();
-    if use_stdin_cfg {
-        cmd.args(["-K", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-    }
+    let cfg_buf = if !headers.is_empty() {
+        cmd.args(["-K", "-"]);
+        let mut cfg = String::new();
+        for (k, v) in headers {
+            let _ = writeln!(
+                cfg,
+                "header = \"{}: {}\"",
+                curl_escape_cfg(k),
+                curl_escape_cfg(v)
+            );
+        }
+        Some(cfg)
+    } else {
+        None
+    };
     cmd.arg("--").arg(url);
 
-    let out = if use_stdin_cfg {
-        let mut child = cmd.spawn().map_err(HttpClientError::Spawn)?;
-        let write_res = if let Some(mut stdin) = child.stdin.take() {
-            let mut cfg = String::new();
-            for (k, v) in headers {
-                cfg.push_str(&format!(
-                    "header = \"{}: {}\"\n",
-                    curl_escape_cfg(k),
-                    curl_escape_cfg(v)
-                ));
-            }
-            stdin.write_all(cfg.as_bytes())
-        } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "curl stdin unavailable",
-            ))
-        };
-        if let Err(e) = write_res {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(HttpClientError::Io(e));
-        }
-        child.wait_with_output().map_err(HttpClientError::Io)?
-    } else {
-        cmd.output().map_err(HttpClientError::Spawn)?
-    };
+    let (status, stdout, stderr) = run_curl_bounded(
+        &mut cmd,
+        cfg_buf.as_deref().map(str::as_bytes),
+        MAX_GUIDE_HTTP_STDOUT_BYTES,
+        MAX_CURL_STDERR_BYTES,
+        url,
+    )?;
 
-    if !out.status.success() {
+    if !status.success() {
         return Err(HttpClientError::CurlFailed {
-            status: out.status.code(),
-            stderr: format!("{url}: {}", String::from_utf8_lossy(&out.stderr).trim()),
+            status: status.code(),
+            stderr: format!("{url}: {}", String::from_utf8_lossy(&stderr).trim()),
         });
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&stdout);
     parse_curl_dump(&text)
 }
 

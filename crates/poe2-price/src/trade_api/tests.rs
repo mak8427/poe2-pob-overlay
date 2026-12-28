@@ -1,7 +1,7 @@
 use super::filters::is_ignored_cleaned_mod;
 use super::http::{
-    InFlightGuard, parse_curl_http_response, select_stratified_batches,
-    validate_trade_search_query_id,
+    HttpResponse, InFlightGuard, execute_search_with_relaxation, parse_curl_http_response,
+    parse_curl_http_response_owned, select_stratified_batches, validate_trade_search_query_id,
 };
 use super::listings::{TradeFetchResponseDto, parse_trade_fetch_body_into_in_league};
 use super::query::{
@@ -156,7 +156,7 @@ fn stats_index_normalizes_and_maps_mods() {
         .expect("lookup life mod");
     assert_eq!(id, "explicit.stat_3299347043");
     assert_eq!(
-        idx.pseudo_ele_res.as_deref(),
+        idx.pseudo_ele_res(),
         Some("pseudo.pseudo_total_elemental_resistance")
     );
 }
@@ -637,8 +637,8 @@ fn parse_curl_picks_earliest_header_separator_and_stats_preserves_canonical_pseu
         ]
     });
     let idx = TradeStatsIndex::from_stats_json(&stats_json).expect("stats");
-    assert_eq!(idx.pseudo_life.as_deref(), Some("pseudo.pseudo_total_life"));
-    assert!(idx.pseudo_chaos_res.is_none());
+    assert_eq!(idx.pseudo_life(), Some("pseudo.pseudo_total_life"));
+    assert!(idx.pseudo_chaos_res().is_none());
     assert!(is_valid_trade_query_id("Abc_123-XYZ"));
     assert!(is_valid_trade_listing_id("Abc_123-XYZ"));
     assert!(!is_valid_trade_query_id("../evil?x=1"));
@@ -2009,10 +2009,10 @@ fn from_stats_str_matches_from_stats_json_identically() {
     let idx_str = TradeStatsIndex::from_stats_str(&raw).expect("from_stats_str");
     let idx_val = TradeStatsIndex::from_stats_json(&payload).expect("from_stats_json");
 
-    assert_eq!(idx_str.pseudo_life, idx_val.pseudo_life);
-    assert_eq!(idx_str.pseudo_ele_res, idx_val.pseudo_ele_res);
-    assert_eq!(idx_str.pseudo_chaos_res, idx_val.pseudo_chaos_res);
-    assert_eq!(idx_str.pseudo_attrs, idx_val.pseudo_attrs);
+    assert_eq!(idx_str.pseudo_life(), idx_val.pseudo_life());
+    assert_eq!(idx_str.pseudo_ele_res(), idx_val.pseudo_ele_res());
+    assert_eq!(idx_str.pseudo_chaos_res(), idx_val.pseudo_chaos_res());
+    assert_eq!(idx_str.pseudo_attrs(), idx_val.pseudo_attrs());
 
     for (line, cat) in [
         ("+30 to Spirit", "armour.chest"),
@@ -2386,7 +2386,7 @@ fn p05_01_02_fetch_dto_php_quirks_fallback_and_out_of_order_rate_limit() {
     }))
     .unwrap();
     assert!(
-        serde_json::from_str::<TradeFetchResponseDto>(&php_body).is_ok(),
+        serde_json::from_str::<TradeFetchResponseDto<'_>>(&php_body).is_ok(),
         "typed TradeFetchResponseDto must directly handle object category, PHP [], null, and numeric property values"
     );
     let mut php_out = Vec::new();
@@ -2441,7 +2441,7 @@ fn p05_01_02_fetch_dto_php_quirks_fallback_and_out_of_order_rate_limit() {
     }))
     .unwrap();
     assert!(
-        serde_json::from_str::<TradeFetchResponseDto>(&fallback_body).is_err(),
+        serde_json::from_str::<TradeFetchResponseDto<'_>>(&fallback_body).is_err(),
         "test fixture must exercise the Value fallback branch"
     );
     let mut fb_out = Vec::new();
@@ -2624,4 +2624,557 @@ fn trade_api_error_is_cancelled_display_and_sources() {
     let json_err = TradeApiError::from(serde_json::from_str::<Value>("{bad").unwrap_err());
     assert!(matches!(json_err, TradeApiError::Json(_)));
     assert!(json_err.source().is_some());
+}
+
+#[test]
+fn r6_1_currency_to_exalted_prioritizes_exalted_and_divine_over_rates_map() {
+    let now_ep = parse_iso8601_utc_epoch("2026-12-22T12:00:00Z").unwrap();
+    let mut poisoned_rates = HashMap::new();
+    poisoned_rates.insert("exalted".to_string(), 99.0);
+    poisoned_rates.insert("divine".to_string(), 200.0);
+    poisoned_rates.insert("chaos".to_string(), 12.0);
+
+    let make_entry = |amount: f64, currency: &str| {
+        json!({
+            "listing": {
+                "indexed": "2026-12-22T11:00:00Z",
+                "price": { "amount": amount, "currency": currency },
+                "account": { "name": "Seller#1", "online": { "status": "online" } }
+            },
+            "item": {
+                "baseType": "Heavy Belt",
+                "ilvl": 80,
+                "frameType": 2,
+                "identified": true,
+                "explicitMods": ["+80 to maximum Life"]
+            }
+        })
+    };
+
+    // Exalted always equals 1.0 even if `rates_in_ex` contains a poisoned `"exalted"` entry.
+    let ex_listing = parse_trade_listing(
+        &make_entry(25.0, "exalted"),
+        "accessory.belt",
+        &poisoned_rates,
+        350.0,
+        now_ep,
+    )
+    .expect("exalted listing");
+    assert!((ex_listing.price_ex - 25.0).abs() < 1e-6);
+
+    // Divine prefers finite positive `divine_ex` (350.0) BEFORE stale `rates_in_ex["divine"]` (200.0).
+    let div_listing = parse_trade_listing(
+        &make_entry(2.0, "divine"),
+        "accessory.belt",
+        &poisoned_rates,
+        350.0,
+        now_ep,
+    )
+    .expect("divine listing");
+    assert!((div_listing.price_ex - 700.0).abs() < 1e-6);
+
+    // When `divine_ex` is invalid (0.0 / NaN), falls back to `rates_in_ex["divine"]` (200.0).
+    let div_fallback = parse_trade_listing(
+        &make_entry(2.0, "div"),
+        "accessory.belt",
+        &poisoned_rates,
+        0.0,
+        now_ep,
+    )
+    .expect("div fallback listing");
+    assert!((div_fallback.price_ex - 400.0).abs() < 1e-6);
+
+    // When both `divine_ex` and `rates_in_ex["divine"]` are absent/invalid, falls back to 100.0.
+    let div_default = parse_trade_listing(
+        &make_entry(2.0, "divine"),
+        "accessory.belt",
+        &HashMap::new(),
+        f64::NAN,
+        now_ep,
+    )
+    .expect("div default listing");
+    assert!((div_default.price_ex - 200.0).abs() < 1e-6);
+}
+
+#[test]
+fn r6_3_and_r6_4_charm_slots_anchor_in_phase1_and_neutral_tag_stripping() {
+    let stats_json = json!({
+        "result": [
+            {
+                "id": "explicit",
+                "entries": [
+                    { "id": "explicit.stat_3299347043", "text": "+# to maximum Life" },
+                    { "id": "explicit.stat_3372524247", "text": "+#% to Fire Resistance" },
+                    { "id": "explicit.stat_4220027924", "text": "+#% to Cold Resistance" },
+                    { "id": "explicit.stat_2923486259", "text": "+#% to Chaos Resistance" },
+                    { "id": "explicit.stat_4080418644", "text": "+# to Strength" },
+                    { "id": "explicit.stat_3981240776", "text": "+# to Spirit" }
+                ]
+            },
+            {
+                "id": "implicit",
+                "entries": [
+                    { "id": "implicit.stat_2582079000", "text": "Has # Charm Slot" }
+                ]
+            },
+            {
+                "id": "pseudo",
+                "entries": [
+                    { "id": "pseudo.pseudo_total_life", "text": "+# total maximum Life" },
+                    { "id": "pseudo.pseudo_total_elemental_resistance", "text": "+#% total Elemental Resistance" },
+                    { "id": "pseudo.pseudo_total_chaos_resistance", "text": "+#% total Chaos Resistance" },
+                    { "id": "pseudo.pseudo_total_attributes", "text": "+# total to Attributes" }
+                ]
+            }
+        ]
+    });
+    let stats_idx = TradeStatsIndex::from_stats_json(&stats_json).expect("stats");
+
+    // R6-3 + R6-4: 3-Charm-Slot belt with `(implicit) (unscalable)` and 4 high-signal flex stats
+    // that would previously fill all 3 auto-enabled slots in Phase 2 and starve Charm Slots!
+    let belt_text = "\
+Item Class: Belts
+Rarity: Rare
+Bramble Bind
+Fine Belt
+--------
+Item Level: 82
+--------
+Has 3 Charm Slots (implicit) (unscalable)
+--------
++110 to maximum Life
++42% to Fire Resistance
++40% to Cold Resistance
++25% to Chaos Resistance
++35 to Strength";
+    let hdr = parse_item_header(belt_text);
+    let feats = ItemFeatures::from_clipboard_with_header(belt_text, &hdr);
+    let filters = build_default_filters(
+        belt_text,
+        &hdr,
+        &feats,
+        &stats_idx,
+        &PriceQueryOptions::default(),
+    );
+    let charm = filters
+        .iter()
+        .find(|f| f.id == "implicit.stat_2582079000")
+        .expect("charm slots implicit filter must exist");
+    assert!(
+        charm.enabled && charm.is_anchor,
+        "Has 3 Charm Slots (implicit) must be auto-enabled as a Phase 1 anchor"
+    );
+    assert_eq!(charm.min_value, Some(3.0));
+
+    // R6-4: `(rune) (augmented)` and `(enchant) (mutated)` must NOT leak into explicit mods/anchors.
+    let chest_text = "\
+Item Class: Body Armours
+Rarity: Rare
+Soul Mantle
+Expert Hexer's Robe
+--------
+Energy Shield: 120
+--------
+Item Level: 82
+--------
++35 to Spirit (enchant) (mutated)
++30% to Fire Resistance (rune) (augmented)
++40% to Cold Resistance (rune) (scourged) (unmet)
+--------
++70 to maximum Life";
+    let chdr = parse_item_header(chest_text);
+    let cfeats = ItemFeatures::from_clipboard_with_header(chest_text, &chdr);
+    let cfilters = build_default_filters(
+        chest_text,
+        &chdr,
+        &cfeats,
+        &stats_idx,
+        &PriceQueryOptions::default(),
+    );
+    assert!(
+        !cfilters.iter().any(|f| f.id == "explicit.stat_3981240776"),
+        "(enchant) (mutated) Spirit must not be treated as an explicit mod or anchor"
+    );
+    assert!(
+        !cfilters.iter().any(|f| f.id == "explicit.stat_3372524247"),
+        "(rune) (augmented) Fire Res must not be treated as an explicit mod"
+    );
+    assert!(
+        !cfilters.iter().any(|f| f.id == "explicit.stat_4220027924"),
+        "(rune) (scourged) (unmet) Cold Res must not be treated as an explicit mod"
+    );
+}
+
+#[test]
+fn r6_5_offensive_slot_defers_explicit_life_and_res_until_after_offensive_mods() {
+    let stats_json = json!({
+        "result": [
+            {
+                "id": "explicit",
+                "entries": [
+                    { "id": "explicit.stat_3299347043", "text": "+# to maximum Life" },
+                    { "id": "explicit.stat_3372524247", "text": "+#% to Fire Resistance" },
+                    { "id": "explicit.stat_2923486259", "text": "+#% to Chaos Resistance" },
+                    { "id": "explicit.stat_gain_extra_cold", "text": "Gain #% of Damage as Extra Cold Damage" },
+                    { "id": "explicit.stat_bow_dmg", "text": "#% increased Damage with Bow Skills" },
+                    { "id": "explicit.stat_proj_spd", "text": "#% increased Projectile Speed" }
+                ]
+            },
+            {
+                "id": "pseudo",
+                "entries": [
+                    { "id": "pseudo.pseudo_total_life", "text": "+# total maximum Life" },
+                    { "id": "pseudo.pseudo_total_elemental_resistance", "text": "+#% total Elemental Resistance" },
+                    { "id": "pseudo.pseudo_total_chaos_resistance", "text": "+#% total Chaos Resistance" }
+                ]
+            }
+        ]
+    });
+    let stats_idx = TradeStatsIndex::from_stats_json(&stats_json).expect("stats");
+
+    // Quiver (offensive slot) with defensive explicit Life/Fire/Chaos Res (priority 70)
+    // AND offensive mods (`Gain ... as Extra` priority 60, `Projectile Speed` priority 68).
+    let quiver_text = "\
+Item Class: Quivers
+Rarity: Rare
+Viper Quill
+Primed Quiver
+--------
+Item Level: 82
+--------
++95 to maximum Life
++38% to Fire Resistance
++24% to Chaos Resistance
+Gain 14% of Damage as Extra Cold Damage
+28% increased Projectile Speed";
+    let hdr = parse_item_header(quiver_text);
+    let feats = ItemFeatures::from_clipboard_with_header(quiver_text, &hdr);
+    let filters = build_default_filters(
+        quiver_text,
+        &hdr,
+        &feats,
+        &stats_idx,
+        &PriceQueryOptions::default(),
+    );
+    let enabled_ids: Vec<&str> = filters
+        .iter()
+        .filter(|f| f.enabled)
+        .map(|f| f.id.as_str())
+        .collect();
+    assert!(
+        enabled_ids.contains(&"explicit.stat_gain_extra_cold")
+            && enabled_ids.contains(&"explicit.stat_proj_spd"),
+        "offensive explicit mods must outrank defensive explicit life/res on offensive slots; got {enabled_ids:?}"
+    );
+    assert!(
+        !enabled_ids.contains(&"explicit.stat_3299347043")
+            && !enabled_ids.contains(&"explicit.stat_3372524247")
+            && !enabled_ids.contains(&"explicit.stat_2923486259"),
+        "single defensive explicit life/res must not steal slots from offensive mods; got {enabled_ids:?}"
+    );
+    // Remaining 3rd slot is backfilled with deferred pseudo_life!
+    assert!(
+        enabled_ids.contains(&"pseudo.pseudo_total_life"),
+        "deferred pseudo_life should backfill remaining slot on offensive item; got {enabled_ids:?}"
+    );
+}
+
+#[test]
+fn r6_6_high_ilvl_normal_crafting_base_skips_white_equip_anchors_and_anchors_ilvl() {
+    let stats_idx = TradeStatsIndex::builtin_fallback();
+
+    // High-ES Normal iLv 82 Body Armour crafting base: must NOT anchor white `equip.es`,
+    // and MUST unconditionally enable `type.ilvl` as an anchor!
+    let robe_text = "\
+Item Class: Body Armours
+Rarity: Normal
+Expert Hexer's Robe
+--------
+Energy Shield: 310
+--------
+Item Level: 82";
+    let hdr = parse_item_header(robe_text);
+    let feats = ItemFeatures::from_clipboard_with_header(robe_text, &hdr);
+    let filters = build_default_filters(
+        robe_text,
+        &hdr,
+        &feats,
+        &stats_idx,
+        &PriceQueryOptions::default(),
+    );
+    assert!(
+        !filters.iter().any(|f| f.id == "equip.es" && f.enabled),
+        "Normal iLv 82 crafting base must skip white equip.es anchor"
+    );
+    let ilvl_f = filters
+        .iter()
+        .find(|f| f.id == "type.ilvl")
+        .expect("type.ilvl filter");
+    assert!(
+        ilvl_f.enabled && ilvl_f.is_anchor,
+        "Normal iLv >= 75 crafting base must unconditionally auto-enable type.ilvl as anchor"
+    );
+    assert_eq!(ilvl_f.min_value, Some(82.0));
+
+    // Normal iLv 82 Belt with 2 Charm Slots implicit: BOTH Charm Slots AND type.ilvl anchored!
+    let belt_stats = TradeStatsIndex::from_stats_json(&json!({
+        "result": [
+            { "id": "explicit", "entries": [{ "id": "explicit.stat_3299347043", "text": "+# to maximum Life" }] },
+            { "id": "implicit", "entries": [{ "id": "implicit.stat_2582079000", "text": "Has # Charm Slot" }] }
+        ]
+    }))
+    .expect("stats");
+    let belt_text = "\
+Item Class: Belts
+Rarity: Normal
+Heavy Belt
+--------
+Item Level: 82
+--------
+Has 2 Charm Slots (implicit)";
+    let bhdr = parse_item_header(belt_text);
+    let bfeats = ItemFeatures::from_clipboard_with_header(belt_text, &bhdr);
+    let bfilters = build_default_filters(
+        belt_text,
+        &bhdr,
+        &bfeats,
+        &belt_stats,
+        &PriceQueryOptions::default(),
+    );
+    let b_ilvl = bfilters
+        .iter()
+        .find(|f| f.id == "type.ilvl")
+        .expect("belt type.ilvl");
+    assert!(b_ilvl.enabled && b_ilvl.is_anchor);
+    let b_charm = bfilters
+        .iter()
+        .find(|f| f.id == "implicit.stat_2582079000")
+        .expect("belt charm slots");
+    assert!(b_charm.enabled && b_charm.is_anchor);
+}
+
+#[test]
+fn r6_7_rate_limiter_uses_pivot_hit_when_hits_exceed_safe_limit() {
+    let mut lim = TradeRateLimiter::default();
+    let t0 = Instant::now();
+    // Default "search" has (5, 10) -> safe_limit = 3, period = 10s.
+    // Push 5 hits at t0, t0+1s, t0+2s, t0+5s, t0+6s.
+    // To drop below safe_limit (3), we need len <= 2, so hits[0..=2] must expire!
+    // Pivot index is `5 - 3 = 2` (timestamp `t0 + 2s`).
+    for &sec in &[0u64, 1, 2, 5, 6] {
+        lim.record_request_at("search", t0 + Duration::from_secs(sec));
+    }
+    let err = lim
+        .check_allowed_at("search", t0 + Duration::from_secs(8))
+        .expect_err("must be rate limited");
+    match err {
+        TradeApiError::RateLimited { retry_after_secs } => {
+            // `10s - (8s - 2s) = 4s` (NOT `10s - (8s - 0s) = 2s` from front()!)
+            assert_eq!(retry_after_secs, 4);
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+
+    // P4-11: `try_begin_in_flight_at` atomically checks, records, and increments in_flight.
+    let t_clear = t0 + Duration::from_secs(13);
+    lim.try_begin_in_flight_at("search", t_clear)
+        .expect("allowed after pivot expiry");
+    assert_eq!(lim.buckets.get("search").unwrap().in_flight, 1);
+    lim.finish_in_flight("search");
+    assert_eq!(lim.buckets.get("search").unwrap().in_flight, 0);
+}
+
+#[test]
+fn r6_8_search_relaxation_and_empty_ids_propagate_cancellation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let stats_idx = TradeStatsIndex::builtin_fallback();
+    let rates = HashMap::new();
+    let limiter = Mutex::new(TradeRateLimiter::default());
+    let text = "\
+Item Class: Boots
+Rarity: Rare
+Gale Stride
+Expert Silk Slippers
+--------
+Item Level: 82
+--------
+30% increased Movement Speed
++85 to maximum Life";
+    let hdr = parse_item_header(text);
+    let feats = ItemFeatures::from_clipboard_with_header(text, &hdr);
+    let opts = PriceQueryOptions::default();
+    let base_filters = build_default_filters(text, &hdr, &feats, &stats_idx, &opts);
+
+    // Case 1: Relaxation POST returns `Err(TradeApiError::Cancelled)` -> MUST propagate!
+    let cancelled = AtomicBool::new(false);
+    let cancel_cb = || cancelled.load(Ordering::SeqCst);
+    let ctx = TradeSearchContext {
+        league: "Standard",
+        rates_in_ex: &rates,
+        divine_ex: 300.0,
+        stats_idx: &stats_idx,
+        limiter: &limiter,
+        is_cancelled: Some(&cancel_cb),
+    };
+    let mut call_num = 0usize;
+    let res1 = execute_search_with_relaxation(
+        &hdr,
+        &feats,
+        &base_filters,
+        base_filters.clone(),
+        &opts,
+        &ctx,
+        "https://example.invalid/search",
+        "{}".to_string(),
+        |_url, _body| {
+            call_num += 1;
+            if call_num == 1 {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: r#"{"id":"Qid123","result":["id1"],"total":1}"#.to_string(),
+                })
+            } else {
+                Err(TradeApiError::Cancelled)
+            }
+        },
+    );
+    assert!(
+        matches!(res1, Err(TradeApiError::Cancelled)),
+        "relaxation Cancelled must propagate instead of falling back to Step 0"
+    );
+
+    // Case 2: Cancelled before early `ids.is_empty()` return (no relaxation due to custom_filters).
+    let opts_custom = PriceQueryOptions {
+        custom_filters: Some(base_filters.clone()),
+        ..PriceQueryOptions::default()
+    };
+    let cancelled2 = AtomicBool::new(false);
+    let cancel_cb2 = || cancelled2.load(Ordering::SeqCst);
+    let ctx2 = TradeSearchContext {
+        league: "Standard",
+        rates_in_ex: &rates,
+        divine_ex: 300.0,
+        stats_idx: &stats_idx,
+        limiter: &limiter,
+        is_cancelled: Some(&cancel_cb2),
+    };
+    let res2 = execute_search_with_relaxation(
+        &hdr,
+        &feats,
+        &base_filters,
+        base_filters.clone(),
+        &opts_custom,
+        &ctx2,
+        "https://example.invalid/search",
+        "{}".to_string(),
+        |_url, _body| {
+            cancelled2.store(true, Ordering::SeqCst);
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: r#"{"id":"QidEmpty","result":[],"total":0}"#.to_string(),
+            })
+        },
+    );
+    assert!(
+        matches!(res2, Err(TradeApiError::Cancelled)),
+        "cancellation before empty-result early return must propagate Cancelled"
+    );
+}
+
+#[test]
+fn r6_9_flask_and_charm_duration_disambiguation() {
+    let idx = TradeStatsIndex::builtin_fallback();
+    assert_eq!(
+        idx.lookup_mod_for_category("25% increased Duration", "flask.charm")
+            .map(|(id, _)| id),
+        Some("explicit.stat_2541588185".to_string())
+    );
+    assert_eq!(
+        idx.lookup_mod_for_category("25% increased Duration", "flask.life")
+            .map(|(id, _)| id),
+        Some("explicit.stat_1256719186".to_string())
+    );
+    assert_eq!(
+        idx.lookup_mod_for_category("25% increased Duration", "flask")
+            .map(|(id, _)| id),
+        Some("explicit.stat_1256719186".to_string())
+    );
+}
+
+#[test]
+fn r6_10_empty_stats_rejected_and_explicit_group_tracked() {
+    let empty_str = r#"{"result":[{"id":"explicit","entries":[]}]}"#;
+    let empty_val: Value = serde_json::from_str(empty_str).unwrap();
+    assert!(TradeStatsIndex::from_stats_str(empty_str).is_none());
+    assert!(TradeStatsIndex::from_stats_json(&empty_val).is_none());
+
+    let pseudo_only_str = r#"{"result":[{"id":"pseudo","entries":[{"id":"pseudo.pseudo_total_life","text":"+# total maximum Life"}]}]}"#;
+    let pseudo_only_val: Value = serde_json::from_str(pseudo_only_str).unwrap();
+    let idx_s = TradeStatsIndex::from_stats_str(pseudo_only_str).expect("pseudo-only str");
+    let idx_v = TradeStatsIndex::from_stats_json(&pseudo_only_val).expect("pseudo-only val");
+    assert!(!idx_s.has_explicit_group());
+    assert!(!idx_v.has_explicit_group());
+
+    // Single-pass streaming also handles explicit-first before rune/implicit AND reversed key order.
+    let explicit_first = r##"{"result":[
+        {"entries":[{"id":"explicit.stat_3981240776","text":"+# to Spirit"}],"id":"explicit"},
+        {"id":"rune","entries":[{"id":"rune.stat_3981240776","text":"# to Spirit"}]}
+    ]}"##;
+    let idx_ef = TradeStatsIndex::from_stats_str(explicit_first).expect("explicit first");
+    assert!(idx_ef.has_explicit_group());
+    assert_eq!(
+        idx_ef.lookup_mod("30 to Spirit").map(|(id, _)| id),
+        Some("explicit.stat_3981240776".to_string())
+    );
+}
+
+#[test]
+fn r6_11_iso8601_strict_digit_and_timezone_validation() {
+    let base = parse_iso8601_utc_epoch("2026-12-22T12:00:00Z").expect("base");
+    // Valid +HH, -HH, +HHMM, +HH:MM
+    assert_eq!(
+        parse_iso8601_utc_epoch("2026-12-22T14:00:00+02"),
+        Some(base)
+    );
+    assert_eq!(
+        parse_iso8601_utc_epoch("2026-12-22T07:00:00-05"),
+        Some(base)
+    );
+    assert_eq!(
+        parse_iso8601_utc_epoch("2026-12-22T14:30:00+0230"),
+        Some(base)
+    );
+    assert_eq!(
+        parse_iso8601_utc_epoch("2026-12-22T06:30:00-05:30"),
+        Some(base)
+    );
+    // Reject out-of-range tz_h / tz_m
+    assert_eq!(parse_iso8601_utc_epoch("2026-12-22T12:00:00+24:00"), None);
+    assert_eq!(parse_iso8601_utc_epoch("2026-12-22T12:00:00+01:60"), None);
+    assert_eq!(parse_iso8601_utc_epoch("2026-12-22T12:00:00-2500"), None);
+    // Reject unrecognized tz suffixes, trailing junk, empty fractional dot, signed date digits
+    assert_eq!(parse_iso8601_utc_epoch("2026-12-22T12:00:00PST"), None);
+    assert_eq!(parse_iso8601_utc_epoch("2026-12-22T12:00:00+02:00Z"), None);
+    assert_eq!(parse_iso8601_utc_epoch("2026-12-22T12:00:00+5"), None);
+    assert_eq!(parse_iso8601_utc_epoch("2026-12-22T12:00:00.Z"), None);
+    assert_eq!(parse_iso8601_utc_epoch("2026-+1-22T12:00:00Z"), None);
+}
+
+#[test]
+fn p4_8_parse_curl_http_response_owned_retains_only_rate_limit_headers() {
+    let raw = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200 \r\ndate: Mon, 28 Dec 2026 00:00:00 GMT\r\nx-rate-limit-ip: 5:10:60\r\nx-rate-limit-ip-state: 1:10:0\r\ncontent-type: application/json\r\nretry-after: 3\r\n\r\n{\"ok\":true}\n\nbody".to_vec();
+    let resp = parse_curl_http_response_owned(raw).expect("owned parse");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, "{\"ok\":true}\n\nbody");
+    assert_eq!(resp.headers.len(), 3);
+    assert!(
+        resp.headers
+            .iter()
+            .all(|(k, _)| k.eq_ignore_ascii_case("x-rate-limit-ip")
+                || k.eq_ignore_ascii_case("x-rate-limit-ip-state")
+                || k.eq_ignore_ascii_case("retry-after"))
+    );
 }

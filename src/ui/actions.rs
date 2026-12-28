@@ -1336,12 +1336,16 @@ impl OverlayUi {
         mode: crate::craft::solver::SolveMode,
         budget_ex: Option<f64>,
     ) {
-        let (tx, generation) = {
-            let mut st = self.state.borrow_mut();
+        let (tx, generation, craft_state) = {
+            let st = self.state.borrow();
             let generation = st.craft_state.borrow_mut().begin_plan_solve();
-            Self::invalidate_tab_panel(&mut st, 5);
-            (st.action_tx.clone(), generation)
+            (st.action_tx.clone(), generation, Rc::clone(&st.craft_state))
         };
+        let updated_in_place = crate::ui::craft_tab::try_refresh_plan_left_in_place(
+            &craft_state,
+            Some(&candidate_raw),
+            self.clone(),
+        );
         let _ = tx.send(UiAction::SolveCraftPlan {
             candidate_raw,
             slot,
@@ -1350,23 +1354,38 @@ impl OverlayUi {
             budget_ex,
             generation,
         });
-        self.render_body_only();
+        if !updated_in_place {
+            {
+                let mut st = self.state.borrow_mut();
+                Self::invalidate_tab_panel(&mut st, 5);
+            }
+            self.render_body_only();
+        }
         self.reset_hide_timer();
     }
 
     pub(crate) fn request_eval_virtual_bench_pob(&self, virtual_raw: String, slot: String) {
-        let (tx, generation) = {
+        let (tx, generation, updated_in_place) = {
             let mut st = self.state.borrow_mut();
-            let generation = st.craft_state.borrow_mut().begin_bench_pob_eval();
-            Self::invalidate_tab_panel(&mut st, 5);
-            (st.action_tx.clone(), generation)
+            let (generation, updated) = {
+                let mut cs = st.craft_state.borrow_mut();
+                let g = cs.begin_bench_pob_eval();
+                let ok = cs.try_refresh_bench_pob_in_place();
+                (g, ok)
+            };
+            if !updated {
+                Self::invalidate_tab_panel(&mut st, 5);
+            }
+            (st.action_tx.clone(), generation, updated)
         };
         let _ = tx.send(UiAction::EvalVirtualBenchPob {
             virtual_raw,
             slot,
             generation,
         });
-        self.render_body_only();
+        if !updated_in_place {
+            self.render_body_only();
+        }
         self.reset_hide_timer();
     }
 
@@ -1393,29 +1412,43 @@ impl OverlayUi {
         generation: Generation<CraftPlanTag>,
         plan: crate::craft::CraftPlanReport,
     ) {
-        let should_rerender = {
-            let mut st = self.state.borrow_mut();
+        let (accepted_craft_state, raw_for_refresh) = {
+            let st = self.state.borrow();
             let matches_current = st
                 .current_result
                 .as_ref()
                 .is_some_and(|r| !candidate_raw.is_empty() && r.candidate_raw == candidate_raw);
             if !matches_current {
-                false
+                (None, String::new())
             } else {
-                let accepted =
-                    st.craft_state
-                        .borrow_mut()
-                        .apply_plan_ready(candidate_raw, generation, plan);
+                let accepted = st.craft_state.borrow_mut().apply_plan_ready(
+                    candidate_raw.clone(),
+                    generation,
+                    plan,
+                );
                 if accepted {
-                    Self::invalidate_tab_panel(&mut st, 5);
-                    st.active_tab == ActiveTab::Craft && st.current_result.is_some()
+                    (Some(Rc::clone(&st.craft_state)), candidate_raw)
                 } else {
-                    false
+                    (None, String::new())
                 }
             }
         };
-        if should_rerender {
-            self.render_body_only();
+        if let Some(craft_state) = accepted_craft_state {
+            let updated_in_place = crate::ui::craft_tab::try_refresh_plan_left_in_place(
+                &craft_state,
+                Some(&raw_for_refresh),
+                self.clone(),
+            );
+            if !updated_in_place {
+                let should_rerender = {
+                    let mut st = self.state.borrow_mut();
+                    Self::invalidate_tab_panel(&mut st, 5);
+                    st.active_tab == ActiveTab::Craft && st.current_result.is_some()
+                };
+                if should_rerender {
+                    self.render_body_only();
+                }
+            }
         }
     }
 
@@ -1424,21 +1457,30 @@ impl OverlayUi {
         generation: Generation<CraftPlanTag>,
         message: String,
     ) {
-        let should_rerender = {
-            let mut st = self.state.borrow_mut();
+        let accepted_craft_state = {
+            let st = self.state.borrow();
             let accepted = st
                 .craft_state
                 .borrow_mut()
                 .apply_plan_error(generation, message);
-            if accepted {
-                Self::invalidate_tab_panel(&mut st, 5);
-                st.active_tab == ActiveTab::Craft && st.current_result.is_some()
-            } else {
-                false
-            }
+            accepted.then(|| Rc::clone(&st.craft_state))
         };
-        if should_rerender {
-            self.render_body_only();
+        if let Some(craft_state) = accepted_craft_state {
+            let updated_in_place = crate::ui::craft_tab::try_refresh_plan_left_in_place(
+                &craft_state,
+                None,
+                self.clone(),
+            );
+            if !updated_in_place {
+                let should_rerender = {
+                    let mut st = self.state.borrow_mut();
+                    Self::invalidate_tab_panel(&mut st, 5);
+                    st.active_tab == ActiveTab::Craft && st.current_result.is_some()
+                };
+                if should_rerender {
+                    self.render_body_only();
+                }
+            }
         }
     }
 
@@ -1452,14 +1494,14 @@ impl OverlayUi {
     ) {
         let should_rerender = {
             let mut st = self.state.borrow_mut();
-            let accepted = st.craft_state.borrow_mut().apply_bench_pob_delta(
-                generation,
-                dps_pct,
-                ehp_pct,
-                max_hit_delta,
-                summary,
-            );
-            if accepted {
+            let (accepted, updated_in_place) = {
+                let mut cs = st.craft_state.borrow_mut();
+                let acc =
+                    cs.apply_bench_pob_delta(generation, dps_pct, ehp_pct, max_hit_delta, summary);
+                let upd = acc && cs.try_refresh_bench_pob_in_place();
+                (acc, upd)
+            };
+            if accepted && !updated_in_place {
                 Self::invalidate_tab_panel(&mut st, 5);
                 st.active_tab == ActiveTab::Craft && st.current_result.is_some()
             } else {
@@ -1772,6 +1814,12 @@ impl OverlayUi {
                     *st.price_draft.borrow_mut() = None;
                     st.craft_state.borrow_mut().reset_pool_search();
                     Self::invalidate_tab_panel(&mut st, 5);
+                    if let Some(id) = st.summary_profit_timer.take() {
+                        id.remove();
+                    }
+                    st.summary_profit_screen = None;
+                    st.summary_profit_screened_key = None;
+                    st.summary_profit_gen = st.gens.summary_profit.invalidate();
                     st.history_index = target;
                     st.selected_slot = rc.best_slot_index;
                     st.current_result = Some(rc);
@@ -2069,6 +2117,9 @@ impl OverlayUi {
             if let Some(id) = st.summary_profit_timer.take() {
                 id.remove();
             }
+            if !st.win.is_visible() {
+                return;
+            }
             let Some(res) = st.current_result.as_ref().cloned() else {
                 return;
             };
@@ -2159,7 +2210,7 @@ impl OverlayUi {
         options: Option<PriceQueryOptions>,
         persist_prefs: bool,
     ) {
-        let (tx, generation, should_rerender) = {
+        let (tx, generation, rerender_full, rerender_body) = {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
             let generation = st.gens.price.next();
@@ -2175,11 +2226,13 @@ impl OverlayUi {
             }
             let h_idx = st.history_index;
             let mut updated = false;
+            let mut price_only = false;
 
             if let Some(res_rc) = st.current_result.as_mut()
                 && res_rc.candidate_raw == candidate_raw
             {
                 let res_mut = Rc::make_mut(res_rc);
+                price_only = res_mut.price_only;
                 let mut loading_est = res_mut.price.clone().unwrap_or_default();
                 loading_est.loading = true;
                 loading_est.error = None;
@@ -2193,7 +2246,30 @@ impl OverlayUi {
                 updated = true;
             }
 
-            (st.action_tx.clone(), generation, updated)
+            let (full, body) = if !updated {
+                (false, false)
+            } else if price_only {
+                (true, false)
+            } else if let Some(res_rc) = st.current_result.clone() {
+                let active_decision = if !res_rc.price_only
+                    && res_rc.waystone.is_none()
+                    && !res_rc.slots.is_empty()
+                {
+                    let idx = st.selected_slot.min(res_rc.slots.len() - 1);
+                    sell_decision_of(&res_rc.slots[idx])
+                } else {
+                    None
+                };
+                Self::update_price_pill(st, &res_rc, active_decision);
+                Self::update_price_tab_sell_class(st, &res_rc, active_decision);
+                Self::invalidate_tab_panel(st, 4);
+                let show_body = !st.maps_state.borrow().open && st.active_tab == ActiveTab::Price;
+                (false, show_body)
+            } else {
+                (false, false)
+            };
+
+            (st.action_tx.clone(), generation, full, body)
         };
         let _ = tx.send(UiAction::PriceItem {
             candidate_raw,
@@ -2201,8 +2277,10 @@ impl OverlayUi {
             persist_prefs,
             generation,
         });
-        if should_rerender {
+        if rerender_full {
             self.render_selected();
+        } else if rerender_body {
+            self.render_body_only();
         }
         self.reset_hide_timer();
     }

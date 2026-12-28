@@ -111,15 +111,17 @@ pub fn clamp_prob(p: f64) -> f64 {
 
 #[inline]
 pub fn median_f64_in_place(vals: &mut [f64]) -> f64 {
-    if vals.is_empty() {
+    let n = vals.len();
+    if n == 0 {
         return 0.0;
     }
-    vals.sort_by(f64::total_cmp);
-    let mid = vals.len() / 2;
-    if vals.len().is_multiple_of(2) {
-        0.5 * (vals[mid - 1] + vals[mid])
+    let mid = n / 2;
+    let (left, &mut hi, _) = vals.select_nth_unstable_by(mid, f64::total_cmp);
+    if n.is_multiple_of(2) {
+        let lo = left.iter().copied().max_by(f64::total_cmp).unwrap_or(hi);
+        0.5 * (lo + hi)
     } else {
-        vals[mid]
+        hi
     }
 }
 
@@ -163,6 +165,28 @@ mod tests {
         assert_eq!(clamp_prob(f64::NAN), 0.0);
         assert_eq!(median_f64(&[10.0, 2.0, 6.0]), 6.0);
         assert_eq!(median_f64(&[10.0, 2.0, 6.0, 4.0]), 5.0);
+        assert_eq!(median_f64(&[42.0]), 42.0);
+        assert_eq!(median_f64(&[9.0, 3.0]), 6.0);
         assert_eq!(median_f64(&[]), 0.0);
+
+        // Verify O(M) select_nth median matches full sort bit-for-bit across odd & even lengths
+        for input in [
+            vec![7.0, 1.0, 9.0, 3.0, 5.0, 2.0, 8.0, 4.0],
+            vec![7.0, 1.0, 9.0, 3.0, 5.0, 2.0, 8.0],
+            vec![5.0, 5.0, 1.0, 9.0, 5.0, 2.0],
+            vec![-3.5, 0.0, -0.0, 1.25],
+        ] {
+            let mut sorted = input.clone();
+            sorted.sort_by(f64::total_cmp);
+            let mid = sorted.len() / 2;
+            let expected = if sorted.len().is_multiple_of(2) {
+                0.5 * (sorted[mid - 1] + sorted[mid])
+            } else {
+                sorted[mid]
+            };
+            let mut work = input;
+            let got = median_f64_in_place(&mut work);
+            assert_eq!(got.to_bits(), expected.to_bits());
+        }
     }
 }

@@ -724,22 +724,9 @@ impl CraftPool {
                 stat_skels_len,
             });
 
-            // Retain ONLY positive non-"default" weight_keys for single-stat single-hash Item mods
-            // so external `trade_gen::resolve_stat_id` preferred_tag matching remains 100% intact.
-            if m.pool == ModPoolKind::Item && m.stats.len() == 1 && m.trade_hashes.len() == 1 {
-                let mut kept: Vec<String> = Vec::new();
-                for i in 0..wn {
-                    if m.weight_vals[i] > 0 && m.weight_keys[i] != "default" {
-                        let mut k = std::mem::take(&mut m.weight_keys[i]);
-                        k.shrink_to_fit();
-                        kept.push(k);
-                    }
-                }
-                kept.shrink_to_fit();
-                m.weight_keys = kept;
-            } else {
-                m.weight_keys = Vec::new();
-            }
+            // All weight rules are packed into `tag_arena` and queried via `mod_weight_rules_iter`;
+            // drop the raw per-mod Vec<String> allocations to reclaim ~90 KiB and ~2.9k heap allocs.
+            m.weight_keys = Vec::new();
             m.weight_vals = Vec::new();
             m.mod_tags = Vec::new();
             m.added_tags = Vec::new();
@@ -1420,9 +1407,10 @@ impl CraftPool {
             }
         }
 
-        // Partition strictly by `(pool, group_id, slot)` into a 256-bit `[u128; 2]` level mask
-        // (zero inner Vec allocations, zero sort/dedup!).
-        let mut group_masks: HashMap<u32, [u128; 2]> = HashMap::with_capacity(96);
+        // Partition strictly by `(pool, group_id, slot)` into dense `mask_idx` indices
+        // over a flat `Vec<[u128; 2]>` (zero inner Vec allocs, zero Pass-2 SipHash lookups!).
+        let mut group_to_mask_idx: HashMap<u32, u32> = HashMap::with_capacity(96);
+        let mut group_masks: Vec<[u128; 2]> = Vec::with_capacity(96);
         let mut eligible_raw: Vec<(usize, u32)> = Vec::with_capacity(192);
         let mut seen_pool_mask: u16 = 0;
 
@@ -1474,20 +1462,25 @@ impl CraftPool {
                     AffixSlot::Unknown => 3u32,
                 };
                 let gkey = ((p_idx as u32) << 24) | (slot_u32 << 16) | (meta.group_id as u32);
-                let mask = group_masks.entry(gkey).or_insert([0u128; 2]);
+                let mask_idx = *group_to_mask_idx.entry(gkey).or_insert_with(|| {
+                    let idx = group_masks.len() as u32;
+                    group_masks.push([0u128; 2]);
+                    idx
+                });
+                let mask = &mut group_masks[mask_idx as usize];
                 let lvl = m.level;
                 mask[(lvl >> 7) as usize] |= 1u128 << (lvl & 127);
 
                 if lvl <= ilvl {
-                    eligible_raw.push((mod_idx, gkey));
+                    eligible_raw.push((mod_idx, mask_idx));
                 }
             }
         }
 
         let mut out = Vec::with_capacity(eligible_raw.len());
-        for (mod_idx, gkey) in eligible_raw {
+        for (mod_idx, mask_idx) in eligible_raw {
             let m = &self.mods[mod_idx];
-            let mask = group_masks.get(&gkey).copied().unwrap_or([0u128; 2]);
+            let mask = group_masks[mask_idx as usize];
             let total = (mask[0].count_ones() + mask[1].count_ones())
                 .max(1)
                 .min(u8::MAX as u32) as u8;

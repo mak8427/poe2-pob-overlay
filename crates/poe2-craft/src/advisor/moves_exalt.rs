@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 
 use super::NextMoveRecommendation;
-use super::moves_bone::abyssal_bone_noun_for_type;
 use super::prepared::{
     PreparedMod, filter_prepared_homogenising, filter_prepared_refs_for_roll,
     format_targets_note_prepared, greater_exalt_prob_prepared, single_roll_stats_mixed_slots,
@@ -18,6 +17,7 @@ use crate::rules::{
     SideOmen, alchemy_affix_splits, collect_item_homogenising_tags, evaluate_fracturing_orb,
     orb_level_floor, validate_action,
 };
+use crate::solver::CraftPlanAction;
 use crate::wallet::WalletState;
 use crate::weights::{ProbabilityEstimate, ensure_unweighted_envelope};
 use poe2_core::text::clamp_prob;
@@ -76,7 +76,7 @@ pub(super) fn evaluate_rare_exalts(
             let allowed_slots = match side {
                 Some(SideOmen::Sinistral) => vec![AffixSlot::Prefix],
                 Some(SideOmen::Dextral) => vec![AffixSlot::Suffix],
-                None => open_affix_slots(item),
+                None => item.open_affix_slots(),
             };
             let base_filtered = filter_prepared_refs_for_roll(
                 prepared_item,
@@ -292,7 +292,9 @@ pub(super) fn evaluate_rare_exalts(
 
 pub(crate) fn catalyst_matching_tags(catalyst_kind: &str) -> &'static [&'static str] {
     let low = catalyst_kind.trim().to_ascii_lowercase();
-    if low.contains("flesh") || low.contains("life") {
+    if low.contains("life and mana") {
+        &["life", "mana"]
+    } else if low.contains("flesh") || low.contains("life") {
         &["life"]
     } else if low.contains("neural") || low.contains("mana") {
         &["mana"]
@@ -308,6 +310,17 @@ pub(crate) fn catalyst_matching_tags(catalyst_kind: &str) -> &'static [&'static 
         &["lightning"]
     } else if low.contains("chayula") || low.contains("chaos") {
         &["chaos"]
+    } else if low.contains("elemental") {
+        &["elemental", "fire", "cold", "lightning"]
+    } else if low.contains("resistance") {
+        &[
+            "resistance",
+            "elemental_resistance",
+            "fire_resistance",
+            "cold_resistance",
+            "lightning_resistance",
+            "chaos_resistance",
+        ]
     } else if low.contains("adaptive") || low.contains("attr") {
         &["attribute"]
     } else if low.contains("reaver") || low.contains("attack") {
@@ -316,6 +329,10 @@ pub(crate) fn catalyst_matching_tags(catalyst_kind: &str) -> &'static [&'static 
         &["caster"]
     } else if low.contains("skitter") || low.contains("speed") {
         &["speed"]
+    } else if low.contains("critical") {
+        &["critical", "caster_critical"]
+    } else if low.contains("necrotic") || low.contains("minion") {
+        &["minion"]
     } else {
         &[]
     }
@@ -464,7 +481,7 @@ pub(super) fn evaluate_fracture_move(
         && !item.has_desecrated()
         && !item.item_type.eq_ignore_ascii_case("Jewel")
         && item.explicit_mods.len() == 3
-        && let Some(bone_noun) = abyssal_bone_noun_for_type(&item.item_type)
+        && let Some(bone_noun) = CraftPlanAction::bone_noun_for_type(&item.item_type)
         && validate_action(
             item,
             &CraftAction::DesecrateApply {
@@ -610,28 +627,6 @@ pub(super) fn effective_tags_without_mod(
         }
     }
     tags
-}
-
-pub(super) fn open_affix_slots(item: &CraftItemState) -> Vec<AffixSlot> {
-    let mut slots = Vec::with_capacity(2);
-    if item.open_prefixes > 0 {
-        slots.push(AffixSlot::Prefix);
-    }
-    if item.open_suffixes > 0 {
-        slots.push(AffixSlot::Suffix);
-    }
-    slots
-}
-
-pub(super) fn open_rare_affix_slots(item: &CraftItemState) -> Vec<AffixSlot> {
-    let mut slots = Vec::with_capacity(2);
-    if item.rare_open_prefixes() > 0 {
-        slots.push(AffixSlot::Prefix);
-    }
-    if item.rare_open_suffixes() > 0 {
-        slots.push(AffixSlot::Suffix);
-    }
-    slots
 }
 
 pub(super) fn slot_list_label(slots: &[AffixSlot]) -> &'static str {

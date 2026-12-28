@@ -672,6 +672,7 @@ fn is_dead_or_junk_jackpot_mod(group_low: &str, line_low: &str) -> bool {
         || line_low.contains("shock duration")
 }
 
+#[cfg(test)]
 fn has_high_tier_jackpot_mod(state: &CraftItemState) -> bool {
     has_high_tier_jackpot_mod_with_eligible(state, None)
 }

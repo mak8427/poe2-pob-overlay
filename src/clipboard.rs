@@ -1,16 +1,17 @@
 use crate::daemon::{
-    attach_sell_policy, default_price_options, reload_config_and_notify_ui, resolve_active_league,
-    resolve_league_with_hint, spawn_background_guide_fetch, sync_shared_economy_into,
+    attach_sell_policy, default_price_options, reload_config_and_notify_ui,
+    resolve_active_league_no_reload, resolve_league_with_hint, spawn_background_guide_fetch,
+    sync_shared_economy_into,
 };
 use crate::pob::{self, PobEngine, is_poe_item, parse_item_header};
 use crate::price::PriceService;
 use crate::runtime::{DaemonRuntime, Generation, PriceTag, ShutdownSignal};
-use crate::types::{ComparisonResult, ItemMeta, PriceEstimate, PriceQueryOptions};
+use crate::types::{ComparisonResult, ItemMeta, PriceQueryOptions};
 use crate::workers::{
-    DaemonMapSession, DaemonWallet, PriceDispatcher, attach_base_craft_hint, ensure_wallet_loaded,
-    record_session_drop_if_valuable,
+    DaemonCraftState, DaemonMapSession, DaemonWallet, PriceDispatcher, attach_base_craft_hint,
+    ensure_wallet_loaded, panic_payload_message, record_session_drop_ex, valuable_drop_ex,
 };
-use crate::{MAX_CLIPBOARD_BYTES, UiEvent, lock_engine, worker_stack_medium, worker_stack_small};
+use crate::{MAX_CLIPBOARD_BYTES, UiEvent, worker_stack_medium, worker_stack_small};
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::process::{Command, ExitStatus, Stdio};
@@ -122,6 +123,8 @@ pub(crate) fn copy_text_to_wayland_clipboard(text: &str) -> Result<(), Clipboard
                 drop(stdin);
             }
             let deadline = Instant::now() + Duration::from_secs(2);
+            const POLL_BACKOFF_MS: [u64; 5] = [2, 4, 8, 15, 20];
+            let mut poll_idx = 0usize;
             loop {
                 let status_res = {
                     let mut guard = child_bg.lock().unwrap_or_else(|e| e.into_inner());
@@ -153,7 +156,9 @@ pub(crate) fn copy_text_to_wayland_clipboard(text: &str) -> Result<(), Clipboard
                             let _ = done_tx.send(Err(ClipboardError::TimedOut { tool: "wl-copy" }));
                             return;
                         }
-                        thread::sleep(Duration::from_millis(20));
+                        let sleep_ms = POLL_BACKOFF_MS[poll_idx.min(POLL_BACKOFF_MS.len() - 1)];
+                        poll_idx = poll_idx.saturating_add(1);
+                        thread::sleep(Duration::from_millis(sleep_ms));
                     }
                     Err(source) => {
                         if let Some(mut c) = child_bg.lock().ok().and_then(|mut g| g.take()) {
@@ -191,35 +196,40 @@ pub(crate) fn copy_text_to_wayland_clipboard(text: &str) -> Result<(), Clipboard
     }
 }
 
-fn is_valuable_drop_est(est: &PriceEstimate) -> bool {
-    if !est.ok || est.loading || est.source == crate::types::PriceSource::OfflineModel {
-        return false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardItemKind {
+    TabletOrRelic,
+    Gear,
+    PriceableOnly,
+}
+
+fn classify_clipboard_text(raw: &str) -> Option<ClipboardItemKind> {
+    if crate::maps::is_tablet_or_relic(raw) {
+        Some(ClipboardItemKind::TabletOrRelic)
+    } else if is_poe_item(raw) {
+        Some(ClipboardItemKind::Gear)
+    } else if PriceService::is_priceable_clipboard(raw) {
+        Some(ClipboardItemKind::PriceableOnly)
+    } else {
+        None
     }
-    let qty = est.stack_size.unwrap_or(1).max(1) as f64;
-    let total_ex = est.fair_ex * qty;
-    total_ex.is_finite() && total_ex >= 1.0
 }
 
 #[allow(clippy::too_many_arguments)]
 fn process_clipboard_text(
     raw: &str,
+    kind: ClipboardItemKind,
     last_text: &mut String,
     last_time: &mut Option<Instant>,
     engine: &Arc<Mutex<PobEngine>>,
     price_svc: &Arc<PriceService>,
-    craft_svc: &Arc<Mutex<crate::craft::CraftService>>,
+    craft_svc: &Arc<Mutex<DaemonCraftState>>,
     wallet: &Arc<Mutex<DaemonWallet>>,
     map_session: &Arc<Mutex<DaemonMapSession>>,
     last_base_stats: &Arc<Mutex<std::collections::HashMap<String, f64>>>,
     price_dispatcher: &PriceDispatcher,
     rt: &DaemonRuntime,
 ) {
-    let is_tab_rel = crate::maps::is_tablet_or_relic(raw);
-    let is_gear = !is_tab_rel && is_poe_item(raw);
-    if !is_tab_rel && !is_gear && !PriceService::is_priceable_clipboard(raw) {
-        return;
-    }
-
     let now = Instant::now();
     let is_dup = raw == last_text.as_str()
         && last_time.is_some_and(|t| now.duration_since(t) < Duration::from_millis(500));
@@ -229,14 +239,14 @@ fn process_clipboard_text(
     *last_text = raw.to_string();
     *last_time = Some(now);
 
-    // 1. Precursor Tablet / Trial of the Sekhemas Relic Scanner BEFORE `is_gear` (<0.02 ms)
-    if is_tab_rel {
+    // 1. Precursor Tablet / Trial of the Sekhemas Relic Scanner BEFORE `Gear` (<0.02 ms)
+    if kind == ClipboardItemKind::TabletOrRelic {
         let t0 = Instant::now();
         let (price_cfg, league, sync_info, build_name, archetype_report, pending_guide) = {
-            let mut eng = lock_engine(engine);
+            let mut eng = rt.lock_engine_foreground(engine);
             reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), rt);
             let price_cfg = eng.config.price.clone();
-            let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()), rt);
+            let league = resolve_active_league_no_reload(&mut eng, Some(price_svc.as_ref()));
             let sync_info = eng.sync_info();
             let build_name = eng.active_build_name();
             let archetype_report = eng.current_archetype_report();
@@ -262,10 +272,7 @@ fn process_clipboard_text(
             } else {
                 None
             };
-            let drop_est = instant_est
-                .as_ref()
-                .filter(|e| is_valuable_drop_est(e))
-                .cloned();
+            let drop_ex = instant_est.as_ref().and_then(valuable_drop_ex);
             price_dispatcher.cancel_pending();
             rt.ui.send(UiEvent::TabletRelicScanned {
                 raw_text: raw.to_string(),
@@ -307,13 +314,13 @@ fn process_clipboard_text(
                 result: Box::new(res),
                 price_gen: None,
             });
-            if let Some(est) = drop_est {
-                record_session_drop_if_valuable(
+            if let Some(total_ex) = drop_ex {
+                record_session_drop_ex(
                     map_session,
                     price_svc,
                     &league,
                     raw,
-                    &est,
+                    total_ex,
                     None,
                     &rt.ui,
                 );
@@ -323,12 +330,14 @@ fn process_clipboard_text(
     }
 
     // 2. Equippable PoE 2 Gear / Jewel / Waystone evaluation
-    if is_gear || is_poe_item(raw) {
+    if kind == ClipboardItemKind::Gear
+        || (kind == ClipboardItemKind::TabletOrRelic && is_poe_item(raw))
+    {
         // Warm cached economy snapshot from disk BEFORE taking the global `PobEngine` mutex
         // so cold disk reads never stall PoB worker threads.
         let _ = price_svc.cached_snapshot("");
         let (mut res, price_cfg, league, pending_guide) = {
-            let mut eng = lock_engine(engine);
+            let mut eng = rt.lock_engine_foreground(engine);
             reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), rt);
             // Always sync shared economy into PoB BEFORE eng.compare(raw)!
             let pre_league =
@@ -338,16 +347,25 @@ fn process_clipboard_text(
             let price_cfg = eng.config.price.clone();
             let league = if !res.character.last_league.trim().is_empty() {
                 let lg = resolve_league_with_hint(&price_cfg, &res.character.last_league);
-                sync_shared_economy_into(&mut eng, price_svc.as_ref(), &lg);
+                if !lg.eq_ignore_ascii_case(&pre_league) {
+                    sync_shared_economy_into(&mut eng, price_svc.as_ref(), &lg);
+                }
                 lg
             } else {
-                resolve_active_league(&mut eng, Some(price_svc.as_ref()), rt)
+                let lg = resolve_active_league_no_reload(&mut eng, None);
+                if !lg.eq_ignore_ascii_case(&pre_league) {
+                    sync_shared_economy_into(&mut eng, price_svc.as_ref(), &lg);
+                }
+                lg
             };
             let pending_guide = eng.pending_remote_guide_source();
             (res, price_cfg, league, pending_guide)
         };
         if !res.base_stats.is_empty() {
-            *last_base_stats.lock().unwrap_or_else(|e| e.into_inner()) = res.base_stats.clone();
+            let mut guard = last_base_stats.lock().unwrap_or_else(|e| e.into_inner());
+            if res.reloaded_build || guard.is_empty() {
+                *guard = res.base_stats.clone();
+            }
         }
         if let Some(src) = pending_guide {
             spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
@@ -361,23 +379,19 @@ fn process_clipboard_text(
             PriceQueryOptions,
             u64,
         )> = None;
-        let mut drop_est_after_show: Option<PriceEstimate> = None;
+        let mut drop_ex_after_show: Option<f64> = None;
         if price_cfg.enabled {
             attach_sell_policy(&mut res, price_svc, &price_cfg, &league);
 
             if let Some(est) = price_svc.try_instant_economy_price(raw, &league) {
                 price_dispatcher.cancel_pending();
-                if is_valuable_drop_est(&est) {
-                    drop_est_after_show = Some(est.clone());
-                }
+                drop_ex_after_show = valuable_drop_ex(&est);
                 res.price = Some(est);
             } else if res.waystone.is_none() {
                 let default_opts = default_price_options(&price_cfg);
                 if let Some(cached) = price_svc.try_cached_live_price(raw, &league, &default_opts) {
                     price_dispatcher.cancel_pending();
-                    if is_valuable_drop_est(&cached) {
-                        drop_est_after_show = Some(cached.clone());
-                    }
+                    drop_ex_after_show = valuable_drop_ex(&cached);
                     res.price = Some(cached);
                 } else {
                     let mut placeholder =
@@ -428,25 +442,17 @@ fn process_clipboard_text(
                 debounce_ms,
             );
         }
-        if let Some(est) = drop_est_after_show {
-            record_session_drop_if_valuable(
-                map_session,
-                price_svc,
-                &league,
-                raw,
-                &est,
-                None,
-                &rt.ui,
-            );
+        if let Some(total_ex) = drop_ex_after_show {
+            record_session_drop_ex(map_session, price_svc, &league, raw, total_ex, None, &rt.ui);
         }
     } else {
         // 3. Currency / Exchange / Stackables / Non-equipment priceable items
         let t0 = Instant::now();
         let (price_cfg, league, build_path, sync_info, build_name, archetype_report, pending_guide) = {
-            let mut eng = lock_engine(engine);
+            let mut eng = rt.lock_engine_foreground(engine);
             reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), rt);
             let price_cfg = eng.config.price.clone();
-            let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()), rt);
+            let league = resolve_active_league_no_reload(&mut eng, Some(price_svc.as_ref()));
             let build_path = eng.active_build_path();
             let sync_info = eng.sync_info();
             let build_name = eng.active_build_name();
@@ -488,10 +494,7 @@ fn process_clipboard_text(
             });
         }
 
-        let drop_est = instant_est
-            .as_ref()
-            .filter(|e| is_valuable_drop_est(e))
-            .cloned();
+        let drop_ex = instant_est.as_ref().and_then(valuable_drop_ex);
 
         if let Some(est) = instant_est {
             price_dispatcher.cancel_pending();
@@ -543,16 +546,8 @@ fn process_clipboard_text(
         if wallet_needs_save {
             save_locked_wallet(wallet);
         }
-        if let Some(est) = drop_est {
-            record_session_drop_if_valuable(
-                map_session,
-                price_svc,
-                &league,
-                raw,
-                &est,
-                None,
-                &rt.ui,
-            );
+        if let Some(total_ex) = drop_ex {
+            record_session_drop_ex(map_session, price_svc, &league, raw, total_ex, None, &rt.ui);
         }
     }
 }
@@ -565,7 +560,7 @@ fn save_locked_wallet(wallet: &Arc<Mutex<DaemonWallet>>) {
 }
 
 struct ClipboardMailbox {
-    slot: Mutex<(Option<String>, bool)>,
+    slot: Mutex<(Option<(String, ClipboardItemKind)>, bool)>,
     cv: Condvar,
     shutdown: ShutdownSignal,
 }
@@ -579,9 +574,9 @@ impl ClipboardMailbox {
         }
     }
 
-    fn publish_latest(&self, raw: String) {
+    fn publish_latest(&self, raw: String, kind: ClipboardItemKind) {
         let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        guard.0 = Some(raw);
+        guard.0 = Some((raw, kind));
         self.cv.notify_one();
     }
 
@@ -591,11 +586,11 @@ impl ClipboardMailbox {
         self.cv.notify_all();
     }
 
-    fn take_next(&self) -> Option<String> {
+    fn take_next(&self) -> Option<(String, ClipboardItemKind)> {
         let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(raw) = guard.0.take() {
-                return Some(raw);
+            if let Some(item) = guard.0.take() {
+                return Some(item);
             }
             if guard.1 || self.shutdown.is_requested() {
                 return None;
@@ -609,7 +604,7 @@ impl ClipboardMailbox {
 pub(crate) fn spawn_clipboard_watcher(
     engine: Arc<Mutex<PobEngine>>,
     price_svc: Arc<PriceService>,
-    craft_svc: Arc<Mutex<crate::craft::CraftService>>,
+    craft_svc: Arc<Mutex<DaemonCraftState>>,
     wallet: Arc<Mutex<DaemonWallet>>,
     map_session: Arc<Mutex<DaemonMapSession>>,
     last_base_stats: Arc<Mutex<std::collections::HashMap<String, f64>>>,
@@ -628,23 +623,35 @@ pub(crate) fn spawn_clipboard_watcher(
         .spawn(move || {
             let mut last_text = String::new();
             let mut last_time: Option<Instant> = None;
-            while let Some(raw) = eval_mailbox.take_next() {
+            while let Some((raw, kind)) = eval_mailbox.take_next() {
                 if eval_rt.shutdown.is_requested() {
                     break;
                 }
-                process_clipboard_text(
-                    &raw,
-                    &mut last_text,
-                    &mut last_time,
-                    &engine,
-                    &price_svc,
-                    &craft_svc,
-                    &wallet,
-                    &map_session,
-                    &last_base_stats,
-                    &price_dispatcher,
-                    &eval_rt,
-                );
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    process_clipboard_text(
+                        &raw,
+                        kind,
+                        &mut last_text,
+                        &mut last_time,
+                        &engine,
+                        &price_svc,
+                        &craft_svc,
+                        &wallet,
+                        &map_session,
+                        &last_base_stats,
+                        &price_dispatcher,
+                        &eval_rt,
+                    );
+                }));
+                if let Err(payload) = run {
+                    let msg = panic_payload_message(payload.as_ref());
+                    eprintln!("Error: clipboard-eval panicked: {msg}");
+                    price_dispatcher.cancel_pending();
+                    eval_rt.ui.send(UiEvent::StatusToast {
+                        message: format!("Clipboard evaluation failed: {msg}"),
+                        is_err: true,
+                    });
+                }
             }
         });
 
@@ -694,8 +701,7 @@ pub(crate) fn spawn_clipboard_watcher(
                 };
 
                 let stdout_opt = proc.stdout.take();
-                rt.clipboard_child.replace(proc);
-                if rt.shutdown.is_requested() {
+                if !rt.clipboard_child.replace(proc) || rt.shutdown.is_requested() {
                     rt.clipboard_child.kill_and_reap();
                     break;
                 }
@@ -730,11 +736,8 @@ pub(crate) fn spawn_clipboard_watcher(
                                                 buf.shrink_to(8192);
                                             }
                                             received_frame = true;
-                                            if crate::maps::is_tablet_or_relic(&raw)
-                                                || is_poe_item(&raw)
-                                                || PriceService::is_priceable_clipboard(&raw)
-                                            {
-                                                mailbox.publish_latest(raw);
+                                            if let Some(kind) = classify_clipboard_text(&raw) {
+                                                mailbox.publish_latest(raw, kind);
                                             }
                                         } else {
                                             buf.clear();

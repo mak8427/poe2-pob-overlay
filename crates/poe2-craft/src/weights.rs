@@ -397,6 +397,51 @@ impl WeightTable {
             .copied()
     }
 
+    /// Returns `true` if any exact per-mod-id user overrides are loaded.
+    #[inline]
+    pub fn has_exact_overrides(&self) -> bool {
+        !self.exact_overrides.is_empty()
+    }
+
+    /// Looks up an exact `(mod_id, bucket_lower)` or `(mod_id, "*")` override without lowercasing `bucket_lower`.
+    #[inline]
+    pub fn exact_override_for_lower_bucket(&self, mod_id: &str, bucket_lower: &str) -> Option<f64> {
+        if self.exact_overrides.is_empty() {
+            return None;
+        }
+        let by_tag = self.exact_overrides.get(mod_id)?;
+        by_tag
+            .get(bucket_lower)
+            .or_else(|| by_tag.get("*"))
+            .copied()
+    }
+
+    /// Looks up the calibrated `GroupWeightCurve` for `(group, bucket_lower)` (exact group override
+    /// or clean-room family curve when `!is_uncalibrated_pool`), suitable for caching per-group
+    /// across all tiers of the same mod group.
+    #[inline]
+    pub fn group_curve_for_lower_bucket(
+        &self,
+        group: &str,
+        bucket_lower: &str,
+        is_uncalibrated_pool: bool,
+    ) -> Option<GroupWeightCurve> {
+        if group.is_empty() {
+            return None;
+        }
+        if self.has_group_overrides {
+            let exact_group_curve =
+                with_ascii_lower(group, |g_low| self.lookup_curve(g_low, bucket_lower));
+            if exact_group_curve.is_some() {
+                return exact_group_curve;
+            }
+        }
+        if !is_uncalibrated_pool && let Some(family) = classify_group_family(group) {
+            return self.lookup_curve(family, bucket_lower);
+        }
+        None
+    }
+
     /// Looks up a modifier's relative weight and provenance under the 3-step cascade:
     /// 1. Exact `(mod_id, base_bucket)` or `(mod_id, "*")` override
     /// 2. Calibrated `(group, base_bucket)` / `(group_family, base_bucket)` curve
@@ -411,10 +456,7 @@ impl WeightTable {
             let mod_id = em.mod_entry.id.as_str();
 
             // 1. Exact (mod_id, base_tag) -> (mod_id, "*") override (zero-alloc when empty!)
-            if !self.exact_overrides.is_empty()
-                && let Some(by_tag) = self.exact_overrides.get(mod_id)
-                && let Some(&w) = by_tag.get(bucket).or_else(|| by_tag.get("*"))
-            {
+            if let Some(w) = self.exact_override_for_lower_bucket(mod_id, bucket) {
                 return (w, WeightProvenance::CalibratedEst);
             }
 
@@ -426,28 +468,13 @@ impl WeightTable {
             );
 
             // 2. Exact group name curve override or built-in clean-room family curve
-            if !em.mod_entry.group.is_empty() {
-                if self.has_group_overrides {
-                    let exact_group_curve = with_ascii_lower(&em.mod_entry.group, |g_low| {
-                        self.lookup_curve(g_low, bucket)
-                    });
-                    if let Some(curve) = exact_group_curve {
-                        return (
-                            curve.weight_for_tier(em.tier_rank, em.total_tiers_for_base),
-                            WeightProvenance::CalibratedEst,
-                        );
-                    }
-                }
-
-                if !is_uncalibrated_pool
-                    && let Some(family) = classify_group_family(&em.mod_entry.group)
-                    && let Some(curve) = self.lookup_curve(family, bucket)
-                {
-                    return (
-                        curve.weight_for_tier(em.tier_rank, em.total_tiers_for_base),
-                        WeightProvenance::CalibratedEst,
-                    );
-                }
+            if let Some(curve) =
+                self.group_curve_for_lower_bucket(&em.mod_entry.group, bucket, is_uncalibrated_pool)
+            {
+                return (
+                    curve.weight_for_tier(em.tier_rank, em.total_tiers_for_base),
+                    WeightProvenance::CalibratedEst,
+                );
             }
 
             // 3. Smooth tier-decay prior (UnweightedRange)

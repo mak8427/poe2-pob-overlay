@@ -102,49 +102,6 @@ fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<Cow<'a, str>> {
 }
 
 #[inline]
-fn fast_is_property_line(trimmed: &str) -> bool {
-    let Some(&b0) = trimmed.as_bytes().first() else {
-        return true;
-    };
-    if (b0 == b'+' || b0.is_ascii_digit()) && !trimmed.ends_with(':') {
-        return false;
-    }
-    if b0 == b'-' && !trimmed.starts_with("---") && !trimmed.contains(':') {
-        return false;
-    }
-    // Zero-alloc fast checks for the most common PoB XML item property lines
-    const PROP_PREFIXES: &[&str] = &[
-        "Armour:",
-        "Evasion",
-        "Energy Shield:",
-        "EnergyShield:",
-        "Chance to Block:",
-        "Block Chance:",
-        "Block:",
-        "Item Level:",
-        "Quality:",
-        "Sockets:",
-        "Spirit:",
-        "Physical Damage:",
-        "Elemental Damage:",
-        "Attacks per Second:",
-        "Critical Hit Chance:",
-        "Requirements:",
-        "Requires ",
-        "Rune:",
-        "Charm Slots:",
-        "ArmourData:",
-        "Radius:",
-        "Limited to:",
-        "Note:",
-    ];
-    if PROP_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
-        return true;
-    }
-    poe2_core::affix::is_property_line(trimmed)
-}
-
-#[inline]
 fn is_pob_xml_meta_line(line: &str) -> bool {
     if !line.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
         return false;
@@ -188,33 +145,6 @@ fn looks_like_item_mod_line(line: &str) -> bool {
         || t.starts_with('{')
         || t.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
         || t.contains('%')
-}
-
-fn parse_active_weapon_set(item_set_hdr: Option<&str>, items_hdr: &str) -> u8 {
-    let from_hdr = |hdr: &str| -> Option<u8> {
-        if let Some(ws) = extract_xml_attr(hdr, "weaponSet") {
-            match ws.trim() {
-                "2" => return Some(2),
-                "3" => return Some(3),
-                "1" => return Some(1),
-                _ => {}
-            }
-        }
-        if let Some(use_second) = extract_xml_attr(hdr, "useSecondWeaponSet") {
-            let trimmed = use_second.trim();
-            if trimmed.eq_ignore_ascii_case("true") {
-                return Some(2);
-            }
-            if trimmed.eq_ignore_ascii_case("false") {
-                return Some(1);
-            }
-        }
-        None
-    };
-    item_set_hdr
-        .and_then(from_hdr)
-        .or_else(|| from_hdr(items_hdr))
-        .unwrap_or(1)
 }
 
 fn pob_xml_property_tag(line: &str) -> Option<&'static str> {
@@ -447,7 +377,7 @@ pub(super) fn extract_pob_xml_slot_scope_affixes(
                 push_unique_affix(&mut item_affixes, prop_tag);
                 continue;
             }
-            if fast_is_property_line(clean) {
+            if poe2_core::affix::is_property_line(clean) {
                 continue;
             }
             lowercase_into(clean, &mut low_buf);
@@ -533,7 +463,7 @@ pub(super) fn extract_pob_xml_item_sets(xml: &str) -> (Vec<PobItemSetParsed>, us
         let title = extract_xml_attr(hdr, "title")
             .map(Cow::into_owned)
             .unwrap_or_default();
-        let active_ws = parse_active_weapon_set(Some(hdr), items_hdr);
+        let active_ws = poe2_core::item_text::parse_active_weapon_set_attrs(Some(hdr), items_hdr);
         let slot_affixes = extract_pob_xml_slot_scope_affixes(body, &items_by_id, active_ws);
         if id == active_set_id.as_ref() {
             active_idx = Some(sets.len());
@@ -545,7 +475,7 @@ pub(super) fn extract_pob_xml_item_sets(xml: &str) -> (Vec<PobItemSetParsed>, us
     }
 
     if sets.is_empty() {
-        let active_ws = parse_active_weapon_set(None, items_hdr);
+        let active_ws = poe2_core::item_text::parse_active_weapon_set_attrs(None, items_hdr);
         let slot_affixes = extract_pob_xml_slot_scope_affixes(items_sec, &items_by_id, active_ws);
         sets.push(PobItemSetParsed {
             title: String::new(),

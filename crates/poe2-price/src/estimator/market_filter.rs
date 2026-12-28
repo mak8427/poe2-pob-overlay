@@ -10,12 +10,14 @@ use super::{
 use poe2_core::text::median_f64_in_place;
 use std::collections::HashMap;
 
-pub(super) struct DedupEntry<'a> {
-    pub(super) listing: &'a MarketListing,
+#[derive(Debug)]
+pub(super) struct DedupEntry {
+    pub(super) listing_idx: usize,
     pub(super) seller_count: usize,
     pub(super) rejected_reason: Option<&'static str>,
 }
 
+#[derive(Debug)]
 pub(super) struct WeightedInlier {
     pub(super) ln_price: f64,
     pub(super) price_ex: f64,
@@ -30,54 +32,54 @@ pub(super) struct WeightedInlier {
     pub(super) is_uncraftable: bool,
 }
 
-/// Reusable scratch buffers shared across Stages 2–5 of `estimate_market_price` to eliminate
-/// repeated per-stage temporary `Vec` allocations.
-pub(super) struct EstScratch {
+/// Reusable scratch buffers shared across Stages 1–6 of `estimate_market_price` to eliminate
+/// repeated per-stage and per-call temporary `Vec` allocations.
+#[derive(Debug, Default)]
+pub struct EstScratch {
+    pub(super) entries: Vec<DedupEntry>,
+    pub(super) all_logs: Vec<f64>,
+    pub(super) entry_quals: Vec<f64>,
+    pub(super) entry_hs: Vec<f64>,
+    pub(super) entry_d2_mahal: Vec<f64>,
     pub(super) idx_a: Vec<usize>,
     pub(super) idx_b: Vec<usize>,
-    pub(super) order: Vec<usize>,
+    pub(super) order: Vec<(f64, usize)>,
     pub(super) f_a: Vec<f64>,
     pub(super) f_b: Vec<f64>,
     pub(super) f_c: Vec<f64>,
     pub(super) f_d: Vec<f64>,
     pub(super) res: Vec<f64>,
     pub(super) sort_buf: Vec<f64>,
-    pub(super) dev_buf: Vec<f64>,
     pub(super) slopes: Vec<f64>,
     pub(super) pairs: Vec<(f64, f64)>,
+    pub(super) inliers: Vec<WeightedInlier>,
 }
 
 impl EstScratch {
-    pub(super) fn with_capacity(n: usize, is_unique: bool) -> Self {
-        Self {
-            idx_a: Vec::with_capacity(n),
-            idx_b: Vec::with_capacity(n),
-            order: if is_unique {
-                Vec::new()
-            } else {
-                Vec::with_capacity(n)
-            },
-            f_a: Vec::with_capacity(n),
-            f_b: if is_unique {
-                Vec::new()
-            } else {
-                Vec::with_capacity(n)
-            },
-            f_c: if is_unique {
-                Vec::new()
-            } else {
-                Vec::with_capacity(n)
-            },
-            f_d: if is_unique {
-                Vec::new()
-            } else {
-                Vec::with_capacity(n)
-            },
-            res: Vec::with_capacity(n),
-            sort_buf: Vec::with_capacity(n),
-            dev_buf: Vec::with_capacity(n),
-            slopes: Vec::new(),
-            pairs: Vec::with_capacity(n),
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn reserve_for(&mut self, n: usize, skip_rare_bufs: bool) {
+        self.all_logs.clear();
+        self.all_logs.reserve(n);
+        self.entry_quals.clear();
+        self.entry_quals.reserve(n);
+        self.entry_hs.clear();
+        self.entry_d2_mahal.clear();
+        self.idx_a.reserve(n.saturating_sub(self.idx_a.len()));
+        self.idx_b.reserve(n.saturating_sub(self.idx_b.len()));
+        self.f_a.reserve(n.saturating_sub(self.f_a.len()));
+        self.res.reserve(n.saturating_sub(self.res.len()));
+        self.sort_buf.reserve(n.saturating_sub(self.sort_buf.len()));
+        self.pairs.reserve(n.saturating_sub(self.pairs.len()));
+        self.inliers.clear();
+        self.inliers.reserve(n);
+        if !skip_rare_bufs {
+            self.order.reserve(n.saturating_sub(self.order.len()));
+            self.f_b.reserve(n.saturating_sub(self.f_b.len()));
+            self.f_c.reserve(n.saturating_sub(self.f_c.len()));
+            self.f_d.reserve(n.saturating_sub(self.f_d.len()));
         }
     }
 }
@@ -86,22 +88,16 @@ pub(super) struct HedonicPrecompute {
     pub(super) use_rare_prior: bool,
     pub(super) model_opt: Option<&'static LearnedMetricModel>,
     pub(super) target_q: f64,
-    pub(super) all_logs: Vec<f64>,
-    pub(super) entry_quals: Vec<f64>,
     pub(super) v3_target_opt: Option<crate::model_v3::V3Prediction>,
     pub(super) h_prior_target: f64,
     pub(super) h_target: f64,
-    pub(super) entry_hs: Vec<f64>,
-    pub(super) entry_d2_mahal: Vec<f64>,
     pub(super) prior_sigma: f64,
     pub(super) use_v3_hedonic: bool,
     pub(super) max_slope_cap: f64,
 }
 
-pub(super) struct FilteredMarket<'a> {
-    pub(super) entries: Vec<DedupEntry<'a>>,
+pub(super) struct FilteredMarket {
     pub(super) pre: HedonicPrecompute,
-    pub(super) scratch: EstScratch,
     pub(super) use_domain_q: bool,
     pub(super) ts_shrink_model: f64,
     pub(super) filtered_outliers: usize,
@@ -121,30 +117,24 @@ pub(super) fn clean_age_hours(age_hours: f64, cap: f64) -> f64 {
 /// 2. Hedonic precomputation + residualized binding anchor & asymmetric stale/AFK fixer killer
 /// 3. Post-Stage-2 dimensionless regime elasticity check & skew-guarded 2-pass asymmetric Log-MAD
 ///
-/// Returns `None` when `listings` contains no positive finite prices. Moves `EstScratch` and all
-/// precomputed buffers into [`FilteredMarket`] for zero-allocation reuse in Stages 4–5.
-pub(super) fn filter_market_listings<'a>(
+/// Returns `None` when `listings` contains no positive finite prices. All per-entry buffers live
+/// inside `scratch` for zero-allocation reuse across Stages 4–6 and repeated calls.
+pub(super) fn filter_market_listings(
     target: &ItemFeatures,
-    listings: &'a [MarketListing],
+    listings: &[MarketListing],
     rates: &CurrencyRates,
     params: &EstimatorParams,
-) -> Option<FilteredMarket<'a>> {
-    let (mut entries, deduped_total, deduped_max_per_seller) = deduplicate_sellers(listings)?;
-    let mut scratch = EstScratch::with_capacity(entries.len(), target.is_unique);
-    let pre = precompute_hedonic(target, &entries, rates, params);
+    scratch: &mut EstScratch,
+) -> Option<FilteredMarket> {
+    let (deduped_total, deduped_max_per_seller) =
+        deduplicate_sellers(listings, &mut scratch.entries)?;
+    let pre = precompute_hedonic(target, listings, rates, params, scratch);
 
-    let filtered_fixers = run_stage2_fixer_killer(target, &mut entries, &pre, params, &mut scratch);
-    let use_domain_q = check_regime_elasticity(&entries, &pre, &mut scratch);
+    let filtered_fixers = run_stage2_fixer_killer(listings, &pre, params, scratch);
+    let use_domain_q = check_regime_elasticity(&pre, scratch);
     let ts_shrink_model = pre.model_opt.map_or(0.30, |m| m.ts_shrink);
-    let (filtered_low_outliers, filtered_high_outliers) = run_stage3_asymmetric_mad(
-        target,
-        &mut entries,
-        &pre,
-        params,
-        use_domain_q,
-        ts_shrink_model,
-        &mut scratch,
-    );
+    let (filtered_low_outliers, filtered_high_outliers) =
+        run_stage3_asymmetric_mad(&pre, params, use_domain_q, ts_shrink_model, scratch);
 
     let filtered_outliers = filtered_fixers + filtered_low_outliers + filtered_high_outliers;
     let fixer_warning = if filtered_fixers > 0 && filtered_low_outliers > 0 {
@@ -168,9 +158,7 @@ pub(super) fn filter_market_listings<'a>(
     };
 
     Some(FilteredMarket {
-        entries,
         pre,
-        scratch,
         use_domain_q,
         ts_shrink_model,
         filtered_outliers,
@@ -179,58 +167,95 @@ pub(super) fn filter_market_listings<'a>(
 }
 
 /// Stage 1: Deterministic Account Deduplication (1 vote per `seller_hash`).
-/// Zero seller-hash `String` clones and zero `MarketListing` clones.
-fn deduplicate_sellers<'a>(
-    listings: &'a [MarketListing],
-) -> Option<(Vec<DedupEntry<'a>>, usize, usize)> {
+/// Zero seller-hash `String` clones and zero `MarketListing` clones; uses zero-hash linear scan
+/// for `listings.len() <= 24`.
+fn deduplicate_sellers(
+    listings: &[MarketListing],
+    entries: &mut Vec<DedupEntry>,
+) -> Option<(usize, usize)> {
     struct SellerGroup<'a> {
-        first: &'a MarketListing,
-        extra: Option<Vec<&'a MarketListing>>,
+        key: &'a str,
+        first_idx: usize,
+        extra: Option<Vec<usize>>,
     }
 
     let mut groups: Vec<SellerGroup<'_>> = Vec::with_capacity(listings.len());
-    let mut seller_idx: HashMap<&str, usize> = HashMap::with_capacity(listings.len());
     let mut valid_count = 0usize;
 
-    for l in listings {
-        if !(l.price_ex.is_finite() && l.price_ex > 0.0) {
-            continue;
+    if listings.len() <= 24 {
+        for (idx, l) in listings.iter().enumerate() {
+            if !(l.price_ex.is_finite() && l.price_ex > 0.0) {
+                continue;
+            }
+            valid_count += 1;
+            let seller_key = l.seller_hash.trim();
+            if seller_key.is_empty() {
+                groups.push(SellerGroup {
+                    key: "",
+                    first_idx: idx,
+                    extra: None,
+                });
+            } else if let Some(grp) = groups
+                .iter_mut()
+                .find(|g| !g.key.is_empty() && g.key == seller_key)
+            {
+                grp.extra
+                    .get_or_insert_with(|| Vec::with_capacity(4))
+                    .push(idx);
+            } else {
+                groups.push(SellerGroup {
+                    key: seller_key,
+                    first_idx: idx,
+                    extra: None,
+                });
+            }
         }
-        valid_count += 1;
-        let seller_key = l.seller_hash.trim();
-        if seller_key.is_empty() {
-            groups.push(SellerGroup {
-                first: l,
-                extra: None,
-            });
-        } else if let Some(&g_idx) = seller_idx.get(seller_key) {
-            groups[g_idx]
-                .extra
-                .get_or_insert_with(|| Vec::with_capacity(4))
-                .push(l);
-        } else {
-            let g_idx = groups.len();
-            seller_idx.insert(seller_key, g_idx);
-            groups.push(SellerGroup {
-                first: l,
-                extra: None,
-            });
+    } else {
+        let mut seller_idx: HashMap<&str, usize> = HashMap::with_capacity(listings.len());
+        for (idx, l) in listings.iter().enumerate() {
+            if !(l.price_ex.is_finite() && l.price_ex > 0.0) {
+                continue;
+            }
+            valid_count += 1;
+            let seller_key = l.seller_hash.trim();
+            if seller_key.is_empty() {
+                groups.push(SellerGroup {
+                    key: "",
+                    first_idx: idx,
+                    extra: None,
+                });
+            } else if let Some(&g_idx) = seller_idx.get(seller_key) {
+                groups[g_idx]
+                    .extra
+                    .get_or_insert_with(|| Vec::with_capacity(4))
+                    .push(idx);
+            } else {
+                let g_idx = groups.len();
+                seller_idx.insert(seller_key, g_idx);
+                groups.push(SellerGroup {
+                    key: seller_key,
+                    first_idx: idx,
+                    extra: None,
+                });
+            }
         }
     }
 
     if valid_count == 0 {
+        entries.clear();
         return None;
     }
 
     let mut deduped_total = 0usize;
     let mut deduped_max_per_seller = 1usize;
-    let mut entries: Vec<DedupEntry<'_>> = Vec::with_capacity(groups.len());
-    let mut seller_scratch: Vec<&MarketListing> = Vec::new();
+    entries.clear();
+    entries.reserve(groups.len());
+    let mut seller_scratch: Vec<usize> = Vec::new();
 
     for grp in groups {
         let Some(extra) = grp.extra else {
             entries.push(DedupEntry {
-                listing: grp.first,
+                listing_idx: grp.first_idx,
                 seller_count: 1,
                 rejected_reason: None,
             });
@@ -242,139 +267,149 @@ fn deduplicate_sellers<'a>(
 
         // When a seller has ANY binding Instant Buyout listings, take the median strictly among
         // their Instant Buyouts; NEVER promote a non-binding In-Person listing to `is_instant = true`!
-        let has_instant = grp.first.is_instant || extra.iter().any(|l| l.is_instant);
+        let has_instant =
+            listings[grp.first_idx].is_instant || extra.iter().any(|&i| listings[i].is_instant);
         seller_scratch.clear();
         if has_instant {
-            if grp.first.is_instant {
-                seller_scratch.push(grp.first);
+            if listings[grp.first_idx].is_instant {
+                seller_scratch.push(grp.first_idx);
             }
-            for &l in &extra {
-                if l.is_instant {
-                    seller_scratch.push(l);
+            for &i in &extra {
+                if listings[i].is_instant {
+                    seller_scratch.push(i);
                 }
             }
         } else {
-            seller_scratch.push(grp.first);
+            seller_scratch.push(grp.first_idx);
             seller_scratch.extend_from_slice(&extra);
         }
-        seller_scratch.sort_by(|a, b| a.price_ex.total_cmp(&b.price_ex));
-        let rep = seller_scratch[seller_scratch.len() / 2];
+        seller_scratch.sort_by(|&a, &b| listings[a].price_ex.total_cmp(&listings[b].price_ex));
+        let rep_idx = seller_scratch[seller_scratch.len() / 2];
         entries.push(DedupEntry {
-            listing: rep,
+            listing_idx: rep_idx,
             seller_count: group_len,
             rejected_reason: None,
         });
     }
 
-    Some((entries, deduped_total, deduped_max_per_seller))
+    Some((deduped_total, deduped_max_per_seller))
 }
 
-/// Precompute Learned Hedonic Scores, Mahalanobis `d^2`, Log Prices & Quality.
+/// Precompute Learned Hedonic Scores, Mahalanobis `d^2`, Log Prices & Quality into `scratch`.
 fn precompute_hedonic(
     target: &ItemFeatures,
-    entries: &[DedupEntry<'_>],
+    listings: &[MarketListing],
     rates: &CurrencyRates,
     params: &EstimatorParams,
+    scratch: &mut EstScratch,
 ) -> HedonicPrecompute {
-    let n_entries = entries.len();
+    let n_entries = scratch.entries.len();
     // Strictly restrict Rare-trained ML/Huber priors to identified Rare/Magic equipment & jewels
     // so Uniques, Unidentified items, Waystones, Tablets, Flasks, Charms, Gems, and Currency
     // NEVER leak into the global Rare equipment fallback!
     let use_rare_prior =
         !target.is_unique && !target.unidentified && is_offline_model_category(&target.category);
+    scratch.reserve_for(n_entries, !use_rare_prior);
+
     let model_opt = if use_rare_prior {
         learned_metric_model()
     } else {
         None
     };
     let target_q = target.quality_score();
-    let all_logs: Vec<f64> = entries.iter().map(|e| e.listing.price_ex.ln()).collect();
-    let entry_quals: Vec<f64> = entries
-        .iter()
-        .map(|e| e.listing.features.quality_score())
-        .collect();
+    for e in &scratch.entries {
+        let l = &listings[e.listing_idx];
+        scratch.all_logs.push(l.price_ex.ln());
+        scratch.entry_quals.push(l.features.quality_score());
+    }
 
     let v3_target_opt = if use_rare_prior { target.v3_pred } else { None };
-    let (h_prior_target, h_target, entry_hs, entry_d2_mahal, prior_sigma, use_v3_hedonic) =
-        if let Some(v3_t) = v3_target_opt {
-            let live_div = if rates.divine_ex.is_finite() && rates.divine_ex > 1.0 {
-                rates.divine_ex
-            } else {
-                v3_t.ref_divine_ex
-            };
-            let shift_v3 = (live_div / v3_t.ref_divine_ex).ln();
-            let h_prior = v3_t.q50_ln + shift_v3;
-            let h_res = v3_t.nat_q50_ln + shift_v3;
-            let mut hs = Vec::with_capacity(n_entries);
-            let mut d2s = Vec::with_capacity(n_entries);
-            let mut x_t_cache: Option<[f64; N_NONLINEAR_FEATS]> = None;
-            let mut v1_t_cache: Option<f64> = None;
-            for e in entries {
-                // Gently blend structural feature distance into hedonic d^2 so corrupted,
-                // Runeforged, or mismatched-variant comps lose similarity without crushing
-                // valid same-tier comps under `exp(-d2 / (2 * 0.45^2))`.
-                let struct_d = target.feature_distance(&e.listing.features);
-                let struct_d2 = 0.12 * struct_d.min(2.5).powi(2);
-                if let Some(v3_c) = e.listing.features.v3_pred {
-                    let hc = v3_c.nat_q50_ln + shift_v3;
-                    hs.push(hc);
-                    d2s.push(((h_res - hc) / 0.85).powi(2) + struct_d2);
-                } else if e.listing.features.unidentified {
-                    hs.push(h_res);
-                    d2s.push(1.0 + struct_d2);
-                } else if let Some(model) = model_opt {
-                    let cm = model.category_model(&target.category);
-                    let x_t = *x_t_cache.get_or_insert_with(|| target.nonlinear_features());
-                    let v1_t = *v1_t_cache.get_or_insert_with(|| cm.score(&x_t));
-                    let x_c = e.listing.features.nonlinear_features();
-                    hs.push(h_res + (cm.score(&x_c) - v1_t));
-                    d2s.push(cm.mahal_d2(&x_t, &x_c));
-                } else {
-                    hs.push(h_res);
-                    d2s.push(1.0 + struct_d2);
-                }
-            }
-            let cqr_sig = ((v3_t.q75_ln - v3_t.q25_ln) / 1.349).max(0.0);
-            let eff_prior_sigma = v3_t
-                .cat_sigma
-                .max(cqr_sig)
-                .hypot(v3_t.family_sigma)
-                .max(0.25);
-            (h_prior, h_res, hs, d2s, eff_prior_sigma, true)
-        } else if let Some(model) = model_opt {
-            let cm = model.category_model(&target.category);
-            let live_div = if rates.divine_ex.is_finite() && rates.divine_ex > 1.0 {
-                rates.divine_ex
-            } else {
-                model.ref_divine_ex
-            };
-            let shift = (live_div / model.ref_divine_ex).ln();
-            let x_t = target.nonlinear_features();
-            let ht = cm.score(&x_t) + shift;
-            let mut hs = Vec::with_capacity(n_entries);
-            let mut d2s = Vec::with_capacity(n_entries);
-            for e in entries {
-                let x_c = e.listing.features.nonlinear_features();
-                hs.push(cm.score(&x_c) + shift);
-                d2s.push(cm.mahal_d2(&x_t, &x_c));
-            }
-            (ht, ht, hs, d2s, cm.sigma_res, false)
+    let cm_opt = model_opt.map(|m| m.category_model(&target.category));
+    let (h_prior_target, h_target, prior_sigma, use_v3_hedonic) = if let Some(v3_t) = v3_target_opt
+    {
+        let live_div = if rates.divine_ex.is_finite() && rates.divine_ex > 1.0 {
+            rates.divine_ex
         } else {
-            (0.0, 0.0, Vec::new(), Vec::new(), 1.0, false)
+            v3_t.ref_divine_ex
         };
+        let shift_v3 = (live_div / v3_t.ref_divine_ex).ln();
+        let h_prior = v3_t.q50_ln + shift_v3;
+        let h_res = v3_t.nat_q50_ln + shift_v3;
+        scratch.entry_hs.reserve(n_entries);
+        scratch.entry_d2_mahal.reserve(n_entries);
+        let mut x_t_cache: Option<[f64; N_NONLINEAR_FEATS]> = None;
+        let mut v1_t_cache: Option<f64> = None;
+        for (i, e) in scratch.entries.iter().enumerate() {
+            let l = &listings[e.listing_idx];
+            // Gently blend structural feature distance into hedonic d^2 so corrupted,
+            // Runeforged, or mismatched-variant comps lose similarity without crushing
+            // valid same-tier comps under `exp(-d2 / (2 * 0.45^2))`.
+            let struct_d = target.feature_distance(&l.features);
+            let struct_d2 = 0.12 * struct_d.min(2.5).powi(2);
+            if let Some(v3_c) = l.features.v3_pred {
+                let hc = v3_c.nat_q50_ln + shift_v3;
+                scratch.entry_hs.push(hc);
+                scratch
+                    .entry_d2_mahal
+                    .push(((h_res - hc) / 0.85).powi(2) + struct_d2);
+            } else if l.features.unidentified {
+                scratch.entry_hs.push(h_res);
+                scratch.entry_d2_mahal.push(1.0 + struct_d2);
+            } else if let Some(cm) = cm_opt {
+                let x_t = *x_t_cache
+                    .get_or_insert_with(|| target.nonlinear_features_with_quality(target_q));
+                let v1_t = *v1_t_cache.get_or_insert_with(|| cm.score(&x_t));
+                let x_c = l
+                    .features
+                    .nonlinear_features_with_quality(scratch.entry_quals[i]);
+                let (v1_c, d2) = cm.score_and_mahal_d2(&x_t, &x_c);
+                scratch.entry_hs.push(h_res + (v1_c - v1_t));
+                scratch.entry_d2_mahal.push(d2);
+            } else {
+                scratch.entry_hs.push(h_res);
+                scratch.entry_d2_mahal.push(1.0 + struct_d2);
+            }
+        }
+        let cqr_sig = ((v3_t.q75_ln - v3_t.q25_ln) / 1.349).max(0.0);
+        let eff_prior_sigma = v3_t
+            .cat_sigma
+            .max(cqr_sig)
+            .hypot(v3_t.family_sigma)
+            .max(0.25);
+        (h_prior, h_res, eff_prior_sigma, true)
+    } else if let (Some(model), Some(cm)) = (model_opt, cm_opt) {
+        let live_div = if rates.divine_ex.is_finite() && rates.divine_ex > 1.0 {
+            rates.divine_ex
+        } else {
+            model.ref_divine_ex
+        };
+        let shift = (live_div / model.ref_divine_ex).ln();
+        let x_t = target.nonlinear_features_with_quality(target_q);
+        let ht = cm.score(&x_t) + shift;
+        scratch.entry_hs.reserve(n_entries);
+        scratch.entry_d2_mahal.reserve(n_entries);
+        for (i, e) in scratch.entries.iter().enumerate() {
+            let l = &listings[e.listing_idx];
+            let x_c = l
+                .features
+                .nonlinear_features_with_quality(scratch.entry_quals[i]);
+            let (sc, d2) = cm.score_and_mahal_d2(&x_t, &x_c);
+            scratch.entry_hs.push(sc + shift);
+            scratch.entry_d2_mahal.push(d2);
+        }
+        (ht, ht, cm.sigma_res, false)
+    } else {
+        (0.0, 0.0, 1.0, false)
+    };
     let max_slope_cap = params.theil_sen_max_slope.max(0.0);
 
     HedonicPrecompute {
         use_rare_prior,
         model_opt,
         target_q,
-        all_logs,
-        entry_quals,
         v3_target_opt,
         h_prior_target,
         h_target,
-        entry_hs,
-        entry_d2_mahal,
         prior_sigma,
         use_v3_hedonic,
         max_slope_cap,
@@ -383,13 +418,12 @@ fn precompute_hedonic(
 
 /// Stage 2: Hedonic-Residualized Binding Anchor & Asymmetric Stale/AFK Fixer Killer.
 fn run_stage2_fixer_killer(
-    target: &ItemFeatures,
-    entries: &mut [DedupEntry<'_>],
+    listings: &[MarketListing],
     pre: &HedonicPrecompute,
     params: &EstimatorParams,
     scratch: &mut EstScratch,
 ) -> usize {
-    let n_entries = entries.len();
+    let n_entries = scratch.entries.len();
     let mut filtered_fixers = 0usize;
     if n_entries < 3 {
         return 0;
@@ -397,14 +431,12 @@ fn run_stage2_fixer_killer(
 
     scratch.idx_a.clear();
     scratch.idx_b.clear();
-    for (i, e) in entries.iter().enumerate() {
-        if e.listing.is_instant {
+    for (i, e) in scratch.entries.iter().enumerate() {
+        let l = &listings[e.listing_idx];
+        if l.is_instant {
             scratch.idx_a.push(i);
         }
-        if e.listing.is_online
-            && !e.listing.is_afk
-            && clean_age_hours(e.listing.age_hours, 96.0) < 2.0
-        {
+        if l.is_online && !l.is_afk && clean_age_hours(l.age_hours, 96.0) < 2.0 {
             scratch.idx_b.push(i);
         }
     }
@@ -420,14 +452,14 @@ fn run_stage2_fixer_killer(
         } else {
             &scratch.idx_b
         };
-        if target.is_unique {
-            scratch.res.extend_from_slice(&pre.all_logs);
+        if !pre.use_rare_prior {
+            scratch.res.extend_from_slice(&scratch.all_logs);
         } else {
             scratch.f_a.clear();
             scratch.f_b.clear();
             for &i in b_idxs {
-                scratch.f_a.push(pre.all_logs[i]);
-                scratch.f_b.push(pre.entry_quals[i]);
+                scratch.f_a.push(scratch.all_logs[i]);
+                scratch.f_b.push(scratch.entry_quals[i]);
             }
             let bq_b = two_step_core_theil_sen_slope_scratch(
                 &scratch.f_a,
@@ -445,24 +477,16 @@ fn run_stage2_fixer_killer(
                 for &i in b_idxs {
                     scratch
                         .f_c
-                        .push(pre.all_logs[i] - (pre.entry_hs[i] - pre.h_target));
+                        .push(scratch.all_logs[i] - (scratch.entry_hs[i] - pre.h_target));
                     scratch.f_d.push(
-                        pre.all_logs[i]
-                            - bq_b * (pre.entry_quals[i] - pre.target_q).clamp(-1.25, 1.25),
+                        scratch.all_logs[i]
+                            - bq_b * (scratch.entry_quals[i] - pre.target_q).clamp(-1.25, 1.25),
                     );
                 }
-                let (_, _, sl_hb, _) = robust_half_mads_scratch(
-                    &scratch.f_c,
-                    0.14,
-                    &mut scratch.sort_buf,
-                    &mut scratch.dev_buf,
-                );
-                let (_, _, sl_qb, _) = robust_half_mads_scratch(
-                    &scratch.f_d,
-                    0.14,
-                    &mut scratch.sort_buf,
-                    &mut scratch.dev_buf,
-                );
+                let (_, _, sl_hb, _) =
+                    robust_half_mads_scratch(&scratch.f_c, 0.14, &mut scratch.sort_buf);
+                let (_, _, sl_qb, _) =
+                    robust_half_mads_scratch(&scratch.f_d, 0.14, &mut scratch.sort_buf);
                 // Require sl_qb to genuinely beat sl_hb so narrow live Trade2 queries stay
                 // on Learned-Huber-Metric-kNN instead of falling back blindly.
                 bq_b > 0.20 && sl_qb < 0.72 * sl_hb && sl_qb < (0.45 * pre.prior_sigma).min(0.88)
@@ -473,15 +497,15 @@ fn run_stage2_fixer_killer(
             if use_q_s2 {
                 for i in 0..n_entries {
                     scratch.res.push(
-                        pre.all_logs[i]
-                            - bq_b * (pre.entry_quals[i] - pre.target_q).clamp(-1.25, 1.25),
+                        scratch.all_logs[i]
+                            - bq_b * (scratch.entry_quals[i] - pre.target_q).clamp(-1.25, 1.25),
                     );
                 }
             } else {
                 for i in 0..n_entries {
                     scratch
                         .res
-                        .push(pre.all_logs[i] - (pre.entry_hs[i] - pre.h_target));
+                        .push(scratch.all_logs[i] - (scratch.entry_hs[i] - pre.h_target));
                 }
             }
         }
@@ -490,7 +514,8 @@ fn run_stage2_fixer_killer(
             let decay = params.instant_age_decay.clamp(0.04, 0.18);
             scratch.pairs.clear();
             for &i in &scratch.idx_a {
-                let w = (-decay * clean_age_hours(entries[i].listing.age_hours, 72.0)).exp();
+                let l = &listings[scratch.entries[i].listing_idx];
+                let w = (-decay * clean_age_hours(l.age_hours, 72.0)).exp();
                 scratch.pairs.push((scratch.res[i], w));
             }
             scratch.pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -507,10 +532,10 @@ fn run_stage2_fixer_killer(
             for i in 0..n_entries {
                 scratch
                     .res
-                    .push(pre.all_logs[i] - (pre.entry_hs[i] - pre.h_target));
+                    .push(scratch.all_logs[i] - (scratch.entry_hs[i] - pre.h_target));
             }
         } else {
-            scratch.res.extend_from_slice(&pre.all_logs);
+            scratch.res.extend_from_slice(&scratch.all_logs);
         }
         scratch.pairs.clear();
         for &r in &scratch.res {
@@ -527,9 +552,9 @@ fn run_stage2_fixer_killer(
     let (raw_anchor_ln, is_flat_s2) = if use_inst_bind {
         scratch.sort_buf.clear();
         for &i in &scratch.idx_a {
-            scratch.sort_buf.push(pre.all_logs[i]);
+            scratch.sort_buf.push(scratch.all_logs[i]);
         }
-        scratch.sort_buf.sort_by(f64::total_cmp);
+        scratch.sort_buf.sort_unstable_by(f64::total_cmp);
         let anchor = median_sorted(&scratch.sort_buf);
         let iqr = (quantile_sorted(&scratch.sort_buf, 0.75)
             - quantile_sorted(&scratch.sort_buf, 0.25))
@@ -538,9 +563,9 @@ fn run_stage2_fixer_killer(
     } else if use_fresh_bind {
         scratch.sort_buf.clear();
         for &i in &scratch.idx_b {
-            scratch.sort_buf.push(pre.all_logs[i]);
+            scratch.sort_buf.push(scratch.all_logs[i]);
         }
-        scratch.sort_buf.sort_by(f64::total_cmp);
+        scratch.sort_buf.sort_unstable_by(f64::total_cmp);
         let anchor = median_sorted(&scratch.sort_buf);
         let iqr = (quantile_sorted(&scratch.sort_buf, 0.75)
             - quantile_sorted(&scratch.sort_buf, 0.25))
@@ -548,8 +573,8 @@ fn run_stage2_fixer_killer(
         (anchor, iqr <= 0.35)
     } else {
         scratch.sort_buf.clear();
-        scratch.sort_buf.extend_from_slice(&pre.all_logs);
-        scratch.sort_buf.sort_by(f64::total_cmp);
+        scratch.sort_buf.extend_from_slice(&scratch.all_logs);
+        scratch.sort_buf.sort_unstable_by(f64::total_cmp);
         let iqr = (quantile_sorted(&scratch.sort_buf, 0.75)
             - quantile_sorted(&scratch.sort_buf, 0.25))
         .max(0.0);
@@ -563,11 +588,12 @@ fn run_stage2_fixer_killer(
 
     let stale_log_thresh = params.fixer_ratio.clamp(0.10, 0.90).ln();
     let res_all = &scratch.res;
-    let is_fixer = |idx: usize, e: &DedupEntry<'_>| {
-        if is_flat_s2 && pre.all_logs[idx] >= raw_anchor_ln - 0.25 {
+    let all_logs = &scratch.all_logs;
+    let is_fixer = |idx: usize, e: &DedupEntry| {
+        if is_flat_s2 && all_logs[idx] >= raw_anchor_ln - 0.25 {
             return false;
         }
-        let l = e.listing;
+        let l = &listings[e.listing_idx];
         let delta = res_all[idx] - anchor_r;
         let spam_lowball = e.seller_count >= 3 && delta < -0.60;
         let stale_or_afk_lowball = !l.is_instant
@@ -578,14 +604,15 @@ fn run_stage2_fixer_killer(
         let extreme_ip_bait = !l.is_instant && delta < -1.05;
         stale_or_afk_lowball || spam_lowball || extreme_ip_bait
     };
-    let would_survive = entries
+    let would_survive = scratch
+        .entries
         .iter()
         .enumerate()
         .filter(|(idx, e)| !is_fixer(*idx, e))
         .count();
 
     if would_survive >= 1 {
-        for (idx, e) in entries.iter_mut().enumerate() {
+        for (idx, e) in scratch.entries.iter_mut().enumerate() {
             if is_fixer(idx, e) {
                 e.rejected_reason = Some("Likely price-fixer (stale/AFK lowball)");
                 filtered_fixers += 1;
@@ -602,17 +629,13 @@ fn run_stage2_fixer_killer(
 /// residuals. Stays on Learned-Huber-Metric k-NN across real PoE 2 leagues (including tight
 /// filtered Trade2 searches), and adapts seamlessly if a shifted meta or synthetic economy
 /// follows drastically tighter local quality elasticities (`sl_q < 0.72 * sl_h && sl_q < 0.45 * sigma_res`).
-fn check_regime_elasticity(
-    entries: &[DedupEntry<'_>],
-    pre: &HedonicPrecompute,
-    scratch: &mut EstScratch,
-) -> bool {
+fn check_regime_elasticity(pre: &HedonicPrecompute, scratch: &mut EstScratch) -> bool {
     if pre.model_opt.is_none() {
         return true;
     }
 
     scratch.idx_a.clear();
-    for (i, e) in entries.iter().enumerate() {
+    for (i, e) in scratch.entries.iter().enumerate() {
         if e.rejected_reason.is_none() {
             scratch.idx_a.push(i);
         }
@@ -625,10 +648,10 @@ fn check_regime_elasticity(
     scratch.f_b.clear();
     scratch.f_c.clear();
     for &i in &scratch.idx_a {
-        let y = pre.all_logs[i];
+        let y = scratch.all_logs[i];
         scratch.f_a.push(y);
-        scratch.f_b.push(pre.entry_quals[i]);
-        scratch.f_c.push(y - (pre.entry_hs[i] - pre.h_target));
+        scratch.f_b.push(scratch.entry_quals[i]);
+        scratch.f_c.push(y - (scratch.entry_hs[i] - pre.h_target));
     }
     let bq2 = two_step_core_theil_sen_slope_scratch(
         &scratch.f_a,
@@ -645,18 +668,8 @@ fn check_regime_elasticity(
             .f_d
             .push(y - bq2 * (q - pre.target_q).clamp(-1.25, 1.25));
     }
-    let (_, _, sl_h, _) = robust_half_mads_scratch(
-        &scratch.f_c,
-        0.14,
-        &mut scratch.sort_buf,
-        &mut scratch.dev_buf,
-    );
-    let (_, _, sl_q, _) = robust_half_mads_scratch(
-        &scratch.f_d,
-        0.14,
-        &mut scratch.sort_buf,
-        &mut scratch.dev_buf,
-    );
+    let (_, _, sl_h, _) = robust_half_mads_scratch(&scratch.f_c, 0.14, &mut scratch.sort_buf);
+    let (_, _, sl_q, _) = robust_half_mads_scratch(&scratch.f_d, 0.14, &mut scratch.sort_buf);
     // Require solid sample support (>= 7 surviving comps), meaningful quality-price
     // slope (bq2 > 0.20), AND `sl_q` decisively beating `sl_h` so tiny 5–6 comp pools
     // never abandon ML shrinkage on noise while shifted-economy regimes adapt cleanly.
@@ -668,8 +681,6 @@ fn check_regime_elasticity(
 
 /// Stage 3: Skew-Guarded 2-Pass Asymmetric Log-MAD with Unbloated Half-MAD.
 fn run_stage3_asymmetric_mad(
-    target: &ItemFeatures,
-    entries: &mut [DedupEntry<'_>],
     pre: &HedonicPrecompute,
     params: &EstimatorParams,
     use_domain_q: bool,
@@ -683,7 +694,7 @@ fn run_stage3_asymmetric_mad(
     for pass_no in 0..2usize {
         let min_surv = if pass_no == 0 { 3 } else { 5 };
         scratch.idx_a.clear();
-        for (i, e) in entries.iter().enumerate() {
+        for (i, e) in scratch.entries.iter().enumerate() {
             if e.rejected_reason.is_none() {
                 scratch.idx_a.push(i);
             }
@@ -693,14 +704,14 @@ fn run_stage3_asymmetric_mad(
         }
         scratch.f_a.clear();
         for &i in &scratch.idx_a {
-            scratch.f_a.push(pre.all_logs[i]);
+            scratch.f_a.push(scratch.all_logs[i]);
         }
 
         scratch.res.clear();
         let (prior_cap, z_lo_base, z_hi_base) = if !use_domain_q {
             scratch.f_b.clear();
             for &i in &scratch.idx_a {
-                scratch.f_b.push(pre.entry_hs[i]);
+                scratch.f_b.push(scratch.entry_hs[i]);
             }
             let raw_b = residual_core_theil_sen_slope_scratch(
                 &scratch.f_a,
@@ -722,7 +733,7 @@ fn run_stage3_asymmetric_mad(
                     .push(y - beta_mad * (h - pre.h_target) - pre.h_target);
             }
             (1.25 * pre.prior_sigma.max(0.25), 2.20, 2.35)
-        } else if target.is_unique {
+        } else if !pre.use_rare_prior {
             let z_lo = params.mad_z_low.clamp(1.8, 2.8);
             let z_hi = params.mad_z_high.max(2.65).min(z_lo + 0.65);
             scratch.res.extend_from_slice(&scratch.f_a);
@@ -730,7 +741,7 @@ fn run_stage3_asymmetric_mad(
         } else {
             scratch.f_b.clear();
             for &i in &scratch.idx_a {
-                scratch.f_b.push(pre.entry_quals[i]);
+                scratch.f_b.push(scratch.entry_quals[i]);
             }
             let beta_mad = two_step_core_theil_sen_slope_scratch(
                 &scratch.f_a,
@@ -751,12 +762,8 @@ fn run_stage3_asymmetric_mad(
 
         // Unbloated one-sided half-MAD protection: 25% Attack D upper trolls cannot inflate
         // sig_hi, and 25% lower fixers cannot inflate sig_lo!
-        let (med_r, sig_all, sig_left, sig_right) = robust_half_mads_scratch(
-            &scratch.res,
-            mad_floor,
-            &mut scratch.sort_buf,
-            &mut scratch.dev_buf,
-        );
+        let (med_r, sig_all, sig_left, sig_right) =
+            robust_half_mads_scratch(&scratch.res, mad_floor, &mut scratch.sort_buf);
         let sig_hi = sig_all.min(1.05 * sig_left).min(prior_cap).max(mad_floor);
         let sig_lo = sig_all.min(1.05 * sig_right).min(prior_cap).max(mad_floor);
 
@@ -774,9 +781,9 @@ fn run_stage3_asymmetric_mad(
         // extreme high listings; in wide pools, full hedonic residual screening stays active.
         scratch.sort_buf.clear();
         for &idx in &scratch.idx_a {
-            scratch.sort_buf.push(pre.all_logs[idx]);
+            scratch.sort_buf.push(scratch.all_logs[idx]);
         }
-        scratch.sort_buf.sort_by(f64::total_cmp);
+        scratch.sort_buf.sort_unstable_by(f64::total_cmp);
         let raw_med_s3 = median_sorted(&scratch.sort_buf);
         let raw_iqr_s3 = (quantile_sorted(&scratch.sort_buf, 0.75)
             - quantile_sorted(&scratch.sort_buf, 0.25))
@@ -785,8 +792,8 @@ fn run_stage3_asymmetric_mad(
 
         let mut remaining = 0usize;
         for (&idx, &r) in scratch.idx_a.iter().zip(scratch.res.iter()) {
-            let low_raw_ok = !is_flat_s3 || pre.all_logs[idx] < raw_med_s3 - 0.25;
-            let high_raw_ok = !is_flat_s3 || pre.all_logs[idx] > raw_med_s3 + 0.25;
+            let low_raw_ok = !is_flat_s3 || scratch.all_logs[idx] < raw_med_s3 - 0.25;
+            let high_raw_ok = !is_flat_s3 || scratch.all_logs[idx] > raw_med_s3 + 0.25;
             let is_low =
                 r < med_r && low_raw_ok && !upper_attack_skew && (r - med_r) / sig_lo < -z_low;
             let is_high =
@@ -800,16 +807,17 @@ fn run_stage3_asymmetric_mad(
         if remaining >= 1 {
             for (&idx, &r) in scratch.idx_a.iter().zip(scratch.res.iter()) {
                 if r < med_r {
-                    let low_raw_ok = !is_flat_s3 || pre.all_logs[idx] < raw_med_s3 - 0.25;
+                    let low_raw_ok = !is_flat_s3 || scratch.all_logs[idx] < raw_med_s3 - 0.25;
                     if low_raw_ok && !upper_attack_skew && (r - med_r) / sig_lo < -z_low {
-                        entries[idx].rejected_reason = Some("Outlier (lowball tail)");
+                        scratch.entries[idx].rejected_reason = Some("Outlier (lowball tail)");
                         dropped += 1;
                         filtered_low_outliers += 1;
                     }
                 } else {
-                    let high_raw_ok = !is_flat_s3 || pre.all_logs[idx] > raw_med_s3 + 0.25;
+                    let high_raw_ok = !is_flat_s3 || scratch.all_logs[idx] > raw_med_s3 + 0.25;
                     if high_raw_ok && !lower_attack_skew && (r - med_r) / sig_hi > z_high {
-                        entries[idx].rejected_reason = Some("Outlier (extreme high listing)");
+                        scratch.entries[idx].rejected_reason =
+                            Some("Outlier (extreme high listing)");
                         dropped += 1;
                         filtered_high_outliers += 1;
                     }

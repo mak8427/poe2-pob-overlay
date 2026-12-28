@@ -4,8 +4,7 @@ use crate::craft_export::{
     atomic_write_craft_cache, is_valid_craft_pool_bytes, parse_mod_removal_deltas,
     pob_craft_pool_hash,
 };
-use crate::guide::{FetchedGuide, ParsedGuideStage};
-use crate::guide_sync::write_cached_guide_in;
+use crate::guide::{FetchedGuide, ParsedGuideStage, cache_parsed_guide_in};
 use poe2_core::types::{ItemRarity, SlotDecision, SlotEvaluation, StatDeltas, UpgradeTierCode};
 #[cfg(unix)]
 use std::process::{Command, Stdio};
@@ -25,6 +24,7 @@ fn make_stub_engine(loaded_path: Option<PathBuf>, builds_dir: PathBuf) -> PobEng
     let (tx, _rx) = mpsc::channel();
     PobEngine {
         config: AppConfig::default(),
+        config_path: PathBuf::from("/nonexistent/config.toml"),
         config_stamp: None,
         pob_dir: PathBuf::from("/nonexistent/pob"),
         builds_dir,
@@ -177,7 +177,7 @@ fn apply_fetched_guide_pob_code_falls_back_to_cached_guide_on_decode_error() {
             notes: Vec::new(),
         }],
     };
-    write_cached_guide_in(&sandbox_cache, &test_src, &cached_guide);
+    cache_parsed_guide_in(&sandbox_cache, &test_src, &cached_guide);
 
     let mut eng = make_stub_engine(None, PathBuf::from("/nonexistent/builds"));
     eng.guide_cache_base = Some(sandbox_cache.clone());
@@ -1573,6 +1573,7 @@ fn compare_item_readonly_leaves_compare_cache_lru_and_last_base_stats_untouched(
             synthetic_item,
             &mock_result,
             None,
+            None,
             &profile,
             &weights,
             None,
@@ -1580,6 +1581,7 @@ fn compare_item_readonly_leaves_compare_cache_lru_and_last_base_stats_untouched(
             "ReadonlyBuild",
             false,
             1.0,
+            false,
             false,
         )
         .expect("direct readonly build_comparison_from_raw_inner succeeds");
@@ -1789,7 +1791,7 @@ Item Level: 78
     assert_ne!(trimmed_direct.slots[0].decision, SlotDecision::Unusable);
 
     // R07-02: clear_compare_cache wipes cache_stamp and last_active_comparison
-    eng.last_active_comparison = Some((axe_text.to_string(), res.clone()));
+    eng.last_active_comparison = Some((axe_text.to_string(), Arc::new(res.clone())));
     assert!(eng.cache_stamp.is_some());
     eng.clear_compare_cache();
     assert!(eng.cache_stamp.is_none());
@@ -1900,4 +1902,265 @@ fn active_character_name_and_export_craft_pool_rpc_only_bytes() {
         let _ = fs::remove_dir_all(&pob_root);
         let _ = fs::remove_dir_all(&cache_root);
     }
+}
+
+#[test]
+fn set_shared_economy_clears_compare_cache_only_when_league_or_arc_changes() {
+    let mut eng = make_stub_engine(
+        Some(PathBuf::from("/tmp/fake-pob-builds/The Wall.xml")),
+        PathBuf::from("/nonexistent/builds"),
+    );
+    let xml_path = PathBuf::from("/tmp/fake-pob-builds/The Wall.xml");
+    let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(12345);
+    eng.loaded_mtime = Some(mtime);
+
+    let dummy_res = ComparisonResult {
+        ok: true,
+        build_name: "The Wall".to_string(),
+        ..Default::default()
+    };
+    eng.cache_insert(&xml_path, mtime, "item-a".to_string(), &dummy_res);
+    assert_eq!(eng.compare_cache.len(), 1);
+
+    let snap1 = Arc::new(poe2_price::economy::EconomySnapshot::default());
+    eng.set_shared_economy("Dawn".to_string(), Arc::clone(&snap1));
+    assert!(
+        eng.compare_cache.is_empty(),
+        "first set_shared_economy must clear compare_cache"
+    );
+
+    // Re-insert and set identical league + same Arc pointer -> cache preserved
+    eng.cache_insert(&xml_path, mtime, "item-a".to_string(), &dummy_res);
+    eng.set_shared_economy("dawn".to_string(), Arc::clone(&snap1));
+    assert_eq!(
+        eng.compare_cache.len(),
+        1,
+        "identical league + Arc pointer must preserve compare_cache"
+    );
+
+    // Different Arc pointer (even with same league) -> cache cleared
+    let snap2 = Arc::new(poe2_price::economy::EconomySnapshot::default());
+    eng.set_shared_economy("Dawn".to_string(), Arc::clone(&snap2));
+    assert!(
+        eng.compare_cache.is_empty(),
+        "new EconomySnapshot Arc must clear compare_cache"
+    );
+
+    // Different league with same Arc pointer -> cache cleared
+    eng.cache_insert(&xml_path, mtime, "item-a".to_string(), &dummy_res);
+    eng.set_shared_economy("Standard".to_string(), Arc::clone(&snap2));
+    assert!(
+        eng.compare_cache.is_empty(),
+        "league change must clear compare_cache"
+    );
+}
+
+#[test]
+fn apply_reloaded_config_preserves_cache_on_ui_or_price_only_changes_and_reeval_updates_profile() {
+    let mut eng = make_stub_engine(
+        Some(PathBuf::from("/tmp/fake-pob-builds/The Wall.xml")),
+        PathBuf::from("/nonexistent/builds"),
+    );
+    let xml_path = PathBuf::from("/tmp/fake-pob-builds/The Wall.xml");
+    let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(20000);
+    eng.loaded_mtime = Some(mtime);
+
+    let mut res = ComparisonResult {
+        ok: true,
+        build_name: "The Wall".to_string(),
+        profile_name: "old-profile".to_string(),
+        preset_name: "balanced".to_string(),
+        pinned_stats: vec!["armour".to_string()],
+        ..Default::default()
+    };
+    eng.cache_insert(&xml_path, mtime, "item-ui".to_string(), &res);
+    assert_eq!(eng.compare_cache.len(), 1);
+
+    // UI + Price only change must preserve compare_cache
+    let mut ui_price_cfg = eng.config.clone();
+    ui_price_cfg.ui.theme = "poe2".to_string();
+    ui_price_cfg.ui.scale = 1.25;
+    ui_price_cfg.price.sell_strictness = "strict".to_string();
+    eng.apply_reloaded_config(ui_price_cfg, None);
+    assert_eq!(
+        eng.compare_cache.len(),
+        1,
+        "UI/price-only config reload must NOT clear compare_cache"
+    );
+
+    // Profile preset change MUST clear compare_cache and update reevaluate_comparison_for_stage
+    let mut prof_cfg = eng.config.clone();
+    prof_cfg.default_profile.preset = "tank".to_string();
+    prof_cfg.default_profile.pinned_stats = vec!["block".to_string(), "es".to_string()];
+    eng.apply_reloaded_config(prof_cfg, None);
+    assert!(
+        eng.compare_cache.is_empty(),
+        "profile change must clear compare_cache"
+    );
+
+    eng.reevaluate_comparison_for_stage(&mut res);
+    assert_eq!(res.profile_name, "*");
+    assert_eq!(res.preset_name, "tank");
+    assert_eq!(res.pinned_stats, vec!["block", "es"]);
+}
+
+#[test]
+fn weapon_swap_two_hand_unequips_matching_swap_offhand_and_sealed_start_bridge_fails_fast() {
+    let mut eng = make_stub_engine(
+        Some(PathBuf::from("/tmp/fake-pob-builds/SwapBuild.xml")),
+        PathBuf::from("/nonexistent/builds"),
+    );
+    eng.equipped_items.insert(
+        "Weapon 2 Swap".to_string(),
+        ("Aegis Aurora".to_string(), "Shield".to_string()),
+    );
+    let profile = eng.active_profile();
+    let weights = profile.effective_weights();
+    let raw = json!({
+        "itemName": "Doom Sledge",
+        "baseName": "Cultist Greathammer",
+        "itemType": "Two Handed Mace",
+        "rarity": "Rare",
+        "comparisons": [{
+            "slot": "Weapon 1 Swap",
+            "equippedItemName": "Old Mace",
+            "newStats": { "TotalDPS": 5000.0, "TotalEHP": 12000.0 }
+        }]
+    });
+    let res = eng
+        .build_comparison_from_raw(
+            "Item Class: Two Hand Maces\nRarity: Rare\nDoom Sledge\nCultist Greathammer\n",
+            &raw,
+            None,
+            &profile,
+            &weights,
+            None,
+            "/tmp/fake-pob-builds/SwapBuild.xml",
+            "SwapBuild",
+            false,
+            1.0,
+        )
+        .expect("Weapon 1 Swap comparison succeeds");
+    assert_eq!(
+        res.slots[0].unequips_offhand.as_deref(),
+        Some("Aegis Aurora")
+    );
+
+    // R2-1a: sealed BridgeKiller makes start_bridge() fail fast with BridgeError::Shutdown
+    eng.bridge_killer.shutdown_and_kill();
+    let err = eng
+        .start_bridge()
+        .expect_err("start_bridge on sealed killer must fail");
+    assert!(matches!(err, BridgeError::Shutdown));
+}
+
+#[cfg(unix)]
+#[test]
+fn r9_1_compare_rereads_build_and_profile_after_rpc_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp_dir = unique_test_dir("r9-1-recovery");
+    let builds_dir = tmp_dir.join("builds");
+    fs::create_dir_all(&builds_dir).unwrap();
+    let build_a = builds_dir.join("BuildA.xml");
+    let build_b = builds_dir.join("BuildB.xml");
+    fs::write(
+        &build_a,
+        "<PathOfBuilding2><Build level=\"50\"/></PathOfBuilding2>",
+    )
+    .unwrap();
+    // Make BuildB strictly newer than BuildA so recovery's ensure_build_fresh picks BuildB!
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(
+        &build_b,
+        "<PathOfBuilding2><Build level=\"92\"/></PathOfBuilding2>",
+    )
+    .unwrap();
+
+    // Fake luajit script: handles load_build_xml, get_build_snapshot, build_profile_metrics, compare_item_raw
+    let fake_lua = tmp_dir.join("fake_luajit.sh");
+    let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  method=$(printf '%s\n' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    load_build_xml)
+      printf '{"id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+    get_build_snapshot)
+      printf '{"id":%s,"result":{"character":{"level":92,"className":"Witch"},"baseStats":{"TotalDPS":10000,"TotalEHP":20000,"Life":3000}}}\n' "$id"
+      ;;
+    build_profile_metrics)
+      printf '{"id":%s,"result":{}}\n' "$id"
+      ;;
+    compare_item_raw)
+      printf '{"id":%s,"result":{"ok":true,"itemName":"Test Ring","baseName":"Iron Ring","itemType":"Ring","rarity":"Rare","comparisons":[{"slot":"Ring 1","equippedItemName":"Old","newStats":{"TotalDPS":12000,"TotalEHP":21000,"Life":3100}}]}}\n' "$id"
+      ;;
+    *)
+      printf '{"id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+    fs::write(&fake_lua, script).unwrap();
+    let mut perms = fs::metadata(&fake_lua).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_lua, perms).unwrap();
+    let fake_bridge = tmp_dir.join("bridge.lua");
+    fs::write(&fake_bridge, "-- stub").unwrap();
+
+    let mut eng = make_stub_engine(Some(build_a.clone()), builds_dir.clone());
+    eng.pob_dir = tmp_dir.clone();
+    eng.bridge_lua = fake_bridge;
+    eng.luajit = fake_lua.to_string_lossy().to_string();
+    eng.loaded_mtime = fs::metadata(&build_a).ok().and_then(|m| m.modified().ok());
+    // Set watched_build_dirs to stale-bypass initial ensure_build_fresh_in_place, so initial
+    // state looks like BuildA, while child=None forces rpc() recovery to call ensure_build_fresh()
+    // and load BuildB!
+    eng.watched_build_dirs = vec![(
+        builds_dir.clone(),
+        fs::metadata(&builds_dir)
+            .ok()
+            .and_then(|m| m.modified().ok()),
+    )];
+    eng.last_dir_scan = Some(Instant::now());
+
+    // Configure distinct profile for BuildB so we verify profile/preset were re-read AFTER rpc()!
+    eng.config.profiles.push(BuildProfile {
+        build_match: "BuildB".to_string(),
+        preset: "dps".to_string(),
+        ..Default::default()
+    });
+
+    // Force recovery inside rpc(): child is None -> rpc_raw returns RestartRequired ->
+    // rpc() runs start_bridge() + ensure_build_fresh() (which loads BuildB!) + retries compare_item_raw!
+    let item =
+        "Item Class: Rings\nRarity: Rare\nTest Ring\nIron Ring\n--------\n+50 to maximum Life\n";
+    let res = eng.compare(item);
+    assert!(
+        res.ok,
+        "compare must succeed after recovery: {:?}",
+        res.error
+    );
+    assert_eq!(
+        res.build_name, "BuildB",
+        "R9-1: build_name must reflect BuildB loaded during rpc() recovery"
+    );
+    assert_eq!(
+        res.preset_name, "dps",
+        "R9-1: preset_name must reflect BuildB's profile re-read after rpc() recovery"
+    );
+    assert_eq!(
+        eng.loaded_path.as_deref(),
+        Some(build_b.as_path()),
+        "loaded_path must be BuildB"
+    );
+    let b_mtime = fs::metadata(&build_b).unwrap().modified().unwrap();
+    assert!(
+        eng.cache_stamp_matches(&build_b, b_mtime),
+        "R9-1: compare_cache stamp must match BuildB's (path, mtime)"
+    );
+
+    eng.kill_bridge();
+    let _ = fs::remove_dir_all(&tmp_dir);
 }

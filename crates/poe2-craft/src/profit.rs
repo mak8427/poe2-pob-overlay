@@ -244,9 +244,18 @@ pub fn assess_build_craft_worth(
     }
 
     let ilvl = item.ilvl;
-    let is_downgrade = eval_decision.is_some_and(|d| d.eq_ignore_ascii_case("downgrade"));
-    let is_upgrade_or_side = eval_decision
-        .is_some_and(|d| d.eq_ignore_ascii_case("upgrade") || d.eq_ignore_ascii_case("sidegrade"));
+    let is_downgrade = eval_decision.is_some_and(|d| {
+        d.eq_ignore_ascii_case("downgrade")
+            || d.eq_ignore_ascii_case("bad")
+            || d.eq_ignore_ascii_case("unusable")
+    });
+    let is_upgrade_or_side = eval_decision.is_some_and(|d| {
+        d.eq_ignore_ascii_case("upgrade")
+            || d.eq_ignore_ascii_case("sidegrade")
+            || d.eq_ignore_ascii_case("good")
+            || d.eq_ignore_ascii_case("massive")
+            || d.eq_ignore_ascii_case("analyze")
+    });
     let big_loss =
         eval_dps_pct.is_some_and(|d| d <= -8.0) || eval_ehp_pct.is_some_and(|e| e <= -8.0);
     let has_high_tier_keeper = item
@@ -259,7 +268,6 @@ pub fn assess_build_craft_worth(
         && !base_hint.worth_crafting
         && !has_high_tier_keeper
         && !(is_upgrade_or_side && ilvl >= 50)
-        && (is_downgrade || big_loss || !has_high_tier_keeper)
     {
         let delta_note = match (eval_dps_pct, eval_ehp_pct) {
             (Some(d), _) if d <= -5.0 => format!(" ({d:+.1}% DPS downgrade)"),
@@ -323,29 +331,23 @@ pub fn summary_profit_signal_from_report(
     div_rate: f64,
     allow_offline: bool,
 ) -> Option<poe2_core::types::SummaryProfitSignal> {
-    if report.verdict != ProfitCraftVerdict::Profitable || report.verification_in_progress {
-        return None;
-    }
-    let mv = report.moves.first()?;
-    if !mv.net_profit_ex.is_finite()
-        || mv.net_profit_ex < min_profit_ex
-        || mv.profit_prob < 0.45
-        || mv.ood_reason.is_some()
+    if !min_profit_ex.is_finite()
+        || report.verdict != ProfitCraftVerdict::Profitable
+        || report.verification_in_progress
     {
         return None;
     }
-    if matches!(
-        mv.verification,
-        ProfitVerificationState::SuspiciousOod
-            | ProfitVerificationState::TradeDisproved
-            | ProfitVerificationState::Verifying
-    ) {
-        return None;
-    }
+    let mv = report.moves.iter().find(|mv| {
+        mv.verdict == ProfitCraftVerdict::Profitable
+            && mv.net_profit_ex.is_finite()
+            && mv.net_profit_ex >= min_profit_ex
+            && mv.profit_prob.is_finite()
+            && mv.profit_prob >= 0.45
+            && mv.ood_reason.is_none()
+            && (mv.verification == ProfitVerificationState::TradeVerified
+                || (allow_offline && mv.verification == ProfitVerificationState::MlEstimate))
+    })?;
     let verified = mv.verification == ProfitVerificationState::TradeVerified;
-    if !verified && !allow_offline {
-        return None;
-    }
     let div = if div_rate.is_finite() && div_rate > 1.0 {
         div_rate
     } else {

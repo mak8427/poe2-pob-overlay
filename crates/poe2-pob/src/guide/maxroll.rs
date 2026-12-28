@@ -423,7 +423,12 @@ pub(super) fn parse_maxroll_planner_json(
         .unwrap_or("Maxroll PoE 2 Guide")
         .to_string();
     let data: Cow<'_, Value> = match outer.get("data") {
-        Some(Value::String(inner_str)) => Cow::Owned(serde_json::from_str(inner_str)?),
+        Some(Value::String(inner_str)) => Cow::Owned(serde_json::from_str(inner_str).map_err(
+            |source| HttpClientError::Json {
+                context: "Maxroll planner embedded data contains invalid JSON",
+                source,
+            },
+        )?),
         Some(v @ Value::Object(_)) => Cow::Borrowed(v),
         _ => {
             return Err(HttpClientError::Parse(
@@ -520,9 +525,24 @@ pub(super) fn parse_maxroll_planner_json(
                 && let Some(var) = variants.get(active_idx).or_else(|| variants.first())
                 && let Some(map) = var.get("items").and_then(|v| v.as_object())
             {
-                let has_primary_weapon = map.contains_key("Weapon") || map.contains_key("Weapon1");
+                let resolves_to_item = |key: &str| -> bool {
+                    let Some(val) = map.get(key) else {
+                        return false;
+                    };
+                    let Some(items_map) = all_items else {
+                        return false;
+                    };
+                    if let Some(s) = val.as_str() {
+                        items_map.contains_key(s)
+                    } else if let Some(n) = val.as_i64() {
+                        items_map.contains_key(&n.to_string())
+                    } else {
+                        false
+                    }
+                };
+                let has_primary_weapon = resolves_to_item("Weapon") || resolves_to_item("Weapon1");
                 let has_primary_offhand =
-                    map.contains_key("Offhand") || map.contains_key("Offhand1");
+                    resolves_to_item("Offhand") || resolves_to_item("Offhand1");
                 for (slot_key, item_id_val) in map {
                     if slot_key.starts_with("Flask")
                         || slot_key.starts_with("Charm")
@@ -676,6 +696,9 @@ pub(super) fn fetch_maxroll_guide(
             detail: format!("Failed to fetch Maxroll planner {planner_id} (HTTP {code})"),
         });
     }
-    let outer: Value = serde_json::from_str(&body)?;
+    let outer: Value = serde_json::from_str(&body).map_err(|source| HttpClientError::Json {
+        context: "Maxroll planner API returned invalid JSON",
+        source,
+    })?;
     parse_maxroll_planner_json(&outer, orig_url)
 }

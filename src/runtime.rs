@@ -10,16 +10,18 @@ use crate::focus_watch::FocusTracker;
 use crate::pob::{BridgeKiller, PobEngine};
 use crate::ui::CdnWarmState;
 use std::cmp::Ordering as CmpOrdering;
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,7 +30,7 @@ use std::io::Write as _;
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd};
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 
@@ -264,16 +266,22 @@ impl ShutdownSignal {
 
     /// Requests shutdown idempotently, waking every condvar waiter and Unix `poll(2)` wake fd.
     pub(crate) fn request(&self) {
-        let already = self.inner.requested.swap(true, Ordering::AcqRel);
-        {
-            let mut signaled = self.inner.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.inner.requested.store(true, Ordering::Release);
+        let mut signaled = self.inner.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !*signaled {
             *signaled = true;
+            #[cfg(unix)]
+            if let Some((_, ref write_end)) = self.inner.wake_pair {
+                let mut writer = write_end;
+                loop {
+                    match writer.write(&[1u8]) {
+                        Ok(_) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            }
             self.inner.cv.notify_all();
-        }
-        #[cfg(unix)]
-        if !already && let Some((_, ref write_end)) = self.inner.wake_pair {
-            let mut writer = write_end;
-            let _ = writer.write(&[1u8]);
         }
     }
 
@@ -421,10 +429,10 @@ impl Drop for InFlightGuard {
 }
 
 /// Thread-safe slot owning an auxiliary long-lived child process (`wl-paste`, `swaymsg`) that can
-/// be cleanly killed and reaped on restart or daemon shutdown.
+/// be cleanly killed and reaped on restart or permanently closed on daemon shutdown.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ChildProcessSlot {
-    slot: Arc<Mutex<Option<Child>>>,
+    slot: Arc<Mutex<(Option<Child>, bool)>>,
 }
 
 impl ChildProcessSlot {
@@ -433,20 +441,43 @@ impl ChildProcessSlot {
     }
 
     /// Replaces any tracked child, killing and reaping the previous child if one existed.
-    pub(crate) fn replace(&self, child: Child) {
+    /// If this slot has already been closed via [`Self::close_and_kill_and_reap`], immediately
+    /// kills and reaps `child` and returns `false`.
+    pub(crate) fn replace(&self, mut child: Child) -> bool {
         let prev = {
             let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-            guard.replace(child)
+            if guard.1 {
+                drop(guard);
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+            guard.0.replace(child)
         };
         if let Some(mut old) = prev {
             let _ = old.kill();
             let _ = old.wait();
         }
+        true
     }
 
-    /// Kills and reaps any currently tracked child process.
+    /// Kills and reaps any currently tracked child process without closing the slot.
     pub(crate) fn kill_and_reap(&self) {
-        let child = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let child = self.slot.lock().unwrap_or_else(|e| e.into_inner()).0.take();
+        if let Some(mut c) = child {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    /// Permanently closes the slot so any concurrent/future [`Self::replace`] immediately kills
+    /// and reaps its child, and kills & reaps any currently tracked child process.
+    pub(crate) fn close_and_kill_and_reap(&self) {
+        let child = {
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            guard.1 = true;
+            guard.0.take()
+        };
         if let Some(mut c) = child {
             let _ = c.kill();
             let _ = c.wait();
@@ -455,8 +486,8 @@ impl ChildProcessSlot {
 }
 
 /// RAII Unix socket unlink guard that removes `path` on drop ONLY when the filesystem entry still
-/// matches the original `(dev, ino)` bound by this daemon (preventing unlinking a newer daemon's
-/// socket).
+/// matches the original `(dev, ino)` Unix domain socket bound by this daemon (never following
+/// symlinks and never unlinking a newer daemon's socket).
 #[derive(Debug)]
 pub(crate) struct SocketGuard {
     path: PathBuf,
@@ -469,7 +500,10 @@ pub(crate) struct SocketGuard {
 impl SocketGuard {
     #[cfg(unix)]
     pub(crate) fn from_bound_path(path: PathBuf) -> Option<Self> {
-        let meta = fs::metadata(&path).ok()?;
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if !meta.file_type().is_socket() {
+            return None;
+        }
         Some(Self {
             path,
             dev: meta.dev(),
@@ -487,7 +521,8 @@ impl Drop for SocketGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
         {
-            if let Ok(meta) = fs::metadata(&self.path)
+            if let Ok(meta) = fs::symlink_metadata(&self.path)
+                && meta.file_type().is_socket()
                 && meta.dev() == self.dev
                 && meta.ino() == self.ino
             {
@@ -527,7 +562,7 @@ impl Default for LiveSyncSettings {
 /// Owned settings broadcast bus connecting config reloads to the `Client.txt` sync watcher.
 #[derive(Debug, Clone)]
 pub(crate) struct LiveSyncBus {
-    inner: Arc<(Mutex<LiveSyncSettings>, AtomicU64)>,
+    inner: Arc<(Mutex<LiveSyncSettings>, AtomicU64, Condvar)>,
 }
 
 impl Default for LiveSyncBus {
@@ -539,7 +574,11 @@ impl Default for LiveSyncBus {
 impl LiveSyncBus {
     pub(crate) fn new() -> Self {
         Self {
-            inner: Arc::new((Mutex::new(LiveSyncSettings::default()), AtomicU64::new(0))),
+            inner: Arc::new((
+                Mutex::new(LiveSyncSettings::default()),
+                AtomicU64::new(0),
+                Condvar::new(),
+            )),
         }
     }
 
@@ -554,6 +593,7 @@ impl LiveSyncBus {
         if *guard != next {
             *guard = next;
             self.inner.1.fetch_add(1, Ordering::AcqRel);
+            self.inner.2.notify_all();
         }
     }
 
@@ -571,6 +611,22 @@ impl LiveSyncBus {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Blocks with zero wakeups until the revision advances past `seen_rev` or `shutdown` fires.
+    /// Returns `true` if `shutdown` was requested.
+    pub(crate) fn wait_for_change(&self, seen_rev: u64, shutdown: &ShutdownSignal) -> bool {
+        let mut guard = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        while self.inner.1.load(Ordering::Acquire) == seen_rev && !shutdown.is_requested() {
+            guard = self.inner.2.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        shutdown.is_requested()
+    }
+
+    /// Wakes any waiters blocked in [`Self::wait_for_change`] (used on daemon shutdown).
+    pub(crate) fn notify_all(&self) {
+        let _guard = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.inner.2.notify_all();
     }
 }
 
@@ -596,6 +652,11 @@ impl GuideFetchLease {
     #[inline]
     pub(crate) fn is_current(&self) -> bool {
         self.coord.is_current(self.generation)
+    }
+
+    #[inline]
+    pub(crate) fn generation(&self) -> Generation<GuideFetchTag> {
+        self.generation
     }
 }
 
@@ -697,6 +758,150 @@ impl GuideFetchCoordinator {
 }
 
 // =============================================================================
+// Lazy Stdlib Worker Pool & Throttled Heap Trim
+// =============================================================================
+
+struct LazyPoolState {
+    queue: VecDeque<Box<dyn FnOnce() + Send + 'static>>,
+    live_workers: usize,
+    idle_workers: usize,
+}
+
+struct LazyPoolInner {
+    state: Mutex<LazyPoolState>,
+    cv: Condvar,
+    shutdown: ShutdownSignal,
+    name: &'static str,
+    stack_size: usize,
+    max_workers: usize,
+    idle_timeout: Duration,
+}
+
+/// Lightweight, zero-dependency lazy thread pool that spawns workers on demand up to
+/// `max_workers` and retires idle threads automatically after `idle_timeout` (e.g. 30 s).
+#[derive(Clone)]
+pub(crate) struct LazyWorkerPool {
+    inner: Arc<LazyPoolInner>,
+}
+
+impl LazyWorkerPool {
+    pub(crate) fn new(
+        name: &'static str,
+        stack_size: usize,
+        max_workers: usize,
+        idle_timeout: Duration,
+        shutdown: ShutdownSignal,
+    ) -> Self {
+        Self {
+            inner: Arc::new(LazyPoolInner {
+                state: Mutex::new(LazyPoolState {
+                    queue: VecDeque::new(),
+                    live_workers: 0,
+                    idle_workers: 0,
+                }),
+                cv: Condvar::new(),
+                shutdown,
+                name,
+                stack_size,
+                max_workers: max_workers.max(1),
+                idle_timeout,
+            }),
+        }
+    }
+
+    pub(crate) fn execute<F>(&self, job: F) -> std::io::Result<()>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let should_spawn = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.queue.push_back(Box::new(job));
+            if st.idle_workers > 0 {
+                self.inner.cv.notify_one();
+                false
+            } else if st.live_workers < self.inner.max_workers {
+                st.live_workers += 1;
+                true
+            } else {
+                self.inner.cv.notify_one();
+                false
+            }
+        };
+        if should_spawn {
+            let inner = Arc::clone(&self.inner);
+            if let Err(err) = thread::Builder::new()
+                .name(self.inner.name.to_string())
+                .stack_size(self.inner.stack_size)
+                .spawn(move || Self::worker_loop(inner))
+            {
+                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.live_workers = st.live_workers.saturating_sub(1);
+                if st.live_workers == 0 {
+                    let _ = st.queue.pop_back();
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn worker_loop(inner: Arc<LazyPoolInner>) {
+        loop {
+            let job = {
+                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(j) = st.queue.pop_front() {
+                        break Some(j);
+                    }
+                    if inner.shutdown.is_requested() {
+                        st.live_workers = st.live_workers.saturating_sub(1);
+                        break None;
+                    }
+                    st.idle_workers += 1;
+                    let (guard, timeout_res) = inner
+                        .cv
+                        .wait_timeout(st, inner.idle_timeout)
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = guard;
+                    st.idle_workers = st.idle_workers.saturating_sub(1);
+                    if let Some(j) = st.queue.pop_front() {
+                        break Some(j);
+                    }
+                    if timeout_res.timed_out() || inner.shutdown.is_requested() {
+                        st.live_workers = st.live_workers.saturating_sub(1);
+                        break None;
+                    }
+                }
+            };
+            let Some(job) = job else {
+                return;
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        }
+    }
+}
+
+/// Throttles steady-state `malloc_trim(0)` calls to at most once every 30 seconds so rapid bursts
+/// of background worker completions do not stall on repeated glibc arena scans.
+pub(crate) fn maybe_trim_process_heap() {
+    static LAST_TRIM: Mutex<Option<Instant>> = Mutex::new(None);
+    const MIN_TRIM_INTERVAL: Duration = Duration::from_secs(30);
+    let should_trim = {
+        let mut guard = LAST_TRIM.lock().unwrap_or_else(|e| e.into_inner());
+        match *guard {
+            Some(prev) if prev.elapsed() < MIN_TRIM_INTERVAL => false,
+            _ => {
+                *guard = Some(Instant::now());
+                true
+            }
+        }
+    };
+    if should_trim {
+        crate::platform::trim_process_heap();
+    }
+}
+
+// =============================================================================
 // UI Event Dispatcher & DaemonRuntime
 // =============================================================================
 
@@ -735,9 +940,39 @@ impl UiDispatcher {
     }
 }
 
-/// Single owner of all daemon runtime coordination primitives, instantiated once in `main()`.
-#[derive(Clone)]
-pub(crate) struct DaemonRuntime {
+/// Foreground-priority RAII lock guard over `Mutex<PobEngine>` that holds a foreground waiter
+/// count until the engine lock is released, ensuring background Trade Ranker chunks yield cleanly
+/// to interactive `Ctrl+C`, `/inspect`, and UI actions.
+pub(crate) struct FgEngineGuard<'a, 'b> {
+    guard: Option<MutexGuard<'a, PobEngine>>,
+    rt: &'b DaemonRuntime,
+}
+
+impl Deref for FgEngineGuard<'_, '_> {
+    type Target = PobEngine;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("FgEngineGuard live")
+    }
+}
+
+impl DerefMut for FgEngineGuard<'_, '_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("FgEngineGuard live")
+    }
+}
+
+impl Drop for FgEngineGuard<'_, '_> {
+    fn drop(&mut self) {
+        // Release the `PobEngine` mutex strictly BEFORE decrementing & notifying background chunks.
+        let _ = self.guard.take();
+        self.rt.release_fg_engine_waiter();
+    }
+}
+
+pub(crate) struct DaemonRuntimeInner {
     pub(crate) shutdown: ShutdownSignal,
     pub(crate) gens: DaemonGenerations,
     pub(crate) ui: UiDispatcher,
@@ -745,38 +980,136 @@ pub(crate) struct DaemonRuntime {
     pub(crate) live_sync: LiveSyncBus,
     pub(crate) guide_fetch: GuideFetchCoordinator,
     pub(crate) sync_in_flight: InFlightFlag,
-    pub(crate) sync_lock: Arc<Mutex<()>>,
-    pub(crate) craft_pool_load_lock: Arc<Mutex<()>>,
+    pub(crate) sync_lock: Mutex<()>,
+    pub(crate) craft_pool_load_lock: Mutex<()>,
     pub(crate) socket_permits: PermitCounter,
     pub(crate) clipboard_child: ChildProcessSlot,
     pub(crate) sway_child: ChildProcessSlot,
     pub(crate) cdn_warm: CdnWarmState,
-    pub(crate) engine: Arc<Mutex<Option<Arc<Mutex<PobEngine>>>>>,
-    pub(crate) bridge_killer: Arc<Mutex<Option<BridgeKiller>>>,
-    pub(crate) socket_guard: Arc<Mutex<Option<SocketGuard>>>,
+    pub(crate) engine: Mutex<Option<Arc<Mutex<PobEngine>>>>,
+    pub(crate) bridge_killer: Mutex<Option<BridgeKiller>>,
+    pub(crate) socket_guard: Mutex<Option<SocketGuard>>,
+    config_rev: AtomicU64,
+    fg_engine_waiters: AtomicUsize,
+    fg_engine_lock: Mutex<()>,
+    fg_engine_cv: Condvar,
+}
+
+/// Single owner of all daemon runtime coordination primitives, instantiated once in `main()`.
+/// Cloning `DaemonRuntime` performs a single atomic increment on `Arc<DaemonRuntimeInner>`.
+#[derive(Clone)]
+pub(crate) struct DaemonRuntime {
+    inner: Arc<DaemonRuntimeInner>,
+}
+
+impl Deref for DaemonRuntime {
+    type Target = DaemonRuntimeInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 impl DaemonRuntime {
     pub(crate) fn new(shutdown: ShutdownSignal, gens: DaemonGenerations, ui: UiDispatcher) -> Self {
         let guide_fetch = GuideFetchCoordinator::new(gens.guide_fetch.clone());
         Self {
-            shutdown,
-            gens,
-            ui,
-            focus: FocusTracker::new(),
-            live_sync: LiveSyncBus::new(),
-            guide_fetch,
-            sync_in_flight: InFlightFlag::new(),
-            sync_lock: Arc::new(Mutex::new(())),
-            craft_pool_load_lock: Arc::new(Mutex::new(())),
-            socket_permits: PermitCounter::new(),
-            clipboard_child: ChildProcessSlot::new(),
-            sway_child: ChildProcessSlot::new(),
-            cdn_warm: CdnWarmState::new(),
-            engine: Arc::new(Mutex::new(None)),
-            bridge_killer: Arc::new(Mutex::new(None)),
-            socket_guard: Arc::new(Mutex::new(None)),
+            inner: Arc::new(DaemonRuntimeInner {
+                shutdown,
+                gens,
+                ui,
+                focus: FocusTracker::new(),
+                live_sync: LiveSyncBus::new(),
+                guide_fetch,
+                sync_in_flight: InFlightFlag::new(),
+                sync_lock: Mutex::new(()),
+                craft_pool_load_lock: Mutex::new(()),
+                socket_permits: PermitCounter::new(),
+                clipboard_child: ChildProcessSlot::new(),
+                sway_child: ChildProcessSlot::new(),
+                cdn_warm: CdnWarmState::new(),
+                engine: Mutex::new(None),
+                bridge_killer: Mutex::new(None),
+                socket_guard: Mutex::new(None),
+                config_rev: AtomicU64::new(0),
+                fg_engine_waiters: AtomicUsize::new(0),
+                fg_engine_lock: Mutex::new(()),
+                fg_engine_cv: Condvar::new(),
+            }),
         }
+    }
+
+    #[inline]
+    pub(crate) fn bump_config_revision(&self) {
+        self.config_rev.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(crate) fn config_revision(&self) -> u64 {
+        self.config_rev.load(Ordering::Acquire)
+    }
+
+    /// Acquires `engine` with foreground priority so background batch chunks yield until this
+    /// interactive operation completes.
+    pub(crate) fn lock_engine_foreground<'a, 'b>(
+        &'b self,
+        engine: &'a Arc<Mutex<PobEngine>>,
+    ) -> FgEngineGuard<'a, 'b> {
+        struct PendingWaiter<'b>(&'b DaemonRuntime, bool);
+        impl Drop for PendingWaiter<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.release_fg_engine_waiter();
+                }
+            }
+        }
+        self.fg_engine_waiters.fetch_add(1, Ordering::AcqRel);
+        let mut pending = PendingWaiter(self, true);
+        let guard = crate::lock_engine(engine);
+        pending.1 = false;
+        FgEngineGuard {
+            guard: Some(guard),
+            rt: self,
+        }
+    }
+
+    fn release_fg_engine_waiter(&self) {
+        if self.fg_engine_waiters.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _guard = self
+                .fg_engine_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.fg_engine_cv.notify_all();
+        }
+    }
+
+    /// Called by background multi-chunk workers (e.g. Trade Ranker `/rank`) between chunks so any
+    /// waiting foreground `Ctrl+C` / UI action acquires `PobEngine` without starving.
+    pub(crate) fn wait_for_foreground_engine_waiters(&self) {
+        if self.fg_engine_waiters.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut guard = self
+            .fg_engine_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while self.fg_engine_waiters.load(Ordering::Acquire) > 0 && !self.shutdown.is_requested() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_guard, _) = self
+                .fg_engine_cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+        }
+    }
+
+    pub(crate) fn register_bridge_killer(&self, killer: BridgeKiller) {
+        *self.bridge_killer.lock().unwrap_or_else(|e| e.into_inner()) = Some(killer);
     }
 
     pub(crate) fn register_engine(&self, engine: Arc<Mutex<PobEngine>>, killer: BridgeKiller) {
@@ -799,16 +1132,29 @@ impl DaemonRuntime {
 
     /// Cleanly tears down all daemon children, PoB LuaJIT bridge, and control socket in exact
     /// shutdown order:
-    /// 1. Request cooperative shutdown (waking condvars + Unix `poll(2)` wake fd).
-    /// 2. Kill & reap auxiliary child processes (`swaymsg`, `wl-paste`).
+    /// 1. Request cooperative shutdown (waking condvars + Unix `poll(2)` wake fd + live sync bus).
+    /// 2. Close, kill & reap auxiliary child processes (`swaymsg`, `wl-paste`) so late spawns cannot escape.
     /// 3. Try locking `PobEngine` for up to 750 ms to call `kill_bridge()`; if contended, fall
     ///    back to PID-reuse-proof [`BridgeKiller::kill_emergency`].
     /// 4. Drop [`SocketGuard`] to unlink the Unix control socket iff `(dev, ino)` still matches.
     pub(crate) fn cleanup(&self) {
         self.shutdown.request();
-        self.sway_child.kill_and_reap();
-        self.clipboard_child.kill_and_reap();
+        self.live_sync.notify_all();
+        {
+            let _g = self
+                .fg_engine_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.fg_engine_cv.notify_all();
+        }
+        self.sway_child.close_and_kill_and_reap();
+        self.clipboard_child.close_and_kill_and_reap();
 
+        let killer_opt = self
+            .bridge_killer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let engine_opt = self
             .engine
             .lock()
@@ -820,21 +1166,22 @@ impl DaemonRuntime {
                 match engine.try_lock() {
                     Ok(mut eng) => {
                         eng.kill_bridge();
+                        if let Some(ref killer) = killer_opt {
+                            killer.shutdown_and_kill();
+                        }
                         break;
                     }
                     Err(std::sync::TryLockError::Poisoned(e)) => {
                         e.into_inner().kill_bridge();
+                        if let Some(ref killer) = killer_opt {
+                            killer.shutdown_and_kill();
+                        }
                         break;
                     }
                     Err(std::sync::TryLockError::WouldBlock) => {
                         if Instant::now() >= deadline {
-                            if let Some(killer) = self
-                                .bridge_killer
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clone()
-                            {
-                                killer.kill_emergency();
+                            if let Some(ref killer) = killer_opt {
+                                killer.shutdown_and_kill();
                             }
                             break;
                         }
@@ -842,13 +1189,8 @@ impl DaemonRuntime {
                     }
                 }
             }
-        } else if let Some(killer) = self
-            .bridge_killer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            killer.kill_emergency();
+        } else if let Some(killer) = killer_opt {
+            killer.shutdown_and_kill();
         }
 
         let _ = self
@@ -1060,5 +1402,145 @@ mod tests {
         let disp = UiDispatcher::from_sender(tx);
         disp.send(UiEvent::Hide);
         assert!(matches!(rx.try_recv(), Ok(UiEvent::Hide)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_process_slot_close_kills_active_and_rejects_late_replace() {
+        use std::process::{Command, Stdio};
+
+        let slot = ChildProcessSlot::new();
+        let first = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn first sleep child");
+        assert!(slot.replace(first), "open slot accepts initial child");
+
+        slot.close_and_kill_and_reap();
+
+        let late = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn late sleep child");
+        let late_pid = late.id();
+        assert!(
+            !slot.replace(late),
+            "closed slot must immediately kill+reap late child and return false"
+        );
+        // Reaped child must no longer exist in /proc on Linux
+        #[cfg(target_os = "linux")]
+        assert!(
+            !std::path::Path::new(&format!("/proc/{late_pid}")).exists(),
+            "late child {late_pid} must be reaped immediately"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_shutdown_request_writes_wake_fd_before_any_caller_returns() {
+        use std::io::Read as _;
+        use std::sync::Barrier;
+
+        for _ in 0..8 {
+            let sig = ShutdownSignal::new();
+            let barrier = Arc::new(Barrier::new(4));
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let s = sig.clone();
+                let b = Arc::clone(&barrier);
+                handles.push(thread::spawn(move || {
+                    b.wait();
+                    s.request();
+                    assert!(s.is_requested());
+                }));
+            }
+            for h in handles {
+                h.join().expect("shutdown requester thread joined");
+            }
+            let (read_end, _) = sig
+                .inner
+                .wake_pair
+                .as_ref()
+                .expect("unix wake_pair initialized");
+            let mut reader = read_end;
+            let mut buf = [0u8; 4];
+            let n = reader
+                .read(&mut buf)
+                .expect("wake_pair must already contain exactly 1 wake byte");
+            assert_eq!(n, 1, "expected exactly 1 wake byte written under lock");
+            assert_eq!(buf[0], 1);
+            // No duplicate wake byte should have been written by concurrent callers
+            assert!(
+                matches!(reader.read(&mut buf), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                "concurrent request() calls must not write duplicate wake bytes"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_guard_uses_symlink_metadata_and_refuses_symlinks() {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_sockguard_test_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let real_sock = dir.join("real.sock");
+        let _listener = UnixListener::bind(&real_sock).expect("bind real socket");
+
+        // Symlink pointing to a real Unix socket must be REJECTED by SocketGuard::from_bound_path
+        let link_sock = dir.join("link.sock");
+        symlink(&real_sock, &link_sock).expect("create symlink to socket");
+        assert!(
+            SocketGuard::from_bound_path(link_sock.clone()).is_none(),
+            "SocketGuard must reject symlinks via symlink_metadata"
+        );
+        assert!(
+            real_sock.exists(),
+            "real socket must remain untouched when symlink guard is rejected"
+        );
+
+        // Regular file must also be rejected
+        let reg_file = dir.join("regular.txt");
+        fs::write(&reg_file, b"hello").expect("write regular file");
+        assert!(
+            SocketGuard::from_bound_path(reg_file.clone()).is_none(),
+            "SocketGuard must reject regular files"
+        );
+
+        // Genuine socket is accepted and cleanly unlinked on drop
+        let guard = SocketGuard::from_bound_path(real_sock.clone()).expect("accept real socket");
+        drop(guard);
+        assert!(
+            !real_sock.exists(),
+            "SocketGuard drop must unlink matching bound socket"
+        );
+
+        // Swapping path with a symlink to a victim file before drop must NEVER unlink the symlink or victim
+        let sock2 = dir.join("sock2.sock");
+        let _listener2 = UnixListener::bind(&sock2).expect("bind sock2");
+        let guard2 = SocketGuard::from_bound_path(sock2.clone()).expect("accept sock2");
+        fs::remove_file(&sock2).expect("remove sock2");
+        symlink(&reg_file, &sock2).expect("swap path with symlink");
+        drop(guard2);
+        assert!(
+            fs::symlink_metadata(&sock2).is_ok(),
+            "SocketGuard drop must not unlink replaced symlink"
+        );
+        assert!(reg_file.exists(), "victim regular file must remain intact");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

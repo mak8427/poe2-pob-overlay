@@ -4,9 +4,10 @@
 //! Atlas Precursor Tablets (Breach, Delirium, Ritual, Expedition, Overseer, Precursor)
 //! and Trial of the Sekhemas Relics (Urn, Amphora, Vase, Seal, Coffer, Tapestry, Incense).
 
-use poe2_core::item_text::parse_item_header;
+use poe2_core::item_text::{parse_item_header, strip_numeric_ranges};
 use poe2_core::text::{
     contains_ascii_ci, ends_with_ascii_ci, lowercase_into, starts_with_ascii_ci,
+    strip_ascii_prefix_ci,
 };
 use poe2_core::types::ItemRarity;
 pub use poe2_core::types::{
@@ -14,7 +15,6 @@ pub use poe2_core::types::{
     TabletTier, TabletVerdict,
 };
 use poe2_price::economy::EconomySnapshot;
-use std::borrow::Cow;
 
 const RELIC_BASES: &[(&str, RelicShape)] = &[
     ("urn relic", RelicShape::Urn),
@@ -62,7 +62,7 @@ fn detect_kind_fast(raw_text: &str) -> Option<TabletRelicKind> {
         if l.starts_with("--------") {
             break;
         }
-        if let Some(cls) = strip_prefix_ci(l, "Item Class:") {
+        if let Some(cls) = strip_ascii_prefix_ci(l, "Item Class:") {
             let c = cls.trim();
             if contains_ascii_ci(c, "tablet") {
                 return Some(TabletRelicKind::PrecursorTablet);
@@ -73,7 +73,7 @@ fn detect_kind_fast(raw_text: &str) -> Option<TabletRelicKind> {
             // Explicit non-tablet/non-relic Item Class (e.g. Rings, Belts, Waystones, Jewels)
             return None;
         }
-        if strip_prefix_ci(l, "Rarity:").is_some() {
+        if strip_ascii_prefix_ci(l, "Rarity:").is_some() {
             // Never inspect Rarity value here (foil unique gear has `Rarity: Relic`!)
             continue;
         }
@@ -182,14 +182,14 @@ pub fn evaluate_tablet_or_relic(
                 corrupted = true;
                 continue;
             }
-            if let Some(rest) = strip_prefix_ci(l, "Item Level:") {
+            if let Some(rest) = strip_ascii_prefix_ci(l, "Item Level:") {
                 if let Some(v) = parse_first_positive_f64(rest) {
                     item_level = Some(v.round() as u32);
                 }
                 continue;
             }
-            if let Some(rest) =
-                strip_prefix_ci(l, "Uses Remaining:").or_else(|| strip_prefix_ci(l, "Uses:"))
+            if let Some(rest) = strip_ascii_prefix_ci(l, "Uses Remaining:")
+                .or_else(|| strip_ascii_prefix_ci(l, "Uses:"))
             {
                 if let Some(v) = parse_first_positive_f64(rest) {
                     maps_in_range = Some(v.round() as u32);
@@ -1017,14 +1017,6 @@ fn score_to_tier_verdict(score: u8, is_unique: bool) -> (TabletTier, TabletVerdi
 // Parsing Helpers
 // =============================================================================
 
-fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
-    if starts_with_ascii_ci(line, prefix) {
-        Some(&line[prefix.len()..])
-    } else {
-        None
-    }
-}
-
 fn display_name(name: &str, base: &str) -> String {
     if !name.is_empty() && !base.is_empty() && !name.eq_ignore_ascii_case(base) {
         format!("{name} ({base})")
@@ -1076,36 +1068,6 @@ fn strip_trailing_tags(line: &str) -> &str {
         }
     }
     s
-}
-
-fn strip_numeric_ranges(line: &str) -> Cow<'_, str> {
-    if !line.as_bytes().contains(&b'(') {
-        return Cow::Borrowed(line);
-    }
-    let mut out = String::with_capacity(line.len());
-    let bytes = line.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    while i < len {
-        if bytes[i] == b'('
-            && let Some(rel_end) = line[i + 1..].find(')')
-        {
-            let inner = line[i + 1..i + 1 + rel_end].trim();
-            let is_range = !inner.is_empty()
-                && inner.chars().any(|c| c.is_ascii_digit())
-                && inner
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || c == '-' || c == '.' || c == ' ');
-            if is_range {
-                i += rel_end + 2;
-                continue;
-            }
-        }
-        let ch = line[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    Cow::Owned(out)
 }
 
 fn parse_first_positive_f64(s: &str) -> Option<f64> {

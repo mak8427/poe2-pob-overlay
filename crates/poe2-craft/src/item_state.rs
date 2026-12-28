@@ -167,6 +167,30 @@ impl CraftItemState {
         cap.saturating_sub(used_s)
     }
 
+    /// Open affix slots on the item at its current rarity (`Prefix` and/or `Suffix`).
+    pub fn open_affix_slots(&self) -> Vec<AffixSlot> {
+        let mut slots = Vec::with_capacity(2);
+        if self.open_prefixes > 0 {
+            slots.push(AffixSlot::Prefix);
+        }
+        if self.open_suffixes > 0 {
+            slots.push(AffixSlot::Suffix);
+        }
+        slots
+    }
+
+    /// Open affix slots once upgraded to Rare (using `rare_open_prefixes/suffixes()`).
+    pub fn open_rare_affix_slots(&self) -> Vec<AffixSlot> {
+        let mut slots = Vec::with_capacity(2);
+        if self.rare_open_prefixes() > 0 {
+            slots.push(AffixSlot::Prefix);
+        }
+        if self.rare_open_suffixes() > 0 {
+            slots.push(AffixSlot::Suffix);
+        }
+        slots
+    }
+
     pub fn is_craftable(&self) -> bool {
         !self.corrupted
             && !self.mirrored

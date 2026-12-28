@@ -17,11 +17,13 @@ mod scorer;
 mod tests;
 
 pub(crate) use moves_exalt::catalyst_matching_tags;
+pub(crate) use prepared::unveil_3_hit_prob_scratch;
 pub use pricing::price_material_ex;
 pub(crate) use pricing::{format_cost_label, price_canon_material_ex};
 pub use probability::{
     eval_bone_unveil_prob_with_range, eval_chaos_hit_prob_with_range, filter_eligible_for_roll,
-    greater_exaltation_hit_prob_at_alpha, greater_exaltation_hit_prob_with_range,
+    greater_exaltation_hit_prob_at_alpha, greater_exaltation_hit_prob_at_alpha_with_pool,
+    greater_exaltation_hit_prob_with_range, greater_exaltation_hit_prob_with_range_with_pool,
     unveil_3_hit_prob,
 };
 pub use scorer::BuildModScorer;
@@ -36,8 +38,7 @@ use moves_chaos_annul::{
 };
 use moves_essence::{evaluate_magic_essences, evaluate_rare_perfect_essences};
 use moves_exalt::{
-    evaluate_alchemy_move, evaluate_fracture_move, evaluate_rare_exalts, open_affix_slots,
-    open_rare_affix_slots, slot_list_label,
+    evaluate_alchemy_move, evaluate_fracture_move, evaluate_rare_exalts, slot_list_label,
 };
 use prepared::{
     PreparedMod, filter_prepared_homogenising, filter_prepared_refs_for_roll,
@@ -233,7 +234,7 @@ pub(crate) fn recommend_next_moves_with_precomputed(
                 if !validate_action(item, &action, *rules_cfg).legal {
                     continue;
                 }
-                let open_slots = open_affix_slots(item);
+                let open_slots = item.open_affix_slots();
                 let filtered = filter_prepared_refs_for_roll(
                     &prepared_item_refs,
                     &existing_groups,
@@ -259,7 +260,7 @@ pub(crate) fn recommend_next_moves_with_precomputed(
             }
 
             // 2. Regal / Greater Regal / Perfect Regal (respecting true Rare caps & optional legacy Homogenising Coronation)
-            let rare_slots = open_rare_affix_slots(item);
+            let rare_slots = item.open_rare_affix_slots();
             let homog_tags = if rules_cfg.allow_legacy_standard_omens {
                 collect_item_homogenising_tags(item)
             } else {
@@ -383,10 +384,12 @@ pub(crate) fn recommend_next_moves_with_precomputed(
 
             // 2. Chaos / Greater / Perfect Chaos + Omen of Whittling (× {None, Sinistral/Dextral Erasure})
             //    + Plain/Greater/Perfect Chaos & standalone Erasure on Fractured / full-junk Rares
+            let mut post_removal_item_cache: [Option<Vec<PreparedMod<'_>>>; 8] = Default::default();
             evaluate_whittling_chaos(
                 pool,
                 item,
                 &prepared_item_refs,
+                &mut post_removal_item_cache,
                 &existing_values,
                 ilvl,
                 is_non_equip,
@@ -405,6 +408,7 @@ pub(crate) fn recommend_next_moves_with_precomputed(
                 pool,
                 item,
                 &prepared_item_refs,
+                &mut post_removal_item_cache,
                 &existing_values,
                 ilvl,
                 is_non_equip,

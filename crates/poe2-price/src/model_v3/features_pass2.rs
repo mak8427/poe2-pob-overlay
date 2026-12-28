@@ -1,20 +1,26 @@
 //! Base over-ratios, Pass 2 `RollCalibratorV3`, sparse tokens/pairs, target-encoding hashes,
-//! and `evaluate_v3_raw_mode`.
-
-use std::collections::BTreeSet;
+//! and `evaluate_v3_raw_mode` / `evaluate_v3_input_mode`.
 
 use super::features_pass1::{
-    Pass1State, canonical_cat_id, extract_pass1, ilvl_bin, normal_socket_cap_for_cat,
+    Pass1State, V3Input, canonical_cat_id, extract_pass1, ilvl_bin, normal_socket_cap_for_cat,
 };
-use super::format::{fmt_i64_stack, fnv1a_32_parts};
+use super::format::{fmt_i64_stack, fnv1a_32_continue, fnv1a_32_parts};
 use super::{N_DENSE_V2, N_ROLL_V3, N_STATIC_V3, V3EvalMode, V3Prediction, V3RawExtract, model_v3};
 
 pub fn evaluate_v3_raw_mode(raw: &V3RawExtract, mode: V3EvalMode) -> Option<V3Prediction> {
+    let input = V3Input::from_raw(raw);
+    evaluate_v3_input_mode(&input, mode)
+}
+
+pub(super) fn evaluate_v3_input_mode<S: AsRef<str>>(
+    raw: &V3Input<'_, S>,
+    mode: V3EvalMode,
+) -> Option<V3Prediction> {
     if raw.is_unique {
         return None;
     }
     let model = model_v3()?;
-    let (cat_id, cat) = canonical_cat_id(&raw.category);
+    let (cat_id, cat) = canonical_cat_id(raw.category);
     if cat_id < 0 {
         return None;
     }
@@ -34,6 +40,9 @@ pub fn evaluate_v3_raw_mode(raw: &V3RawExtract, mode: V3EvalMode) -> Option<V3Pr
         granted_skill_names,
         parsed_mods,
         exp_cnt,
+        n_pref,
+        n_suff,
+        n_ambig,
         open_aff,
         ilvl_ge81,
         belt_charms,
@@ -158,19 +167,7 @@ pub fn evaluate_v3_raw_mode(raw: &V3RawExtract, mode: V3EvalMode) -> Option<V3Pr
         0.0
     };
 
-    // Prefix / Suffix slot accounting
-    let n_pref = parsed_mods
-        .iter()
-        .filter(|m| m.gid <= 2 && m.is_p == 1 && m.is_s == 0)
-        .count();
-    let n_suff = parsed_mods
-        .iter()
-        .filter(|m| m.gid <= 2 && m.is_s == 1 && m.is_p == 0)
-        .count();
-    let n_ambig = parsed_mods
-        .iter()
-        .filter(|m| m.gid <= 2 && m.is_p == m.is_s)
-        .count();
+    // Prefix / Suffix slot accounting (pre-accumulated inline during Pass 1)
     let max_side: usize = if cat == "jewel" && rarity_code == 2 {
         2
     } else if rarity_code == 1 {
@@ -269,10 +266,16 @@ pub fn evaluate_v3_raw_mode(raw: &V3RawExtract, mode: V3EvalMode) -> Option<V3Pr
                 + (inc_max_es_pct / 15.0)
                 + 0.5 * raw.jewel_radius),
     ];
-    let mut sorted_arch = arch_scores;
-    sorted_arch.sort_by(|a, b| b.total_cmp(a));
-    let best_arch = sorted_arch[0];
-    let second_arch = sorted_arch[1];
+    let mut best_arch = f64::NEG_INFINITY;
+    let mut second_arch = f64::NEG_INFINITY;
+    for &a in &arch_scores {
+        if a > best_arch {
+            second_arch = best_arch;
+            best_arch = a;
+        } else if a > second_arch {
+            second_arch = a;
+        }
+    }
     let lse_arch = best_arch
         + arch_scores
             .iter()
@@ -281,6 +284,7 @@ pub fn evaluate_v3_raw_mode(raw: &V3RawExtract, mode: V3EvalMode) -> Option<V3Pr
             .ln();
     let cluster_coherence = max_cluster_hits / (exp_cnt.max(1) as f64);
     let clean_ratio = (exp_cnt.saturating_sub(n_dead_mods) as f64) / (exp_cnt.max(1) as f64);
+    let is_jewel = cat == "jewel";
 
     let extra_static: [f32; N_STATIC_V3 - N_DENSE_V2] = [
         // Base stats & ratios (22)
@@ -338,27 +342,27 @@ pub fn evaluate_v3_raw_mode(raw: &V3RawExtract, mode: V3EvalMode) -> Option<V3Pr
         raw.jewel_radius as f32,
         if raw.jewel_radius >= 2.0 { 1.0 } else { 0.0 },
         if raw.jewel_radius >= 3.0 { 1.0 } else { 0.0 },
-        if base_low.contains("ruby") && cat == "jewel" {
+        if is_jewel && base_low.contains("ruby") {
             1.0
         } else {
             0.0
         },
-        if base_low.contains("sapphire") && cat == "jewel" {
+        if is_jewel && base_low.contains("sapphire") {
             1.0
         } else {
             0.0
         },
-        if base_low.contains("emerald") && cat == "jewel" {
+        if is_jewel && base_low.contains("emerald") {
             1.0
         } else {
             0.0
         },
-        if base_low.contains("time-lost") && cat == "jewel" {
+        if is_jewel && base_low.contains("time-lost") {
             1.0
         } else {
             0.0
         },
-        if base_low.contains("diamond") && cat == "jewel" {
+        if is_jewel && base_low.contains("diamond") {
             1.0
         } else {
             0.0
@@ -442,9 +446,21 @@ pub fn evaluate_v3_raw_mode(raw: &V3RawExtract, mode: V3EvalMode) -> Option<V3Pr
     let oa = (open_aff as usize).min(6);
     let sk = raw.sockets.clamp(0, 4);
 
-    let mut tokens: Vec<(u32, f32)> = Vec::with_capacity(96);
-    let mut push_tok = |parts: &[&[u8]], v: f32| {
-        tokens.push((fnv1a_32_parts(parts, seed), v));
+    const TOK_STACK_CAP: usize = 224;
+    let mut tok_stack = [(0u32, 0.0f32); TOK_STACK_CAP];
+    let mut tok_len = 0usize;
+    let mut tok_heap: Vec<(u32, f32)> = Vec::new();
+    let mut push_tok_h = |h: u32, v: f32| {
+        if tok_heap.is_empty() && tok_len < TOK_STACK_CAP {
+            tok_stack[tok_len] = (h, v);
+            tok_len += 1;
+        } else {
+            if tok_heap.is_empty() {
+                tok_heap.reserve(TOK_STACK_CAP + 64);
+                tok_heap.extend_from_slice(&tok_stack[..tok_len]);
+            }
+            tok_heap.push((h, v));
+        }
     };
 
     let mut b_rar = [0u8; 24];
@@ -462,32 +478,44 @@ pub fn evaluate_v3_raw_mode(raw: &V3RawExtract, mode: V3EvalMode) -> Option<V3Pr
     let base_b = base_low.as_bytes();
 
     if !base_low.is_empty() {
-        push_tok(&[b"base::", base_b], 1.0);
-        push_tok(&[b"cb::", cat_b, b"::", base_b], 1.0);
+        push_tok_h(fnv1a_32_parts(&[b"base::", base_b], seed), 1.0);
+        push_tok_h(fnv1a_32_parts(&[b"cb::", cat_b, b"::", base_b], seed), 1.0);
     }
-    push_tok(&[b"cat::", cat_b], 1.0);
-    push_tok(&[b"cri::", cat_b, b"::", rar_b, b"::", ib_b], 1.0);
-    push_tok(&[b"cs::", cat_b, b"::", st_b], 1.0);
-    push_tok(&[b"co::", cat_b, b"::", rar_b, b"::", oa_b], 1.0);
-    push_tok(&[b"csock::", cat_b, b"::", sk_b], 1.0);
+    push_tok_h(fnv1a_32_parts(&[b"cat::", cat_b], seed), 1.0);
+    push_tok_h(
+        fnv1a_32_parts(&[b"cri::", cat_b, b"::", rar_b, b"::", ib_b], seed),
+        1.0,
+    );
+    push_tok_h(fnv1a_32_parts(&[b"cs::", cat_b, b"::", st_b], seed), 1.0);
+    push_tok_h(
+        fnv1a_32_parts(&[b"co::", cat_b, b"::", rar_b, b"::", oa_b], seed),
+        1.0,
+    );
+    push_tok_h(fnv1a_32_parts(&[b"csock::", cat_b, b"::", sk_b], seed), 1.0);
     if !raw.catalyst_type.is_empty() {
         let ct_b = raw.catalyst_type.as_bytes();
-        push_tok(&[b"catq::", ct_b], 1.0);
-        push_tok(&[b"catqc::", cat_b, b"::", ct_b], 1.0);
+        push_tok_h(fnv1a_32_parts(&[b"catq::", ct_b], seed), 1.0);
+        push_tok_h(fnv1a_32_parts(&[b"catqc::", cat_b, b"::", ct_b], seed), 1.0);
     }
     if raw.jewel_radius > 0.0 {
         let jr_b = fmt_i64_stack(raw.jewel_radius as i32 as i64, &mut b_jr);
-        push_tok(&[b"jrad::", jr_b], 1.0);
+        push_tok_h(fnv1a_32_parts(&[b"jrad::", jr_b], seed), 1.0);
     }
     for gs in &granted_skill_names {
         let gs_b = gs.as_bytes();
-        push_tok(&[b"gs::", gs_b], 1.0);
-        push_tok(&[b"cgs::", cat_b, b"::", gs_b], 1.0);
+        push_tok_h(fnv1a_32_parts(&[b"gs::", gs_b], seed), 1.0);
+        push_tok_h(fnv1a_32_parts(&[b"cgs::", cat_b, b"::", gs_b], seed), 1.0);
     }
 
-    let mut exp_pcts: Vec<f64> = Vec::with_capacity(8);
-    let mut exp_zs: Vec<f64> = Vec::with_capacity(8);
-    let mut exp_pob_r: Vec<f64> = Vec::with_capacity(8);
+    const EXP_STACK_CAP: usize = 16;
+    let mut exp_pcts_stack = [0.0f64; EXP_STACK_CAP];
+    let mut exp_pcts_len = 0usize;
+    let mut exp_pcts_heap: Vec<f64> = Vec::new();
+    let mut exp_z_sum = 0.0f64;
+    let mut exp_z_max = f64::NEG_INFINITY;
+    let mut exp_z_min = f64::INFINITY;
+    let mut exp_pob_sum = 0.0f64;
+    let mut exp_pob_max = f64::NEG_INFINITY;
     let mut frac_pct = 0.0f64;
     let mut desec_pct = 0.0f64;
     let mut imp_pct = 0.0f64;
@@ -497,10 +525,26 @@ pub fn evaluate_v3_raw_mode(raw: &V3RawExtract, mode: V3EvalMode) -> Option<V3Pr
     let mut n_brick = 0usize;
     let mut n_pob_t1 = 0usize;
     let mut n_down = 0usize;
-    let mut pair_skels: BTreeSet<&str> = BTreeSet::new();
+    // Maintain the 12 lexicographically smallest unique skeletons in sorted order on the stack.
+    let mut pair_skels = [""; 12];
+    let mut ps_len = 0usize;
+
+    // Pre-hash invariant prefixes for incremental FNV-1a continuation.
+    let h_mp = fnv1a_32_parts(&[b"mp::"], seed);
+    let h_mt = fnv1a_32_parts(&[b"mt::"], seed);
+    let h_mv = fnv1a_32_parts(&[b"mv::"], seed);
+    let h_cm_cat = fnv1a_32_parts(&[b"cm::", cat_b, b"::"], seed);
+    let h_ct_t1_cat = fnv1a_32_parts(&[b"ct::", cat_b, b"::t1::"], seed);
+    let h_ct_lo_cat = fnv1a_32_parts(&[b"ct::", cat_b, b"::lo::"], seed);
+    let h_pr = fnv1a_32_parts(&[b"pr::"], seed);
+    let h_cp_cat = fnv1a_32_parts(&[b"cp::", cat_b, b"::"], seed);
 
     const G_NAMES: [&[u8]; 6] = [b"exp", b"frac", b"desec", b"imp", b"ench", b"rune"];
     const TBIN_TAGS: [&[u8]; 4] = [b"::b0", b"::b1", b"::b2", b"::b3"];
+    let imp_pair_cat = matches!(
+        cat,
+        "accessory.belt" | "jewel" | "weapon.wand" | "weapon.sceptre"
+    );
     for m in &parsed_mods {
         let (mut pct, z) = model.roll_pct_and_z(cat, &m.skel, m.num_v);
         if m.downside {
@@ -520,37 +564,59 @@ pub fn evaluate_v3_raw_mode(raw: &V3RawExtract, mode: V3EvalMode) -> Option<V3Pr
         let skel_b = m.skel.as_bytes();
         if m.gid != 0 {
             let gname = G_NAMES[m.gid];
-            push_tok(&[b"sp::", gname, b"::", skel_b], 1.0);
+            push_tok_h(fnv1a_32_parts(&[b"sp::", gname, b"::", skel_b], seed), 1.0);
             if (m.gid == 1 || m.gid == 2) && tbin >= 2 {
-                push_tok(&[b"sp::", gname, b"::hi::", skel_b], 1.0);
+                push_tok_h(
+                    fnv1a_32_parts(&[b"sp::", gname, b"::hi::", skel_b], seed),
+                    1.0,
+                );
             }
         }
-        push_tok(&[b"mp::", skel_b], 1.0);
-        push_tok(&[b"mt::", skel_b, TBIN_TAGS[tbin as usize]], 1.0);
+        push_tok_h(fnv1a_32_continue(h_mp, skel_b), 1.0);
+        push_tok_h(
+            fnv1a_32_continue(fnv1a_32_continue(h_mt, skel_b), TBIN_TAGS[tbin as usize]),
+            1.0,
+        );
         if m.num_v > 0.0 {
-            push_tok(&[b"mv::", skel_b], pct as f32);
+            push_tok_h(fnv1a_32_continue(h_mv, skel_b), pct as f32);
         }
-        push_tok(&[b"cm::", cat_b, b"::", skel_b], 1.0);
+        push_tok_h(fnv1a_32_continue(h_cm_cat, skel_b), 1.0);
         if tbin == 3 {
-            push_tok(&[b"ct::", cat_b, b"::t1::", skel_b], 1.0);
+            push_tok_h(fnv1a_32_continue(h_ct_t1_cat, skel_b), 1.0);
         } else if tbin == 0 {
-            push_tok(&[b"ct::", cat_b, b"::lo::", skel_b], 1.0);
+            push_tok_h(fnv1a_32_continue(h_ct_lo_cat, skel_b), 1.0);
         }
 
-        if matches!(m.gid, 0 | 1 | 2 | 4 | 5)
-            || (m.gid == 3
-                && matches!(
-                    cat,
-                    "accessory.belt" | "jewel" | "weapon.wand" | "weapon.sceptre"
-                ))
-        {
-            pair_skels.insert(&m.skel);
+        if matches!(m.gid, 0 | 1 | 2 | 4 | 5) || (m.gid == 3 && imp_pair_cat) {
+            let s = m.skel.as_str();
+            if let Err(pos) = pair_skels[..ps_len].binary_search(&s) {
+                if ps_len < 12 {
+                    pair_skels.copy_within(pos..ps_len, pos + 1);
+                    pair_skels[pos] = s;
+                    ps_len += 1;
+                } else if pos < 12 {
+                    pair_skels.copy_within(pos..11, pos + 1);
+                    pair_skels[pos] = s;
+                }
+            }
         }
 
         if m.gid <= 2 {
-            exp_pcts.push(pct);
-            exp_zs.push(z);
-            exp_pob_r.push(m.pob_ratio);
+            if exp_pcts_heap.is_empty() && exp_pcts_len < EXP_STACK_CAP {
+                exp_pcts_stack[exp_pcts_len] = pct;
+                exp_pcts_len += 1;
+            } else {
+                if exp_pcts_heap.is_empty() {
+                    exp_pcts_heap.reserve(EXP_STACK_CAP + 8);
+                    exp_pcts_heap.extend_from_slice(&exp_pcts_stack[..exp_pcts_len]);
+                }
+                exp_pcts_heap.push(pct);
+            }
+            exp_z_sum += z;
+            exp_z_max = exp_z_max.max(z);
+            exp_z_min = exp_z_min.min(z);
+            exp_pob_sum += m.pob_ratio;
+            exp_pob_max = exp_pob_max.max(m.pob_ratio);
             if pct >= 0.88 {
                 n_t1 += 1;
             } else if pct >= 0.70 {
@@ -574,17 +640,24 @@ pub fn evaluate_v3_raw_mode(raw: &V3RawExtract, mode: V3EvalMode) -> Option<V3Pr
         }
     }
 
-    let uniq_ps: Vec<&str> = pair_skels.into_iter().take(12).collect();
-    if uniq_ps.len() >= 2 {
-        for a_i in 0..uniq_ps.len() {
-            let sa_b = uniq_ps[a_i].as_bytes();
-            for &sb in &uniq_ps[a_i + 1..] {
+    if ps_len >= 2 {
+        for a_i in 0..ps_len {
+            let sa_b = pair_skels[a_i].as_bytes();
+            let h_pr_a = fnv1a_32_continue(fnv1a_32_continue(h_pr, sa_b), b"|");
+            let h_cp_a = fnv1a_32_continue(fnv1a_32_continue(h_cp_cat, sa_b), b"|");
+            for &sb in &pair_skels[a_i + 1..ps_len] {
                 let sb_b = sb.as_bytes();
-                push_tok(&[b"pr::", sa_b, b"|", sb_b], 1.0);
-                push_tok(&[b"cp::", cat_b, b"::", sa_b, b"|", sb_b], 1.0);
+                push_tok_h(fnv1a_32_continue(h_pr_a, sb_b), 1.0);
+                push_tok_h(fnv1a_32_continue(h_cp_a, sb_b), 1.0);
             }
         }
     }
+
+    let exp_pcts_slice: &mut [f64] = if !exp_pcts_heap.is_empty() {
+        &mut exp_pcts_heap
+    } else {
+        &mut exp_pcts_stack[..exp_pcts_len]
+    };
 
     let (
         mean_p,
@@ -603,33 +676,34 @@ pub fn evaluate_v3_raw_mode(raw: &V3RawExtract, mode: V3EvalMode) -> Option<V3Pr
         hi_ratio,
         brick_ratio,
         prod_top3,
-    ) = if !exp_pcts.is_empty() {
-        exp_pcts.sort_by(|a, b| b.total_cmp(a));
-        let n_exp = exp_pcts.len() as f64;
-        let mp = exp_pcts.iter().sum::<f64>() / n_exp;
-        let vp = exp_pcts.iter().map(|&v| (v - mp) * (v - mp)).sum::<f64>() / n_exp;
+    ) = if !exp_pcts_slice.is_empty() {
+        exp_pcts_slice.sort_unstable_by(|a, b| b.total_cmp(a));
+        let n_exp = exp_pcts_slice.len() as f64;
+        let mp = exp_pcts_slice.iter().sum::<f64>() / n_exp;
+        let vp = exp_pcts_slice
+            .iter()
+            .map(|&v| (v - mp) * (v - mp))
+            .sum::<f64>()
+            / n_exp;
         let sp = vp.sqrt();
-        let mxp = exp_pcts[0];
-        let mnp = *exp_pcts.last().unwrap();
-        let k2 = exp_pcts.len().min(2);
-        let k3 = exp_pcts.len().min(3);
-        let k4 = exp_pcts.len().min(4);
-        let t2p = exp_pcts[..k2].iter().sum::<f64>() / (k2 as f64);
-        let t3p = exp_pcts[..k3].iter().sum::<f64>() / (k3 as f64);
-        let t4p = exp_pcts[..k4].iter().sum::<f64>() / (k4 as f64);
-        let mz = exp_zs.iter().sum::<f64>() / n_exp;
-        let mxz = exp_zs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let mnz = exp_zs.iter().copied().fold(f64::INFINITY, f64::min);
-        let pm = exp_pob_r.iter().sum::<f64>() / n_exp;
-        let pmx = exp_pob_r.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let pt3 = exp_pcts[0]
-            * (if exp_pcts.len() >= 2 {
-                exp_pcts[1]
+        let mxp = exp_pcts_slice[0];
+        let mnp = exp_pcts_slice[exp_pcts_slice.len() - 1];
+        let k2 = exp_pcts_slice.len().min(2);
+        let k3 = exp_pcts_slice.len().min(3);
+        let k4 = exp_pcts_slice.len().min(4);
+        let t2p = exp_pcts_slice[..k2].iter().sum::<f64>() / (k2 as f64);
+        let t3p = exp_pcts_slice[..k3].iter().sum::<f64>() / (k3 as f64);
+        let t4p = exp_pcts_slice[..k4].iter().sum::<f64>() / (k4 as f64);
+        let mz = exp_z_sum / n_exp;
+        let pm = exp_pob_sum / n_exp;
+        let pt3 = exp_pcts_slice[0]
+            * (if exp_pcts_slice.len() >= 2 {
+                exp_pcts_slice[1]
             } else {
                 0.5
             })
-            * (if exp_pcts.len() >= 3 {
-                exp_pcts[2]
+            * (if exp_pcts_slice.len() >= 3 {
+                exp_pcts_slice[2]
             } else {
                 0.5
             });
@@ -642,10 +716,10 @@ pub fn evaluate_v3_raw_mode(raw: &V3RawExtract, mode: V3EvalMode) -> Option<V3Pr
             t3p,
             t4p,
             mz,
-            mxz,
-            mnz,
+            exp_z_max,
+            exp_z_min,
             pm,
-            pmx,
+            exp_pob_max,
             (n_t1 as f64) / n_exp,
             ((n_t1 + n_t2) as f64) / n_exp,
             (n_brick as f64) / n_exp,
@@ -660,7 +734,10 @@ pub fn evaluate_v3_raw_mode(raw: &V3RawExtract, mode: V3EvalMode) -> Option<V3Pr
     let mut b_t1 = [0u8; 24];
     let mut b_t1b = [0u8; 24];
     let t1_b = fmt_i64_stack(n_t1.min(4) as i64, &mut b_t1);
-    push_tok(&[b"ct1::", cat_b, b"::", rar_b, b"::", t1_b], 1.0);
+    push_tok_h(
+        fnv1a_32_parts(&[b"ct1::", cat_b, b"::", rar_b, b"::", t1_b], seed),
+        1.0,
+    );
     let cluster_coh = dense_static[204] as f64;
     let roll_dense: [f32; N_ROLL_V3] = [
         n_t1 as f32,
@@ -725,5 +802,11 @@ pub fn evaluate_v3_raw_mode(raw: &V3RawExtract, mode: V3EvalMode) -> Option<V3Pr
         },
     ];
 
-    Some(model.predict(&dense_static, &roll_dense, &tokens, &te_hashes, mode))
+    let tokens_slice: &[(u32, f32)] = if !tok_heap.is_empty() {
+        &tok_heap
+    } else {
+        &tok_stack[..tok_len]
+    };
+
+    Some(model.predict(&dense_static, &roll_dense, tokens_slice, &te_hashes, mode))
 }

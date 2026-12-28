@@ -1,12 +1,12 @@
 use poe2_core::affix::is_property_line;
 pub use poe2_core::item_text::parse_item_header;
-use poe2_core::item_text::{clean_mod_line_fast, strip_ascii_suffix_ci};
+use poe2_core::item_text::{clean_mod_line_fast, parse_item_header_slices, strip_ascii_suffix_ci};
 use poe2_core::text::{
     contains_ascii_ci, ends_with_ascii_ci, lowercase_into, strip_ascii_prefix_ci,
 };
 #[cfg(test)]
-use poe2_core::types::ItemRarity;
-use poe2_core::types::{ItemHeader, ItemMeta, ItemProps};
+use poe2_core::types::{ItemHeader, ItemRarity};
+use poe2_core::types::{ItemMeta, ItemProps};
 use std::borrow::Cow;
 
 fn is_non_equippable_class(item_class: &str) -> bool {
@@ -265,7 +265,7 @@ pub(crate) fn parse_clipboard_item_extras(item_text: &str) -> ClipboardItemExtra
         }
     }
     out.est_runes = if out.sockets > 0 && rune_lines > 0 {
-        estimate_used_rune_sockets_with_header(item_text, out.sockets, None)
+        estimate_used_rune_sockets(item_text, out.sockets)
     } else {
         rune_lines
     };
@@ -492,20 +492,23 @@ fn has_whole_phrase_ci(haystack: &str, phrase_lower: &str) -> bool {
     false
 }
 
-fn infer_potential_class(raw_text: &str, header: &ItemHeader) -> Option<PotentialClass> {
-    if !header.item_class.is_empty() {
-        return classify_potential_item(&header.item_class);
+fn infer_potential_class_from_parts(
+    item_class: &str,
+    name: &str,
+    base: &str,
+    has_phys_dmg: bool,
+    has_weapon_prop: bool,
+    has_armour_prop: bool,
+) -> Option<PotentialClass> {
+    if !item_class.is_empty() {
+        return classify_potential_item(item_class);
     }
 
     // Fallback when `Item Class:` is absent (e.g., Trade Page Ranker scrapes):
     // inspect base name and native property lines using whole-word exclusion matching
     // so names like "Dualstring Bow", "Ringmail", "Flaring", or "Wandering" are never
     // falsely rejected as Rings/Wands.
-    let base_src = if !header.base.is_empty() {
-        header.base.as_str()
-    } else {
-        header.name.as_str()
-    };
+    let base_src = if !base.is_empty() { base } else { name };
     const EXCLUDED_BASE_PHRASES: &[&str] = &[
         "staff",
         "staves",
@@ -549,28 +552,6 @@ fn infer_potential_class(raw_text: &str, header: &ItemHeader) -> Option<Potentia
         return Some(cls);
     }
 
-    let mut has_phys_dmg = false;
-    let mut has_weapon_prop = false;
-    let mut has_armour_prop = false;
-    for raw in raw_text.lines() {
-        let l = raw.trim();
-        if strip_ascii_prefix_ci(l, "Physical Damage:").is_some() {
-            has_phys_dmg = true;
-        } else if strip_ascii_prefix_ci(l, "Attacks per Second:").is_some()
-            || strip_ascii_prefix_ci(l, "Critical Hit Chance:").is_some()
-            || strip_ascii_prefix_ci(l, "Weapon Range:").is_some()
-        {
-            has_weapon_prop = true;
-        } else if strip_ascii_prefix_ci(l, "Armour:").is_some()
-            || strip_ascii_prefix_ci(l, "Evasion Rating:").is_some()
-            || strip_ascii_prefix_ci(l, "Evasion:").is_some()
-            || strip_ascii_prefix_ci(l, "Energy Shield:").is_some()
-            || strip_ascii_prefix_ci(l, "Block Chance:").is_some()
-            || strip_ascii_prefix_ci(l, "Chance to Block:").is_some()
-        {
-            has_armour_prop = true;
-        }
-    }
     if has_phys_dmg && has_weapon_prop {
         return Some(PotentialClass::MartialWeapon);
     }
@@ -618,6 +599,42 @@ fn infer_potential_class(raw_text: &str, header: &ItemHeader) -> Option<Potentia
     None
 }
 
+#[cfg(test)]
+fn infer_potential_class(raw_text: &str, header: &ItemHeader) -> Option<PotentialClass> {
+    let mut has_phys_dmg = false;
+    let mut has_weapon_prop = false;
+    let mut has_armour_prop = false;
+    if header.item_class.is_empty() {
+        for raw in raw_text.lines() {
+            let l = raw.trim();
+            if strip_ascii_prefix_ci(l, "Physical Damage:").is_some() {
+                has_phys_dmg = true;
+            } else if strip_ascii_prefix_ci(l, "Attacks per Second:").is_some()
+                || strip_ascii_prefix_ci(l, "Critical Hit Chance:").is_some()
+                || strip_ascii_prefix_ci(l, "Weapon Range:").is_some()
+            {
+                has_weapon_prop = true;
+            } else if strip_ascii_prefix_ci(l, "Armour:").is_some()
+                || strip_ascii_prefix_ci(l, "Evasion Rating:").is_some()
+                || strip_ascii_prefix_ci(l, "Evasion:").is_some()
+                || strip_ascii_prefix_ci(l, "Energy Shield:").is_some()
+                || strip_ascii_prefix_ci(l, "Block Chance:").is_some()
+                || strip_ascii_prefix_ci(l, "Chance to Block:").is_some()
+            {
+                has_armour_prop = true;
+            }
+        }
+    }
+    infer_potential_class_from_parts(
+        &header.item_class,
+        &header.name,
+        &header.base,
+        has_phys_dmg,
+        has_weapon_prop,
+        has_armour_prop,
+    )
+}
+
 fn parse_range_upper_f64(s: &str) -> Option<f64> {
     let (_, rest) = s.split_once(" to ")?;
     parse_leading_f64(rest)
@@ -631,21 +648,13 @@ enum RuneSlotContext {
     Unknown,
 }
 
-fn infer_rune_slot_context(raw_text: &str, header_opt: Option<&ItemHeader>) -> RuneSlotContext {
-    let owned_header;
-    let header = match header_opt {
-        Some(h) => h,
-        None => {
-            owned_header = parse_item_header(raw_text);
-            &owned_header
-        }
-    };
-    let cls = header.item_class.as_str();
-    let base_src = if !header.base.is_empty() {
-        header.base.as_str()
-    } else {
-        header.name.as_str()
-    };
+fn infer_rune_slot_context_from_parts(
+    cls: &str,
+    name: &str,
+    base: &str,
+    pot_class: Option<PotentialClass>,
+) -> RuneSlotContext {
+    let base_src = if !base.is_empty() { base } else { name };
 
     if !cls.is_empty() {
         if contains_ascii_ci(cls, "quartersta") || contains_ascii_ci(cls, "warsta") {
@@ -670,7 +679,7 @@ fn infer_rune_slot_context(raw_text: &str, header_opt: Option<&ItemHeader>) -> R
         return RuneSlotContext::CasterWeapon;
     }
 
-    match infer_potential_class(raw_text, header) {
+    match pot_class {
         Some(PotentialClass::ArmourOrOffhand) => RuneSlotContext::Armour,
         Some(PotentialClass::MartialWeapon) => RuneSlotContext::MartialWeapon,
         None => RuneSlotContext::Unknown,
@@ -765,49 +774,71 @@ fn single_rune_cap(low: &str, ctx: RuneSlotContext) -> Option<(f64, bool)> {
     None
 }
 
-/// Estimates how many sockets are currently occupied by `(rune)` lines.
-/// Accounts for PoE 2 combining identical runes onto a single summed line
-/// (e.g. `40% increased Physical Damage (rune)` or `24% to Fire Resistance (rune)` occupies 2 sockets).
 #[cfg(test)]
-fn estimate_used_rune_sockets(raw_text: &str, total_sockets: i64) -> i64 {
-    estimate_used_rune_sockets_with_header(raw_text, total_sockets, None)
+fn infer_rune_slot_context(raw_text: &str, header_opt: Option<&ItemHeader>) -> RuneSlotContext {
+    let owned_header;
+    let header = match header_opt {
+        Some(h) => h,
+        None => {
+            owned_header = parse_item_header(raw_text);
+            &owned_header
+        }
+    };
+    let pot_class = infer_potential_class(raw_text, header);
+    infer_rune_slot_context_from_parts(&header.item_class, &header.name, &header.base, pot_class)
 }
 
-fn estimate_used_rune_sockets_with_header(
+fn infer_potential_class_slices(
     raw_text: &str,
+    item_class: &str,
+    name: &str,
+    base: &str,
+) -> Option<PotentialClass> {
+    let mut has_phys_dmg = false;
+    let mut has_weapon_prop = false;
+    let mut has_armour_prop = false;
+    if item_class.is_empty() {
+        for raw in raw_text.lines() {
+            let l = raw.trim();
+            if strip_ascii_prefix_ci(l, "Physical Damage:").is_some() {
+                has_phys_dmg = true;
+            } else if strip_ascii_prefix_ci(l, "Attacks per Second:").is_some()
+                || strip_ascii_prefix_ci(l, "Critical Hit Chance:").is_some()
+                || strip_ascii_prefix_ci(l, "Weapon Range:").is_some()
+            {
+                has_weapon_prop = true;
+            } else if strip_ascii_prefix_ci(l, "Armour:").is_some()
+                || strip_ascii_prefix_ci(l, "Evasion Rating:").is_some()
+                || strip_ascii_prefix_ci(l, "Evasion:").is_some()
+                || strip_ascii_prefix_ci(l, "Energy Shield:").is_some()
+                || strip_ascii_prefix_ci(l, "Block Chance:").is_some()
+                || strip_ascii_prefix_ci(l, "Chance to Block:").is_some()
+            {
+                has_armour_prop = true;
+            }
+        }
+    }
+    infer_potential_class_from_parts(
+        item_class,
+        name,
+        base,
+        has_phys_dmg,
+        has_weapon_prop,
+        has_armour_prop,
+    )
+}
+
+fn count_used_runes_from_lines(
+    rune_lines: &[&str],
     total_sockets: i64,
-    header_opt: Option<&ItemHeader>,
+    ctx: RuneSlotContext,
 ) -> i64 {
-    if total_sockets <= 0 {
+    if total_sockets <= 0 || rune_lines.is_empty() {
         return 0;
     }
-    let mut ctx_opt: Option<RuneSlotContext> = None;
-    let mut low_buf = String::new();
+    let mut low_buf = String::with_capacity(64);
     let mut used = 0i64;
-    let mut in_bonded = false;
-    for raw in raw_text.lines() {
-        let l = raw.trim();
-        if strip_ascii_prefix_ci(l, "Note:").is_some() {
-            break;
-        }
-        if l.starts_with("--------") || l.is_empty() {
-            in_bonded = false;
-            continue;
-        }
-        if strip_ascii_prefix_ci(l, "Bonded:").is_some() {
-            in_bonded = !ends_with_ascii_ci(l, "(rune)");
-            continue;
-        }
-        if in_bonded {
-            if ends_with_ascii_ci(l, "(rune)") {
-                in_bonded = false;
-            }
-            continue;
-        }
-        if !ends_with_ascii_ci(l, "(rune)") {
-            continue;
-        }
-        let ctx = *ctx_opt.get_or_insert_with(|| infer_rune_slot_context(raw_text, header_opt));
+    for &l in rune_lines {
         lowercase_into(l, &mut low_buf);
         let count = if let Some((cap, use_upper)) = single_rune_cap(&low_buf, ctx) {
             let val = if use_upper {
@@ -828,6 +859,44 @@ fn estimate_used_rune_sockets_with_header(
         used = used.saturating_add(count).min(total_sockets);
     }
     used.min(total_sockets)
+}
+
+/// Estimates how many sockets are currently occupied by `(rune)` lines.
+/// Accounts for PoE 2 combining identical runes onto a single summed line
+/// (e.g. `40% increased Physical Damage (rune)` or `24% to Fire Resistance (rune)` occupies 2 sockets).
+fn estimate_used_rune_sockets(raw_text: &str, total_sockets: i64) -> i64 {
+    if total_sockets <= 0 {
+        return 0;
+    }
+    let (item_class, _, name, base) = parse_item_header_slices(raw_text);
+    let pot_class = infer_potential_class_slices(raw_text, item_class, name, base);
+    let ctx = infer_rune_slot_context_from_parts(item_class, name, base, pot_class);
+    let mut rune_lines = Vec::new();
+    let mut in_bonded = false;
+    for raw in raw_text.lines() {
+        let l = raw.trim();
+        if strip_ascii_prefix_ci(l, "Note:").is_some() {
+            break;
+        }
+        if l.starts_with("--------") || l.is_empty() {
+            in_bonded = false;
+            continue;
+        }
+        if strip_ascii_prefix_ci(l, "Bonded:").is_some() {
+            in_bonded = !ends_with_ascii_ci(l, "(rune)");
+            continue;
+        }
+        if in_bonded {
+            if ends_with_ascii_ci(l, "(rune)") {
+                in_bonded = false;
+            }
+            continue;
+        }
+        if ends_with_ascii_ci(l, "(rune)") {
+            rune_lines.push(l);
+        }
+    }
+    count_used_runes_from_lines(&rune_lines, total_sockets, ctx)
 }
 
 /// Normalizes an uncorrupted weapon, shield, buckler, focus, or armour piece to its
@@ -874,44 +943,108 @@ pub(crate) fn normalize_item_potential_with_runes(
     char_level: Option<u32>,
     known_used_runes: Option<i64>,
 ) -> Option<(String, String)> {
-    if is_unidentified_item(raw_text) {
+    normalize_item_potential_with_runes_detailed(raw_text, char_level, known_used_runes)
+        .map(|(text, label, _)| (text, label))
+}
+
+/// Single-pass potential normalizer that also returns the assumed `used_runes` count so
+/// `compare_item_raw` can evaluate Q0 + Q20 in a single Lua RPC and verify exact runeCount match.
+pub(crate) fn normalize_item_potential_with_runes_detailed(
+    raw_text: &str,
+    char_level: Option<u32>,
+    known_used_runes: Option<i64>,
+) -> Option<(String, String, i64)> {
+    let (item_class, _rarity, name, base) = parse_item_header_slices(raw_text);
+    if !item_class.is_empty() && classify_potential_item(item_class).is_none() {
         return None;
     }
-    let header = parse_item_header(raw_text);
-    let pot_class = infer_potential_class(raw_text, &header)?;
 
-    let mut corrupted = false;
+    let need_prop_scan = item_class.is_empty();
+    let need_rune_scan = known_used_runes.is_none();
     let mut quality: i64 = 0;
     let mut sockets: i64 = 0;
+    let mut has_phys_dmg = false;
+    let mut has_weapon_prop = false;
+    let mut has_armour_prop = false;
+    let mut in_bonded = false;
+    let mut rune_lines: Vec<&str> = Vec::new();
 
     for raw in raw_text.lines() {
         let l = raw.trim();
         if strip_ascii_prefix_ci(l, "Note:").is_some() {
             break;
         }
-        if l.eq_ignore_ascii_case("corrupted")
+        if l.starts_with("--------") || l.is_empty() {
+            in_bonded = false;
+            continue;
+        }
+        if l == "Unidentified"
+            || l.eq_ignore_ascii_case("corrupted")
             || l.eq_ignore_ascii_case("twice corrupted")
             || l.eq_ignore_ascii_case("mirrored")
             || l.eq_ignore_ascii_case("sanctified")
         {
-            corrupted = true;
-        } else if let Some(rest) = strip_ascii_prefix_ci(l, "Quality:")
-            && let Some(q) = parse_leading_f64(rest)
-        {
-            quality = q.round() as i64;
-        } else if let Some(rest) = strip_ascii_prefix_ci(l, "Sockets:") {
+            return None;
+        }
+        if let Some(rest) = strip_ascii_prefix_ci(l, "Quality:") {
+            if let Some(q) = parse_leading_f64(rest) {
+                quality = q.round() as i64;
+            }
+            continue;
+        }
+        if let Some(rest) = strip_ascii_prefix_ci(l, "Sockets:") {
             sockets = sockets.max(count_rune_sockets(rest));
+            continue;
+        }
+        if need_prop_scan {
+            if strip_ascii_prefix_ci(l, "Physical Damage:").is_some() {
+                has_phys_dmg = true;
+            } else if strip_ascii_prefix_ci(l, "Attacks per Second:").is_some()
+                || strip_ascii_prefix_ci(l, "Critical Hit Chance:").is_some()
+                || strip_ascii_prefix_ci(l, "Weapon Range:").is_some()
+            {
+                has_weapon_prop = true;
+            } else if strip_ascii_prefix_ci(l, "Armour:").is_some()
+                || strip_ascii_prefix_ci(l, "Evasion Rating:").is_some()
+                || strip_ascii_prefix_ci(l, "Evasion:").is_some()
+                || strip_ascii_prefix_ci(l, "Energy Shield:").is_some()
+                || strip_ascii_prefix_ci(l, "Block Chance:").is_some()
+                || strip_ascii_prefix_ci(l, "Chance to Block:").is_some()
+            {
+                has_armour_prop = true;
+            }
+        }
+        if need_rune_scan {
+            if strip_ascii_prefix_ci(l, "Bonded:").is_some() {
+                in_bonded = !ends_with_ascii_ci(l, "(rune)");
+                continue;
+            }
+            if in_bonded {
+                if ends_with_ascii_ci(l, "(rune)") {
+                    in_bonded = false;
+                }
+                continue;
+            }
+            if ends_with_ascii_ci(l, "(rune)") {
+                rune_lines.push(l);
+            }
         }
     }
 
-    if corrupted {
-        return None;
-    }
+    let pot_class = infer_potential_class_from_parts(
+        item_class,
+        name,
+        base,
+        has_phys_dmg,
+        has_weapon_prop,
+        has_armour_prop,
+    )?;
 
     let used_runes = known_used_runes
         .map(|u| u.clamp(0, sockets))
         .unwrap_or_else(|| {
-            estimate_used_rune_sockets_with_header(raw_text, sockets, Some(&header))
+            let ctx = infer_rune_slot_context_from_parts(item_class, name, base, Some(pot_class));
+            count_used_runes_from_lines(&rune_lines, sockets, ctx)
         });
     let empty_sockets = (sockets - used_runes).max(0);
     let needs_q20 = quality < 20;
@@ -1052,7 +1185,7 @@ pub(crate) fn normalize_item_potential_with_runes(
         }
         out.push_str(line);
     }
-    Some((out, label))
+    Some((out, label, used_runes))
 }
 
 #[cfg(test)]

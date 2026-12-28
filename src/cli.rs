@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::env;
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -97,19 +97,7 @@ pub(crate) fn run_sync_unlocked(
 }
 
 fn current_uid() -> u32 {
-    if let Ok(meta) = fs::metadata("/proc/self") {
-        return meta.uid();
-    }
-    if let Some(uid) = env::var("UID").ok().and_then(|s| s.parse::<u32>().ok()) {
-        return uid;
-    }
-    Command::new("id")
-        .arg("-u")
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0)
+    poe2_core::platform::current_euid()
 }
 
 pub(crate) fn runtime_sock_path() -> PathBuf {
@@ -133,6 +121,16 @@ fn verify_sock_dir_owned(parent: &Path) -> std::io::Result<()> {
             format!("socket dir {:?} is not owned by current user", parent),
         ));
     }
+    if meta.mode() & 0o077 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "socket dir {:?} has unsafe mode {:o} (expected 0700)",
+                parent,
+                meta.mode() & 0o7777
+            ),
+        ));
+    }
     Ok(())
 }
 
@@ -147,7 +145,19 @@ pub(crate) fn prepare_sock_dir(sock_path: &Path) -> std::io::Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
-        verify_sock_dir_owned(parent)?;
+        let meta = fs::symlink_metadata(parent)?;
+        if !meta.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("refusing to use non-directory socket dir {:?}", parent),
+            ));
+        }
+        if meta.uid() != current_uid() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("socket dir {:?} is not owned by current user", parent),
+            ));
+        }
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
     } else if !parent.exists() {
         fs::DirBuilder::new()
@@ -155,6 +165,7 @@ pub(crate) fn prepare_sock_dir(sock_path: &Path) -> std::io::Result<()> {
             .mode(0o700)
             .create(parent)?;
     }
+    verify_sock_dir_owned(parent)?;
     Ok(())
 }
 
@@ -174,8 +185,7 @@ impl DaemonRpcError {
 
 fn send_daemon_rpc(payload: Value) -> Result<Value, DaemonRpcError> {
     let sock_path = runtime_sock_path();
-    let using_tmp_fallback = env::var_os("XDG_RUNTIME_DIR").is_none_or(|v| v.is_empty());
-    if using_tmp_fallback && let Some(parent) = sock_path.parent() {
+    if let Some(parent) = sock_path.parent() {
         match verify_sock_dir_owned(parent) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -190,7 +200,9 @@ fn send_daemon_rpc(payload: Value) -> Result<Value, DaemonRpcError> {
             }
         }
         if let Ok(sm) = fs::symlink_metadata(&sock_path)
-            && (sm.file_type().is_symlink() || sm.uid() != current_uid())
+            && (sm.file_type().is_symlink()
+                || !sm.file_type().is_socket()
+                || sm.uid() != current_uid())
         {
             return Err(DaemonRpcError::Other(format!(
                 "Refusing to connect to unsafe socket {:?}",
@@ -419,6 +431,7 @@ pub(crate) fn handle_ui_set_guide_source(
                 "Paste a guide URL, PoB share code, or local .xml/.build path first.".to_string(),
             ),
             stage_manual: None,
+            generation: None,
         });
         return;
     }
@@ -429,6 +442,7 @@ pub(crate) fn handle_ui_set_guide_source(
         status: Some("⏳ Loading guide…".to_string()),
         error: None,
         stage_manual: Some(false),
+        generation: None,
     });
 
     let build_name = lock_engine(engine).active_build_name();
@@ -439,6 +453,7 @@ pub(crate) fn handle_ui_set_guide_source(
             status: None,
             error: Some(format!("Failed to save guide to config.toml: {e}")),
             stage_manual: None,
+            generation: None,
         });
         return;
     }
@@ -476,6 +491,7 @@ pub(crate) fn handle_ui_set_guide_source(
             candidate_raw,
             stage_manual: Some(false),
             refreshed: refreshed.map(Box::new),
+            generation: None,
         });
     } else {
         // Explicit user submit bypasses failure cooldown so invalid URLs/files always show their exact error!
@@ -1232,5 +1248,27 @@ mod tests {
         )
         .expect("explicit set-guide succeeds");
         assert_eq!(target2, "Stormweaver");
+    }
+
+    #[test]
+    fn verify_sock_dir_owned_rejects_group_or_world_accessible_modes() {
+        let seq = CLI_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("poe2_sockdir_perm_{}_{}", std::process::id(), seq));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp sock dir");
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        assert!(
+            verify_sock_dir_owned(&dir).is_err(),
+            "0755 socket dir must be rejected"
+        );
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+        assert!(
+            verify_sock_dir_owned(&dir).is_ok(),
+            "0700 owned socket dir must be accepted"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

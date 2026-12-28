@@ -13,25 +13,12 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 const CRAFT_POOL_ONESHOT_TIMEOUT_SECS: u64 = 30;
 
 impl PobEngine {
-    /// Exports PoB 2's craft mod/essence/bloodmarked/liquid-emotion pool as raw JSON bytes,
-    /// backed by an atomic versioned disk cache at `~/.cache/poe2-pob-overlay/craft_pool_<hash>.json`.
-    ///
-    /// On a cold cache miss, spawns an ephemeral one-shot `luajit pob_bridge.lua --export-craft-pool`
-    /// process (~18 MiB peak, exits immediately with 0 MiB retained in the long-lived daemon!),
-    /// falling back to the bridge RPC only if the one-shot process cannot run. Validates cached
-    /// files so corrupt/empty `{}` caches automatically regenerate, and returns raw UTF-8 JSON
-    /// bytes so callers can deserialize directly into `CraftPoolExport` without a `serde_json::Value`
-    /// DOM spike.
-    #[allow(dead_code)]
-    pub fn load_or_export_craft_pool_bytes(&mut self) -> Result<Vec<u8>, PobError> {
-        let cache_root = poe2_core::config::cache_dir();
-        self.load_or_export_craft_pool_bytes_in(&cache_root)
-    }
-
+    #[cfg(test)]
     fn run_oneshot_export_craft_pool(&self) -> Result<Vec<u8>, PobError> {
         self.craft_pool_export_spec().run_oneshot_export()
     }
 
+    #[cfg(test)]
     pub(super) fn load_or_export_craft_pool_bytes_in(
         &mut self,
         cache_root: &Path,
@@ -52,13 +39,10 @@ impl PobEngine {
         let bytes = match self.run_oneshot_export_craft_pool() {
             Ok(raw) => raw,
             Err(oneshot_err) => {
-                let val = self
-                    .rpc("export_craft_pool", json!({}))
-                    .map_err(|rpc_err| {
-                        PobError::Invalid(format!(
-                            "craft pool export failed (one-shot: {oneshot_err}): {rpc_err}"
-                        ))
-                    })?;
+                eprintln!(
+                    "Warning: one-shot craft pool export failed ({oneshot_err}); falling back to bridge RPC"
+                );
+                let val = self.rpc("export_craft_pool", json!({}))?;
                 serde_json::to_vec(&val)?
             }
         };
@@ -75,13 +59,11 @@ impl PobEngine {
     /// Exports PoB 2's craft pool directly via the live bridge RPC (skipping the one-shot
     /// subprocess path for callers that already attempted `CraftPoolExportSpec::load_cached_or_run_oneshot`),
     /// validates the payload, atomically updates the disk cache, and returns the raw UTF-8 JSON bytes.
-    #[allow(dead_code)]
     pub fn export_craft_pool_rpc_only_bytes(&mut self) -> Result<Vec<u8>, PobError> {
         let cache_root = poe2_core::config::cache_dir();
         self.export_craft_pool_rpc_only_bytes_in(&cache_root)
     }
 
-    #[allow(dead_code)]
     pub(super) fn export_craft_pool_rpc_only_bytes_in(
         &mut self,
         cache_root: &Path,
@@ -99,15 +81,7 @@ impl PobEngine {
         Ok(bytes)
     }
 
-    /// Exports PoB 2's craft mod/essence/bloodmarked/liquid-emotion pool JSON, backed by the
-    /// atomic disk cache and ephemeral one-shot exporter. Prefer [`Self::load_or_export_craft_pool_bytes`]
-    /// when deserializing straight into `CraftPoolExport` to avoid intermediate `Value` DOM memory.
-    #[allow(dead_code)]
-    pub fn export_craft_pool_json(&mut self) -> Result<Value, PobError> {
-        let cache_root = poe2_core::config::cache_dir();
-        self.export_craft_pool_json_in(&cache_root)
-    }
-
+    #[cfg(test)]
     pub(super) fn export_craft_pool_json_in(
         &mut self,
         cache_root: &Path,
@@ -119,7 +93,6 @@ impl PobEngine {
     /// Evaluates exact Leave-One-Mod-Out PoB impact for removing up to 6 explicit modifiers
     /// from `item_text` in `slot`, caching results in a bounded LRU (`cap = 32`, invalidated
     /// automatically on build reload/equip/sync) keyed by `(slot, item_text, canonical_mods)`.
-    #[allow(dead_code)]
     pub fn eval_item_mod_removals(
         &mut self,
         item_text: &str,
@@ -178,7 +151,6 @@ impl PobEngine {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct CraftPoolExportSpec {
     pub(crate) pob_dir: PathBuf,
     pub(crate) bridge_lua: PathBuf,
@@ -186,7 +158,6 @@ pub struct CraftPoolExportSpec {
     pub(crate) zlib_path: String,
 }
 
-#[allow(dead_code)]
 impl CraftPoolExportSpec {
     pub fn cache_path_in(&self, cache_root: &Path) -> PathBuf {
         let pob_hash = pob_craft_pool_hash(&self.pob_dir);

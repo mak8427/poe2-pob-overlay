@@ -1,16 +1,116 @@
 use super::market_filter::{
-    FilteredMarket, WeightedInlier, clean_age_hours, filter_market_listings,
+    EstScratch, FilteredMarket, WeightedInlier, clean_age_hours, filter_market_listings,
 };
 use super::robust_stats::{
-    build_price_histogram_inliers, compute_sellability_metrics,
+    build_price_histogram_inliers, compute_sellability_metrics_scratch,
     residual_core_theil_sen_slope_scratch, weighted_core_theil_sen_slope_scratch,
-    weighted_quantile,
+    weighted_quantiles_2, weighted_quantiles_3,
 };
 use super::{
     CurrencyRates, EstimatorOutput, EstimatorParams, ItemFeatures, MarketListing, format_age_hours,
     format_price_ex,
 };
 use poe2_core::types::{ComparableListing, PriceConfidence};
+
+struct CompStrings {
+    price_display: String,
+    summary: String,
+    age_label: String,
+    seller_hash: String,
+    base_type: String,
+    listing_url: Option<String>,
+}
+
+trait ListingSource {
+    fn as_slice(&self) -> &[MarketListing];
+    fn extract_comp_strings(
+        &mut self,
+        idx: usize,
+        safe_age_raw: f64,
+        divine_ex: f64,
+    ) -> CompStrings;
+}
+
+impl ListingSource for &[MarketListing] {
+    #[inline]
+    fn as_slice(&self) -> &[MarketListing] {
+        self
+    }
+
+    #[inline]
+    fn extract_comp_strings(
+        &mut self,
+        idx: usize,
+        safe_age_raw: f64,
+        divine_ex: f64,
+    ) -> CompStrings {
+        let l = &self[idx];
+        let price_display = if l.price_display.trim().is_empty() {
+            format_price_ex(l.price_ex, divine_ex)
+        } else {
+            l.price_display.clone()
+        };
+        let summary = if l.summary.trim().is_empty() {
+            l.features.summarize()
+        } else {
+            l.summary.clone()
+        };
+        let age_label = if l.age_label.trim().is_empty() {
+            format_age_hours(safe_age_raw)
+        } else {
+            l.age_label.clone()
+        };
+        CompStrings {
+            price_display,
+            summary,
+            age_label,
+            seller_hash: l.seller_hash.clone(),
+            base_type: l.features.base_type.clone(),
+            listing_url: l.listing_url.clone(),
+        }
+    }
+}
+
+impl ListingSource for &mut [MarketListing] {
+    #[inline]
+    fn as_slice(&self) -> &[MarketListing] {
+        self
+    }
+
+    #[inline]
+    fn extract_comp_strings(
+        &mut self,
+        idx: usize,
+        safe_age_raw: f64,
+        divine_ex: f64,
+    ) -> CompStrings {
+        let l = &mut self[idx];
+        let price_display = if l.price_display.trim().is_empty() {
+            format_price_ex(l.price_ex, divine_ex)
+        } else {
+            std::mem::take(&mut l.price_display)
+        };
+        // Compute fallback summary BEFORE taking `l.features.base_type` (summarize reads it!).
+        let summary = if l.summary.trim().is_empty() {
+            l.features.summarize()
+        } else {
+            std::mem::take(&mut l.summary)
+        };
+        let age_label = if l.age_label.trim().is_empty() {
+            format_age_hours(safe_age_raw)
+        } else {
+            std::mem::take(&mut l.age_label)
+        };
+        CompStrings {
+            price_display,
+            summary,
+            age_label,
+            seller_hash: std::mem::take(&mut l.seller_hash),
+            base_type: std::mem::take(&mut l.features.base_type),
+            listing_url: l.listing_url.take(),
+        }
+    }
+}
 
 /// Runs the deterministic 6-stage SOTA robust market valuation pipeline (v0.5.1):
 /// 1. Account deduplication (1 vote per `seller_hash`, median price, instant preserved)
@@ -27,7 +127,57 @@ pub fn estimate_market_price(
     rates: &CurrencyRates,
     params: &EstimatorParams,
 ) -> EstimatorOutput {
-    let Some(filtered) = filter_market_listings(target, listings, rates, params) else {
+    let mut scratch = EstScratch::new();
+    estimate_market_price_core(target, listings, rates, params, &mut scratch)
+}
+
+/// Runs [`estimate_market_price`] reusing caller-owned [`EstScratch`] buffers across repeated
+/// calls to amortize temporary vector allocations.
+pub fn estimate_market_price_with_scratch(
+    target: &ItemFeatures,
+    listings: &[MarketListing],
+    rates: &CurrencyRates,
+    params: &EstimatorParams,
+    scratch: &mut EstScratch,
+) -> EstimatorOutput {
+    estimate_market_price_core(target, listings, rates, params, scratch)
+}
+
+/// Runs [`estimate_market_price`] taking ownership of `listings` so comparable-listing display
+/// strings (`price_display`, `summary`, `age_label`, `seller_hash`, `base_type`, `listing_url`)
+/// are moved into [`EstimatorOutput`] with zero `String` clones.
+pub fn estimate_market_price_owned(
+    target: &ItemFeatures,
+    listings: Vec<MarketListing>,
+    rates: &CurrencyRates,
+    params: &EstimatorParams,
+) -> EstimatorOutput {
+    let mut scratch = EstScratch::new();
+    estimate_market_price_owned_with_scratch(target, listings, rates, params, &mut scratch)
+}
+
+/// Runs [`estimate_market_price_owned`] reusing caller-owned [`EstScratch`] buffers across
+/// repeated batch calls (zero listing-string clones and zero per-call scratch allocations).
+pub fn estimate_market_price_owned_with_scratch(
+    target: &ItemFeatures,
+    mut listings: Vec<MarketListing>,
+    rates: &CurrencyRates,
+    params: &EstimatorParams,
+    scratch: &mut EstScratch,
+) -> EstimatorOutput {
+    estimate_market_price_core(target, listings.as_mut_slice(), rates, params, scratch)
+}
+
+fn estimate_market_price_core<L: ListingSource>(
+    target: &ItemFeatures,
+    mut listings: L,
+    rates: &CurrencyRates,
+    params: &EstimatorParams,
+    scratch: &mut EstScratch,
+) -> EstimatorOutput {
+    let Some(filtered) =
+        filter_market_listings(target, listings.as_slice(), rates, params, scratch)
+    else {
         return EstimatorOutput {
             ok: false,
             confidence: PriceConfidence::Low,
@@ -37,16 +187,14 @@ pub fn estimate_market_price(
     };
 
     let FilteredMarket {
-        entries,
         pre,
-        mut scratch,
         use_domain_q,
         ts_shrink_model,
         filtered_outliers,
         fixer_warning,
     } = filtered;
 
-    let n_entries = entries.len();
+    let n_entries = scratch.entries.len();
 
     // -------------------------------------------------------------------------
     // Stage 4: Bounded-Influence Mahalanobis RBF Kernel × Binding × Survival Weights
@@ -56,70 +204,87 @@ pub fn estimate_market_price(
     let sigma_arch = params.sim_sigma.max(0.15);
     let two_sa_sq = 2.0 * sigma_arch * sigma_arch;
 
-    let mut inliers: Vec<WeightedInlier> = Vec::with_capacity(n_entries);
+    scratch.inliers.clear();
     let mut comps_inlier: Vec<ComparableListing> = Vec::with_capacity(n_entries);
     let mut comps_rejected: Vec<ComparableListing> = Vec::with_capacity(filtered_outliers);
     let mut instant_count = 0usize;
     let mut in_person_count = 0usize;
 
-    for (idx, e) in entries.iter().enumerate() {
-        let (sim_weight, sim_display) = if !use_domain_q {
-            let d2 = pre.entry_d2_mahal[idx];
-            let rbf = (-(d2 + 0.04) / two_sm_sq).exp();
-            // Bounded-influence kernel: 0.25 + 0.75 * exp(-(d_M^2 + 0.04) / (2 * sigma^2))
-            // prevents cloned-feature fresh snipes (Attack C) from hijacking weight!
-            (0.25 + 0.75 * rbf, (-d2 / two_sm_sq).exp())
-        } else {
-            let d = target.feature_distance(&e.listing.features);
-            let rbf = (-d * d / two_sa_sq).exp();
-            // Hardened fallback bounded RBF floor (0.25) so cloned-feature snipes cannot hijack weight
-            (0.25 + 0.75 * rbf, rbf)
+    for idx in 0..n_entries {
+        let listing_idx = scratch.entries[idx].listing_idx;
+        let rejected_reason = scratch.entries[idx].rejected_reason;
+
+        // Read scalar listing metadata & compute similarity BEFORE moving strings out in the owned path.
+        let (
+            sim_weight,
+            sim_display,
+            price_ex,
+            is_instant,
+            is_online,
+            is_afk,
+            age_hours,
+            is_uncraftable,
+        ) = {
+            let l = &listings.as_slice()[listing_idx];
+            let (sw, sd) = if !use_domain_q {
+                let d2 = scratch.entry_d2_mahal[idx];
+                let rbf = (-(d2 + 0.04) / two_sm_sq).exp();
+                // Bounded-influence kernel: 0.25 + 0.75 * exp(-(d_M^2 + 0.04) / (2 * sigma^2))
+                // prevents cloned-feature fresh snipes (Attack C) from hijacking weight!
+                (0.25 + 0.75 * rbf, (-d2 / two_sm_sq).exp())
+            } else {
+                let d = target.feature_distance(&l.features);
+                let rbf = (-d * d / two_sa_sq).exp();
+                // Hardened fallback bounded RBF floor (0.25) so cloned-feature snipes cannot hijack weight
+                (0.25 + 0.75 * rbf, rbf)
+            };
+            (
+                sw,
+                sd,
+                l.price_ex,
+                l.is_instant,
+                l.is_online,
+                l.is_afk,
+                l.age_hours,
+                l.features.is_uncraftable(),
+            )
         };
         let similarity_pct = (sim_display * 100.0).round().clamp(1.0, 100.0) as u8;
-
-        let l = e.listing;
-        let safe_age_raw = if l.age_hours.is_finite() {
-            l.age_hours.max(0.0)
+        let safe_age_raw = if age_hours.is_finite() {
+            age_hours.max(0.0)
         } else {
             0.0
         };
-        let price_display = if l.price_display.trim().is_empty() {
-            format_price_ex(l.price_ex, rates.divine_ex)
-        } else {
-            l.price_display.clone()
-        };
-        let summary = if l.summary.trim().is_empty() {
-            l.features.summarize()
-        } else {
-            l.summary.clone()
-        };
-        let age_label = if l.age_label.trim().is_empty() {
-            format_age_hours(safe_age_raw)
-        } else {
-            l.age_label.clone()
-        };
+        let CompStrings {
+            price_display,
+            summary,
+            age_label,
+            seller_hash,
+            base_type,
+            listing_url,
+        } = listings.extract_comp_strings(listing_idx, safe_age_raw, rates.divine_ex);
 
         let comp = ComparableListing {
-            price_ex: l.price_ex,
+            price_ex,
             price_display,
             similarity_pct,
-            is_instant: l.is_instant,
-            is_afk: l.is_afk,
+            is_instant,
+            is_afk,
             age_label,
             age_hours: safe_age_raw,
-            seller_hash: l.seller_hash.clone(),
-            base_type: l.features.base_type.clone(),
+            seller_hash,
+            base_type,
             summary,
-            rejected_reason: e.rejected_reason.map(str::to_string),
-            listing_url: l.listing_url.clone(),
+            rejected_reason: rejected_reason.map(str::to_string),
+            listing_url,
         };
 
-        if e.rejected_reason.is_some() {
+        if rejected_reason.is_some() {
             comps_rejected.push(comp);
             continue;
         }
 
-        if l.is_instant {
+        if is_instant {
             instant_count += 1;
         } else {
             in_person_count += 1;
@@ -130,18 +295,21 @@ pub fn estimate_market_price(
         } else {
             params.in_person_weight
         };
-        let w_bind = if l.is_instant {
+        let w_bind = if is_instant {
             1.0
-        } else if l.is_afk {
+        } else if is_afk {
             params.afk_weight.min(0.45 * ip_w)
-        } else if l.is_online {
+        } else if is_online {
             ip_w
         } else {
             params.afk_weight.min(0.25 * ip_w)
         };
 
-        let age = clean_age_hours(l.age_hours, 96.0);
-        let w_survival = if l.is_instant {
+        // Keep 96h cap strictly for relative `w_survival`; use uncapped `age_ev` (720h) for
+        // evidence decay and freshness gating so 10–15d stale dump tabs decay cleanly.
+        let age = clean_age_hours(age_hours, 96.0);
+        let age_ev = clean_age_hours(age_hours, 720.0);
+        let w_survival = if is_instant {
             let decay = if !use_domain_q {
                 0.08
             } else {
@@ -166,48 +334,48 @@ pub fn estimate_market_price(
         // - `ceiling_mass` (for downward ceilings below prior): a binding Instant Buyout sitting
         //   unsold at a *lower* price is buyable right now — age does not erase an available
         //   substitute ceiling! (Offline/AFK listings still carry tiny ceiling mass.)
-        let bind_age_evidence = if l.is_instant {
-            (-((age - 72.0).max(0.0) / 36.0)).exp()
-        } else if l.is_online && !l.is_afk {
-            0.75 * (-(age / 48.0)).exp()
+        let bind_age_evidence = if is_instant {
+            (-((age_ev - 72.0).max(0.0) / 36.0)).exp()
+        } else if is_online && !is_afk {
+            0.75 * (-(age_ev / 48.0)).exp()
         } else {
-            0.12 / (1.0 + (age / 24.0).powi(2))
+            0.12 / (1.0 + (age_ev / 24.0).powi(2))
         };
-        let bind_ceiling_evidence = if l.is_instant {
+        let bind_ceiling_evidence = if is_instant {
             1.0
-        } else if l.is_online && !l.is_afk {
-            0.65 / (1.0 + (age / 72.0).powi(2))
+        } else if is_online && !is_afk {
+            0.65 / (1.0 + (age_ev / 72.0).powi(2))
         } else {
-            0.10 / (1.0 + (age / 24.0).powi(2))
+            0.10 / (1.0 + (age_ev / 24.0).powi(2))
         };
         let evidence_mass = bind_age_evidence.max(1e-9);
         let ceiling_mass = bind_ceiling_evidence.max(1e-9);
         // Only treat fresh/recent binding listings (Instant <= 144h or fresh online non-AFK <= 24h)
         // as active upward consensus so 10–15d stale dump-tab listings cannot override priors upward.
         let is_fresh_or_instant =
-            (l.is_instant && age <= 144.0) || (l.is_online && !l.is_afk && age <= 24.0);
+            (is_instant && age_ev <= 144.0) || (is_online && !is_afk && age_ev <= 24.0);
 
-        inliers.push(WeightedInlier {
-            ln_price: pre.all_logs[idx],
-            price_ex: l.price_ex,
+        scratch.inliers.push(WeightedInlier {
+            ln_price: scratch.all_logs[idx],
+            price_ex,
             weight,
             evidence_mass,
             ceiling_mass,
-            quality: pre.entry_quals[idx],
-            h_score: if pre.entry_hs.is_empty() {
+            quality: scratch.entry_quals[idx],
+            h_score: if scratch.entry_hs.is_empty() {
                 0.0
             } else {
-                pre.entry_hs[idx]
+                scratch.entry_hs[idx]
             },
             sim_display,
-            is_instant: l.is_instant,
+            is_instant,
             is_fresh_or_instant,
-            is_uncraftable: l.features.is_uncraftable(),
+            is_uncraftable,
         });
         comps_inlier.push(comp);
     }
 
-    if inliers.is_empty() {
+    if scratch.inliers.is_empty() {
         return EstimatorOutput {
             ok: false,
             confidence: PriceConfidence::Low,
@@ -221,7 +389,7 @@ pub fn estimate_market_price(
 
     // Pigeonhole-safe single-comp concentration cap: guarantees `cap_frac > 1.0 / n_surv`
     // for all `n_surv >= 4` so weights are never flattened for n = 4..7 while crushing Attack C!
-    let n_surv = inliers.len();
+    let n_surv = scratch.inliers.len();
     if n_surv >= 4 {
         let cap_frac = if !use_domain_q {
             (1.6 / (n_surv as f64)).min(0.45)
@@ -229,13 +397,19 @@ pub fn estimate_market_price(
             (1.8 / (n_surv as f64)).min(0.45)
         };
         for _ in 0..4 {
-            let tot_w: f64 = inliers.iter().map(|x| x.weight).sum();
+            let mut tot_w = 0.0f64;
+            let mut max_w = 0.0f64;
+            for x in &scratch.inliers {
+                tot_w += x.weight;
+                if x.weight > max_w {
+                    max_w = x.weight;
+                }
+            }
             let cap = cap_frac * tot_w;
-            let max_w = inliers.iter().map(|x| x.weight).fold(0.0f64, f64::max);
             if max_w <= cap * 1.001 {
                 break;
             }
-            for x in &mut inliers {
+            for x in &mut scratch.inliers {
                 if x.weight > cap {
                     x.weight = cap;
                 }
@@ -247,13 +421,12 @@ pub fn estimate_market_price(
     // all at 0.99-1.00 Ex) don't fabricate fake hedonic spread or get discarded by loose-query
     // gating, while high round-price non-floor pools keep full hedonic adjustment.
     scratch.pairs.clear();
-    for x in &inliers {
+    for x in &scratch.inliers {
         scratch.pairs.push((x.ln_price, x.weight));
     }
     scratch.pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let raw_price_q25_ln = weighted_quantile(&scratch.pairs, 0.25);
-    let raw_price_q50_ln = weighted_quantile(&scratch.pairs, 0.50);
-    let raw_price_q75_ln = weighted_quantile(&scratch.pairs, 0.75);
+    let (raw_price_q25_ln, raw_price_q50_ln, raw_price_q75_ln) =
+        weighted_quantiles_3(&scratch.pairs, 0.25, 0.50, 0.75);
     let raw_price_iqr = (raw_price_q75_ln - raw_price_q25_ln).max(0.0);
 
     // -------------------------------------------------------------------------
@@ -264,7 +437,7 @@ pub fn estimate_market_price(
         let mut beta_use = if ts_shrink_model > 1e-9 && n_surv >= 5 {
             scratch.f_a.clear();
             scratch.f_b.clear();
-            for x in &inliers {
+            for x in &scratch.inliers {
                 scratch.f_a.push(x.ln_price);
                 scratch.f_b.push(x.h_score);
             }
@@ -311,7 +484,7 @@ pub fn estimate_market_price(
             let mut n_ml_inst_floor = 0usize;
             let mut n_dom_floor = 0usize;
             let mut n_dom_inst_floor = 0usize;
-            for x in &inliers {
+            for x in &scratch.inliers {
                 scratch.pairs.push((x.h_score, x.weight));
                 if x.ln_price <= raw_price_q50_ln + 0.35 {
                     let dom_eq_better = floor_prior_ok
@@ -334,9 +507,8 @@ pub fn estimate_market_price(
                 }
             }
             scratch.pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let h_iqr = (weighted_quantile(&scratch.pairs, 0.75)
-                - weighted_quantile(&scratch.pairs, 0.25))
-            .max(0.0);
+            let (h_q25, h_q75) = weighted_quantiles_2(&scratch.pairs, 0.25, 0.75);
+            let h_iqr = (h_q75 - h_q25).max(0.0);
             let ml_confirmed_floor = n_ml_floor >= 3 || n_ml_inst_floor >= 2;
             let dom_confirmed_floor = floor_prior_ok && (n_dom_floor >= 3 || n_dom_inst_floor >= 2);
             let is_tight_1ex_floor = raw_price_q50_ln <= 1.5_f64.ln()
@@ -348,7 +520,7 @@ pub fn estimate_market_price(
         }
         scratch.pairs.clear();
         let hedonic_clamp = if pre.use_v3_hedonic { 4.0 } else { 2.5 };
-        for x in &inliers {
+        for x in &scratch.inliers {
             let adj = x.ln_price
                 + beta_use * (pre.h_target - x.h_score).clamp(-hedonic_clamp, hedonic_clamp);
             scratch.pairs.push((adj, x.weight));
@@ -357,7 +529,7 @@ pub fn estimate_market_price(
         // Uniques, Unidentified items, and non-equipment (Waystones, Tablets, Flasks, Gems)
         // must not run Rare equipment quality extrapolation.
         scratch.pairs.clear();
-        for x in &inliers {
+        for x in &scratch.inliers {
             scratch.pairs.push((x.ln_price, x.weight));
         }
     } else {
@@ -365,7 +537,7 @@ pub fn estimate_market_price(
             scratch.f_a.clear();
             scratch.f_b.clear();
             scratch.f_c.clear();
-            for x in &inliers {
+            for x in &scratch.inliers {
                 scratch.f_a.push(x.ln_price);
                 scratch.f_b.push(x.quality);
                 scratch.f_c.push(x.weight);
@@ -386,7 +558,7 @@ pub fn estimate_market_price(
         };
         let dq_clamp = params.theil_sen_max_shift.abs().max(0.45);
         scratch.pairs.clear();
-        for x in &inliers {
+        for x in &scratch.inliers {
             let adj = if beta > 1e-9 {
                 x.ln_price + beta * (pre.target_q - x.quality).clamp(-dq_clamp, dq_clamp)
             } else {
@@ -397,19 +569,23 @@ pub fn estimate_market_price(
     }
     scratch.pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let raw_q25_ln = weighted_quantile(&scratch.pairs, 0.25);
-    let q50_live_ln = weighted_quantile(&scratch.pairs, 0.50);
-    let raw_q75_ln = weighted_quantile(&scratch.pairs, 0.75);
+    let (raw_q25_ln, q50_live_ln, raw_q75_ln) =
+        weighted_quantiles_3(&scratch.pairs, 0.25, 0.50, 0.75);
 
-    let sum_w: f64 = inliers.iter().map(|x| x.weight).sum();
-    let sum_w2: f64 = inliers.iter().map(|x| x.weight * x.weight).sum();
-    let sum_evidence: f64 = inliers.iter().map(|x| x.evidence_mass).sum();
-    let sum_ceiling: f64 = inliers.iter().map(|x| x.ceiling_mass).sum();
-    let sum_evidence_fresh: f64 = inliers
-        .iter()
-        .filter(|x| x.is_fresh_or_instant)
-        .map(|x| x.evidence_mass)
-        .sum();
+    let mut sum_w = 0.0f64;
+    let mut sum_w2 = 0.0f64;
+    let mut sum_evidence = 0.0f64;
+    let mut sum_ceiling = 0.0f64;
+    let mut sum_evidence_fresh = 0.0f64;
+    for x in &scratch.inliers {
+        sum_w += x.weight;
+        sum_w2 += x.weight * x.weight;
+        sum_evidence += x.evidence_mass;
+        sum_ceiling += x.ceiling_mass;
+        if x.is_fresh_or_instant {
+            sum_evidence_fresh += x.evidence_mass;
+        }
+    }
     let n_eff_kish = if sum_w2 > 0.0 {
         (sum_w * sum_w) / sum_w2
     } else {
@@ -451,7 +627,7 @@ pub fn estimate_market_price(
         let mut n_ml_inst_at_floor = 0usize;
         let mut n_inst_comp_at_floor = 0usize;
         let mut w_dom_substitutes = 0.0f64;
-        for x in &inliers {
+        for x in &scratch.inliers {
             let at_floor = x.ln_price <= raw_price_q50_ln + 0.35;
             let dom_equal_or_better = floor_prior_ok
                 && pre.target_q >= 0.25
@@ -552,20 +728,21 @@ pub fn estimate_market_price(
         // Unified continuous conjugate-Bayes shrinkage across ALL n >= 1:
         // - Stale 10–15d dump tabs (`n_fresh_mass = 0`, `n_mass_aged <= 0.12`) get `gate = 0`,
         //   `lam <= 0.007` (zero hijack!).
-        // - A single fresh, binding, high-similarity twin (`n_surv == 1`, `n_fresh_mass ~ 0.9`,
-        //   `is_instant && is_fresh_or_instant`) smoothly blends by its actual fresh weight
-        //   `0.45 * n_fresh_mass` (continuous into n=2 instead of a hard `0.60` jump for stale
-        //   dissimilar listings!).
+        // - A single fresh, binding, high-similarity twin (`n_surv == 1`, `n_gate_mass ~ 0.9`,
+        //   `is_instant && (live_below_prior || is_fresh_or_instant)`) smoothly blends by its
+        //   actual gated evidence mass `0.45 * n_gate_mass`.
         let lam_raw = if target.is_unique {
             1.0
         } else if n_evidence <= 1e-6 {
             0.0
         } else if n_surv == 1 {
-            let s1 = inliers[0].sim_display.clamp(0.05, 1.0);
-            if inliers[0].is_instant && inliers[0].is_fresh_or_instant {
-                (0.45 * n_fresh_mass * s1).clamp(0.0, 0.48)
+            let s1 = scratch.inliers[0].sim_display.clamp(0.05, 1.0);
+            if scratch.inliers[0].is_instant
+                && (live_below_prior || scratch.inliers[0].is_fresh_or_instant)
+            {
+                (0.45 * n_gate_mass * s1).clamp(0.0, 0.48)
             } else {
-                (0.15 * n_fresh_mass * s1).clamp(0.0, 0.15)
+                (0.15 * n_gate_mass * s1).clamp(0.0, 0.15)
             }
         } else {
             let se_live = comp_sig / n_evidence.max(0.5).sqrt();
@@ -672,7 +849,7 @@ pub fn estimate_market_price(
     // -------------------------------------------------------------------------
     // Stage 6: 6-Bucket Price Histogram + Calibrated Confidence
     // -------------------------------------------------------------------------
-    let histogram = build_price_histogram_inliers(&inliers, rates.divine_ex);
+    let histogram = build_price_histogram_inliers(&scratch.inliers, rates.divine_ex);
 
     let log_iqr = (q75_ln - q25_ln).max(0.0);
 
@@ -693,9 +870,9 @@ pub fn estimate_market_price(
         let w = (effective_live_lam / 0.50).clamp(0.0, 1.0);
         conf_raw = conf_raw.min(w * conf_raw + (1.0 - w) * 35.0);
     }
-    if inliers.len() == 1 {
+    if n_surv == 1 {
         conf_raw = conf_raw.min(40.0);
-    } else if inliers.len() == 2 {
+    } else if n_surv == 2 {
         conf_raw = conf_raw.min(58.0);
     }
     let confidence_pct = conf_raw.round().clamp(5.0, 98.0) as u8;
@@ -708,12 +885,12 @@ pub fn estimate_market_price(
     };
 
     // Compute first-principles Renewal Theory + McFadden discrete-choice sellability metrics
-    // while `inliers` and `comps_inlier` are still 1-to-1 aligned (before sorting by price).
+    // while `scratch.inliers` and `comps_inlier` are still 1-to-1 aligned (before sorting by price).
     // Skip when the estimate is dominated by the offline prior (`live_weight < 0.15`) so comp
     // ages from a different price tier are never misattributed to the prior estimate.
     let sellability = if effective_live_lam >= 0.15 {
-        compute_sellability_metrics(
-            &inliers,
+        compute_sellability_metrics_scratch(
+            &scratch.inliers,
             &comps_inlier,
             target,
             pre.h_target,
@@ -721,7 +898,10 @@ pub fn estimate_market_price(
             use_domain_q,
             fair_ex,
             patient_ex,
-            params.query_total.unwrap_or(inliers.len() as u64),
+            params.query_total.unwrap_or(n_surv as u64),
+            &mut scratch.idx_a,
+            &mut scratch.sort_buf,
+            &mut scratch.f_a,
         )
     } else {
         None
@@ -741,7 +921,7 @@ pub fn estimate_market_price(
         confidence,
         confidence_pct,
         live_weight: effective_live_lam,
-        comp_count: inliers.len(),
+        comp_count: n_surv,
         instant_count,
         in_person_count,
         filtered_outliers,

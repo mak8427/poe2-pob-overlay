@@ -5197,3 +5197,116 @@ fn reeval04_03_magic_zero_target_retains_annul_actions_while_rare_prunes_them() 
         "Expensive base at abstract 2-mod Magic target_mask==0 must pick Annul/AnnulSinistral to stay Magic for Perfect Augment, got {chosen:?}"
     );
 }
+
+#[test]
+fn r7_2_fractional_budget_preserves_full_budget_without_floor_truncation() {
+    let pool = build_m3_test_pool();
+    let eco = build_m3_test_economy();
+    let weights = WeightTable::builtin_clean_room();
+    let item = CraftItemState::parse(
+        "Item Class: Rings\nRarity: Normal\nRuby Ring\n--------\nItem Level: 82\n",
+        Some(&pool),
+    );
+    let targets = vec![mk_target(
+        "IncreasedLife",
+        "T2+ Life",
+        AffixSlot::Prefix,
+        2,
+        54,
+        Some("IncreasedLife7"),
+        &["3299347043"],
+        None,
+    )];
+    let cfg = CraftSolverConfig {
+        mode: SolveMode::MaxBudgetSurvival,
+        ..CraftSolverConfig::default()
+    };
+
+    // Fractional budgets <= m_cap must preserve the FULL budget (`num_buckets * delta == budget_ex`)
+    // instead of floor-truncating away up to 0.999 Ex!
+    for &frac_budget in &[1.5, 12.75, 50.9] {
+        let wallet = WalletState {
+            budget_ex: Some(frac_budget),
+            ..WalletState::default()
+        };
+        let pol =
+            solve_budget_survival(&pool, &item, &targets, &weights, &wallet, Some(&eco), &cfg);
+        assert!(pol.feasible);
+        let max_b = pol.budget_delta * (pol.budget_num_buckets as f64);
+        assert!(
+            (max_b - frac_budget).abs() < 1e-9,
+            "Fractional budget {frac_budget} Ex was truncated to {max_b} Ex (delta={}, nb={})",
+            pol.budget_delta,
+            pol.budget_num_buckets
+        );
+        assert_eq!(pol.budget_num_buckets, frac_budget.ceil() as usize);
+    }
+
+    // Integer budget <= m_cap still keeps exact delta == 1.0
+    let int_wallet = WalletState {
+        budget_ex: Some(12.0),
+        ..WalletState::default()
+    };
+    let pol_int = solve_budget_survival(
+        &pool,
+        &item,
+        &targets,
+        &weights,
+        &int_wallet,
+        Some(&eco),
+        &cfg,
+    );
+    assert!(pol_int.feasible);
+    assert!((pol_int.budget_delta - 1.0).abs() < 1e-12);
+    assert_eq!(pol_int.budget_num_buckets, 12);
+}
+
+#[test]
+fn r7_8_legacy_homogenising_exalt_is_empty_on_abstract_states() {
+    let pool = build_m3_test_pool();
+    let weights = WeightTable::builtin_clean_room();
+    let item = CraftItemState::parse(
+        "Item Class: Rings\nRarity: Rare\nLife Band\nRuby Ring\n--------\nItem Level: 82\n--------\n{ Prefix Modifier \"Rotund\" (Tier: 2) }\n+110 to maximum Life\n",
+        Some(&pool),
+    );
+    let targets = vec![
+        mk_target(
+            "IncreasedLife",
+            "T2+ Life",
+            AffixSlot::Prefix,
+            2,
+            54,
+            Some("IncreasedLife7"),
+            &["3299347043"],
+            None,
+        ),
+        mk_target(
+            "FireResistance",
+            "T1 Fire Res",
+            AffixSlot::Suffix,
+            1,
+            80,
+            None,
+            &["3372524247"],
+            None,
+        ),
+    ];
+    let model = BasePoolModel::build(&pool, &item, &targets, &weights);
+    let abs = CraftAbstractState::project_from_concrete(&item, &targets);
+    let mut scratch = super::transitions::GraphBuildScratch::new();
+    let rules_cfg = RulesConfig {
+        allow_legacy_standard_omens: true,
+    };
+    super::transitions::abstract_transitions_into(
+        abs,
+        &CraftPlanAction::LegacyHomogenisingExalt,
+        u16::MAX,
+        &model,
+        rules_cfg,
+        &mut scratch,
+    );
+    assert!(
+        scratch.trans.is_empty(),
+        "R7-8: LegacyHomogenisingExalt must not emit unfiltered Exalt transitions on abstract states"
+    );
+}
