@@ -1913,11 +1913,12 @@ mod tests {
         assert_eq!(chest_feat.sockets, 2);
         assert!((chest_feat.armour - 111.0).abs() < 1e-6);
         assert!((chest_feat.evasion - 95.0).abs() < 1e-6);
-        // Bonded: +40 life skipped; explicit +(60-79) @ 0.052632 -> +61 life!
+        // Bonded: +40 life and removable `(rune)` resists are skipped; only native explicit mods
+        // count in `ItemFeatures` so cheap socketed runes never inflate Trade2 queries or comps.
+        // Explicit +(60-79) @ 0.052632 -> +61 life, explicit +11% Fire -> 11% total_ele_res.
         assert!((chest_feat.life - 61.0).abs() < 1e-6, "life={}", chest_feat.life);
-        // +10% Fire (rune) +10% Light (rune) +11% Fire (explicit) = 31%
         assert!(
-            (chest_feat.total_ele_res - 31.0).abs() < 1e-6,
+            (chest_feat.total_ele_res - 11.0).abs() < 1e-6,
             "ele_res={}",
             chest_feat.total_ele_res
         );

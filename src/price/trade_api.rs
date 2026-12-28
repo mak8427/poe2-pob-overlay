@@ -1906,38 +1906,16 @@ pub fn build_default_filters(
         return Vec::new();
     }
 
-    let cat = features.category.as_str();
-    let is_jewel = cat.starts_with("jewel");
-    let effective_req_lvl = if is_jewel {
-        0
-    } else if features.req_lvl > 0 {
-        features.req_lvl
-    } else if features.ilvl >= 1
-        && features.ilvl <= 58
-        && is_live_comp_equipment_category(cat)
-    {
-        features.ilvl
-    } else {
-        0
-    };
-    let is_leveling = (1..=62).contains(&effective_req_lvl);
-
-    // Campaign / leveling Trade2 supply is 50–100x smaller than endgame: use up to 3 core stats
-    // at a practical <=75% roll floor alongside `req.lvl_max` so Step 0 hits comps on 1 POST
-    // instead of returning 0 matches and burning rate-limit tokens. Endgame gear stays tight
-    // (4 stats at 85% in strict AND).
-    let max_auto_enabled: usize = if is_leveling { 3 } else { 4 };
+    // One universal selectivity budget across ALL items (campaign & endgame):
+    // up to 3 top native stats in strict AND hits the 10–60 comp sweet spot on POST #1
+    // without brittle level-specific filter count or roll-ratio overrides.
+    const MAX_AUTO_ENABLED: usize = 3;
     const MAX_TOTAL_FILTERS: usize = 16;
 
-    let base_ratio = if opts.min_roll_ratio.is_finite() {
+    let ratio = if opts.min_roll_ratio.is_finite() {
         opts.min_roll_ratio.clamp(0.30, 1.0)
     } else {
         0.85
-    };
-    let ratio = if is_leveling {
-        base_ratio.min(0.75)
-    } else {
-        base_ratio
     };
     let mut filters: Vec<PriceFilterSpec> = Vec::with_capacity(8);
     let mut anchor_count = 0usize;
@@ -1961,6 +1939,8 @@ pub fn build_default_filters(
         }
     }
 
+    let cat = features.category.as_str();
+    let is_jewel = cat.starts_with("jewel");
     let is_boots = cat == "armour.boots";
     let is_gloves = cat == "armour.gloves";
     let is_chest = cat == "armour.chest";
@@ -2310,7 +2290,7 @@ pub fn build_default_filters(
     let mut covered_chaos_res = false;
     let mut covered_attrs = false;
 
-    if enabled_count < max_auto_enabled
+    if enabled_count < MAX_AUTO_ENABLED
         && features.life >= 30.0
         && let Some(ref id) = stats_idx.pseudo_life
         && push_filter(
@@ -2329,7 +2309,7 @@ pub fn build_default_filters(
         enabled_count += 1;
     }
 
-    if enabled_count < max_auto_enabled
+    if enabled_count < MAX_AUTO_ENABLED
         && features.total_ele_res >= 25.0
         && let Some(ref id) = stats_idx.pseudo_ele_res
         && push_filter(
@@ -2348,7 +2328,7 @@ pub fn build_default_filters(
         enabled_count += 1;
     }
 
-    if enabled_count < max_auto_enabled
+    if enabled_count < MAX_AUTO_ENABLED
         && features.chaos_res >= 12.0
         && let Some(ref id) = stats_idx.pseudo_chaos_res
         && push_filter(
@@ -2367,7 +2347,7 @@ pub fn build_default_filters(
         enabled_count += 1;
     }
 
-    if enabled_count < max_auto_enabled
+    if enabled_count < MAX_AUTO_ENABLED
         && features.total_attrs >= 25.0
         && let Some(ref id) = stats_idx.pseudo_attrs
         && push_filter(
@@ -2386,8 +2366,8 @@ pub fn build_default_filters(
         enabled_count += 1;
     }
 
-    // Score remaining high-priority explicit mods to fill up to `max_auto_enabled`
-    if enabled_count < max_auto_enabled {
+    // Score remaining high-priority explicit mods to fill up to `MAX_AUTO_ENABLED`
+    if enabled_count < MAX_AUTO_ENABLED {
         let has_weapon_dps_anchor = is_martial_weapon
             && (has_filter_id(&filters, "equip.pdps") || has_filter_id(&filters, "equip.edps"));
         let mut scored_mods: Vec<(i32, &str, &str, f64)> = Vec::with_capacity(explicit_mods.len());
@@ -2444,7 +2424,7 @@ pub fn build_default_filters(
 
         scored_mods.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (_score, stat_id, label, val) in scored_mods {
-            if enabled_count >= max_auto_enabled {
+            if enabled_count >= MAX_AUTO_ENABLED {
                 break;
             }
             if has_filter_id(&filters, stat_id) {
@@ -2467,17 +2447,30 @@ pub fn build_default_filters(
         }
     }
 
-    // Equipability Character-Level Cap for leveling gear (`req_filters.filters.lvl.max`):
-    // uses a practical +8 level bracket (capped at Lv 64) so Lv 65–82 endgame dump-tab gear
-    // never pollutes campaign pricing while still matching enough leveling comps on Step 0.
-    if is_leveling && !has_filter_id(&filters, "req.lvl_max") {
-        let cap = (effective_req_lvl + 8).min(64) as f64;
+    // Natural Campaign vs. Endgame Equipability Cap (`req_filters.filters.lvl.max`):
+    // Separates campaign gear from Lv 65+ endgame mapping dump tabs using the item's true
+    // progression tier `max(req_lvl, ilvl)` with a generous campaign window (`(tier + 15).clamp(40, 62)`)
+    // so Lv 17–32 campaign drops are NEVER trapped inside tiny 1–2 Div twink micro-brackets,
+    // while Lv 65–82 endgame gear stays completely excluded.
+    let tier_lvl = features.req_lvl.max(features.ilvl);
+    let is_campaign_gear = !is_jewel
+        && is_live_comp_equipment_category(cat)
+        && tier_lvl >= 1
+        && features.req_lvl < 60
+        && features.ilvl < 65;
+    if is_campaign_gear && !has_filter_id(&filters, "req.lvl_max") {
+        let cap = (tier_lvl + 15).clamp(40, 62) as f64;
+        let display_lvl = if features.req_lvl > 0 {
+            features.req_lvl
+        } else {
+            tier_lvl
+        };
         push_filter(
             &mut filters,
             PriceFilterSpec {
                 id: "req.lvl_max".to_string(),
                 label: "Max Req. Level".to_string(),
-                item_value: effective_req_lvl as f64,
+                item_value: display_lvl as f64,
                 min_value: Some(cap),
                 enabled: true,
                 is_anchor: true,
@@ -2595,7 +2588,8 @@ pub fn build_default_filters(
         }
     }
 
-    if !is_jewel && features.req_lvl >= 63 && !has_filter_id(&filters, "req.lvl_max") {
+    if !is_jewel && !is_campaign_gear && features.req_lvl > 0 && !has_filter_id(&filters, "req.lvl_max")
+    {
         push_filter(
             &mut filters,
             PriceFilterSpec {
@@ -3248,77 +3242,6 @@ fn relaxed_filter_specs_with_mult(filters: &[PriceFilterSpec], mult: f64) -> Vec
             copy
         })
         .collect()
-}
-
-/// Promotes up to 2 highest-signal disabled filters when Step 0 returns a flooded result set
-/// (`total_matches >= 250`), enabling bidirectional iterative refinement without touching junk mods.
-fn build_tightened_filters(
-    base_filters: &[PriceFilterSpec],
-    features: &ItemFeatures,
-) -> Option<Vec<PriceFilterSpec>> {
-    let has_enabled_label = |needle: &str| {
-        base_filters
-            .iter()
-            .any(|f| f.enabled && contains_ascii_ci(&f.label, needle))
-    };
-    let covered_life = has_enabled_label("total maximum life");
-    let covered_ele_res = has_enabled_label("total elemental resistance");
-    let covered_chaos_res = has_enabled_label("total chaos resistance");
-    let covered_attrs = has_enabled_label("total attributes");
-    let has_weapon_dps = base_filters
-        .iter()
-        .any(|f| f.enabled && matches!(f.id.as_str(), "equip.pdps" | "equip.edps"));
-
-    let mut candidates: Vec<(i32, usize)> = Vec::new();
-    for (idx, f) in base_filters.iter().enumerate() {
-        if f.enabled || f.min_value.is_none() {
-            continue;
-        }
-        let score = match f.id.as_str() {
-            "equip.es" | "equip.pdps" | "equip.edps" if f.item_value >= 80.0 => 95,
-            "equip.ar" | "equip.ev" if f.item_value >= 120.0 => 85,
-            "equip.spirit" if f.item_value >= 80.0 => 90,
-            "equip.block" if f.item_value >= 28.0 => 80,
-            "type.ilvl" if features.ilvl >= 81 => 65,
-            id if is_stat_filter_id(id) => {
-                let low = f.label.to_lowercase();
-                if (covered_life && low.contains("to maximum life"))
-                    || (covered_ele_res
-                        && low.contains("resistance")
-                        && !low.contains("chaos")
-                        && !low.contains("maximum"))
-                    || (covered_chaos_res && low.contains("chaos resistance"))
-                    || (covered_attrs
-                        && !low.contains("requirement")
-                        && (low.contains("to strength")
-                            || low.contains("to dexterity")
-                            || low.contains("to intelligence")
-                            || low.contains("to all attributes")))
-                    || (has_weapon_dps
-                        && (low.contains("increased physical damage")
-                            || (low.starts_with("adds ") && low.contains("damage"))))
-                {
-                    0
-                } else {
-                    let s = explicit_mod_market_priority(&low);
-                    if s >= 55 { s } else { 0 }
-                }
-            }
-            _ => 0,
-        };
-        if score > 0 {
-            candidates.push((score, idx));
-        }
-    }
-    if candidates.is_empty() {
-        return None;
-    }
-    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-    let mut next = base_filters.to_vec();
-    for &(_, idx) in candidates.iter().take(2) {
-        next[idx].enabled = true;
-    }
-    Some(next)
 }
 
 /// Builds the Step-2 progressively relaxed filter set from Step-0 `base_filters` whenever Step 1
@@ -4209,103 +4132,70 @@ pub(crate) fn fetch_live_comps_with_prefilters(
         lim.has_burst_headroom_at("search", min_spare, Instant::now())
     };
 
-    // Hard per-item search budget: Step 0 + AT MOST ONE adaptive follow-up POST, and ONLY when
-    // burst rate-limit headroom has >= 2 spare tokens so rapid item checks never trip GGG 429s!
+    // Single-hop rate-limit-safe fallback:
+    // Step 0 (Strict AND, 1 POST) succeeds for >90% of items without wasting extra search quota.
+    // Only when starved (< 3 matches) AND burst headroom has >= 2 spare tokens, fire AT MOST ONE
+    // smart fallback POST so rapid inventory checks never trip GGG HTTP 429 cooldowns.
     if opts.custom_filters.is_none()
+        && ids.len() < 3
         && !is_unique_rarity(&hdr.rarity)
+        && (opts.same_base || base_filters.iter().any(|f| f.enabled))
         && has_search_headroom(2)
     {
-        if total_matches >= 400
-            && let Some(tight_filters) = build_tightened_filters(&base_filters, target_features)
-        {
-            // Bidirectional Auto-Tighten (1 POST max): narrow flooded >= 400-match searches
-            let prev_total = total_matches;
-            let payload_tight = build_trade_query(hdr, target_features, &tight_filters, opts, 0);
-            if let Ok(payload_tight_str) = serde_json::to_string(&payload_tight)
-                && let Ok(resp_t) = trade_http_request(
-                    ctx.limiter,
-                    "search",
-                    "POST",
-                    &search_url,
-                    Some(&payload_tight_str),
-                )
-                && resp_t.status == 200
-                && let Ok((qid_t, ids_t, total_t)) = parse_trade_search_body(&resp_t.body)
-                && ids_t.len() >= 5
-                && total_t < prev_total
-                && !qid_t.is_empty()
-            {
-                query_id = qid_t;
-                total_matches = total_t;
-                relaxation_note = Some(format!(
-                    "Auto-tightened filters ({prev_total} to {total_t} matches)"
-                ));
-                active_filters = tight_filters;
-                ids = ids_t;
-            }
-        } else if ids.len() < 5
-            && (opts.same_base || base_filters.iter().any(|f| f.enabled))
-        {
-            // Smart Single-Hop Relaxation (1 POST max):
-            // - 1..=4 matches -> Step 1 (keep ALL mods in strict AND, soften rolls 0.82x)
-            // - 0 matches & >=2 flex mods -> jump directly to Step 2 (anchors AND + COUNT(n-1) at 0.78x)
-            // - 0 matches & <=1 flex mod -> jump directly to Step 3 (core anchors / category + iLvl)
-            let initial_count = ids.len();
-            let enabled_stat_flex_count = base_filters
-                .iter()
-                .filter(|f| f.enabled && !f.is_anchor && is_stat_filter_id(&f.id))
-                .count();
+        let initial_count = ids.len();
+        let enabled_stat_flex_count = base_filters
+            .iter()
+            .filter(|f| f.enabled && !f.is_anchor && is_stat_filter_id(&f.id))
+            .count();
 
-            let (step_filters, step_code, note_prefix) = if initial_count >= 1 {
-                (
-                    relaxed_filter_specs_with_mult(&base_filters, 0.82),
-                    1u8,
-                    "Auto-relaxed roll floors".to_string(),
-                )
-            } else if enabled_stat_flex_count >= 2 {
-                (
-                    relaxed_filter_specs_with_mult(&base_filters, 0.78),
-                    2u8,
-                    format!(
-                        "Auto-relaxed to match {}/{} flex mods",
-                        enabled_stat_flex_count - 1,
-                        enabled_stat_flex_count
-                    ),
-                )
-            } else {
-                let (s3_filters, s3_label) = build_step2_filters(&base_filters, target_features);
-                (s3_filters, 3u8, s3_label)
-            };
+        let (step_filters, step_code, note_prefix) = if initial_count >= 1 {
+            (
+                relaxed_filter_specs_with_mult(&base_filters, 0.82),
+                1u8,
+                "Auto-relaxed roll floors".to_string(),
+            )
+        } else if enabled_stat_flex_count >= 2 {
+            (
+                relaxed_filter_specs_with_mult(&base_filters, 0.78),
+                2u8,
+                format!(
+                    "Auto-relaxed to match {}/{} flex mods",
+                    enabled_stat_flex_count - 1,
+                    enabled_stat_flex_count
+                ),
+            )
+        } else {
+            let (s3_filters, s3_label) = build_step2_filters(&base_filters, target_features);
+            (s3_filters, 3u8, s3_label)
+        };
 
-            let query_filters = if step_code == 3 {
-                &step_filters
-            } else {
-                &base_filters
-            };
-            let payload_rel =
-                build_trade_query(hdr, target_features, query_filters, opts, step_code);
-            if let Ok(payload_rel_str) = serde_json::to_string(&payload_rel)
-                && let Ok(resp_rel) = trade_http_request(
-                    ctx.limiter,
-                    "search",
-                    "POST",
-                    &search_url,
-                    Some(&payload_rel_str),
-                )
-                && resp_rel.status == 200
-                && let Ok((qid_r, ids_r, total_r)) = parse_trade_search_body(&resp_rel.body)
-                && ids_r.len() > initial_count
-                && (!qid_r.is_empty() || query_id.is_empty())
-            {
-                query_id = qid_r;
-                total_matches = total_r;
-                relaxation_note = Some(format!(
-                    "{note_prefix} ({initial_count} to {} matches)",
-                    ids_r.len()
-                ));
-                active_filters = step_filters;
-                ids = ids_r;
-            }
+        let query_filters = if step_code == 3 {
+            &step_filters
+        } else {
+            &base_filters
+        };
+        let payload_rel = build_trade_query(hdr, target_features, query_filters, opts, step_code);
+        if let Ok(payload_rel_str) = serde_json::to_string(&payload_rel)
+            && let Ok(resp_rel) = trade_http_request(
+                ctx.limiter,
+                "search",
+                "POST",
+                &search_url,
+                Some(&payload_rel_str),
+            )
+            && resp_rel.status == 200
+            && let Ok((qid_r, ids_r, total_r)) = parse_trade_search_body(&resp_rel.body)
+            && ids_r.len() > initial_count
+            && (!qid_r.is_empty() || query_id.is_empty())
+        {
+            query_id = qid_r;
+            total_matches = total_r;
+            relaxation_note = Some(format!(
+                "{note_prefix} ({initial_count} to {} matches)",
+                ids_r.len()
+            ));
+            active_filters = step_filters;
+            ids = ids_r;
         }
     }
 
@@ -5595,7 +5485,7 @@ Item Level: 32
         }
 
         // Default query strictly ignores disabled filters (no equipment_filters, no misc_filters),
-        // and auto-enables `req_filters.filters.lvl.max` for leveling gear so endgame Lv 65+ items
+        // and auto-enables `req_filters.filters.lvl.max` for campaign gear so endgame Lv 65+ items
         // cannot pollute campaign shield pricing!
         let q0 = build_trade_query(&hdr, &feat, &filters, &opts, 0);
         assert!(q0["query"]["filters"].get("equipment_filters").is_none());
@@ -5603,8 +5493,8 @@ Item Level: 32
         assert!(
             q0["query"]["filters"]["req_filters"]["filters"]["lvl"]["max"]
                 .as_i64()
-                .is_some_and(|v| v <= 40),
-            "leveling shield must cap req_filters.filters.lvl.max: {q0}"
+                .is_some_and(|v| (40..=62).contains(&v)),
+            "campaign shield must cap req_filters.filters.lvl.max in 40..=62: {q0}"
         );
         assert_eq!(
             q0["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"],
@@ -5612,7 +5502,7 @@ Item Level: 32
         );
 
         // Enabling equip.ar + equip.block + type.ilvl emits them into exact Trade2 filter blocks
-        // (Dusk Duty is iLv 32 leveling gear -> uses <= 0.75 leveling roll floor: 153*0.75=114, 26*0.75=19)
+        // (Universal 85% default roll ratio: 153*0.85=130, 26*0.85=22)
         let mut custom = filters.clone();
         for f in &mut custom {
             if matches!(f.id.as_str(), "equip.ar" | "equip.block" | "type.ilvl") {
@@ -5631,11 +5521,11 @@ Item Level: 32
         );
         assert_eq!(
             q_custom["query"]["filters"]["equipment_filters"]["filters"]["ar"]["min"],
-            json!(114.0)
+            json!(130.0)
         );
         assert_eq!(
             q_custom["query"]["filters"]["equipment_filters"]["filters"]["block"]["min"],
-            json!(19.0)
+            json!(22.0)
         );
         assert_eq!(
             q_custom["query"]["filters"]["type_filters"]["filters"]["ilvl"]["min"],
@@ -5690,18 +5580,9 @@ Item Level: 82
         let eb_enabled: Vec<&PriceFilterSpec> = eb_filters.iter().filter(|f| f.enabled).collect();
         assert_eq!(
             eb_enabled.len(),
-            4,
-            "endgame boots must auto-enable top 4 filters (MS + Life + Ele Res + Chaos Res)"
+            3,
+            "endgame boots must auto-enable concise top 3 filters in strict AND"
         );
-        let eb_tight = build_tightened_filters(&eb_filters, &eb_feat)
-            .expect("flooded endgame boots can auto-tighten");
-        let eb_tight_enabled: Vec<&str> = eb_tight
-            .iter()
-            .filter(|f| f.enabled)
-            .map(|f| f.id.as_str())
-            .collect();
-        assert!(eb_tight_enabled.contains(&"equip.es"));
-        assert!(eb_tight_enabled.contains(&"type.ilvl"));
 
         let (eb_step2, eb_note) = build_step2_filters(&eb_filters, &eb_feat);
         assert!(eb_note.contains("core item stats"), "eb_note={eb_note}");
@@ -5714,9 +5595,9 @@ Item Level: 82
         );
         assert!(eb_s2_enabled[0].is_anchor);
 
-        // Leveling gear (Requires Level 28) auto-caps `req_filters.filters.lvl.max = 32`
-        // so Lv 65+ endgame dump-tab items NEVER pollute campaign gear valuation, and widens
-        // gently upward (+6 on Step 1, +10 on Step 2) while staying below endgame!
+        // Campaign gear (Requires Level 28, iLvl 30) caps `req_filters.filters.lvl.max = 45`
+        // (`(max(28, 30) + 15).clamp(40, 62)`): blocks Lv 65+ endgame dump gear without trapping
+        // campaign items inside a tiny Lv 1–25 twink niche!
         let lv28_boots = "\
 Item Class: Boots
 Rarity: Magic
@@ -5742,22 +5623,70 @@ Item Level: 30
             .find(|f| f.id == "req.lvl_max")
             .expect("lv28 boots must have req.lvl_max");
         assert!(lv_req.enabled);
-        assert_eq!(lv_req.min_value, Some(36.0));
+        assert_eq!(lv_req.min_value, Some(45.0));
         let lv_q0 = build_trade_query(&lv_hdr, &lv_feat, &lv_filters, &opts, 0);
         assert_eq!(
             lv_q0["query"]["filters"]["req_filters"]["filters"]["lvl"]["max"],
-            json!(36)
+            json!(45)
         );
         let lv_q1 = build_trade_query(&lv_hdr, &lv_feat, &lv_filters, &opts, 1);
         assert_eq!(
             lv_q1["query"]["filters"]["req_filters"]["filters"]["lvl"]["max"],
-            json!(44)
+            json!(53)
         );
         let lv_q2 = build_trade_query(&lv_hdr, &lv_feat, &lv_filters, &opts, 2);
         assert_eq!(
             lv_q2["query"]["filters"]["req_filters"]["filters"]["lvl"]["max"],
-            json!(46)
+            json!(55)
         );
+
+        // Regression test for Armageddon Salvation (Lv 17, iLvl 32 with two socketed Resist Runes):
+        // removable `(rune)` resists MUST NOT inflate `features.total_ele_res` (native is only 11%),
+        // and `req.lvl_max` uses `max(17, 32) + 15 = 47` instead of a tiny Lv 25 twink niche!
+        let runed_chest = "\
+Item Class: Body Armours
+Rarity: Rare
+Armageddon Salvation
+Vagabond Armour
+--------
+Quality: +9% (augmented)
+Armour: 111 (augmented)
+Evasion Rating: 95 (augmented)
+--------
+Requires: Level 17, 17 Str, 17 Dex
+--------
+Sockets: S S
+--------
+Item Level: 32
+--------
++10% to Fire Resistance (rune)
++10% to Lightning Resistance (rune)
+--------
+23% increased Armour and Evasion
++85 to maximum Life
++11% to Fire Resistance
+1.1 Life Regeneration per second
++11 to Strength
+";
+        let rc_hdr = parse_item_header(runed_chest);
+        let rc_feat = ItemFeatures::from_clipboard(runed_chest);
+        assert_eq!(
+            rc_feat.total_ele_res, 11.0,
+            "socketed (rune) resists must NEVER inflate native total_ele_res"
+        );
+        let rc_filters = build_default_filters(runed_chest, &rc_hdr, &rc_feat, &idx, &opts);
+        assert!(
+            !rc_filters
+                .iter()
+                .any(|f| f.enabled && f.label.contains("Elemental Resistance")),
+            "11% native fire res must NOT auto-enable Total Elemental Resistance: {rc_filters:?}"
+        );
+        let rc_req = rc_filters
+            .iter()
+            .find(|f| f.id == "req.lvl_max")
+            .expect("campaign armour has req.lvl_max");
+        assert!(rc_req.enabled);
+        assert_eq!(rc_req.min_value, Some(47.0));
         // Endgame item (Requires Level 68) keeps req.lvl_max selectable (disabled) so endgame
         // mapping searches aren't artificially restricted.
         let lv68_boots = "\
@@ -5846,7 +5775,11 @@ Item Level: 81
 ";
         let a_hdr = parse_item_header(azcapa_chest);
         let a_feat = ItemFeatures::from_clipboard(azcapa_chest);
-        assert!((a_feat.spirit - 30.0).abs() < 1e-6);
+        assert!(
+            a_feat.spirit.abs() < 1e-6,
+            "removable (rune) Spirit must not pollute native ItemFeatures::spirit, got {}",
+            a_feat.spirit
+        );
         let a_filters = build_default_filters(azcapa_chest, &a_hdr, &a_feat, &idx, &opts);
         assert!(
             !a_filters.iter().any(|f| f.id == "explicit.stat_3981240776"),
@@ -5871,7 +5804,11 @@ Item Level: 80
 ";
         let rb_hdr = parse_item_header(runed_boots);
         let rb_feat = ItemFeatures::from_clipboard(runed_boots);
-        assert!((rb_feat.move_speed - 30.0).abs() < 1e-6);
+        assert!(
+            (rb_feat.move_speed - 25.0).abs() < 1e-6,
+            "removable (rune) MS must not inflate native ItemFeatures::move_speed, got {}",
+            rb_feat.move_speed
+        );
         let rb_filters = build_default_filters(runed_boots, &rb_hdr, &rb_feat, &idx, &opts);
         let ms = rb_filters
             .iter()

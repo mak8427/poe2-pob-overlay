@@ -549,6 +549,7 @@ impl ItemFeatures {
         let mut non_empty_sec_idx = 0usize;
 
         for raw_sec in raw.split("--------") {
+            let mut in_rune_adv_block = false;
             let mut has_any = false;
             for line in raw_sec.lines().map(str::trim) {
                 if !line.is_empty() {
@@ -592,6 +593,7 @@ impl ItemFeatures {
                 let first_b = bytes[0];
                 let last_b = bytes[bytes.len() - 1];
                 if first_b == b'{' && last_b == b'}' {
+                    in_rune_adv_block = contains_ascii_ci(line, "rune modifier");
                     if contains_ascii_ci(line, "prefix modifier")
                         || contains_ascii_ci(line, "suffix modifier")
                         || contains_ascii_ci(line, "desecrated prefix")
@@ -733,11 +735,21 @@ impl ItemFeatures {
                     continue;
                 }
 
-                let is_non_explicit = line.ends_with("(implicit)")
-                    || line.ends_with("(rune)")
-                    || line.ends_with("(enchant)");
+                let is_rune_or_bonded = in_rune_adv_block
+                    || crate::item_text::strip_ascii_suffix_ci(line, "(rune)").is_some()
+                    || starts_with_ascii_ci(line, "bonded:");
+                let is_non_explicit =
+                    crate::item_text::strip_ascii_suffix_ci(line, "(implicit)").is_some()
+                        || crate::item_text::strip_ascii_suffix_ci(line, "(enchant)").is_some()
+                        || is_rune_or_bonded;
                 if !is_non_explicit {
                     explicit_mod_count += 1;
+                }
+                // Never fold removable socketed `(rune)` / `Bonded:` bonuses into native item
+                // features: 95% of Trade2 listings have empty sockets, so counting cheap runes
+                // inflates search thresholds and matches plain gear against expensive twinks.
+                if is_rune_or_bonded {
+                    continue;
                 }
                 accumulate_mod_line_clean(
                     &mut feat,
@@ -1038,7 +1050,10 @@ impl ItemFeatures {
                             };
                             cap_mod_lines.push(tagged);
                         }
-                        if is_ignored_clean_mod(cleaned) {
+                        if is_ignored_clean_mod(cleaned)
+                            || key == "runeMods"
+                            || starts_with_ascii_ci(cleaned, "bonded:")
+                        {
                             continue;
                         }
                         if is_explicit_key {
@@ -1331,7 +1346,10 @@ impl ItemFeatures {
                     };
                     cap_mod_lines.push(tagged);
                 }
-                if is_ignored_clean_mod(cleaned) {
+                if is_ignored_clean_mod(cleaned)
+                    || tag_kind == "rune"
+                    || starts_with_ascii_ci(cleaned, "bonded:")
+                {
                     continue;
                 }
                 if is_explicit_key {
@@ -1708,6 +1726,13 @@ impl ItemFeatures {
         weighted_sum / 4.5
     }
 
+    /// True when the item is a PoE 2 Runeforged / Runemastered variant (special augmented
+    /// socket/rune scaling that trades in a separate tier from plain craftable bases).
+    pub fn is_runeforged(&self) -> bool {
+        starts_with_ascii_ci(&self.base_type, "runeforged ")
+            || starts_with_ascii_ci(&self.base_type, "runemastered ")
+    }
+
     /// Weighted normalized L2 distance across category-relevant features, ignoring irrelevant
     /// stats (like pDPS on boots or Armour on rings).
     pub fn feature_distance(&self, other: &ItemFeatures) -> f64 {
@@ -1720,10 +1745,16 @@ impl ItemFeatures {
                 active_w += weight;
             }
         });
-        // Mild structural penalty for uncraftable mismatch or base-type mismatch on defense/weapon bases
+        // Structural penalties for special item variants (Corrupted/Mirrored/Sanctified,
+        // Runeforged/Runemastered) and base-type mismatches so plain gear does not treat
+        // corrupted or Runeforged twink variants as 95% identical twins.
         if self.is_uncraftable() != other.is_uncraftable() {
-            sq_sum += 0.25;
-            active_w += 0.5;
+            sq_sum += 0.55;
+            active_w += 0.7;
+        }
+        if self.is_runeforged() != other.is_runeforged() {
+            sq_sum += 1.0;
+            active_w += 1.0;
         }
         if !self.base_type.is_empty()
             && !other.base_type.is_empty()
@@ -2491,7 +2522,13 @@ pub fn estimate_market_price(
                     d2s.push(1.0);
                 }
             }
-            (h_prior, h_res, hs, d2s, v3_t.cat_sigma.max(0.25), true)
+            let cqr_sig = ((v3_t.q75_ln - v3_t.q25_ln) / 1.349).max(0.0);
+            let eff_prior_sigma = v3_t
+                .cat_sigma
+                .max(cqr_sig)
+                .hypot(v3_t.family_sigma)
+                .max(0.25);
+            (h_prior, h_res, hs, d2s, eff_prior_sigma, true)
         } else if let Some(model) = model_opt {
             let cm = model.category_model(&target.category);
             let shift = (live_div / model.ref_divine_ex).ln();
@@ -3338,16 +3375,12 @@ pub fn estimate_market_price(
         }
         let comp_weight_share = (w_comp_or_better / sum_w_safe).clamp(0.0, 1.0);
         let inst_comp_weight_share = (w_inst_comp / sum_w_safe).clamp(0.0, 1.0);
-        let is_commodity_floor = (n_surv >= 5
+        let is_commodity_floor = n_surv >= 5
             && raw_price_iqr <= 0.35
             && raw_price_q50_ln <= 2.5_f64.ln()
             && raw_price_q50_ln <= h_prior_target + 0.25
             && ((n_ml_at_floor >= 3 || n_ml_inst_at_floor >= 2)
-                || (floor_prior_ok && (n_comp_at_floor >= 3 || n_inst_comp_at_floor >= 2))))
-            || (low_ilvl_ood_floor
-                && n_surv >= 2
-                && raw_price_q50_ln <= h_prior_target + 0.25
-                && (n_comp_at_floor >= 2 || n_inst_comp_at_floor >= 1 || n_surv >= 3));
+                || (floor_prior_ok && (n_comp_at_floor >= 3 || n_inst_comp_at_floor >= 2)));
         let q_gate = if is_commodity_floor
             || (n_comp_or_better >= 4 && comp_weight_share >= 0.50)
             || (n_inst_comp >= 2 && inst_comp_weight_share >= 0.50)
@@ -3372,15 +3405,14 @@ pub fn estimate_market_price(
             }
         } else if n_surv < 2 || n_eff <= 0.5 {
             0.0
-        } else if low_ilvl_ood_floor && is_commodity_floor {
-            // Live campaign comps at <= 5 Ex decisively override an OOD endgame offline prior
-            // even when only 2–4 leveling listings exist in that character-level bracket.
-            (n_eff / (n_eff + 0.35)).clamp(0.75, 0.96)
         } else {
             let se_live = comp_sig / n_eff.max(1.0).sqrt();
             let z_shift = (q50_live_ln - h_prior_target).abs()
                 / (prior_sigma * prior_sigma + se_live * se_live).sqrt();
-            let gate = ((n_eff - 2.0) / 3.0).clamp(0.0, 1.0) * q_gate;
+            // Smooth Student-t prior-conflict ramp starting above n_eff = 1.0 (combined with
+            // per-item epistemic + CQR `prior_sigma`) so tight, comparable live comps naturally
+            // override an uncertain OOD prior at any item level or price tier.
+            let gate = ((n_eff - 1.0) / 2.5).clamp(0.0, 1.0) * q_gate;
             // Variance-guarded Student-t prior expansion: tracks uniform live inflation shocks
             // strongly when live comps agree, while resisting high-variance noisy/attacked pools.
             let tightness = 1.0 / (1.0 + (comp_sig / 0.70).powi(2));

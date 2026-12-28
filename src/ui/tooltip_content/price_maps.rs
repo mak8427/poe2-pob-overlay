@@ -369,7 +369,7 @@ pub(crate) fn explain_price_filter_row(spec: &PriceFilterSpec, slot_hint: Option
         .keywords(&["fair_value", "confidence"]);
         if spec.item_value.is_finite() && spec.item_value > 0.0 {
             tip = tip.note(format!(
-                "◈ Your item requires **Level {:.0}**. Leveling items auto-cap to **+4 levels** (up to Lv 64) so high-level endgame gear cannot distort the price.",
+                "◈ Your item requires **Level {:.0}**. Campaign items auto-cap below endgame (Lv 40–62) so Lv 65+ endgame dump gear cannot distort the price.",
                 spec.item_value
             ));
         }
