@@ -1158,7 +1158,14 @@ fn trade_api_rate_limiter_sliding_window_429_cooldown_and_clean_200_pacing() {
     let err = lim
         .check_allowed_at("search", t_blocked)
         .expect_err("4th hit within 10s window must be throttled");
-    assert!(err.contains("rate-limited"), "unexpected err: {err}");
+    assert!(
+        matches!(err, crate::price::TradeApiError::RateLimited { .. }),
+        "expected TradeApiError::RateLimited, got: {err:?}"
+    );
+    assert!(
+        err.to_string().contains("rate-limited"),
+        "unexpected err: {err}"
+    );
     assert_eq!(
         lim.remaining_cooldown_secs_at("search", t_blocked),
         None,

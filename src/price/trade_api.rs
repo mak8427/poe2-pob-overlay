@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -23,7 +24,96 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const STATS_CACHE_TTL_SECS: u64 = 24 * 3600;
-pub(crate) const TRADE_CANCELLED_ERR: &str = "__TRADE_CANCELLED__";
+
+/// Structured error type for GGG Trade2 live search, rate-limiting, and fetch operations.
+#[derive(Debug)]
+pub enum TradeApiError {
+    Cancelled,
+    RateLimited { retry_after_secs: u64 },
+    UnsupportedTarget { label: String },
+    MissingTargetIdentity,
+    Transport(std::io::Error),
+    CurlFailed { stderr: String },
+    MalformedHttpResponse(&'static str),
+    HttpStatus { status: u16, message: Option<String> },
+    Json(serde_json::Error),
+    InvalidQueryId,
+}
+
+impl TradeApiError {
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+}
+
+impl fmt::Display for TradeApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("GGG Trade request cancelled"),
+            Self::RateLimited { retry_after_secs } => write!(
+                f,
+                "GGG Trade rate-limited (retry in {retry_after_secs}s, or use Open on Trade)"
+            ),
+            Self::UnsupportedTarget { label } => write!(
+                f,
+                "Live Trade comp search is not supported for \"{label}\" (not listed on poe.ninja). Use Open on Trade."
+            ),
+            Self::MissingTargetIdentity => f.write_str(
+                "Cannot run live Trade search without an item name or base type. Use Open on Trade.",
+            ),
+            Self::Transport(source) => write!(f, "Trade API request failed: {source}"),
+            Self::CurlFailed { stderr } => write!(f, "GGG Trade request failed: {stderr}"),
+            Self::MalformedHttpResponse(detail) => f.write_str(detail),
+            Self::HttpStatus {
+                status,
+                message: Some(msg),
+            } => write!(
+                f,
+                "GGG Trade search failed (HTTP {status}: {msg}). Try Open on Trade."
+            ),
+            Self::HttpStatus {
+                status,
+                message: None,
+            } => write!(
+                f,
+                "GGG Trade search failed (HTTP {status}). Try Open on Trade."
+            ),
+            Self::Json(source) => write!(f, "Unexpected response from GGG Trade search: {source}"),
+            Self::InvalidQueryId => f.write_str(
+                "GGG Trade returned an unrecognized search query ID. Try Open on Trade.",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TradeApiError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Transport(source) => Some(source),
+            Self::Json(source) => Some(source),
+            Self::Cancelled
+            | Self::RateLimited { .. }
+            | Self::UnsupportedTarget { .. }
+            | Self::MissingTargetIdentity
+            | Self::CurlFailed { .. }
+            | Self::MalformedHttpResponse(_)
+            | Self::HttpStatus { .. }
+            | Self::InvalidQueryId => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for TradeApiError {
+    fn from(source: std::io::Error) -> Self {
+        Self::Transport(source)
+    }
+}
+
+impl From<serde_json::Error> for TradeApiError {
+    fn from(source: serde_json::Error) -> Self {
+        Self::Json(source)
+    }
+}
 const TRADE_UA: &str = concat!(
     "poe2-pob-overlay/",
     env!("CARGO_PKG_VERSION"),
@@ -1111,13 +1201,10 @@ fn is_equipment_nonunique_rarity(rarity: &str) -> bool {
 pub(crate) fn validate_live_trade_target(
     hdr: &ItemHeader,
     features: &ItemFeatures,
-) -> Result<(), String> {
+) -> Result<(), TradeApiError> {
     if is_unique_rarity(&hdr.rarity) {
         if hdr.name.trim().is_empty() && features.base_type.trim().is_empty() {
-            return Err(
-                "Cannot run live Trade search without an item name or base type. Use Open on Trade."
-                    .to_string(),
-            );
+            return Err(TradeApiError::MissingTargetIdentity);
         }
         return Ok(());
     }
@@ -1133,9 +1220,9 @@ pub(crate) fn validate_live_trade_target(
     } else {
         "this item"
     };
-    Err(format!(
-        "Live Trade comp search is not supported for \"{label}\" (not listed on poe.ninja). Use Open on Trade."
-    ))
+    Err(TradeApiError::UnsupportedTarget {
+        label: label.to_string(),
+    })
 }
 
 fn should_prefer_local_explicit(norm: &str, category: &str) -> bool {
@@ -3795,20 +3882,24 @@ impl TradeRateLimiter {
     /// Checks whether a request in `bucket` is permitted right now.
     /// If blocked, immediately returns a friendly user-facing error WITHOUT making a request.
     #[allow(dead_code)]
-    pub fn check_allowed(&mut self, bucket: &str) -> Result<(), String> {
+    pub fn check_allowed(&mut self, bucket: &str) -> Result<(), TradeApiError> {
         self.check_allowed_at(bucket, Instant::now())
     }
 
-    pub(crate) fn check_allowed_at(&mut self, bucket: &str, now: Instant) -> Result<(), String> {
+    pub(crate) fn check_allowed_at(
+        &mut self,
+        bucket: &str,
+        now: Instant,
+    ) -> Result<(), TradeApiError> {
         let st = self.bucket_mut(bucket);
         st.prune(now);
 
         if let Some(until) = st.cooldown_until {
             if until > now {
                 let wait = until.saturating_duration_since(now).as_secs().max(1);
-                return Err(format!(
-                    "GGG Trade rate-limited (retry in {wait}s, or use Open on Trade)"
-                ));
+                return Err(TradeApiError::RateLimited {
+                    retry_after_secs: wait,
+                });
             }
             st.cooldown_until = None;
         }
@@ -3837,9 +3928,9 @@ impl TradeRateLimiter {
             // sticky `cooldown_until` (which would block recovery even after server headers
             // confirm headroom or oldest hits expire).
             let wait = wait_dur.as_secs().max(1);
-            return Err(format!(
-                "GGG Trade rate-limited (retry in {wait}s, or use Open on Trade)"
-            ));
+            return Err(TradeApiError::RateLimited {
+                retry_after_secs: wait,
+            });
         }
 
         Ok(())
@@ -4137,7 +4228,7 @@ fn trade_http_request(
     method: &str,
     url: &str,
     json_body: Option<&str>,
-) -> Result<HttpResponse, String> {
+) -> Result<HttpResponse, TradeApiError> {
     trade_http_request_cancellable(limiter, bucket, method, url, json_body, None)
 }
 
@@ -4148,9 +4239,9 @@ fn trade_http_request_cancellable(
     url: &str,
     json_body: Option<&str>,
     is_cancelled: Option<&(dyn Fn() -> bool + Sync)>,
-) -> Result<HttpResponse, String> {
+) -> Result<HttpResponse, TradeApiError> {
     if is_cancelled.is_some_and(|f| f()) {
-        return Err(TRADE_CANCELLED_ERR.to_string());
+        return Err(TradeApiError::Cancelled);
     }
     let started_at = Instant::now();
     {
@@ -4202,9 +4293,7 @@ fn trade_http_request_cancellable(
         .arg("--")
         .arg(url);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to launch curl for Trade API: {e}"))?;
+    let mut child = cmd.spawn().map_err(TradeApiError::Transport)?;
     if let Some(payload) = json_body
         && let Some(mut stdin) = child.stdin.take()
     {
@@ -4238,11 +4327,11 @@ fn trade_http_request_cancellable(
                             was_cancelled = true;
                             let _ = child.kill();
                             let _ = child.wait();
-                            break Err(TRADE_CANCELLED_ERR.to_string());
+                            break Err(TradeApiError::Cancelled);
                         }
                         std::thread::sleep(Duration::from_millis(25));
                     }
-                    Err(e) => break Err(format!("Trade API request failed: {e}")),
+                    Err(e) => break Err(TradeApiError::Transport(e)),
                 }
             };
             let out_b = t_out.join().unwrap_or_default();
@@ -4253,7 +4342,7 @@ fn trade_http_request_cancellable(
         match child.wait_with_output() {
             Ok(o) => (Ok(o.status), o.stdout, o.stderr, false),
             Err(e) => (
-                Err(format!("Trade API request failed: {e}")),
+                Err(TradeApiError::Transport(e)),
                 Vec::new(),
                 Vec::new(),
                 false,
@@ -4262,12 +4351,14 @@ fn trade_http_request_cancellable(
     };
 
     if cancelled {
-        return Err(TRADE_CANCELLED_ERR.to_string());
+        return Err(TradeApiError::Cancelled);
     }
     let exit_status = status_res?;
     if !exit_status.success() {
         let stderr = String::from_utf8_lossy(&stderr_bytes);
-        return Err(format!("GGG Trade request failed: {}", stderr.trim()));
+        return Err(TradeApiError::CurlFailed {
+            stderr: stderr.trim().to_string(),
+        });
     }
 
     let parsed = parse_curl_http_response(&stdout_bytes)?;
@@ -4291,16 +4382,16 @@ fn trade_http_request_cancellable(
     };
 
     if let Some(retry) = cooldown_429_secs {
-        return Err(format!(
-            "GGG Trade rate-limited (retry in {retry}s, or use Open on Trade)"
-        ));
+        return Err(TradeApiError::RateLimited {
+            retry_after_secs: retry,
+        });
     }
 
     Ok(parsed)
 }
 
 /// Parses raw `curl -sS -D -` output containing one or more HTTP header blocks followed by body.
-pub(crate) fn parse_curl_http_response(raw: &[u8]) -> Result<HttpResponse, String> {
+pub(crate) fn parse_curl_http_response(raw: &[u8]) -> Result<HttpResponse, TradeApiError> {
     let text = String::from_utf8_lossy(raw);
     let mut rest = text.as_ref();
     let mut final_status = 0u16;
@@ -4324,7 +4415,9 @@ pub(crate) fn parse_curl_http_response(raw: &[u8]) -> Result<HttpResponse, Strin
         };
 
         let Some((hdr_end, sep_len)) = split_pos else {
-            return Err("Malformed HTTP response from GGG Trade API".to_string());
+            return Err(TradeApiError::MalformedHttpResponse(
+                "Malformed HTTP response from GGG Trade API",
+            ));
         };
         let hdr_block = &rest[..hdr_end];
         rest = &rest[hdr_end + sep_len..];
@@ -4353,7 +4446,9 @@ pub(crate) fn parse_curl_http_response(raw: &[u8]) -> Result<HttpResponse, Strin
     }
 
     if final_status == 0 {
-        return Err("Unable to read HTTP status from GGG Trade API".to_string());
+        return Err(TradeApiError::MalformedHttpResponse(
+            "Unable to read HTTP status from GGG Trade API",
+        ));
     }
     Ok(HttpResponse {
         status: final_status,
@@ -4461,11 +4556,12 @@ fn parse_trade_search_response(val: &Value) -> (String, Vec<String>, u64) {
     (query_id, ids, total_matches)
 }
 
-fn validate_trade_search_query_id(total_matches: u64, query_id: &str) -> Result<(), String> {
+fn validate_trade_search_query_id(
+    total_matches: u64,
+    query_id: &str,
+) -> Result<(), TradeApiError> {
     if total_matches > 0 && query_id.is_empty() {
-        return Err(
-            "GGG Trade returned an unrecognized search query ID. Try Open on Trade.".to_string(),
-        );
+        return Err(TradeApiError::InvalidQueryId);
     }
     Ok(())
 }
@@ -4479,7 +4575,7 @@ pub fn fetch_live_comps(
     target_features: &ItemFeatures,
     opts: &PriceQueryOptions,
     ctx: &TradeSearchContext<'_>,
-) -> Result<LiveTradeComps, String> {
+) -> Result<LiveTradeComps, TradeApiError> {
     fetch_live_comps_with_prefilters(raw_text, hdr, target_features, opts, ctx, None)
 }
 
@@ -4490,7 +4586,7 @@ pub(crate) fn fetch_live_comps_with_prefilters(
     opts: &PriceQueryOptions,
     ctx: &TradeSearchContext<'_>,
     prebuilt_default_filters: Option<Vec<PriceFilterSpec>>,
-) -> Result<LiveTradeComps, String> {
+) -> Result<LiveTradeComps, TradeApiError> {
     validate_live_trade_target(hdr, target_features)?;
 
     let base_filters = match &opts.custom_filters {
@@ -4507,8 +4603,7 @@ pub(crate) fn fetch_live_comps_with_prefilters(
 
     let payload_0 = build_trade_query(hdr, target_features, &active_filters, opts, 0);
     let mut final_payload = payload_0.clone();
-    let payload_0_str = serde_json::to_string(&payload_0)
-        .map_err(|e| format!("Failed to build GGG Trade query: {e}"))?;
+    let payload_0_str = serde_json::to_string(&payload_0)?;
 
     let resp_0 = trade_http_request_cancellable(
         ctx.limiter,
@@ -4529,14 +4624,13 @@ pub(crate) fn fetch_live_comps_with_prefilters(
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
             });
-        return Err(match ggg_msg {
-            Some(msg) => format!("GGG Trade search failed (HTTP {}: {msg}). Try Open on Trade.", resp_0.status),
-            None => format!("GGG Trade search failed (HTTP {}). Try Open on Trade.", resp_0.status),
+        return Err(TradeApiError::HttpStatus {
+            status: resp_0.status,
+            message: ggg_msg,
         });
     }
 
-    let (mut query_id, mut ids, mut total_matches) = parse_trade_search_body(&resp_0.body)
-        .map_err(|e| format!("Unexpected response from GGG Trade search: {e}"))?;
+    let (mut query_id, mut ids, mut total_matches) = parse_trade_search_body(&resp_0.body)?;
     let mut relaxation_note: Option<String> = None;
 
     let has_search_headroom = |min_spare: usize| {
@@ -4647,10 +4741,10 @@ pub(crate) fn fetch_live_comps_with_prefilters(
     };
 
     if ctx.is_cancelled.is_some_and(|f| f()) {
-        return Err(TRADE_CANCELLED_ERR.to_string());
+        return Err(TradeApiError::Cancelled);
     }
 
-    let responses: Vec<Result<HttpResponse, String>> = if can_parallel_fetch {
+    let responses: Vec<Result<HttpResponse, TradeApiError>> = if can_parallel_fetch {
         let lim = ctx.limiter;
         let cancel_opt = ctx.is_cancelled;
         let url0 = fetch_urls[0].as_str();
@@ -4660,16 +4754,18 @@ pub(crate) fn fetch_live_comps_with_prefilters(
                 trade_http_request_cancellable(lim, "fetch", "GET", url1, None, cancel_opt)
             });
             let r0 = trade_http_request_cancellable(lim, "fetch", "GET", url0, None, cancel_opt);
-            let r1 = h1
-                .join()
-                .unwrap_or_else(|_| Err("GGG Trade fetch interrupted unexpectedly".to_string()));
+            let r1 = h1.join().unwrap_or_else(|_| {
+                Err(TradeApiError::CurlFailed {
+                    stderr: "GGG Trade fetch interrupted unexpectedly".to_string(),
+                })
+            });
             vec![r0, r1]
         })
     } else {
         let mut out = Vec::with_capacity(fetch_urls.len());
         for url in &fetch_urls {
             if ctx.is_cancelled.is_some_and(|f| f()) {
-                return Err(TRADE_CANCELLED_ERR.to_string());
+                return Err(TradeApiError::Cancelled);
             }
             let res = trade_http_request_cancellable(
                 ctx.limiter,
@@ -4688,12 +4784,12 @@ pub(crate) fn fetch_live_comps_with_prefilters(
         out
     };
     if ctx.is_cancelled.is_some_and(|f| f()) {
-        return Err(TRADE_CANCELLED_ERR.to_string());
+        return Err(TradeApiError::Cancelled);
     }
 
     let mut listings: Vec<MarketListing> = Vec::with_capacity(20);
     let mut any_ok = false;
-    let mut first_err: Option<String> = None;
+    let mut first_err: Option<TradeApiError> = None;
     for res in responses {
         match res {
             Ok(resp) if resp.status == 200 => {
@@ -4710,7 +4806,10 @@ pub(crate) fn fetch_live_comps_with_prefilters(
             }
             Ok(resp) => {
                 if first_err.is_none() {
-                    first_err = Some(format!("GGG Trade fetch failed (HTTP {})", resp.status));
+                    first_err = Some(TradeApiError::HttpStatus {
+                        status: resp.status,
+                        message: None,
+                    });
                 }
             }
             Err(e) => {
@@ -5574,7 +5673,8 @@ Item Level: 82
             t0,
         );
         let err = lim.check_allowed_at("search", t0).unwrap_err();
-        assert!(err.contains("rate-limited"));
+        assert!(matches!(err, TradeApiError::RateLimited { .. }));
+        assert!(err.to_string().contains("rate-limited"));
 
         // HTTP 429 with Retry-After sets cooldown on fetch bucket
         lim.update_from_headers_at(
@@ -5584,7 +5684,8 @@ Item Level: 82
             t0,
         );
         let err_429 = lim.check_allowed_at("fetch", t0).unwrap_err();
-        assert!(err_429.contains("retry in"));
+        assert!(matches!(err_429, TradeApiError::RateLimited { .. }));
+        assert!(err_429.to_string().contains("retry in"));
         assert!(lim.check_allowed_at("fetch", t0 + Duration::from_secs(14)).is_ok());
     }
 
@@ -5950,7 +6051,8 @@ Item Level: 81
 
         // total_matches > 0 with empty/unrecognized query_id MUST return explicit Err
         let err = validate_trade_search_query_id(10_000, "").unwrap_err();
-        assert!(err.contains("unrecognized search query ID"));
+        assert!(matches!(err, TradeApiError::InvalidQueryId));
+        assert!(err.to_string().contains("unrecognized search query ID"));
         assert!(validate_trade_search_query_id(0, "").is_ok());
     }
 
@@ -7063,7 +7165,11 @@ Item Level: 82
                 Err(e) => e,
             };
             assert!(
-                err.contains("not supported"),
+                matches!(err, TradeApiError::UnsupportedTarget { .. }),
+                "expected UnsupportedTarget for {clip}, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("not supported"),
                 "unexpected error for {clip}: {err}"
             );
         }
@@ -7711,5 +7817,34 @@ Item Level: 82
         assert!(crate::cli::is_safe_open_url(
             "https://www.pathofexile.com/trade2/search/poe2/Standard/H4sIAAAAAAAAA3WPwYrDMA=="
         ));
+    }
+
+    #[test]
+    fn trade_api_error_is_cancelled_display_and_sources() {
+        use std::error::Error as _;
+
+        let cancelled = TradeApiError::Cancelled;
+        assert!(cancelled.is_cancelled());
+        assert!(cancelled.source().is_none());
+
+        let limited = TradeApiError::RateLimited {
+            retry_after_secs: 15,
+        };
+        assert!(!limited.is_cancelled());
+        assert_eq!(
+            limited.to_string(),
+            "GGG Trade rate-limited (retry in 15s, or use Open on Trade)"
+        );
+
+        let transport = TradeApiError::from(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "curl missing",
+        ));
+        assert!(!transport.is_cancelled());
+        assert!(transport.source().is_some());
+
+        let json_err = TradeApiError::from(serde_json::from_str::<Value>("{bad").unwrap_err());
+        assert!(matches!(json_err, TradeApiError::Json(_)));
+        assert!(json_err.source().is_some());
     }
 }

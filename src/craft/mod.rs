@@ -18,18 +18,67 @@ pub mod solver;
 pub mod wallet;
 pub mod weights;
 
-use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
+
+/// Structured error type for crafting service data, wallet, and weight override operations.
+#[derive(Debug)]
+pub enum CraftError {
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Json(serde_json::Error),
+    Pool(CraftPoolError),
+    InvalidData(String),
+}
+
+impl fmt::Display for CraftError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => {
+                write!(f, "crafting I/O error at {}: {source}", path.display())
+            }
+            Self::Json(source) => write!(f, "crafting JSON error: {source}"),
+            Self::Pool(source) => fmt::Display::fmt(source, f),
+            Self::InvalidData(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for CraftError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Json(source) => Some(source),
+            Self::Pool(source) => Some(source),
+            Self::InvalidData(_) => None,
+        }
+    }
+}
+
+impl From<serde_json::Error> for CraftError {
+    fn from(source: serde_json::Error) -> Self {
+        Self::Json(source)
+    }
+}
+
+impl From<CraftPoolError> for CraftError {
+    fn from(source: CraftPoolError) -> Self {
+        Self::Pool(source)
+    }
+}
 
 pub use advisor::{
     AdvisorOutput, BuildModScorer, NextMoveRecommendation, price_material_ex, recommend_next_moves,
 };
 pub use base_eval::{evaluate_base_craft_hint, evaluate_base_craft_hint_raw};
 pub use data::{
-    AffixSlot, CraftBase, CraftEssence, CraftLiquidEmotion, CraftMod, CraftPool, CraftPoolExport,
-    CraftRune, CraftRuneSlot, EligibleMod, EssenceResolver, EssenceTier, ModPoolKind,
-    ResolvedEssenceOutcome, is_mod_eligible_ordered, is_mod_eligible_ordered_owned,
+    AffixSlot, CraftBase, CraftEssence, CraftLiquidEmotion, CraftMod, CraftPool, CraftPoolError,
+    CraftPoolExport, CraftRune, CraftRuneSlot, EligibleMod, EssenceResolver, EssenceTier,
+    ModPoolKind, ResolvedEssenceOutcome, is_mod_eligible_ordered, is_mod_eligible_ordered_owned,
     is_non_equipment_veiled_mod, parse_base_affix_caps_detailed,
     parse_base_affix_caps_from_implicits,
 };
@@ -59,9 +108,9 @@ pub use rules::{
     validate_essence_with_pool,
 };
 pub use sim::{
-    CraftDatabase, McVerificationReport, SplitMix64, VirtualBenchLogEntry, VirtualBenchSnapshot,
-    VirtualBenchState, VirtualBenchStepResult, evaluate_mc_gap_warning, render_mod_stats_at_roll,
-    verify_policy_mc,
+    CraftDatabase, CraftSimError, McVerificationReport, SplitMix64, VirtualBenchLogEntry,
+    VirtualBenchSnapshot, VirtualBenchState, VirtualBenchStepResult, evaluate_mc_gap_warning,
+    render_mod_stats_at_roll, verify_policy_mc,
 };
 pub use solver::{
     CraftAbstractState, CraftPlanAction, CraftPlanReport, CraftProgressDiff, CraftProgressOutcome,
@@ -163,7 +212,7 @@ impl CraftService {
         }
     }
 
-    pub fn load_pool_from_json(&mut self, json: &str) -> Result<()> {
+    pub fn load_pool_from_json(&mut self, json: &str) -> Result<(), CraftError> {
         self.pool = Some(Arc::new(CraftPool::from_json(json)?));
         Ok(())
     }

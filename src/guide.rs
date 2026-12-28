@@ -3,18 +3,86 @@ use crate::types::{
     GuideItemMatch, GuidePassiveNode, GuideProgress, GuideSkillCheck, GuideSkillGroupCheck,
     ItemMeta,
 };
-use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
+
+/// Structured error type for allowlisted HTTPS guide fetches, GGG OAuth/character sync,
+/// and local guide file parsing.
+#[derive(Debug)]
+pub enum HttpClientError {
+    BlockedUrl { reason: String },
+    TooManyRedirects { max: usize },
+    Spawn(std::io::Error),
+    CurlFailed { status: Option<i32>, stderr: String },
+    MalformedResponse(&'static str),
+    HttpStatus {
+        #[allow(dead_code)]
+        status: u16,
+        detail: String,
+    },
+    Io(std::io::Error),
+    Json(serde_json::Error),
+    Parse(String),
+}
+
+impl fmt::Display for HttpClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BlockedUrl { reason } => f.write_str(reason),
+            Self::TooManyRedirects { max } => write!(f, "too many redirects (>{max})"),
+            Self::Spawn(source) => write!(f, "failed to run curl: {source}"),
+            Self::CurlFailed {
+                status: Some(code),
+                stderr,
+            } => write!(f, "curl failed (exit {code}): {stderr}"),
+            Self::CurlFailed {
+                status: None,
+                stderr,
+            } => write!(f, "curl failed: {stderr}"),
+            Self::MalformedResponse(detail) => f.write_str(detail),
+            Self::HttpStatus { detail, .. } => f.write_str(detail),
+            Self::Io(source) => fmt::Display::fmt(source, f),
+            Self::Json(source) => fmt::Display::fmt(source, f),
+            Self::Parse(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for HttpClientError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Spawn(source) | Self::Io(source) => Some(source),
+            Self::Json(source) => Some(source),
+            Self::BlockedUrl { .. }
+            | Self::TooManyRedirects { .. }
+            | Self::CurlFailed { .. }
+            | Self::MalformedResponse(_)
+            | Self::HttpStatus { .. }
+            | Self::Parse(_) => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for HttpClientError {
+    fn from(source: std::io::Error) -> Self {
+        Self::Io(source)
+    }
+}
+
+impl From<serde_json::Error> for HttpClientError {
+    fn from(source: serde_json::Error) -> Self {
+        Self::Json(source)
+    }
+}
 
 #[inline]
 fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
@@ -151,10 +219,10 @@ fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-fn parse_curl_dump(stdout: &str) -> Result<(u16, Option<String>, String)> {
+fn parse_curl_dump(stdout: &str) -> Result<(u16, Option<String>, String), HttpClientError> {
     let (raw, code_str) = stdout
         .rsplit_once('\n')
-        .ok_or_else(|| anyhow!("unexpected curl output"))?;
+        .ok_or(HttpClientError::MalformedResponse("unexpected curl output"))?;
     let fallback_code: u16 = code_str.trim().parse().unwrap_or(0);
 
     let mut rest = raw;
@@ -217,17 +285,24 @@ fn parse_curl_dump(stdout: &str) -> Result<(u16, Option<String>, String)> {
     Ok((code, location, rest.to_string()))
 }
 
-fn resolve_and_validate_redirect(current_url: &str, location: &str) -> Result<String> {
+fn resolve_and_validate_redirect(
+    current_url: &str,
+    location: &str,
+) -> Result<String, HttpClientError> {
     let loc = location.trim();
     if loc.is_empty()
         || loc
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
     {
-        return Err(anyhow!("invalid redirect Location header"));
+        return Err(HttpClientError::BlockedUrl {
+            reason: "invalid redirect Location header".to_string(),
+        });
     }
     let Some(cur_after) = strip_ascii_prefix_ci(current_url, "https://") else {
-        return Err(anyhow!("invalid redirect base URL"));
+        return Err(HttpClientError::BlockedUrl {
+            reason: "invalid redirect base URL".to_string(),
+        });
     };
     let cur_auth_end = cur_after.find(['/', '?', '#']).unwrap_or(cur_after.len());
     let cur_authority = &cur_after[..cur_auth_end];
@@ -236,7 +311,9 @@ fn resolve_and_validate_redirect(current_url: &str, location: &str) -> Result<St
     let resolved_raw = if strip_ascii_prefix_ci(loc, "https://").is_some() {
         loc.to_string()
     } else if strip_ascii_prefix_ci(loc, "http://").is_some() {
-        return Err(anyhow!("blocked non-HTTPS redirect target: {loc}"));
+        return Err(HttpClientError::BlockedUrl {
+            reason: format!("blocked non-HTTPS redirect target: {loc}"),
+        });
     } else if loc.starts_with("//") {
         format!("https:{loc}")
     } else if loc
@@ -244,7 +321,9 @@ fn resolve_and_validate_redirect(current_url: &str, location: &str) -> Result<St
         .next()
         .is_some_and(|prefix| prefix.contains(':'))
     {
-        return Err(anyhow!("blocked unsupported redirect scheme: {loc}"));
+        return Err(HttpClientError::BlockedUrl {
+            reason: format!("blocked unsupported redirect scheme: {loc}"),
+        });
     } else if loc.starts_with('/') {
         format!("{origin}{loc}")
     } else if loc.starts_with('?') {
@@ -268,14 +347,20 @@ fn resolve_and_validate_redirect(current_url: &str, location: &str) -> Result<St
         .unwrap_or(&resolved_raw)
         .to_string();
     if strip_ascii_prefix_ci(&resolved, "https://").is_none() {
-        return Err(anyhow!("blocked non-HTTPS redirect target: {resolved}"));
+        return Err(HttpClientError::BlockedUrl {
+            reason: format!("blocked non-HTTPS redirect target: {resolved}"),
+        });
     }
-    parse_allowed_url(&resolved)
-        .ok_or_else(|| anyhow!("blocked redirect to disallowed host or path: {resolved}"))?;
+    parse_allowed_url(&resolved).ok_or_else(|| HttpClientError::BlockedUrl {
+        reason: format!("blocked redirect to disallowed host or path: {resolved}"),
+    })?;
     Ok(resolved)
 }
 
-fn curl_single_hop(url: &str, headers: &[(&str, &str)]) -> Result<(u16, Option<String>, String)> {
+fn curl_single_hop(
+    url: &str,
+    headers: &[(&str, &str)],
+) -> Result<(u16, Option<String>, String), HttpClientError> {
     let mut cmd = Command::new("curl");
     cmd.args([
         "-sS",
@@ -308,7 +393,7 @@ fn curl_single_hop(url: &str, headers: &[(&str, &str)]) -> Result<(u16, Option<S
     cmd.arg("--").arg(url);
 
     let out = if use_stdin_cfg {
-        let mut child = cmd.spawn().context("failed to run curl")?;
+        let mut child = cmd.spawn().map_err(HttpClientError::Spawn)?;
         let write_res = if let Some(mut stdin) = child.stdin.take() {
             let mut cfg = String::new();
             for (k, v) in headers {
@@ -328,18 +413,21 @@ fn curl_single_hop(url: &str, headers: &[(&str, &str)]) -> Result<(u16, Option<S
         if let Err(e) = write_res {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(e).context("failed to write curl header config");
+            return Err(HttpClientError::Io(e));
         }
-        child.wait_with_output().context("failed to run curl")?
+        child.wait_with_output().map_err(HttpClientError::Io)?
     } else {
-        cmd.output().context("failed to run curl")?
+        cmd.output().map_err(HttpClientError::Spawn)?
     };
 
     if !out.status.success() {
-        return Err(anyhow!(
-            "curl failed for {url}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        return Err(HttpClientError::CurlFailed {
+            status: out.status.code(),
+            stderr: format!(
+                "{url}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        });
     }
     let text = String::from_utf8_lossy(&out.stdout);
     parse_curl_dump(&text)
@@ -349,15 +437,18 @@ fn http_get_with<F>(
     url: &str,
     headers: &[(&str, &str)],
     mut fetch_hop: F,
-) -> Result<(u16, String)>
+) -> Result<(u16, String), HttpClientError>
 where
-    F: FnMut(&str, &[(&str, &str)]) -> Result<(u16, Option<String>, String)>,
+    F: FnMut(&str, &[(&str, &str)]) -> Result<(u16, Option<String>, String), HttpClientError>,
 {
     if strip_ascii_prefix_ci(url, "https://").is_none() {
-        return Err(anyhow!("refusing non-HTTPS guide request: {url}"));
+        return Err(HttpClientError::BlockedUrl {
+            reason: format!("refusing non-HTTPS guide request: {url}"),
+        });
     }
-    let initial = parse_allowed_url(url)
-        .ok_or_else(|| anyhow!("refusing guide request to disallowed URL: {url}"))?;
+    let initial = parse_allowed_url(url).ok_or_else(|| HttpClientError::BlockedUrl {
+        reason: format!("refusing guide request to disallowed URL: {url}"),
+    })?;
     let orig_host = initial.host;
     let mut current_url = url.to_string();
 
@@ -375,19 +466,21 @@ where
             && let Some(loc) = location
         {
             if hop == MAX_GUIDE_REDIRECTS {
-                return Err(anyhow!(
-                    "too many redirects (>{MAX_GUIDE_REDIRECTS}) for {url}"
-                ));
+                return Err(HttpClientError::TooManyRedirects {
+                    max: MAX_GUIDE_REDIRECTS,
+                });
             }
             current_url = resolve_and_validate_redirect(&current_url, &loc)?;
             continue;
         }
         return Ok((code, body));
     }
-    Err(anyhow!("too many redirects for {url}"))
+    Err(HttpClientError::TooManyRedirects {
+        max: MAX_GUIDE_REDIRECTS,
+    })
 }
 
-pub fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<(u16, String)> {
+pub fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<(u16, String), HttpClientError> {
     http_get_with(url, headers, curl_single_hop)
 }
 
@@ -406,7 +499,7 @@ fn guide_has_content(guide: &ParsedGuide) -> bool {
     })
 }
 
-fn atomic_write_file(path: &Path, content: &str) -> Result<()> {
+fn atomic_write_file(path: &Path, content: &str) -> Result<(), HttpClientError> {
     crate::platform::atomic_write_file(path, content.as_bytes())?;
     Ok(())
 }
@@ -421,45 +514,40 @@ fn expand_tilde(src: &str) -> PathBuf {
     PathBuf::from(src)
 }
 
-fn read_local_guide_file(local_path: &Path) -> Result<Option<String>> {
+fn read_local_guide_file(local_path: &Path) -> Result<Option<String>, HttpClientError> {
     let meta = match fs::metadata(local_path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(e)
-                .with_context(|| format!("Cannot inspect guide file: {}", local_path.display()));
-        }
+        Err(e) => return Err(HttpClientError::Io(e)),
     };
     if !meta.is_file() {
-        return Err(anyhow!(
+        return Err(HttpClientError::Parse(format!(
             "Guide path is not a regular file: {}",
             local_path.display()
-        ));
+        )));
     }
     if meta.len() > MAX_LOCAL_GUIDE_BYTES {
-        return Err(anyhow!(
+        return Err(HttpClientError::Parse(format!(
             "Guide file exceeds 20 MiB limit ({} bytes): {}",
             meta.len(),
             local_path.display()
-        ));
+        )));
     }
-    let f = File::open(local_path)
-        .with_context(|| format!("Cannot open guide file: {}", local_path.display()))?;
+    let f = File::open(local_path)?;
     if !f.metadata()?.is_file() {
-        return Err(anyhow!(
+        return Err(HttpClientError::Parse(format!(
             "Guide path is not a regular file: {}",
             local_path.display()
-        ));
+        )));
     }
     let mut raw = String::new();
     f.take(MAX_LOCAL_GUIDE_BYTES + 1)
-        .read_to_string(&mut raw)
-        .with_context(|| format!("Cannot read guide file: {}", local_path.display()))?;
+        .read_to_string(&mut raw)?;
     if raw.len() as u64 > MAX_LOCAL_GUIDE_BYTES {
-        return Err(anyhow!(
+        return Err(HttpClientError::Parse(format!(
             "Guide file exceeds 20 MiB limit: {}",
             local_path.display()
-        ));
+        )));
     }
     Ok(Some(raw))
 }
@@ -665,10 +753,13 @@ fn parse_pob_site_response(
     provider: &str,
     code: u16,
     body: &str,
-) -> Result<FetchedGuide> {
+) -> Result<FetchedGuide, HttpClientError> {
     let trimmed = body.trim();
     if code != 200 || trimmed.is_empty() {
-        return Err(anyhow!("Failed to fetch {provider} build (HTTP {code})"));
+        return Err(HttpClientError::HttpStatus {
+            status: code,
+            detail: format!("Failed to fetch {provider} build (HTTP {code})"),
+        });
     }
     if trimmed.starts_with("<?xml") || trimmed.starts_with("<PathOfBuilding") {
         parse_pob_xml_guide(trimmed, src, provider).map(FetchedGuide::Parsed)
@@ -678,9 +769,9 @@ fn parse_pob_site_response(
             code: trimmed.to_string(),
         })
     } else {
-        Err(anyhow!(
+        Err(HttpClientError::Parse(format!(
             "{provider} returned non-PoB content (possible HTML/Cloudflare interstitial)"
-        ))
+        )))
     }
 }
 
@@ -740,13 +831,13 @@ fn fetch_guide_unlocked_with<H>(
     source: &str,
     force_refresh: bool,
     mut http_fetch: H,
-) -> Result<FetchedGuide>
+) -> Result<FetchedGuide, HttpClientError>
 where
-    H: FnMut(&str) -> Result<(u16, String)>,
+    H: FnMut(&str) -> Result<(u16, String), HttpClientError>,
 {
     let src = source.trim();
     if src.is_empty() {
-        return Err(anyhow!("empty guide source"));
+        return Err(HttpClientError::Parse("empty guide source".to_string()));
     }
 
     // Check local files/directories first (no HTTP caching needed; expands leading ~/, rejects special files & >20 MiB)
@@ -781,41 +872,54 @@ where
         stale_fallback = Some(parsed);
     }
 
-    let fetch_res: Result<FetchedGuide> = if let Some(parsed_url) = parse_allowed_url(src) {
-        if parsed_url.host == "maxroll.gg"
-            && (parsed_url.path.starts_with("/poe2/planner/")
-                || parsed_url.path.starts_with("/poe2/build-guides/"))
-        {
-            fetch_maxroll_guide(&parsed_url, src).map(FetchedGuide::Parsed)
-        } else if let Some((provider, raw_url)) = resolve_pob_site_raw_url_parsed(&parsed_url) {
-            http_fetch(&raw_url)
-                .and_then(|(code, body)| parse_pob_site_response(src, &provider, code, &body))
-        } else if let Some(char_ref) = parse_poe_ninja_character_url(&parsed_url) {
-            fetch_poe_ninja_character_with(&char_ref, src, &mut http_fetch)
-        } else if parsed_url.host == "mobalytics.gg" {
-            let safe_url = format!("https://mobalytics.gg{}", parsed_url.path);
-            http_fetch(&safe_url).and_then(|(code, body)| {
-                if code == 200 {
-                    try_parse_mobalytics_html(&body, src)
-                        .map(FetchedGuide::Parsed)
-                        .ok_or_else(|| anyhow!(MOBALYTICS_BLOCKED_ERR))
-                } else {
-                    Err(anyhow!(MOBALYTICS_BLOCKED_ERR))
-                }
+    let fetch_res: Result<FetchedGuide, HttpClientError> =
+        if let Some(parsed_url) = parse_allowed_url(src) {
+            if parsed_url.host == "maxroll.gg"
+                && (parsed_url.path.starts_with("/poe2/planner/")
+                    || parsed_url.path.starts_with("/poe2/build-guides/"))
+            {
+                fetch_maxroll_guide(&parsed_url, src).map(FetchedGuide::Parsed)
+            } else if let Some((provider, raw_url)) = resolve_pob_site_raw_url_parsed(&parsed_url) {
+                http_fetch(&raw_url)
+                    .and_then(|(code, body)| parse_pob_site_response(src, &provider, code, &body))
+            } else if let Some(char_ref) = parse_poe_ninja_character_url(&parsed_url) {
+                fetch_poe_ninja_character_with(&char_ref, src, &mut http_fetch)
+            } else if parsed_url.host == "mobalytics.gg" {
+                let safe_url = format!("https://mobalytics.gg{}", parsed_url.path);
+                http_fetch(&safe_url).and_then(|(code, body)| {
+                    if code == 200 {
+                        try_parse_mobalytics_html(&body, src)
+                            .map(FetchedGuide::Parsed)
+                            .ok_or_else(|| {
+                                HttpClientError::Parse(MOBALYTICS_BLOCKED_ERR.to_string())
+                            })
+                    } else {
+                        Err(HttpClientError::HttpStatus {
+                            status: code,
+                            detail: MOBALYTICS_BLOCKED_ERR.to_string(),
+                        })
+                    }
+                })
+            } else {
+                Err(HttpClientError::BlockedUrl {
+                    reason: format!("Unsupported guide source URL: {src}"),
+                })
+            }
+        } else if is_raw_pob_share_code(src) {
+            Ok(FetchedGuide::PobCode {
+                source_url: "pob-code".to_string(),
+                code: src.to_string(),
             })
+        } else if src.starts_with("~/") || src.starts_with('/') {
+            Err(HttpClientError::Parse(format!(
+                "Guide file not found: {}",
+                local_path.display()
+            )))
         } else {
-            Err(anyhow!("Unsupported guide source URL: {src}"))
-        }
-    } else if is_raw_pob_share_code(src) {
-        Ok(FetchedGuide::PobCode {
-            source_url: "pob-code".to_string(),
-            code: src.to_string(),
-        })
-    } else if src.starts_with("~/") || src.starts_with('/') {
-        Err(anyhow!("Guide file not found: {}", local_path.display()))
-    } else {
-        Err(anyhow!("Unsupported guide source URL: {src}"))
-    };
+            Err(HttpClientError::BlockedUrl {
+                reason: format!("Unsupported guide source URL: {src}"),
+            })
+        };
 
     let fetched = match fetch_res {
         Ok(f) => f,
@@ -839,7 +943,10 @@ where
 /// local `.xml`/`.build`, raw PoB share codes).
 /// Returns `Parsed(g)` when parsed directly or `PobCode { source_url, code }` when a fast
 /// `<5 ms` LuaJIT `decode_pob_code` step is required.
-pub fn fetch_guide_unlocked(source: &str, force_refresh: bool) -> Result<FetchedGuide> {
+pub fn fetch_guide_unlocked(
+    source: &str,
+    force_refresh: bool,
+) -> Result<FetchedGuide, HttpClientError> {
     fetch_guide_unlocked_with(&cache_dir(), source, force_refresh, |url| http_get(url, &[]))
 }
 
@@ -849,9 +956,9 @@ fn load_guide_in<F>(
     source: &str,
     force_refresh: bool,
     mut decode_pob: F,
-) -> Result<ParsedGuide>
+) -> Result<ParsedGuide, HttpClientError>
 where
-    F: FnMut(&str) -> Result<String>,
+    F: FnMut(&str) -> Result<String, HttpClientError>,
 {
     let src = source.trim();
     match fetch_guide_unlocked_with(base_cache_dir, src, force_refresh, |url| http_get(url, &[]))?
@@ -880,9 +987,13 @@ where
 }
 
 #[allow(dead_code)]
-pub fn load_guide<F>(source: &str, force_refresh: bool, decode_pob: F) -> Result<ParsedGuide>
+pub fn load_guide<F>(
+    source: &str,
+    force_refresh: bool,
+    decode_pob: F,
+) -> Result<ParsedGuide, HttpClientError>
 where
-    F: FnMut(&str) -> Result<String>,
+    F: FnMut(&str) -> Result<String, HttpClientError>,
 {
     load_guide_in(&cache_dir(), source, force_refresh, decode_pob)
 }
@@ -1088,9 +1199,9 @@ fn fetch_poe_ninja_character_with<H>(
     char_ref: &PoeNinjaCharacterRef,
     orig_url: &str,
     http_fetch: &mut H,
-) -> Result<FetchedGuide>
+) -> Result<FetchedGuide, HttpClientError>
 where
-    H: FnMut(&str) -> Result<(u16, String)>,
+    H: FnMut(&str) -> Result<(u16, String), HttpClientError>,
 {
     let char_page_url = format!(
         "https://poe.ninja/poe2/builds/{}/character/{}/{}",
@@ -1152,11 +1263,11 @@ where
         }
     }
 
-    Err(anyhow!(
+    Err(HttpClientError::Parse(format!(
         "Could not fetch PoB export for poe.ninja character '{}' in '{}' ({last_err}). Open the character on poe.ninja, click 'Copy PoB code', and paste the code or /pob/ link here.",
         char_ref.character,
         char_ref.league
-    ))
+    )))
 }
 
 fn is_generic_planner_slug(id: &str) -> bool {
@@ -1197,25 +1308,36 @@ fn extract_maxroll_planner_id_from_html(html: &str) -> Option<String> {
     None
 }
 
-fn extract_maxroll_planner_id(parsed_url: &ParsedAllowedUrl) -> Result<String> {
+fn extract_maxroll_planner_id(parsed_url: &ParsedAllowedUrl) -> Result<String, HttpClientError> {
     if let Some(tail) = parsed_url.path.strip_prefix("/poe2/planner/") {
         let id = tail.split('/').next().unwrap_or("").trim();
         if is_safe_id(id) && !is_generic_planner_slug(id) {
             return Ok(id.to_string());
         }
-        return Err(anyhow!("Invalid Maxroll planner ID in URL"));
+        return Err(HttpClientError::Parse(
+            "Invalid Maxroll planner ID in URL".to_string(),
+        ));
     }
     if !parsed_url.path.starts_with("/poe2/build-guides/") {
-        return Err(anyhow!("Unsupported Maxroll guide URL path"));
+        return Err(HttpClientError::BlockedUrl {
+            reason: "Unsupported Maxroll guide URL path".to_string(),
+        });
     }
     let safe_url = format!("https://maxroll.gg{}", parsed_url.path);
     let (code, html) = http_get(&safe_url, &[])?;
     if code != 200 {
-        return Err(anyhow!("Failed to load Maxroll guide page (HTTP {code})"));
+        return Err(HttpClientError::HttpStatus {
+            status: code,
+            detail: format!("Failed to load Maxroll guide page (HTTP {code})"),
+        });
     }
     extract_maxroll_planner_id_from_html(&html)
         .filter(|id| is_safe_id(id))
-        .ok_or_else(|| anyhow!("Could not find embedded Maxroll planner ID on {safe_url}"))
+        .ok_or_else(|| {
+            HttpClientError::Parse(format!(
+                "Could not find embedded Maxroll planner ID on {safe_url}"
+            ))
+        })
 }
 
 fn parse_explicit_level_range(low: &str) -> Option<(i64, i64)> {
@@ -2329,7 +2451,10 @@ fn prop_positive(props: &serde_json::Map<String, Value>, keys: &[&str]) -> bool 
     })
 }
 
-fn parse_maxroll_planner_json(outer: &Value, orig_url: &str) -> Result<ParsedGuide> {
+fn parse_maxroll_planner_json(
+    outer: &Value,
+    orig_url: &str,
+) -> Result<ParsedGuide, HttpClientError> {
     let title = outer
         .get("name")
         .and_then(|v| v.as_str())
@@ -2339,14 +2464,18 @@ fn parse_maxroll_planner_json(outer: &Value, orig_url: &str) -> Result<ParsedGui
     let data: Cow<'_, Value> = match outer.get("data") {
         Some(Value::String(inner_str)) => Cow::Owned(serde_json::from_str(inner_str)?),
         Some(v @ Value::Object(_)) => Cow::Borrowed(v),
-        _ => return Err(anyhow!("Maxroll planner missing data payload")),
+        _ => {
+            return Err(HttpClientError::Parse(
+                "Maxroll planner missing data payload".to_string(),
+            ));
+        }
     };
     let all_items = data.get("items").and_then(|v| v.as_object());
 
     let profiles = data
         .get("profiles")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| anyhow!("Maxroll planner has no profiles"))?;
+        .ok_or_else(|| HttpClientError::Parse("Maxroll planner has no profiles".to_string()))?;
 
     let mut stages = Vec::new();
     let total = profiles.len();
@@ -2566,14 +2695,18 @@ fn parse_maxroll_planner_json(outer: &Value, orig_url: &str) -> Result<ParsedGui
     })
 }
 
-fn fetch_maxroll_guide(parsed_url: &ParsedAllowedUrl, orig_url: &str) -> Result<ParsedGuide> {
+fn fetch_maxroll_guide(
+    parsed_url: &ParsedAllowedUrl,
+    orig_url: &str,
+) -> Result<ParsedGuide, HttpClientError> {
     let planner_id = extract_maxroll_planner_id(parsed_url)?;
     let api_url = format!("https://planners.maxroll.gg/profiles/poe2/{planner_id}");
     let (code, body) = http_get(&api_url, &[])?;
     if code != 200 {
-        return Err(anyhow!(
-            "Failed to fetch Maxroll planner {planner_id} (HTTP {code})"
-        ));
+        return Err(HttpClientError::HttpStatus {
+            status: code,
+            detail: format!("Failed to fetch Maxroll planner {planner_id} (HTTP {code})"),
+        });
     }
     let outer: Value = serde_json::from_str(&body)?;
     parse_maxroll_planner_json(&outer, orig_url)
@@ -3056,8 +3189,8 @@ fn parse_poe2_build_stage_with_map(
     raw: &str,
     string_ids: &HashMap<String, i64>,
     compact_stage_name: bool,
-) -> Result<(String, u8, ParsedGuideStage)> {
-    let val: Value = serde_json::from_str(raw).context("invalid .build JSON")?;
+) -> Result<(String, u8, ParsedGuideStage), HttpClientError> {
+    let val: Value = serde_json::from_str(raw)?;
     let full_name = val
         .get("name")
         .and_then(|v| v.as_str())
@@ -3146,7 +3279,7 @@ fn parse_poe2_build_stage_with_map(
     ))
 }
 
-fn parse_poe2_build_file(raw: &str, src: &str) -> Result<ParsedGuide> {
+fn parse_poe2_build_file(raw: &str, src: &str) -> Result<ParsedGuide, HttpClientError> {
     let string_ids = pob_tree_string_ids();
     let (title, _, stage) = parse_poe2_build_stage_with_map(raw, &string_ids, false)?;
     Ok(ParsedGuide {
@@ -3161,7 +3294,7 @@ fn parse_poe2_build_dir_with_map(
     dir: &Path,
     src: &str,
     string_ids: &HashMap<String, i64>,
-) -> Result<ParsedGuide> {
+) -> Result<ParsedGuide, HttpClientError> {
     let mut parsed_stages: Vec<(u8, usize, String, ParsedGuideStage)> = Vec::new();
     let mut guide_title: Option<String> = None;
 
@@ -3193,7 +3326,10 @@ fn parse_poe2_build_dir_with_map(
     }
 
     if parsed_stages.is_empty() {
-        return Err(anyhow!("No .build files found in {}", dir.display()));
+        return Err(HttpClientError::Parse(format!(
+            "No .build files found in {}",
+            dir.display()
+        )));
     }
 
     parsed_stages.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
@@ -3213,7 +3349,7 @@ fn parse_poe2_build_dir_with_map(
     })
 }
 
-fn parse_poe2_build_dir(dir: &Path, src: &str) -> Result<ParsedGuide> {
+fn parse_poe2_build_dir(dir: &Path, src: &str) -> Result<ParsedGuide, HttpClientError> {
     let string_ids = pob_tree_string_ids();
     parse_poe2_build_dir_with_map(dir, src, &string_ids)
 }
@@ -4004,7 +4140,11 @@ fn extract_pob_xml_notes(xml: &str) -> Vec<String> {
     notes
 }
 
-pub fn parse_pob_xml_guide(xml: &str, src: &str, provider: &str) -> Result<ParsedGuide> {
+pub fn parse_pob_xml_guide(
+    xml: &str,
+    src: &str,
+    provider: &str,
+) -> Result<ParsedGuide, HttpClientError> {
     let build_hdr = xml
         .split_once("<Build ")
         .and_then(|(_, r)| r.split_once('>'))

@@ -1,5 +1,5 @@
+pub use crate::guide::HttpClientError;
 use crate::platform::{AtomicWriteOptions, atomic_write_file_with};
-use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 #[cfg(test)]
 use serde_json::Value;
@@ -373,7 +373,7 @@ fn sanitize_oauth_error(code: u16, body: &str) -> String {
 /// Dedicated HTTPS-only, no-redirect `curl` transport for GGG OAuth token refresh
 /// and authenticated character API calls. Credentials are passed strictly via stdin
 /// (`-K -`) and never exposed in process arguments or redirected to third parties.
-fn ggg_curl_request(cfg_stdin: &str, op: &str) -> Result<(u16, String)> {
+fn ggg_curl_request(cfg_stdin: &str, op: &str) -> Result<(u16, String), HttpClientError> {
     let mut child = Command::new("curl")
         .args([
             "-sS",
@@ -395,7 +395,7 @@ fn ggg_curl_request(cfg_stdin: &str, op: &str) -> Result<(u16, String)> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("failed to spawn curl for {op}"))?;
+        .map_err(HttpClientError::Spawn)?;
 
     let write_res = if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(cfg_stdin.as_bytes())
@@ -408,35 +408,40 @@ fn ggg_curl_request(cfg_stdin: &str, op: &str) -> Result<(u16, String)> {
     if let Err(e) = write_res {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(e).with_context(|| format!("failed to write request config for {op}"));
+        return Err(HttpClientError::Io(e));
     }
 
-    let out = child
-        .wait_with_output()
-        .with_context(|| format!("failed during {op}"))?;
+    let out = child.wait_with_output().map_err(HttpClientError::Io)?;
     if !out.status.success() {
         let stderr = sanitize_error_snippet(&String::from_utf8_lossy(&out.stderr), 160);
-        return Err(anyhow!("{op} curl failed: {stderr}"));
+        return Err(HttpClientError::CurlFailed {
+            status: out.status.code(),
+            stderr: format!("{op}: {stderr}"),
+        });
     }
 
     let text = String::from_utf8_lossy(&out.stdout);
     let (body, code_str) = text
         .rsplit_once('\n')
-        .ok_or_else(|| anyhow!("{op} returned unexpected curl output"))?;
+        .ok_or(HttpClientError::MalformedResponse(
+            "unexpected curl output from GGG API",
+        ))?;
     let code: u16 = code_str
         .trim()
         .parse()
         .ok()
         .filter(|&c| c > 0)
-        .ok_or_else(|| anyhow!("{op} returned invalid HTTP status"))?;
+        .ok_or(HttpClientError::MalformedResponse(
+            "invalid HTTP status from GGG API",
+        ))?;
     Ok((code, body.to_string()))
 }
 
-fn ggg_api_get(url: &str, access_token: &str) -> Result<(u16, String)> {
+fn ggg_api_get(url: &str, access_token: &str) -> Result<(u16, String), HttpClientError> {
     if !url.starts_with("https://api.pathofexile.com/") {
-        return Err(anyhow!(
-            "Refusing to send GGG OAuth Bearer token to untrusted URL"
-        ));
+        return Err(HttpClientError::BlockedUrl {
+            reason: "Refusing to send GGG OAuth Bearer token to untrusted URL".to_string(),
+        });
     }
     let cfg_stdin = format!(
         "user-agent = \"{}\"\nheader = \"Authorization: Bearer {}\"\nheader = \"Accept: application/json\"\nurl = \"{}\"\n",
@@ -447,49 +452,47 @@ fn ggg_api_get(url: &str, access_token: &str) -> Result<(u16, String)> {
     ggg_curl_request(&cfg_stdin, "GGG character API")
 }
 
-fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<()> {
+fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<(), HttpClientError> {
     atomic_write_file_with(path, content, AtomicWriteOptions::PRIVATE)?;
     Ok(())
 }
 
-fn atomic_write(path: &Path, content: &str) -> Result<()> {
+fn atomic_write(path: &Path, content: &str) -> Result<(), HttpClientError> {
     atomic_write_bytes(path, content.as_bytes())
 }
 
 /// Keeps a `.xml.bak` backup copy of an existing PoB 2 build XML before a destructive sync overwrite.
-pub fn backup_build_xml(xml_path: &Path) -> Result<Option<PathBuf>> {
+pub fn backup_build_xml(xml_path: &Path) -> Result<Option<PathBuf>, HttpClientError> {
     let meta = match fs::metadata(xml_path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(HttpClientError::Io(e)),
     };
     if !meta.is_file() {
         return Ok(None);
     }
     if meta.len() > MAX_BACKUP_XML_BYTES {
-        return Err(anyhow!(
+        return Err(HttpClientError::Parse(format!(
             "Build XML exceeds backup size limit ({} bytes)",
             meta.len()
-        ));
+        )));
     }
-    let bytes = fs::read(xml_path)
-        .with_context(|| format!("Cannot read build XML {:?} for backup", xml_path))?;
+    let bytes = fs::read(xml_path)?;
     let mut bak_os = xml_path.as_os_str().to_os_string();
     bak_os.push(".bak");
     let bak_path = PathBuf::from(bak_os);
-    atomic_write_bytes(&bak_path, &bytes)
-        .with_context(|| format!("Cannot write build XML backup {:?}", bak_path))?;
+    atomic_write_bytes(&bak_path, &bytes)?;
     Ok(Some(bak_path))
 }
 
-pub fn read_pob_tokens(settings_xml: &Path) -> Result<PobOAuthTokens> {
-    let raw = fs::read_to_string(settings_xml)
-        .with_context(|| format!("Cannot read PoB 2 Settings.xml at {:?}", settings_xml))?;
+pub fn read_pob_tokens(settings_xml: &Path) -> Result<PobOAuthTokens, HttpClientError> {
+    let raw = fs::read_to_string(settings_xml)?;
     let access_token = extract_attr(&raw, "lastToken").unwrap_or_default();
     let refresh_token = extract_attr(&raw, "lastRefreshToken").unwrap_or_default();
     if access_token.is_empty() && refresh_token.is_empty() {
-        return Err(anyhow!(
+        return Err(HttpClientError::Parse(
             "PoB 2 is not authorized with Path of Exile yet (authorize in PoB 2 Import tab first)"
+                .to_string(),
         ));
     }
     let expiry = extract_attr(&raw, "tokenExpiry")
@@ -510,10 +513,13 @@ pub fn read_pob_tokens(settings_xml: &Path) -> Result<PobOAuthTokens> {
     })
 }
 
-fn refresh_pob_tokens(settings_xml: &Path, refresh_token: &str) -> Result<PobOAuthTokens> {
+fn refresh_pob_tokens(
+    settings_xml: &Path,
+    refresh_token: &str,
+) -> Result<PobOAuthTokens, HttpClientError> {
     if refresh_token.is_empty() {
-        return Err(anyhow!(
-            "Missing OAuth refresh token; re-authorize in PoB 2"
+        return Err(HttpClientError::Parse(
+            "Missing OAuth refresh token; re-authorize in PoB 2".to_string(),
         ));
     }
     let form = format!(
@@ -528,10 +534,10 @@ fn refresh_pob_tokens(settings_xml: &Path, refresh_token: &str) -> Result<PobOAu
 
     let (code, body) = ggg_curl_request(&cfg_stdin, "OAuth token refresh")?;
     if code != 200 {
-        return Err(anyhow!(
-            "OAuth refresh failed: {}",
-            sanitize_oauth_error(code, &body)
-        ));
+        return Err(HttpClientError::HttpStatus {
+            status: code,
+            detail: format!("OAuth refresh failed: {}", sanitize_oauth_error(code, &body)),
+        });
     }
 
     #[derive(Deserialize)]
@@ -544,12 +550,18 @@ fn refresh_pob_tokens(settings_xml: &Path, refresh_token: &str) -> Result<PobOAu
         expires_in: Option<u64>,
     }
 
-    let dto: OAuthTokenDto = serde_json::from_str(&body)
-        .map_err(|_| anyhow!("OAuth refresh failed: {}", sanitize_oauth_error(code, &body)))?;
-    let access = dto
-        .access_token
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("OAuth refresh failed: {}", sanitize_oauth_error(code, &body)))?;
+    let dto: OAuthTokenDto = serde_json::from_str(&body).map_err(|_| {
+        HttpClientError::Parse(format!(
+            "OAuth refresh failed: {}",
+            sanitize_oauth_error(code, &body)
+        ))
+    })?;
+    let access = dto.access_token.filter(|s| !s.is_empty()).ok_or_else(|| {
+        HttpClientError::Parse(format!(
+            "OAuth refresh failed: {}",
+            sanitize_oauth_error(code, &body)
+        ))
+    })?;
     let new_refresh = dto
         .refresh_token
         .filter(|s| !s.is_empty())
@@ -581,7 +593,7 @@ fn refresh_pob_tokens(settings_xml: &Path, refresh_token: &str) -> Result<PobOAu
     })
 }
 
-fn ensure_valid_token(settings_xml: &Path) -> Result<PobOAuthTokens> {
+fn ensure_valid_token(settings_xml: &Path) -> Result<PobOAuthTokens, HttpClientError> {
     let tok = read_pob_tokens(settings_xml)?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -613,11 +625,11 @@ fn match_character_name_by_hash<'a>(
     names: impl Iterator<Item = &'a str>,
     expected_hash: &str,
     expected_league: &str,
-) -> Result<String> {
+) -> Result<String, HttpClientError> {
     let hash = expected_hash.trim();
     if hash.is_empty() {
-        return Err(anyhow!(
-            "Refusing to auto-sync: active PoB 2 build has no linked character hash (theorycraft or guide XML?). Import & save your character once in PoB 2, or set `character_name` in config.toml."
+        return Err(HttpClientError::Parse(
+            "Refusing to auto-sync: active PoB 2 build has no linked character hash (theorycraft or guide XML?). Import & save your character once in PoB 2, or set `character_name` in config.toml.".to_string(),
         ));
     }
 
@@ -632,9 +644,9 @@ fn match_character_name_by_hash<'a>(
     } else {
         format!(" (league '{}')", expected_league.trim())
     };
-    Err(anyhow!(
+    Err(HttpClientError::Parse(format!(
         "Refusing to auto-sync: no PoE 2 character on your account matches this PoB build's character hash{league_note}. Import & save your character once in PoB 2, or set `character_name` in config.toml."
-    ))
+    )))
 }
 
 #[cfg(test)]
@@ -642,7 +654,7 @@ fn match_character_by_hash(
     chars: &[Value],
     expected_hash: &str,
     expected_league: &str,
-) -> Result<String> {
+) -> Result<String, HttpClientError> {
     match_character_name_by_hash(
         chars.iter().filter_map(|c| c.get("name").and_then(|v| v.as_str())),
         expected_hash,
@@ -667,7 +679,7 @@ fn resolve_character_name_with_token(
     tok: &mut PobOAuthTokens,
     expected_hash: &str,
     expected_league: &str,
-) -> Result<String> {
+) -> Result<String, HttpClientError> {
     if expected_hash.trim().is_empty() {
         return match_character_name_by_hash(std::iter::empty(), expected_hash, expected_league);
     }
@@ -681,16 +693,23 @@ fn resolve_character_name_with_token(
         body = res.1;
     }
     if code == 429 {
-        return Err(anyhow!("GGG API rate-limited (HTTP 429); retrying later"));
+        return Err(HttpClientError::HttpStatus {
+            status: 429,
+            detail: "GGG API rate-limited (HTTP 429); retrying later".to_string(),
+        });
     }
     if code != 200 {
-        return Err(anyhow!("GGG character list API returned HTTP {code}"));
+        return Err(HttpClientError::HttpStatus {
+            status: code,
+            detail: format!("GGG character list API returned HTTP {code}"),
+        });
     }
-    let dto: CharacterListDto = serde_json::from_str(&body)
-        .map_err(|_| anyhow!("GGG character list API returned invalid JSON"))?;
+    let dto: CharacterListDto = serde_json::from_str(&body).map_err(|_| {
+        HttpClientError::Parse("GGG character list API returned invalid JSON".to_string())
+    })?;
     let chars = dto
         .characters
-        .ok_or_else(|| anyhow!("No characters in GGG API response"))?;
+        .ok_or_else(|| HttpClientError::Parse("No characters in GGG API response".to_string()))?;
 
     match_character_name_by_hash(
         chars.iter().filter_map(|c| c.name.as_deref()),
@@ -703,7 +722,7 @@ fn fetch_character_json_with_token(
     settings_xml: &Path,
     tok: &mut PobOAuthTokens,
     char_name: &str,
-) -> Result<String> {
+) -> Result<String, HttpClientError> {
     let url = format!(
         "https://api.pathofexile.com/character/poe2/{}",
         url_encode_segment(char_name)
@@ -716,12 +735,16 @@ fn fetch_character_json_with_token(
         body = res.1;
     }
     if code == 429 {
-        return Err(anyhow!("GGG API rate-limited (HTTP 429); retrying later"));
+        return Err(HttpClientError::HttpStatus {
+            status: 429,
+            detail: "GGG API rate-limited (HTTP 429); retrying later".to_string(),
+        });
     }
     if code != 200 {
-        return Err(anyhow!(
-            "GGG character API returned HTTP {code} for {char_name}"
-        ));
+        return Err(HttpClientError::HttpStatus {
+            status: code,
+            detail: format!("GGG character API returned HTTP {code} for {char_name}"),
+        });
     }
     Ok(body)
 }
@@ -732,7 +755,7 @@ fn fetch_character_json_with_token(
 pub fn fetch_character_for_sync(
     req: &SyncRequest,
     sync_lock: &Mutex<()>,
-) -> Result<FetchedCharacter> {
+) -> Result<FetchedCharacter, HttpClientError> {
     let _sync_guard = sync_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut tok = ensure_valid_token(&req.settings_xml)?;
     let char_name = match req.char_name_hint.as_deref().filter(|s| !s.trim().is_empty()) {

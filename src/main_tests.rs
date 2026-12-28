@@ -4,7 +4,7 @@ use crate::cli::{
     is_safe_open_url, is_safe_trade_url, is_safe_weighted_trade_url, is_safe_wiki_url,
     normalize_pasted_guide_source, parse_daemon_args, resolve_cli_price_league,
 };
-use crate::clipboard::{MAX_CLIPBOARD_COPY_BYTES, copy_text_to_wayland_clipboard};
+use crate::clipboard::{ClipboardError, MAX_CLIPBOARD_COPY_BYTES, copy_text_to_wayland_clipboard};
 use crate::config::{self, PriceConfig, UiConfig};
 use crate::daemon::{attach_sell_policy, is_valid_drawer_name, resolve_league_with_hint};
 use crate::price::PriceService;
@@ -620,7 +620,14 @@ fn hardened_url_allowlists_enforce_rfc3986_percent_escapes_and_json_object_queri
 fn clipboard_copy_rejects_oversized_payload_and_worker_helpers_handle_panics() {
     let oversized = "x".repeat(MAX_CLIPBOARD_COPY_BYTES + 1);
     let err = copy_text_to_wayland_clipboard(&oversized).unwrap_err();
-    assert!(err.contains("too large"));
+    assert!(matches!(
+        err,
+        ClipboardError::PayloadTooLarge {
+            bytes,
+            max: MAX_CLIPBOARD_COPY_BYTES
+        } if bytes == MAX_CLIPBOARD_COPY_BYTES + 1
+    ));
+    assert!(err.to_string().contains("too large"));
 
     assert_eq!(panic_payload_message(&"boom str"), "boom str");
     assert_eq!(panic_payload_message(&"boom owned".to_string()), "boom owned");

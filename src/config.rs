@@ -1,11 +1,62 @@
 use crate::platform::{FileLock, atomic_write_file};
-use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::env;
+use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+/// Structured error type for `config.toml` loading, parsing, validation, and atomic persistence.
+#[derive(Debug)]
+pub enum ConfigError {
+    NotFound(PathBuf),
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Parse {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
+    Serialize(toml::ser::Error),
+    Invalid {
+        detail: String,
+    },
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(path) => write!(f, "config file not found: {}", path.display()),
+            Self::Io { path, source } => {
+                write!(f, "failed to access config file {}: {source}", path.display())
+            }
+            Self::Parse { path, source } => {
+                write!(f, "failed to parse config file {}: {source}", path.display())
+            }
+            Self::Serialize(source) => write!(f, "failed to serialize config: {source}"),
+            Self::Invalid { detail } => f.write_str(detail),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Parse { source, .. } => Some(source),
+            Self::Serialize(source) => Some(source),
+            Self::NotFound(_) | Self::Invalid { .. } => None,
+        }
+    }
+}
+
+impl From<toml::ser::Error> for ConfigError {
+    fn from(source: toml::ser::Error) -> Self {
+        Self::Serialize(source)
+    }
+}
 
 #[cfg(test)]
 static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -553,20 +604,34 @@ impl AppConfig {
         true
     }
 
-    fn try_load_raw() -> Result<(Self, Option<SystemTime>)> {
+    fn try_load_raw() -> Result<(Self, Option<SystemTime>), ConfigError> {
         let path = config_path();
-        let mut file = fs::File::open(&path)?;
+        let mut file = fs::File::open(&path).map_err(|source| {
+            if source.kind() == std::io::ErrorKind::NotFound {
+                ConfigError::NotFound(path.clone())
+            } else {
+                ConfigError::Io {
+                    path: path.clone(),
+                    source,
+                }
+            }
+        })?;
         let meta = file.metadata().ok();
         let cap = meta.as_ref().map_or(0, |m| m.len().min(1_048_576) as usize);
         let mt = meta.and_then(|m| m.modified().ok());
         let mut raw = String::with_capacity(cap);
-        file.read_to_string(&mut raw)?;
-        let cfg = toml::from_str::<AppConfig>(&raw)?;
+        file.read_to_string(&mut raw)
+            .map_err(|source| ConfigError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        let cfg = toml::from_str::<AppConfig>(&raw)
+            .map_err(|source| ConfigError::Parse { path, source })?;
         Ok((cfg, mt))
     }
 
     /// Strict loader that never overwrites an existing config file on read/parse error.
-    pub fn try_load() -> Result<(Self, Option<SystemTime>)> {
+    pub fn try_load() -> Result<(Self, Option<SystemTime>), ConfigError> {
         let (mut cfg, mt) = Self::try_load_raw()?;
         cfg.migrate_legacy();
         Ok((cfg, mt))
@@ -590,10 +655,7 @@ impl AppConfig {
                 }
                 (cfg, mt)
             }
-            Err(e)
-                if e.downcast_ref::<std::io::Error>()
-                    .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) =>
-            {
+            Err(ConfigError::NotFound(_)) => {
                 let cfg = Self::default();
                 let _ = cfg.save();
                 let path = config_path();
@@ -613,7 +675,7 @@ impl AppConfig {
         }
     }
 
-    pub fn save(&self) -> Result<()> {
+    pub fn save(&self) -> Result<(), ConfigError> {
         let path = config_path();
         let body = toml::to_string_pretty(self)?;
         let header = "# poe2-pob-overlay configuration (auto-reloaded on save)\n\
@@ -629,7 +691,8 @@ impl AppConfig {
         let mut full = String::with_capacity(header.len() + body.len());
         full.push_str(header);
         full.push_str(&body);
-        atomic_write_file(&path, full.as_bytes())?;
+        atomic_write_file(&path, full.as_bytes())
+            .map_err(|source| ConfigError::Io { path, source })?;
         Ok(())
     }
 
@@ -641,7 +704,7 @@ impl AppConfig {
         instant_only: bool,
         match_corrupted: bool,
         min_roll_ratio: f64,
-    ) -> Result<bool> {
+    ) -> Result<bool, ConfigError> {
         Self::with_file_lock(|| {
             let (mut cfg, existed) = Self::load_for_atomic_persist()?;
 
@@ -672,16 +735,11 @@ impl AppConfig {
         min_sell_ex: Option<f64>,
         max_sell_ex: Option<f64>,
         fixed_sell_threshold_ex: Option<f64>,
-    ) -> Result<()> {
+    ) -> Result<(), ConfigError> {
         Self::with_file_lock(|| {
             let (mut cfg, existed) = match Self::try_load() {
                 Ok((cfg, _)) => (cfg, true),
-                Err(e)
-                    if e.downcast_ref::<std::io::Error>()
-                        .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) =>
-                {
-                    (self.clone(), false)
-                }
+                Err(ConfigError::NotFound(_)) => (self.clone(), false),
                 Err(e) => return Err(e),
             };
 
@@ -745,7 +803,7 @@ impl AppConfig {
 
     /// Safely persist a dragged window `(pos_x, pos_y)` into `config.toml` atomically without
     /// clobbering unrelated settings or malformed user files.
-    pub fn persist_ui_position(x: i32, y: i32) -> Result<bool> {
+    pub fn persist_ui_position(x: i32, y: i32) -> Result<bool, ConfigError> {
         Self::with_file_lock(|| {
             let (mut cfg, existed) = Self::load_for_atomic_persist()?;
             let nx = x.max(0);
@@ -761,7 +819,7 @@ impl AppConfig {
     }
 
     /// Safely persist the user's manual UI scale multiplier (`0.65..=2.25`) into `config.toml`.
-    pub fn persist_ui_scale(scale: f64) -> Result<bool> {
+    pub fn persist_ui_scale(scale: f64) -> Result<bool, ConfigError> {
         Self::with_file_lock(|| {
             let (mut cfg, existed) = Self::load_for_atomic_persist()?;
             let clamped = UiConfig::clamp_scale(scale);
@@ -777,13 +835,15 @@ impl AppConfig {
 
     /// Safely persist a docked corner anchor (`top-right`, `top-left`, `bottom-right`,
     /// `bottom-left`) into `config.toml` and clear any saved free-drag coordinates.
-    pub fn persist_ui_anchor(anchor: &str) -> Result<bool> {
+    pub fn persist_ui_anchor(anchor: &str) -> Result<bool, ConfigError> {
         let norm = anchor.trim();
         if !matches!(
             norm,
             "top-right" | "top-left" | "bottom-right" | "bottom-left"
         ) {
-            anyhow::bail!("invalid anchor '{anchor}'");
+            return Err(ConfigError::Invalid {
+                detail: format!("invalid anchor '{anchor}'"),
+            });
         }
         Self::with_file_lock(|| {
             let (mut cfg, existed) = Self::load_for_atomic_persist()?;
@@ -830,15 +890,10 @@ impl AppConfig {
         }
     }
 
-    fn load_for_atomic_persist() -> Result<(Self, bool)> {
+    fn load_for_atomic_persist() -> Result<(Self, bool), ConfigError> {
         match Self::try_load() {
             Ok((cfg, _)) => Ok((cfg, true)),
-            Err(e)
-                if e.downcast_ref::<std::io::Error>()
-                    .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                Ok((Self::default(), false))
-            }
+            Err(ConfigError::NotFound(_)) => Ok((Self::default(), false)),
             Err(e) => Err(e),
         }
     }
@@ -1017,7 +1072,7 @@ impl AppConfig {
         source: Option<&str>,
         explicit_match: Option<&str>,
         active_build_name: Option<&str>,
-    ) -> Result<String> {
+    ) -> Result<String, ConfigError> {
         Self::with_file_lock(|| {
             let (mut cfg, _) = Self::load_for_atomic_persist()?;
             let profile_label = match source.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1031,7 +1086,10 @@ impl AppConfig {
 
     /// Atomically persists the selected guide stage (`Some(idx)` for pinned stage, `None` for Auto)
     /// onto the active profile matching `build_name` (never overwriting malformed `config.toml`).
-    pub fn persist_guide_stage(build_name: &str, stage: Option<usize>) -> Result<bool> {
+    pub fn persist_guide_stage(
+        build_name: &str,
+        stage: Option<usize>,
+    ) -> Result<bool, ConfigError> {
         Self::with_file_lock(|| {
             let (mut cfg, existed) = Self::load_for_atomic_persist()?;
             let build_opt = Some(build_name.trim()).filter(|s| !s.is_empty());
@@ -1052,7 +1110,7 @@ impl AppConfig {
 
     /// Atomically persists the scoring preset (`balanced` / `tank` / `dps` / `speed`) onto the
     /// active profile matching `build_name` (never overwriting malformed `config.toml`).
-    pub fn persist_preset(build_name: &str, preset: &str) -> Result<bool> {
+    pub fn persist_preset(build_name: &str, preset: &str) -> Result<bool, ConfigError> {
         Self::with_file_lock(|| {
             let (mut cfg, existed) = Self::load_for_atomic_persist()?;
             let norm = Self::normalize_preset_name(preset);
@@ -2378,5 +2436,34 @@ exit_when_game_closes = false
         };
         assert_eq!(ui_gl.normalized_renderer(), "gl");
         assert_eq!(ui_gl.gsk_renderer_override(), Some("gl"));
+    }
+
+    #[test]
+    fn config_error_typed_variants_and_sources() {
+        use std::error::Error as _;
+
+        let _lock = test_env_lock();
+        let missing = std::env::temp_dir().join(format!(
+            "poe2_cfg_nonexistent_{}.toml",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&missing);
+        let _g_cfg = EnvVarGuard::set("POE2_OVERLAY_CONFIG", &missing);
+
+        let err = AppConfig::try_load().unwrap_err();
+        assert!(matches!(err, ConfigError::NotFound(ref p) if p == &missing));
+        assert!(err.source().is_none());
+        assert!(err.to_string().contains("not found"));
+
+        let inv = AppConfig::persist_ui_anchor("center").unwrap_err();
+        assert!(matches!(inv, ConfigError::Invalid { .. }));
+        assert!(inv.to_string().contains("invalid anchor"));
+        assert!(inv.source().is_none());
+
+        let parse_err = ConfigError::Parse {
+            path: missing,
+            source: toml::from_str::<AppConfig>("not valid = [toml").unwrap_err(),
+        };
+        assert!(parse_err.source().is_some());
     }
 }

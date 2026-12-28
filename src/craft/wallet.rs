@@ -12,9 +12,9 @@
 //! Zero Public Stash Trade2 scraping — includes `WalletSyncProvider` ready for future
 //! official GGG PoE 2 `account:stashes` OAuth.
 
+use crate::craft::CraftError;
 use crate::platform::time::now_epoch_secs;
 use crate::platform::{AtomicWriteOptions, atomic_write_file_with};
-use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -75,7 +75,7 @@ impl Default for WalletState {
 pub trait WalletSyncProvider: Send + Sync {
     fn provider_name(&self) -> &'static str;
     fn is_configured(&self) -> bool;
-    fn sync_into(&self, wallet: &mut WalletState) -> Result<usize>;
+    fn sync_into(&self, wallet: &mut WalletState) -> Result<usize, CraftError>;
 }
 
 impl WalletState {
@@ -244,15 +244,19 @@ impl WalletState {
     }
 
     /// Atomically persists the wallet to disk (tmp + `0600` fd perms + rename; `0700` dir on Unix).
-    pub fn save_to_path(&self, path: &Path) -> Result<()> {
-        let body = serde_json::to_string_pretty(self).context("failed to serialize wallet JSON")?;
-        atomic_write_file_with(path, body.as_bytes(), AtomicWriteOptions::PRIVATE)
-            .with_context(|| format!("failed to persist wallet {}", path.display()))?;
+    pub fn save_to_path(&self, path: &Path) -> Result<(), CraftError> {
+        let body = serde_json::to_string_pretty(self)?;
+        atomic_write_file_with(path, body.as_bytes(), AtomicWriteOptions::PRIVATE).map_err(
+            |source| CraftError::Io {
+                path: path.to_path_buf(),
+                source,
+            },
+        )?;
         Ok(())
     }
 
     /// Saves to `~/.cache/poe2-pob-overlay/wallet_<sanitized_league>.json`.
-    pub fn save(&self) -> Result<PathBuf> {
+    pub fn save(&self) -> Result<PathBuf, CraftError> {
         let path = Self::path_for_league(&self.league);
         self.save_to_path(&path)?;
         Ok(path)

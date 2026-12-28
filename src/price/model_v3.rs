@@ -7039,7 +7039,8 @@ pub(crate) fn evaluate_v3_from_trade_item_dto(
 /// compilation) and via `cargo test --release -- --ignored v3_parity_500_items_and_latency_bench`.
 pub(crate) fn run_v4_parity_500_bench(
     path_override: Option<&std::path::Path>,
-) -> Result<(), String> {
+) -> Result<(), crate::price::EconomyError> {
+    use crate::price::EconomyError;
     let path = if let Some(p) = path_override {
         p.to_path_buf()
     } else {
@@ -7061,14 +7062,15 @@ pub(crate) fn run_v4_parity_500_bench(
         lab_dir.join("parity_v4_500.json")
     };
     let txt = std::fs::read_to_string(&path)
-        .map_err(|e| format!("parity_v4_500.json missing at {}: {e}", path.display()))?;
-    let root: Value =
-        serde_json::from_str(&txt).map_err(|e| format!("invalid parity JSON: {e}"))?;
+        .map_err(|source| EconomyError::Io { path, source })?;
+    let root: Value = serde_json::from_str(&txt)?;
     let items = root["items"]
         .as_array()
-        .ok_or_else(|| "parity JSON missing 'items' array".to_string())?;
+        .ok_or_else(|| EconomyError::InvalidData("parity JSON missing 'items' array".to_string()))?;
     if items.is_empty() {
-        return Err("parity JSON 'items' array is empty".to_string());
+        return Err(EconomyError::InvalidData(
+            "parity JSON 'items' array is empty".to_string(),
+        ));
     }
 
     let mut max_diff = 0.0f64;
@@ -7083,21 +7085,23 @@ pub(crate) fn run_v4_parity_500_bench(
     let mut times_us: Vec<f64> = Vec::with_capacity(items.len());
 
     // Warm up model OnceLock
-    let _ = model_v3().ok_or_else(|| "embedded POE2M4 model failed to load".to_string())?;
+    let _ = model_v3().ok_or_else(|| {
+        EconomyError::InvalidData("embedded POE2M4 model failed to load".to_string())
+    })?;
 
     for (i, it) in items.iter().enumerate() {
         let clip = it["clipboard"]
             .as_str()
-            .ok_or_else(|| format!("item {i} missing clipboard"))?;
+            .ok_or_else(|| EconomyError::InvalidData(format!("item {i} missing clipboard")))?;
         let cat = it["category"]
             .as_str()
-            .ok_or_else(|| format!("item {i} missing category"))?;
+            .ok_or_else(|| EconomyError::InvalidData(format!("item {i} missing category")))?;
         let rar = it["rarity"]
             .as_str()
-            .ok_or_else(|| format!("item {i} missing rarity"))?;
+            .ok_or_else(|| EconomyError::InvalidData(format!("item {i} missing rarity")))?;
         let base = it["base_type"]
             .as_str()
-            .ok_or_else(|| format!("item {i} missing base_type"))?;
+            .ok_or_else(|| EconomyError::InvalidData(format!("item {i} missing base_type")))?;
         let lines: Vec<&str> = clip
             .split("--------")
             .next()
@@ -7117,23 +7121,24 @@ pub(crate) fn run_v4_parity_500_bench(
         };
 
         let t0 = std::time::Instant::now();
-        let pred = evaluate_v3_from_clipboard(clip, cat, rar, hdr_name, hdr_base)
-            .ok_or_else(|| format!("Item {i} ({cat}/{rar}/{base}) returned None!"))?;
+        let pred = evaluate_v3_from_clipboard(clip, cat, rar, hdr_name, hdr_base).ok_or_else(
+            || EconomyError::InvalidData(format!("Item {i} ({cat}/{rar}/{base}) returned None!")),
+        )?;
         let dt_us = t0.elapsed().as_secs_f64() * 1e6;
         times_us.push(dt_us);
 
         let py_q50 = it["q50"]
             .as_f64()
-            .ok_or_else(|| format!("item {i} missing q50"))?;
+            .ok_or_else(|| EconomyError::InvalidData(format!("item {i} missing q50")))?;
         let py_q25 = it["q25"]
             .as_f64()
-            .ok_or_else(|| format!("item {i} missing q25"))?;
+            .ok_or_else(|| EconomyError::InvalidData(format!("item {i} missing q25")))?;
         let py_q75 = it["q75"]
             .as_f64()
-            .ok_or_else(|| format!("item {i} missing q75"))?;
+            .ok_or_else(|| EconomyError::InvalidData(format!("item {i} missing q75")))?;
         let py_nat = it["nat_q50"]
             .as_f64()
-            .ok_or_else(|| format!("item {i} missing nat_q50"))?;
+            .ok_or_else(|| EconomyError::InvalidData(format!("item {i} missing nat_q50")))?;
         if let Some(py_q10) = it["q10"].as_f64() {
             max_q10_diff = max_q10_diff.max((pred.q10_ln - py_q10).abs());
         }
@@ -7192,12 +7197,14 @@ pub(crate) fn run_v4_parity_500_bench(
         && max_q10_diff < 1e-2
         && max_q90_diff < 1e-2)
     {
-        return Err(format!(
+        return Err(EconomyError::InvalidData(format!(
             "Parity mismatch! mean={mean_diff:.6} n>1e-3={n_gt_1e3} q50={max_diff:.6} q10={max_q10_diff:.6} q25={max_q25_diff:.6} q75={max_q75_diff:.6} q90={max_q90_diff:.6} nat={max_nat_diff:.6} ({worst_info})"
-        ));
+        )));
     }
     if p99_us >= 8000.0 {
-        return Err(format!("Warm p99 latency exceeded 8ms: {p99_us:.0}µs"));
+        return Err(EconomyError::InvalidData(format!(
+            "Warm p99 latency exceeded 8ms: {p99_us:.0}µs"
+        )));
     }
     Ok(())
 }

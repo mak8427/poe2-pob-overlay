@@ -11,20 +11,82 @@ use crate::workers::{
     record_session_drop_if_valuable,
 };
 use crate::{MAX_CLIPBOARD_BYTES, UiEvent, lock_engine, worker_stack_medium, worker_stack_small};
+use std::fmt;
 use std::io::{ErrorKind, Read, Write};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const MAX_CLIPBOARD_COPY_BYTES: usize = 64 * 1024;
 
-pub(crate) fn copy_text_to_wayland_clipboard(text: &str) -> Result<(), String> {
+/// Structured error type for Wayland clipboard read/write helpers (`wl-copy` / `wl-paste`).
+#[derive(Debug)]
+pub(crate) enum ClipboardError {
+    PayloadTooLarge {
+        bytes: usize,
+        max: usize,
+    },
+    Spawn {
+        tool: &'static str,
+        source: std::io::Error,
+    },
+    Io {
+        tool: &'static str,
+        source: std::io::Error,
+    },
+    NonZeroExit {
+        tool: &'static str,
+        status: ExitStatus,
+    },
+    TimedOut {
+        tool: &'static str,
+    },
+    Interrupted,
+    EmptyOrUnsupported,
+}
+
+impl fmt::Display for ClipboardError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PayloadTooLarge { bytes, max } => {
+                write!(f, "clipboard payload too large ({bytes} bytes, max {max})")
+            }
+            Self::Spawn { tool, source } if *tool == "wl-paste" => write!(
+                f,
+                "Could not read clipboard via {tool} ({source}) — paste directly into the text box and press Enter."
+            ),
+            Self::Spawn { tool, source } => write!(f, "{tool} failed: {source}"),
+            Self::Io { tool, source } => write!(f, "{tool} I/O failed: {source}"),
+            Self::NonZeroExit { tool, status } => write!(f, "{tool} exited with {status}"),
+            Self::TimedOut { tool } => write!(f, "{tool} timed out"),
+            Self::Interrupted => f.write_str("wl-copy interrupted"),
+            Self::EmptyOrUnsupported => f.write_str(
+                "Clipboard is empty — copy a Maxroll/pobb.in/poe.ninja link, PoB code, or .xml/.build path first.",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ClipboardError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Spawn { source, .. } | Self::Io { source, .. } => Some(source),
+            Self::PayloadTooLarge { .. }
+            | Self::NonZeroExit { .. }
+            | Self::TimedOut { .. }
+            | Self::Interrupted
+            | Self::EmptyOrUnsupported => None,
+        }
+    }
+}
+
+pub(crate) fn copy_text_to_wayland_clipboard(text: &str) -> Result<(), ClipboardError> {
     if text.len() > MAX_CLIPBOARD_COPY_BYTES {
-        return Err(format!(
-            "clipboard payload too large ({} bytes, max {MAX_CLIPBOARD_COPY_BYTES})",
-            text.len()
-        ));
+        return Err(ClipboardError::PayloadTooLarge {
+            bytes: text.len(),
+            max: MAX_CLIPBOARD_COPY_BYTES,
+        });
     }
     let payload = text.as_bytes().to_vec();
     let mut child = Command::new("wl-copy")
@@ -33,22 +95,28 @@ pub(crate) fn copy_text_to_wayland_clipboard(text: &str) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("wl-copy failed: {e}"))?;
+        .map_err(|source| ClipboardError::Spawn {
+            tool: "wl-copy",
+            source,
+        })?;
     let mut stdin_opt = child.stdin.take();
     let child_slot = Arc::new(Mutex::new(Some(child)));
     let child_bg = Arc::clone(&child_slot);
-    let (done_tx, done_rx) = mpsc::channel::<Result<(), String>>();
+    let (done_tx, done_rx) = mpsc::channel::<Result<(), ClipboardError>>();
     let spawned = thread::Builder::new()
         .name("wl-copy-reaper".to_string())
         .stack_size(worker_stack_small())
         .spawn(move || {
             if let Some(mut stdin) = stdin_opt.take() {
-                if let Err(e) = stdin.write_all(&payload) {
+                if let Err(source) = stdin.write_all(&payload) {
                     if let Some(mut c) = child_bg.lock().ok().and_then(|mut g| g.take()) {
                         let _ = c.kill();
                         let _ = c.wait();
                     }
-                    let _ = done_tx.send(Err(format!("wl-copy write failed: {e}")));
+                    let _ = done_tx.send(Err(ClipboardError::Io {
+                        tool: "wl-copy",
+                        source,
+                    }));
                     return;
                 }
                 drop(stdin);
@@ -58,7 +126,7 @@ pub(crate) fn copy_text_to_wayland_clipboard(text: &str) -> Result<(), String> {
                 let status_res = {
                     let mut guard = child_bg.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(c) = guard.as_mut() else {
-                        let _ = done_tx.send(Err("wl-copy interrupted".to_string()));
+                        let _ = done_tx.send(Err(ClipboardError::Interrupted));
                         return;
                     };
                     c.try_wait()
@@ -69,7 +137,10 @@ pub(crate) fn copy_text_to_wayland_clipboard(text: &str) -> Result<(), String> {
                         if status.success() {
                             let _ = done_tx.send(Ok(()));
                         } else {
-                            let _ = done_tx.send(Err(format!("wl-copy exited with {status}")));
+                            let _ = done_tx.send(Err(ClipboardError::NonZeroExit {
+                                tool: "wl-copy",
+                                status,
+                            }));
                         }
                         return;
                     }
@@ -79,28 +150,34 @@ pub(crate) fn copy_text_to_wayland_clipboard(text: &str) -> Result<(), String> {
                                 let _ = c.kill();
                                 let _ = c.wait();
                             }
-                            let _ = done_tx.send(Err("wl-copy timed out".to_string()));
+                            let _ = done_tx.send(Err(ClipboardError::TimedOut { tool: "wl-copy" }));
                             return;
                         }
                         thread::sleep(Duration::from_millis(20));
                     }
-                    Err(e) => {
+                    Err(source) => {
                         if let Some(mut c) = child_bg.lock().ok().and_then(|mut g| g.take()) {
                             let _ = c.kill();
                             let _ = c.wait();
                         }
-                        let _ = done_tx.send(Err(format!("wl-copy wait failed: {e}")));
+                        let _ = done_tx.send(Err(ClipboardError::Io {
+                            tool: "wl-copy",
+                            source,
+                        }));
                         return;
                     }
                 }
             }
         });
-    if let Err(e) = spawned {
+    if let Err(source) = spawned {
         if let Some(mut c) = child_slot.lock().ok().and_then(|mut g| g.take()) {
             let _ = c.kill();
             let _ = c.wait();
         }
-        return Err(format!("wl-copy helper thread failed: {e}"));
+        return Err(ClipboardError::Spawn {
+            tool: "wl-copy helper thread",
+            source,
+        });
     }
     match done_rx.recv_timeout(Duration::from_millis(2500)) {
         Ok(res) => res,
@@ -109,7 +186,7 @@ pub(crate) fn copy_text_to_wayland_clipboard(text: &str) -> Result<(), String> {
                 let _ = c.kill();
                 let _ = c.wait();
             }
-            Err("wl-copy timed out".to_string())
+            Err(ClipboardError::TimedOut { tool: "wl-copy" })
         }
     }
 }
@@ -774,5 +851,35 @@ mod tests {
         assert_eq!(reloaded.owned_qty("Exalted Orb"), 42);
         assert_eq!(reloaded.owned_qty("Divine Orb"), 5);
         assert_eq!(reloaded.budget_ex, Some(777.0));
+    }
+
+    #[test]
+    fn clipboard_error_variants_display_and_sources() {
+        use std::error::Error as _;
+
+        let too_large = ClipboardError::PayloadTooLarge {
+            bytes: MAX_CLIPBOARD_COPY_BYTES + 10,
+            max: MAX_CLIPBOARD_COPY_BYTES,
+        };
+        assert!(too_large.to_string().contains("too large"));
+        assert!(too_large.source().is_none());
+
+        let paste_spawn = ClipboardError::Spawn {
+            tool: "wl-paste",
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+        };
+        assert!(paste_spawn.to_string().contains("wl-paste"));
+        assert!(paste_spawn.source().is_some());
+
+        let copy_io = ClipboardError::Io {
+            tool: "wl-copy",
+            source: std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe"),
+        };
+        assert!(copy_io.to_string().contains("wl-copy"));
+        assert!(copy_io.source().is_some());
+
+        let empty = ClipboardError::EmptyOrUnsupported;
+        assert!(empty.to_string().contains("Clipboard is empty"));
+        assert!(empty.source().is_none());
     }
 }

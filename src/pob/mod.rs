@@ -8,22 +8,22 @@ pub mod tiering;
 pub mod trade_gen;
 pub mod waystone;
 
-pub use bridge::BridgeKiller;
+pub use bridge::{BridgeError, BridgeKiller};
 pub use item_parse::{is_poe_item, normalize_item_potential_for_level, parse_item_header};
 #[allow(unused_imports)]
 pub use scoring::render_markdown;
 
 use crate::affix::{contains_ascii_ci, count_open_affixes, is_property_line, rank_item_affixes};
-use crate::config::{AppConfig, BuildProfile, ScoringWeights, config_path, state_dir};
+use crate::config::{AppConfig, BuildProfile, ConfigError, ScoringWeights, config_path, state_dir};
+use crate::craft::data::CraftPoolError;
 use crate::guide::{
-    BuildSnapshotLite, FetchedGuide, ParsedGuide, ParsedGuideStage, ResolvedGemMeta,
-    ResolvedNodeMeta, cache_parsed_guide, compute_guide_progress, evaluate_item_against_guide,
-    fetch_guide_unlocked, normalize_pob_slot, parse_pob_xml_guide, pick_stage_index,
-    provider_for_pob_source, try_load_cached_or_local_guide,
+    BuildSnapshotLite, FetchedGuide, HttpClientError, ParsedGuide, ParsedGuideStage,
+    ResolvedGemMeta, ResolvedNodeMeta, cache_parsed_guide, compute_guide_progress,
+    evaluate_item_against_guide, fetch_guide_unlocked, normalize_pob_slot, parse_pob_xml_guide,
+    pick_stage_index, provider_for_pob_source, try_load_cached_or_local_guide,
 };
 use crate::sync::{FetchedCharacter, SyncRequest};
 use crate::types::*;
-use anyhow::{Context, Result, anyhow};
 use bridge::{
     STAT_FIELDS, StdinWriteReq, bridge_lua_env, f64_map, resolve_abs_path, scan_newest_build_xml,
     spawn_state_writer,
@@ -38,6 +38,7 @@ use scoring::{RotationContext, evaluate_slot_with_rotation};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -47,6 +48,82 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use waystone::{build_waystone_comparison, evaluate_waystone};
+
+/// Structured error type for `PobEngine` bridge RPCs, build loading, guide application,
+/// and craft pool export workflows.
+#[derive(Debug)]
+pub enum PobError {
+    Bridge(BridgeError),
+    #[allow(dead_code)]
+    Config(ConfigError),
+    #[allow(dead_code)]
+    CraftPool(CraftPoolError),
+    Http(HttpClientError),
+    Io {
+        context: &'static str,
+        source: std::io::Error,
+    },
+    Json(serde_json::Error),
+    Invalid(String),
+}
+
+impl fmt::Display for PobError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bridge(source) => fmt::Display::fmt(source, f),
+            Self::Config(source) => fmt::Display::fmt(source, f),
+            Self::CraftPool(source) => fmt::Display::fmt(source, f),
+            Self::Http(source) => fmt::Display::fmt(source, f),
+            Self::Io { context, source } => write!(f, "{context}: {source}"),
+            Self::Json(source) => write!(f, "JSON error: {source}"),
+            Self::Invalid(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for PobError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Bridge(source) => Some(source),
+            Self::Config(source) => Some(source),
+            Self::CraftPool(source) => Some(source),
+            Self::Http(source) => Some(source),
+            Self::Io { source, .. } => Some(source),
+            Self::Json(source) => Some(source),
+            Self::Invalid(_) => None,
+        }
+    }
+}
+
+impl From<BridgeError> for PobError {
+    fn from(source: BridgeError) -> Self {
+        Self::Bridge(source)
+    }
+}
+
+impl From<ConfigError> for PobError {
+    fn from(source: ConfigError) -> Self {
+        Self::Config(source)
+    }
+}
+
+impl From<CraftPoolError> for PobError {
+    fn from(source: CraftPoolError) -> Self {
+        Self::CraftPool(source)
+    }
+}
+
+impl From<HttpClientError> for PobError {
+    fn from(source: HttpClientError) -> Self {
+        Self::Http(source)
+    }
+}
+
+impl From<serde_json::Error> for PobError {
+    fn from(source: serde_json::Error) -> Self {
+        Self::Json(source)
+    }
+}
 
 const COMPARE_CACHE_CAP: usize = 128;
 const MOD_REMOVAL_CACHE_CAP: usize = 32;
@@ -170,7 +247,7 @@ pub struct PobEngine {
 }
 
 impl PobEngine {
-    pub fn new() -> Result<Self> {
+    pub fn new() -> Result<Self, PobError> {
         let (config, _config_mtime) = AppConfig::load_or_create();
         let config_stamp = config_file_stamp(&config_path());
         let pob_dir = config.resolve_pob_dir();
@@ -582,16 +659,19 @@ impl PobEngine {
     /// bytes so callers can deserialize directly into `CraftPoolExport` without a `serde_json::Value`
     /// DOM spike.
     #[allow(dead_code)]
-    pub fn load_or_export_craft_pool_bytes(&mut self) -> Result<Vec<u8>> {
+    pub fn load_or_export_craft_pool_bytes(&mut self) -> Result<Vec<u8>, PobError> {
         let cache_root = crate::config::cache_dir();
         self.load_or_export_craft_pool_bytes_in(&cache_root)
     }
 
-    fn run_oneshot_export_craft_pool(&self) -> Result<Vec<u8>> {
+    fn run_oneshot_export_craft_pool(&self) -> Result<Vec<u8>, PobError> {
         self.craft_pool_export_spec().run_oneshot_export()
     }
 
-    fn load_or_export_craft_pool_bytes_in(&mut self, cache_root: &Path) -> Result<Vec<u8>> {
+    fn load_or_export_craft_pool_bytes_in(
+        &mut self,
+        cache_root: &Path,
+    ) -> Result<Vec<u8>, PobError> {
         let pob_hash = pob_craft_pool_hash(&self.pob_dir);
         let cache_path = cache_root.join(format!("craft_pool_{pob_hash}.json"));
         if let Ok(bytes) = fs::read(&cache_path) {
@@ -608,16 +688,18 @@ impl PobEngine {
         let bytes = match self.run_oneshot_export_craft_pool() {
             Ok(raw) => raw,
             Err(oneshot_err) => {
-                let val = self.rpc("export_craft_pool", json!({})).with_context(|| {
-                    format!("craft pool export failed (one-shot: {oneshot_err})")
+                let val = self.rpc("export_craft_pool", json!({})).map_err(|rpc_err| {
+                    PobError::Invalid(format!(
+                        "craft pool export failed (one-shot: {oneshot_err}): {rpc_err}"
+                    ))
                 })?;
                 serde_json::to_vec(&val)?
             }
         };
 
         if !is_valid_craft_pool_bytes(&bytes) {
-            return Err(anyhow!(
-                "craft pool export returned invalid or empty base/mod data"
+            return Err(PobError::Invalid(
+                "craft pool export returned invalid or empty base/mod data".to_string(),
             ));
         }
         let _ = atomic_write_craft_cache_bytes(&cache_path, &bytes);
@@ -628,22 +710,23 @@ impl PobEngine {
     /// subprocess path for callers that already attempted `CraftPoolExportSpec::load_cached_or_run_oneshot`),
     /// validates the payload, atomically updates the disk cache, and returns the raw UTF-8 JSON bytes.
     #[allow(dead_code)]
-    pub(crate) fn export_craft_pool_rpc_only_bytes(&mut self) -> Result<Vec<u8>> {
+    pub(crate) fn export_craft_pool_rpc_only_bytes(&mut self) -> Result<Vec<u8>, PobError> {
         let cache_root = crate::config::cache_dir();
         self.export_craft_pool_rpc_only_bytes_in(&cache_root)
     }
 
     #[allow(dead_code)]
-    fn export_craft_pool_rpc_only_bytes_in(&mut self, cache_root: &Path) -> Result<Vec<u8>> {
+    fn export_craft_pool_rpc_only_bytes_in(
+        &mut self,
+        cache_root: &Path,
+    ) -> Result<Vec<u8>, PobError> {
         let pob_hash = pob_craft_pool_hash(&self.pob_dir);
         let cache_path = cache_root.join(format!("craft_pool_{pob_hash}.json"));
-        let val = self
-            .rpc("export_craft_pool", json!({}))
-            .context("craft pool export from PoB 2 failed")?;
+        let val = self.rpc("export_craft_pool", json!({}))?;
         let bytes = serde_json::to_vec(&val)?;
         if !is_valid_craft_pool_bytes(&bytes) {
-            return Err(anyhow!(
-                "craft pool export returned invalid or empty base/mod data"
+            return Err(PobError::Invalid(
+                "craft pool export returned invalid or empty base/mod data".to_string(),
             ));
         }
         let _ = atomic_write_craft_cache_bytes(&cache_path, &bytes);
@@ -654,14 +737,14 @@ impl PobEngine {
     /// atomic disk cache and ephemeral one-shot exporter. Prefer [`Self::load_or_export_craft_pool_bytes`]
     /// when deserializing straight into `CraftPoolExport` to avoid intermediate `Value` DOM memory.
     #[allow(dead_code)]
-    pub fn export_craft_pool_json(&mut self) -> Result<Value> {
+    pub fn export_craft_pool_json(&mut self) -> Result<Value, PobError> {
         let cache_root = crate::config::cache_dir();
         self.export_craft_pool_json_in(&cache_root)
     }
 
-    fn export_craft_pool_json_in(&mut self, cache_root: &Path) -> Result<Value> {
+    fn export_craft_pool_json_in(&mut self, cache_root: &Path) -> Result<Value, PobError> {
         let bytes = self.load_or_export_craft_pool_bytes_in(cache_root)?;
-        serde_json::from_slice::<Value>(&bytes).context("failed to parse craft pool JSON")
+        Ok(serde_json::from_slice::<Value>(&bytes)?)
     }
 
     /// Evaluates exact Leave-One-Mod-Out PoB impact for removing up to 6 explicit modifiers
@@ -673,7 +756,7 @@ impl PobEngine {
         item_text: &str,
         slot: &str,
         mods: &[(usize, String)],
-    ) -> Result<Vec<ModRemovalDelta>> {
+    ) -> Result<Vec<ModRemovalDelta>, PobError> {
         if mods.is_empty() {
             return Ok(Vec::new());
         }
@@ -728,7 +811,7 @@ impl PobEngine {
         let _ = self.state_writer.send(result);
     }
 
-    fn refresh_snapshot(&mut self) -> Result<()> {
+    fn refresh_snapshot(&mut self) -> Result<(), PobError> {
         let snap = self.rpc("get_build_snapshot", json!({ "fields": STAT_FIELDS }))?;
         if let Some(ch) = snap.get("character") {
             self.character = serde_json::from_value(ch.clone()).unwrap_or_default();
@@ -1356,7 +1439,7 @@ impl PobEngine {
         })
     }
 
-    fn ensure_build_fresh_in_place(&mut self) -> Result<bool> {
+    fn ensure_build_fresh_in_place(&mut self) -> Result<bool, PobError> {
         self.reload_config_if_changed();
 
         // Fast path: if watched build directories haven't changed (within 2s) and loaded_path
@@ -1377,24 +1460,38 @@ impl PobEngine {
                 let (newest, dirs) = scan_newest_build_xml(&self.builds_dir);
                 self.watched_build_dirs = dirs;
                 self.last_dir_scan = Some(Instant::now());
-                newest.with_context(|| {
-                    format!("No saved PoB 2 build (.xml) found in {:?}", self.builds_dir)
+                newest.ok_or_else(|| {
+                    PobError::Invalid(format!(
+                        "No saved PoB 2 build (.xml) found in {:?}",
+                        self.builds_dir
+                    ))
                 })?
             }
         } else {
             let (newest, dirs) = scan_newest_build_xml(&self.builds_dir);
             self.watched_build_dirs = dirs;
             self.last_dir_scan = Some(Instant::now());
-            newest.with_context(|| {
-                format!("No saved PoB 2 build (.xml) found in {:?}", self.builds_dir)
+            newest.ok_or_else(|| {
+                PobError::Invalid(format!(
+                    "No saved PoB 2 build (.xml) found in {:?}",
+                    self.builds_dir
+                ))
             })?
         };
 
-        let mtime = fs::metadata(&xml_path)?.modified()?;
+        let mtime = fs::metadata(&xml_path)
+            .and_then(|m| m.modified())
+            .map_err(|source| PobError::Io {
+                context: "failed to stat PoB 2 build XML",
+                source,
+            })?;
         let path_changed = self.loaded_path.as_ref() != Some(&xml_path);
         let needs_reload = path_changed || self.loaded_mtime != Some(mtime);
         if needs_reload {
-            let xml_text = fs::read_to_string(&xml_path)?;
+            let xml_text = fs::read_to_string(&xml_path).map_err(|source| PobError::Io {
+                context: "failed to read PoB 2 build XML",
+                source,
+            })?;
             let stem = xml_path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -1418,12 +1515,14 @@ impl PobEngine {
         Ok(needs_reload)
     }
 
-    pub fn ensure_build_fresh(&mut self) -> Result<(PathBuf, bool)> {
+    pub fn ensure_build_fresh(&mut self) -> Result<(PathBuf, bool), PobError> {
         let reloaded = self.ensure_build_fresh_in_place()?;
-        let xml_path = self
-            .loaded_path
-            .clone()
-            .with_context(|| format!("No saved PoB 2 build (.xml) found in {:?}", self.builds_dir))?;
+        let xml_path = self.loaded_path.clone().ok_or_else(|| {
+            PobError::Invalid(format!(
+                "No saved PoB 2 build (.xml) found in {:?}",
+                self.builds_dir
+            ))
+        })?;
         Ok((xml_path, reloaded))
     }
 
@@ -1547,7 +1646,11 @@ impl PobEngine {
         }
     }
 
-    pub fn apply_fetched_guide(&mut self, source: &str, fetched: FetchedGuide) -> Result<()> {
+    pub fn apply_fetched_guide(
+        &mut self,
+        source: &str,
+        fetched: FetchedGuide,
+    ) -> Result<(), PobError> {
         self.apply_fetched_guide_opts(source, fetched, true)
     }
 
@@ -1556,7 +1659,7 @@ impl PobEngine {
         source: &str,
         fetched: FetchedGuide,
         allow_stale_fallback: bool,
-    ) -> Result<()> {
+    ) -> Result<(), PobError> {
         #[cfg(test)]
         let cache_base = self.guide_cache_base.clone();
         #[cfg(not(test))]
@@ -1570,23 +1673,26 @@ impl PobEngine {
         fetched: FetchedGuide,
         allow_stale_fallback: bool,
         cache_base: Option<&Path>,
-    ) -> Result<()> {
+    ) -> Result<(), PobError> {
         let trimmed = source.trim();
         if trimmed.is_empty() {
-            return Err(anyhow!("empty guide source"));
+            return Err(PobError::Invalid("empty guide source".to_string()));
         }
         let parsed = match fetched {
             FetchedGuide::Parsed(g) => g,
             FetchedGuide::PobCode { source_url, code } => {
-                let decoded_res = self
+                let decoded_res: Result<ParsedGuide, PobError> = self
                     .rpc("decode_pob_code", json!({ "code": code }))
+                    .map_err(PobError::from)
                     .and_then(|res| {
                         let xml = res
                             .get("xml")
                             .and_then(|v| v.as_str())
-                            .ok_or_else(|| anyhow!("decode_pob_code returned no xml"))?;
+                            .ok_or_else(|| {
+                                PobError::Invalid("decode_pob_code returned no xml".to_string())
+                            })?;
                         let provider = provider_for_pob_source(&source_url);
-                        parse_pob_xml_guide(xml, &source_url, provider)
+                        parse_pob_xml_guide(xml, &source_url, provider).map_err(PobError::from)
                     });
                 match decoded_res {
                     Ok(parsed) => {
@@ -1671,7 +1777,7 @@ impl PobEngine {
     }
 
     #[allow(dead_code)]
-    pub fn ensure_guide_loaded(&mut self, force_refresh: bool) -> Result<()> {
+    pub fn ensure_guide_loaded(&mut self, force_refresh: bool) -> Result<(), PobError> {
         let profile = self.active_profile();
         let Some(src) = profile
             .guide_source
@@ -2067,7 +2173,7 @@ impl PobEngine {
     }
 
     /// Instantly equips the candidate item into `slot` in PoB 2 and atomically saves the `.xml`.
-    pub fn equip_item(&mut self, item_text: &str, slot: &str) -> Result<Value> {
+    pub fn equip_item(&mut self, item_text: &str, slot: &str) -> Result<Value, PobError> {
         let (xml_path, _) = self.ensure_build_fresh()?;
         let path_str = xml_path.to_string_lossy().to_string();
         let res = match self.rpc(
@@ -2083,7 +2189,7 @@ impl PobEngine {
                 self.loaded_mtime = None;
                 self.clear_compare_cache();
                 self.clear_mod_removal_cache();
-                return Err(e);
+                return Err(e.into());
             }
         };
         self.loaded_mtime = fs::metadata(&xml_path).and_then(|m| m.modified()).ok();
@@ -2102,7 +2208,7 @@ impl PobEngine {
     }
 
     /// Snapshots sync metadata while holding the engine lock so network calls can run lock-free.
-    pub fn prepare_sync_request(&mut self) -> Result<SyncRequest> {
+    pub fn prepare_sync_request(&mut self) -> Result<SyncRequest, PobError> {
         let (xml_path, _) = self.ensure_build_fresh()?;
         let profile = self.active_profile();
         let char_name_hint = profile
@@ -2119,13 +2225,17 @@ impl PobEngine {
     }
 
     /// Imports an already-fetched character payload into PoB 2 and atomically saves its `.xml`.
-    pub fn apply_sync_result(&mut self, fetched: FetchedCharacter, reason: &str) -> Result<Value> {
+    pub fn apply_sync_result(
+        &mut self,
+        fetched: FetchedCharacter,
+        reason: &str,
+    ) -> Result<Value, PobError> {
         let (xml_path, _) = self.ensure_build_fresh()?;
         if xml_path != fetched.target_xml {
-            return Err(anyhow!(
+            return Err(PobError::Invalid(format!(
                 "Active build changed during sync; skipping stale import for {}",
                 fetched.char_name
-            ));
+            )));
         }
 
         let path_str = xml_path.to_string_lossy().to_string();
@@ -2145,7 +2255,7 @@ impl PobEngine {
                 self.cache_stamp = None;
                 self.clear_compare_cache();
                 self.clear_mod_removal_cache();
-                return Err(e);
+                return Err(e.into());
             }
         };
         self.resolved_char_name = Some(fetched.char_name.clone());
@@ -2539,14 +2649,14 @@ impl PobEngine {
         item_text: &str,
         persist_state: bool,
         compute_potential: bool,
-    ) -> Result<ComparisonResult> {
+    ) -> Result<ComparisonResult, PobError> {
         let t0 = Instant::now();
 
         // Check unidentified BEFORE the Waystone fast-path so unidentified Waystones
         // never report "SAFE TO RUN".
         if is_unidentified_item(item_text) {
-            return Err(anyhow!(
-                "Unidentified item: identify it in-game before comparing"
+            return Err(PobError::Invalid(
+                "Unidentified item: identify it in-game before comparing".to_string(),
             ));
         }
 
@@ -2744,7 +2854,7 @@ impl PobEngine {
     fn compare_potential_light(
         &mut self,
         norm_text: &str,
-    ) -> Result<(Vec<SlotEvaluation>, f64, f64)> {
+    ) -> Result<(Vec<SlotEvaluation>, f64, f64), PobError> {
         let skip_base = !self.last_base_stats.is_empty();
         let pinned_groups = self.pinned_rotation_groups();
         let mut rpc_params = json!({
@@ -2823,7 +2933,9 @@ impl PobEngine {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         if comps.is_empty() {
-            return Err(anyhow!("no compatible equipment slot found"));
+            return Err(PobError::Invalid(
+                "no compatible equipment slot found".to_string(),
+            ));
         }
 
         let profile = self.active_profile();
@@ -2983,7 +3095,7 @@ impl PobEngine {
         build_name: &str,
         reloaded: bool,
         elapsed_ms: f64,
-    ) -> Result<ComparisonResult> {
+    ) -> Result<ComparisonResult, PobError> {
         self.build_comparison_from_raw_inner(
             item_text,
             raw,
@@ -3013,7 +3125,7 @@ impl PobEngine {
         reloaded: bool,
         elapsed_ms: f64,
         update_base_stats: bool,
-    ) -> Result<ComparisonResult> {
+    ) -> Result<ComparisonResult, PobError> {
         let header = parse_item_header(item_text);
         let base_stats = if let Some(bs) = raw.get("baseStats").filter(|v| v.is_object()) {
             let parsed = f64_map(bs);
@@ -3439,7 +3551,9 @@ impl PobEngine {
         }
 
         if slots.is_empty() {
-            return Err(anyhow!("no compatible equipment slot found"));
+            return Err(PobError::Invalid(
+                "no compatible equipment slot found".to_string(),
+            ));
         }
 
         // Prefer usable slots over unusable slots, ranking by tier_report.net_score when present
@@ -3540,7 +3654,7 @@ impl CraftPoolExportSpec {
 
     /// Lock-free disk-cache check + ephemeral one-shot `luajit --export-craft-pool` path.
     /// Does not require holding `Mutex<PobEngine>`, eliminating 1-30s HUD stalls on cold misses.
-    pub(crate) fn load_cached_or_run_oneshot(&self) -> Result<Vec<u8>> {
+    pub(crate) fn load_cached_or_run_oneshot(&self) -> Result<Vec<u8>, PobError> {
         let cache_root = crate::config::cache_dir();
         let cache_path = self.cache_path_in(&cache_root);
         if let Ok(bytes) = fs::read(&cache_path) {
@@ -3555,20 +3669,20 @@ impl CraftPoolExportSpec {
         }
         let bytes = self.run_oneshot_export()?;
         if !is_valid_craft_pool_bytes(&bytes) {
-            return Err(anyhow!(
-                "craft pool export returned invalid or empty base/mod data"
+            return Err(PobError::Invalid(
+                "craft pool export returned invalid or empty base/mod data".to_string(),
             ));
         }
         let _ = atomic_write_craft_cache_bytes(&cache_path, &bytes);
         Ok(bytes)
     }
 
-    pub(crate) fn run_oneshot_export(&self) -> Result<Vec<u8>> {
+    pub(crate) fn run_oneshot_export(&self) -> Result<Vec<u8>, PobError> {
         let (abs_pob_dir, lua_path, lua_cpath) = bridge_lua_env(&self.pob_dir);
         let abs_bridge_lua = resolve_abs_path(&self.bridge_lua);
         if !abs_bridge_lua.is_file() || !abs_pob_dir.is_dir() {
-            return Err(anyhow!(
-                "PoB 2 install or export script missing for craft data"
+            return Err(PobError::Invalid(
+                "PoB 2 install or export script missing for craft data".to_string(),
             ));
         }
 
@@ -3583,7 +3697,10 @@ impl CraftPoolExportSpec {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .context("failed to spawn one-shot luajit craft pool exporter")?;
+            .map_err(|source| PobError::Io {
+                context: "failed to spawn one-shot luajit craft pool exporter",
+                source,
+            })?;
 
         let stdout_handle = child.stdout.take().and_then(|mut out| {
             thread::Builder::new()
@@ -3610,14 +3727,17 @@ impl CraftPoolExportSpec {
 
         let deadline = Instant::now() + Duration::from_secs(CRAFT_POOL_ONESHOT_TIMEOUT_SECS);
         let status = loop {
-            match child.try_wait()? {
+            match child.try_wait().map_err(|source| PobError::Io {
+                context: "failed waiting on one-shot craft pool exporter",
+                source,
+            })? {
                 Some(st) => break st,
                 None if Instant::now() >= deadline => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(anyhow!(
+                    return Err(PobError::Invalid(format!(
                         "one-shot --export-craft-pool timed out after {CRAFT_POOL_ONESHOT_TIMEOUT_SECS}s"
-                    ));
+                    )));
                 }
                 None => thread::sleep(Duration::from_millis(10)),
             }
@@ -3627,34 +3747,42 @@ impl CraftPoolExportSpec {
             .and_then(|h| h.join().ok())
             .unwrap_or_default();
         let Some((read_res, mut bytes)) = stdout_handle.and_then(|h| h.join().ok()) else {
-            return Err(anyhow!("one-shot --export-craft-pool stdout missing"));
+            return Err(PobError::Invalid(
+                "one-shot --export-craft-pool stdout missing".to_string(),
+            ));
         };
-        read_res?;
+        read_res.map_err(|source| PobError::Io {
+            context: "failed reading one-shot craft pool stdout",
+            source,
+        })?;
 
         if !status.success() {
-            return Err(anyhow!(
+            return Err(PobError::Invalid(format!(
                 "one-shot --export-craft-pool exited with {}: {}",
                 status,
                 stderr_text.trim()
-            ));
+            )));
         }
 
         while bytes.last().is_some_and(|b| b.is_ascii_whitespace()) {
             bytes.pop();
         }
         if !is_valid_craft_pool_bytes(&bytes) {
-            return Err(anyhow!(
-                "one-shot craft pool export produced invalid or empty data"
+            return Err(PobError::Invalid(
+                "one-shot craft pool export produced invalid or empty data".to_string(),
             ));
         }
         Ok(bytes)
     }
 
-    pub(crate) fn load_or_export_oneshot_bytes(&self) -> Result<Vec<u8>> {
+    pub(crate) fn load_or_export_oneshot_bytes(&self) -> Result<Vec<u8>, PobError> {
         self.load_or_export_oneshot_bytes_in(&crate::config::cache_dir())
     }
 
-    pub(crate) fn load_or_export_oneshot_bytes_in(&self, cache_root: &Path) -> Result<Vec<u8>> {
+    pub(crate) fn load_or_export_oneshot_bytes_in(
+        &self,
+        cache_root: &Path,
+    ) -> Result<Vec<u8>, PobError> {
         let cache_path = self.cache_path_in(cache_root);
         if let Ok(bytes) = fs::read(&cache_path) {
             if is_valid_craft_pool_bytes(&bytes) {
@@ -4133,17 +4261,21 @@ fn pob_craft_pool_hash(pob_dir: &Path) -> String {
     format!("{hash:016x}")
 }
 
-fn atomic_write_craft_cache_bytes(path: &Path, content: &[u8]) -> Result<()> {
+fn atomic_write_craft_cache_bytes(path: &Path, content: &[u8]) -> Result<(), PobError> {
     crate::platform::atomic_write_file_with(
         path,
         content,
         crate::platform::AtomicWriteOptions::CACHE,
-    )?;
+    )
+    .map_err(|source| PobError::Io {
+        context: "failed to write craft pool cache",
+        source,
+    })?;
     Ok(())
 }
 
 #[cfg(test)]
-fn atomic_write_craft_cache(path: &Path, content: &str) -> Result<()> {
+fn atomic_write_craft_cache(path: &Path, content: &str) -> Result<(), PobError> {
     atomic_write_craft_cache_bytes(path, content.as_bytes())
 }
 

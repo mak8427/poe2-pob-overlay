@@ -4,10 +4,12 @@ pub mod model_v3;
 pub mod trade_api;
 pub mod wealth;
 
+pub use economy::EconomyError;
 pub use estimator::{
     CurrencyRates, EstimatorParams, ItemFeatures, MarketListing, OfflinePriceEstimate,
     SOURCE_OFFLINE_MODEL, estimate_market_price, estimate_offline_price,
 };
+pub use trade_api::TradeApiError;
 #[allow(unused_imports)]
 pub use wealth::{CharacterWealth, SellDecision, SellStrictness};
 
@@ -31,11 +33,11 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use trade_api::{
-    STATS_CACHE_TTL_SECS, TRADE_CANCELLED_ERR, TradeRateLimiter, TradeSearchContext,
-    TradeStatsIndex, build_default_filters, build_trade_economy_item_url,
-    build_trade_item_search_url, build_trade_web_url, fetch_live_comps_with_prefilters,
-    fetch_or_load_trade_stats, load_cached_trade_stats_with_age, sha256_digest, sha256_hex,
-    trade_stats_cache_age, validate_live_trade_target,
+    STATS_CACHE_TTL_SECS, TradeRateLimiter, TradeSearchContext, TradeStatsIndex,
+    build_default_filters, build_trade_economy_item_url, build_trade_item_search_url,
+    build_trade_web_url, fetch_live_comps_with_prefilters, fetch_or_load_trade_stats,
+    load_cached_trade_stats_with_age, sha256_digest, sha256_hex, trade_stats_cache_age,
+    validate_live_trade_target,
 };
 
 const LIVE_CACHE_TTL_SECS: u64 = 10 * 60;
@@ -1220,29 +1222,22 @@ impl PriceService {
                     }
                 }
             }
-            Err(err) => {
-                let err_l = err.to_ascii_lowercase();
-                if err_l.contains("rate-limit")
-                    || err_l.contains("rate limit")
-                    || err.contains("429")
-                    || err_l.contains("cooldown")
-                {
-                    let wait_secs = self.remaining_search_cooldown_secs();
-                    let note = if let Some(s) = wait_secs {
-                        format!(
-                            "GGG Trade rate-limited (retry in {}, or use Open on Trade).",
-                            crate::craft::format_wait_short(s)
-                        )
-                    } else {
-                        err
-                    };
-                    crate::craft::TradeProbeOutcome::RateLimited { wait_secs, note }
+            Err(err @ TradeApiError::RateLimited { .. })
+            | Err(err @ TradeApiError::HttpStatus { status: 429, .. }) => {
+                let wait_secs = self.remaining_search_cooldown_secs();
+                let note = if let Some(s) = wait_secs {
+                    format!(
+                        "GGG Trade rate-limited (retry in {}, or use Open on Trade).",
+                        crate::craft::format_wait_short(s)
+                    )
                 } else {
-                    crate::craft::TradeProbeOutcome::Inconclusive {
-                        note: format!("Live Trade check skipped: {err}"),
-                    }
-                }
+                    err.to_string()
+                };
+                crate::craft::TradeProbeOutcome::RateLimited { wait_secs, note }
             }
+            Err(err) => crate::craft::TradeProbeOutcome::Inconclusive {
+                note: format!("Live Trade check skipped: {err}"),
+            },
         }
     }
 
@@ -1757,7 +1752,7 @@ impl PriceService {
         // Guard BEFORE `/data/stats` or `/search` HTTP requests so carved Skill Gems, Djinn Baryas,
         // Inscribed Ultimatums, or unmapped non-equipment items missing from `poe.ninja` NEVER
         // fire a server-wide nameless wildcard Trade2 search.
-        if let Err(err_msg) = validate_live_trade_target(&hdr, &target_features) {
+        if let Err(err) = validate_live_trade_target(&hdr, &target_features) {
             let item_url = Some(build_trade_economy_item_url(
                 &effective_league,
                 &hdr.name,
@@ -1770,7 +1765,7 @@ impl PriceService {
                 base_name,
                 rates.divine_ex,
                 rates.chaos_ex,
-                err_msg,
+                err.to_string(),
                 Vec::new(),
                 opts,
                 item_url,
@@ -1937,10 +1932,11 @@ impl PriceService {
                     })
                 }
             }
-            Err(err_msg) => {
-                if err_msg == TRADE_CANCELLED_ERR || is_cancelled() {
+            Err(err) => {
+                if err.is_cancelled() || is_cancelled() {
                     return None;
                 }
+                let err_msg = err.to_string();
                 let active_filters = match &opts.custom_filters {
                     Some(custom) => custom.clone(),
                     None => prebuilt_default_filters.unwrap_or_else(|| {
@@ -2035,7 +2031,7 @@ impl PriceService {
         spawn_bg_detect: bool,
     ) -> String
     where
-        F: FnOnce() -> anyhow::Result<String>,
+        F: FnOnce() -> Result<String, EconomyError>,
     {
         // Prefer non-empty caller-supplied `requested` over live `self.cfg.league` so explicit
         // RPC/UI league overrides take effect immediately; fall back to live config override,
@@ -2171,7 +2167,7 @@ impl PriceService {
 
     fn spawn_background_league_detect_with<F>(&self, detect_fn: F, warm_economy: bool) -> bool
     where
-        F: FnOnce() -> anyhow::Result<String> + Send + 'static,
+        F: FnOnce() -> Result<String, EconomyError> + Send + 'static,
     {
         let should_spawn = {
             let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
@@ -2357,7 +2353,7 @@ impl PriceService {
 
     fn ensure_economy_snapshot_with<F>(&self, league: &str, fetch_fn: F) -> Arc<EconomySnapshot>
     where
-        F: FnOnce(&str) -> anyhow::Result<EconomySnapshot>,
+        F: FnOnce(&str) -> Result<EconomySnapshot, EconomyError>,
     {
         let (fresh_mem, disk_missing_recent) = with_lowercase_key(league, |key| {
             let store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
@@ -3373,9 +3369,8 @@ struct SnapshotBenchmarkOutput {
 
 /// Offline benchmark hook: parses a JSON snapshot `{ "params": ..., "cases": [ ... ] }`
 /// and runs the exact compiled Rust estimator on every case, returning a JSON array of results.
-pub fn estimate_from_json_snapshot(input_json: &str) -> Result<String, String> {
-    let parsed: SnapshotBenchmarkInput = serde_json::from_str(input_json)
-        .map_err(|e| format!("Invalid snapshot benchmark JSON: {e}"))?;
+pub fn estimate_from_json_snapshot(input_json: &str) -> Result<String, EconomyError> {
+    let parsed: SnapshotBenchmarkInput = serde_json::from_str(input_json)?;
 
     let mut outputs = Vec::with_capacity(parsed.cases.len());
     for case in &parsed.cases {
@@ -3400,7 +3395,7 @@ pub fn estimate_from_json_snapshot(input_json: &str) -> Result<String, String> {
         });
     }
 
-    serde_json::to_string(&outputs).map_err(|e| format!("Failed to serialize benchmark output: {e}"))
+    Ok(serde_json::to_string(&outputs)?)
 }
 
 /// Appends an anonymized `>= 2.5×` OOD craft discrepancy to `<cache_dir>/ood_craft_disproofs.jsonl`
@@ -3830,7 +3825,7 @@ Item Level: 80
         let _ = svc.resolve_league_inner(
             "",
             true,
-            || Err(anyhow::anyhow!("offline at boot")),
+            || Err(EconomyError::InvalidData("offline at boot".to_string())),
             false,
         );
         {
@@ -3960,7 +3955,7 @@ Item Level: 80
             true,
             || {
                 league_calls += 1;
-                Err(anyhow::anyhow!("upstream timeout"))
+                Err(EconomyError::InvalidData("upstream timeout".to_string()))
             },
             false,
         );
@@ -4026,7 +4021,9 @@ Item Level: 80
 
         let snap1 = svc.ensure_economy_snapshot_with(test_league, |_| {
             econ_calls += 1;
-            Err(anyhow::anyhow!("poe.ninja + poe2scout down"))
+            Err(EconomyError::InvalidData(
+                "poe.ninja + poe2scout down".to_string(),
+            ))
         });
         assert_eq!(econ_calls, 1);
         assert_eq!(snap1.fetched_epoch, 0);
@@ -4034,7 +4031,7 @@ Item Level: 80
         // Immediate second call within 60s MUST NOT re-invoke network fetch!
         let _snap2 = svc.ensure_economy_snapshot_with(test_league, |_| {
             econ_calls += 1;
-            Err(anyhow::anyhow!("must not stall again"))
+            Err(EconomyError::InvalidData("must not stall again".to_string()))
         });
         assert_eq!(
             econ_calls, 1,
@@ -4052,7 +4049,9 @@ Item Level: 80
         }
         let _snap3 = svc.ensure_economy_snapshot_with(test_league, |_| {
             econ_calls += 1;
-            Err(anyhow::anyhow!("must not bypass refreshing single-flight"))
+            Err(EconomyError::InvalidData(
+                "must not bypass refreshing single-flight".to_string(),
+            ))
         });
         assert_eq!(
             econ_calls, 1,
@@ -4080,7 +4079,9 @@ Item Level: 80
         // Immediate call after stale fallback returns cached stale snapshot without re-fetching
         let cached_stale = svc.ensure_economy_snapshot_with(test_league, |_| {
             econ_calls += 1;
-            Err(anyhow::anyhow!("must not re-fetch within 60s of stale fallback"))
+            Err(EconomyError::InvalidData(
+                "must not re-fetch within 60s of stale fallback".to_string(),
+            ))
         });
         assert_eq!(econ_calls, 2);
         assert!((cached_stale.divine_ex_rate - 250.0).abs() < 1e-6);

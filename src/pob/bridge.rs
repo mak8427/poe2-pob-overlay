@@ -1,12 +1,12 @@
-use super::PobEngine;
 use super::scoring::render_markdown;
+use super::{PobEngine, PobError};
 use crate::platform::process::ProcessHandle;
 use crate::platform::{AtomicWriteOptions, atomic_write_file_with};
 use crate::types::ComparisonResult;
-use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -15,6 +15,111 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
+
+/// Structured error type for the PoB 2 LuaJIT JSON-RPC bridge subprocess.
+#[derive(Debug)]
+pub enum BridgeError {
+    RestartRequired,
+    Exited {
+        stderr: String,
+    },
+    Spawn {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Timeout {
+        method: String,
+        secs: u64,
+        stderr: String,
+    },
+    Io {
+        method: String,
+        source: std::io::Error,
+        stderr: String,
+    },
+    Codec(serde_json::Error),
+    Rpc {
+        #[allow(dead_code)]
+        method: String,
+        message: String,
+    },
+    UnsafeRetryOnMutation {
+        method: String,
+        stderr: String,
+    },
+    RepeatedCrash {
+        method: String,
+        stderr: String,
+    },
+    NotStarted,
+    #[allow(dead_code)]
+    InvalidResponse(String),
+}
+
+impl fmt::Display for BridgeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RestartRequired => f.write_str("PoB 2 LuaJIT bridge restart required"),
+            Self::Exited { stderr } => {
+                write!(f, "PoB 2 LuaJIT bridge exited unexpectedly{stderr}")
+            }
+            Self::Spawn { path, source } => {
+                write!(f, "failed to start luajit bridge at {:?}: {source}", path)
+            }
+            Self::Timeout {
+                method,
+                secs,
+                stderr,
+            } => write!(
+                f,
+                "PoB 2 LuaJIT bridge timed out after {secs}s on '{method}'{stderr}"
+            ),
+            Self::Io {
+                method,
+                source,
+                stderr,
+            } => write!(
+                f,
+                "PoB 2 LuaJIT bridge I/O failed on '{method}': {source}{stderr}"
+            ),
+            Self::Codec(source) => write!(f, "PoB 2 LuaJIT bridge JSON error: {source}"),
+            Self::Rpc { method: _, message } => f.write_str(message),
+            Self::UnsafeRetryOnMutation { method, stderr } => write!(
+                f,
+                "PoB 2 LuaJIT bridge exited during '{method}'; skipping auto-retry on file mutation. Re-verify active build and retry{stderr}"
+            ),
+            Self::RepeatedCrash { method, stderr } => write!(
+                f,
+                "PoB 2 LuaJIT bridge exited repeatedly during recovery on '{method}'{stderr}"
+            ),
+            Self::NotStarted => f.write_str("PoB 2 LuaJIT bridge stdout missing"),
+            Self::InvalidResponse(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for BridgeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Spawn { source, .. } | Self::Io { source, .. } => Some(source),
+            Self::Codec(source) => Some(source),
+            Self::RestartRequired
+            | Self::Exited { .. }
+            | Self::Timeout { .. }
+            | Self::Rpc { .. }
+            | Self::UnsafeRetryOnMutation { .. }
+            | Self::RepeatedCrash { .. }
+            | Self::NotStarted
+            | Self::InvalidResponse(_) => None,
+        }
+    }
+}
+
+impl From<serde_json::Error> for BridgeError {
+    fn from(source: serde_json::Error) -> Self {
+        Self::Codec(source)
+    }
+}
 
 /// Owned emergency `SIGKILL` handle for a [`PobEngine`]'s active LuaJIT bridge child.
 ///
@@ -355,7 +460,7 @@ impl PobEngine {
         self.clear_mod_removal_cache();
     }
 
-    pub(crate) fn start_bridge(&mut self) -> Result<()> {
+    pub(crate) fn start_bridge(&mut self) -> Result<(), BridgeError> {
         self.kill_bridge();
         let (abs_pob_dir, lua_path, lua_cpath) = bridge_lua_env(&self.pob_dir);
         let abs_bridge_lua = resolve_abs_path(&self.bridge_lua);
@@ -370,7 +475,10 @@ impl PobEngine {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| format!("failed to start luajit bridge at {:?}", abs_bridge_lua))?;
+            .map_err(|source| BridgeError::Spawn {
+                path: abs_bridge_lua,
+                source,
+            })?;
 
         let stderr_ring = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_RING_CAP)));
         if let Some(stderr) = child.stderr.take() {
@@ -493,11 +601,15 @@ impl PobEngine {
     /// Low-level RPC over the LuaJIT bridge. Enforces a per-RPC timeout across both stdin
     /// writes (preventing >64 KiB pipe deadlocks if LuaJIT hangs) and stdout reads, and cleans
     /// up dead or hung bridge state on timeout/pipe/EOF errors.
-    pub(crate) fn rpc_raw(&mut self, method: &str, params: &Value) -> Result<(Value, bool)> {
+    pub(crate) fn rpc_raw(
+        &mut self,
+        method: &str,
+        params: &Value,
+    ) -> Result<(Value, bool), BridgeError> {
         let mut restarted = false;
         if self.child.is_none() {
             if !is_no_build_method(method) {
-                return Err(anyhow!("__BRIDGE_RESTARTED__"));
+                return Err(BridgeError::RestartRequired);
             }
             self.start_bridge()?;
             restarted = true;
@@ -524,27 +636,30 @@ impl PobEngine {
         if let Err(we) = write_res {
             if we.kind() == std::io::ErrorKind::TimedOut {
                 self.kill_bridge();
-                let detail = self.recent_stderr_summary();
-                return Err(anyhow!(
-                    "PoB 2 LuaJIT bridge timed out writing request after {}s on '{method}'{detail}",
-                    timeout.as_secs()
-                ));
+                let stderr = self.recent_stderr_summary();
+                return Err(BridgeError::Timeout {
+                    method: method.to_string(),
+                    secs: timeout.as_secs(),
+                    stderr,
+                });
             }
             // If caller needs a build loaded, kill the dead bridge and let rpc() boot + reload ONCE
             // instead of booting LuaJIT twice.
             if !is_no_build_method(method) {
                 self.kill_bridge();
-                return Err(anyhow!("__BRIDGE_RESTARTED__"));
+                return Err(BridgeError::RestartRequired);
             }
             self.start_bridge()?;
             restarted = true;
             deadline = Instant::now() + timeout;
-            if let Err(e2) = self.write_rpc_payload_timed(payload, deadline) {
+            if let Err(source) = self.write_rpc_payload_timed(payload, deadline) {
                 self.kill_bridge();
-                let detail = self.recent_stderr_summary();
-                return Err(anyhow!(
-                    "PoB 2 LuaJIT bridge write failed after restart on '{method}': {e2}{detail}"
-                ));
+                let stderr = self.recent_stderr_summary();
+                return Err(BridgeError::Io {
+                    method: method.to_string(),
+                    source,
+                    stderr,
+                });
             }
         }
 
@@ -552,33 +667,40 @@ impl PobEngine {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 self.kill_bridge();
-                let detail = self.recent_stderr_summary();
-                return Err(anyhow!(
-                    "PoB 2 LuaJIT bridge timed out after {}s on '{method}'{detail}",
-                    timeout.as_secs()
-                ));
+                let stderr = self.recent_stderr_summary();
+                return Err(BridgeError::Timeout {
+                    method: method.to_string(),
+                    secs: timeout.as_secs(),
+                    stderr,
+                });
             }
 
             let resp_line = {
-                let rx = self.stdout_rx.as_ref().context("bridge stdout missing")?;
+                let rx = self.stdout_rx.as_ref().ok_or(BridgeError::NotStarted)?;
                 match rx.recv_timeout(remaining) {
                     Ok(Ok(s)) => s,
-                    Ok(Err(e)) => {
+                    Ok(Err(source)) => {
                         self.kill_bridge();
-                        let detail = self.recent_stderr_summary();
-                        return Err(anyhow!("PoB 2 LuaJIT bridge read failed: {e}{detail}"));
+                        let stderr = self.recent_stderr_summary();
+                        return Err(BridgeError::Io {
+                            method: method.to_string(),
+                            source,
+                            stderr,
+                        });
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         self.kill_bridge();
-                        let detail = self.recent_stderr_summary();
-                        return Err(anyhow!(
-                            "PoB 2 LuaJIT bridge timed out after {}s on '{method}'{detail}",
-                            timeout.as_secs()
-                        ));
+                        let stderr = self.recent_stderr_summary();
+                        return Err(BridgeError::Timeout {
+                            method: method.to_string(),
+                            secs: timeout.as_secs(),
+                            stderr,
+                        });
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         self.kill_bridge();
-                        return Err(anyhow!("__BRIDGE_EXITED__"));
+                        let stderr = self.recent_stderr_summary();
+                        return Err(BridgeError::Exited { stderr });
                     }
                 }
             };
@@ -596,11 +718,15 @@ impl PobEngine {
                     if frame_id.is_none() {
                         self.kill_bridge();
                     }
-                    let msg = err
+                    let message = err
                         .get("message")
                         .and_then(|m| m.as_str())
-                        .unwrap_or("unknown bridge error");
-                    return Err(anyhow!("{msg}"));
+                        .unwrap_or("unknown bridge error")
+                        .to_string();
+                    return Err(BridgeError::Rpc {
+                        method: method.to_string(),
+                        message,
+                    });
                 }
                 continue;
             }
@@ -611,49 +737,49 @@ impl PobEngine {
         }
     }
 
-    pub(crate) fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
+    pub(crate) fn rpc(&mut self, method: &str, params: Value) -> Result<Value, BridgeError> {
         match self.rpc_raw(method, &params) {
             Ok((v, _)) => Ok(v),
-            Err(e) => {
-                let msg = e.to_string();
-                if msg == "__BRIDGE_RESTARTED__" || msg == "__BRIDGE_EXITED__" {
-                    if is_file_mutating_method(method) {
-                        self.kill_bridge();
-                        let detail = self.recent_stderr_summary();
-                        return Err(anyhow!(
-                            "PoB 2 LuaJIT bridge exited during '{method}'; skipping auto-retry on file mutation. Re-verify active build and retry{detail}"
-                        ));
-                    }
-                    if self.in_rpc_recovery.swap(true, Ordering::AcqRel) {
-                        let detail = self.recent_stderr_summary();
-                        return Err(anyhow!(
-                            "PoB 2 LuaJIT bridge exited repeatedly during recovery on '{method}'{detail}"
-                        ));
-                    }
-                    let _recovery_guard = RecoveryGuard(Arc::clone(&self.in_rpc_recovery));
-                    let res = (|| -> Result<Value> {
-                        if is_no_build_method(method) {
-                            self.start_bridge()?;
-                            return self.rpc_raw(method, &params).map(|(v, _)| v);
-                        }
-                        // Restart bridge, reload the build XML, then retry the RPC once
-                        self.start_bridge()?;
-                        self.ensure_build_fresh()?;
-                        self.rpc_raw(method, &params).map(|(v, _)| v)
-                    })();
-                    drop(_recovery_guard);
-                    return res.map_err(|e2| {
-                        let s = e2.to_string();
-                        if s.contains("[stderr:") {
-                            anyhow!("PoB 2 LuaJIT bridge exited unexpectedly ({s})")
-                        } else {
-                            let detail = self.recent_stderr_summary();
-                            anyhow!("PoB 2 LuaJIT bridge exited unexpectedly ({s}){detail}")
-                        }
+            Err(BridgeError::RestartRequired | BridgeError::Exited { .. }) => {
+                if is_file_mutating_method(method) {
+                    self.kill_bridge();
+                    let stderr = self.recent_stderr_summary();
+                    return Err(BridgeError::UnsafeRetryOnMutation {
+                        method: method.to_string(),
+                        stderr,
                     });
                 }
-                Err(e)
+                if self.in_rpc_recovery.swap(true, Ordering::AcqRel) {
+                    let stderr = self.recent_stderr_summary();
+                    return Err(BridgeError::RepeatedCrash {
+                        method: method.to_string(),
+                        stderr,
+                    });
+                }
+                let _recovery_guard = RecoveryGuard(Arc::clone(&self.in_rpc_recovery));
+                let res = (|| -> Result<Value, PobError> {
+                    if is_no_build_method(method) {
+                        self.start_bridge()?;
+                        return Ok(self.rpc_raw(method, &params).map(|(v, _)| v)?);
+                    }
+                    // Restart bridge, reload the build XML, then retry the RPC once
+                    self.start_bridge()?;
+                    self.ensure_build_fresh()?;
+                    Ok(self.rpc_raw(method, &params).map(|(v, _)| v)?)
+                })();
+                drop(_recovery_guard);
+                res.map_err(|e2| {
+                    let s = e2.to_string();
+                    let suffix = if s.contains("[stderr:") {
+                        format!(" ({s})")
+                    } else {
+                        let detail = self.recent_stderr_summary();
+                        format!(" ({s}){detail}")
+                    };
+                    BridgeError::Exited { stderr: suffix }
+                })
             }
+            Err(e) => Err(e),
         }
     }
 }
@@ -750,5 +876,37 @@ mod tests {
         );
         // No-op when no active bridge is registered on an owned BridgeKiller
         BridgeKiller::new().kill_emergency();
+    }
+
+    #[test]
+    fn bridge_error_variants_display_and_sources() {
+        use std::error::Error as _;
+
+        let spawn_err = BridgeError::Spawn {
+            path: PathBuf::from("/missing/bridge.lua"),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"),
+        };
+        assert!(spawn_err.source().is_some());
+        assert!(spawn_err.to_string().contains("failed to start luajit bridge"));
+
+        let io_err = BridgeError::Io {
+            method: "compare_item_raw".to_string(),
+            source: std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken pipe"),
+            stderr: " [stderr: lua panic]".to_string(),
+        };
+        assert!(io_err.source().is_some());
+        assert!(io_err.to_string().contains("compare_item_raw"));
+
+        let codec_err = BridgeError::from(serde_json::from_str::<Value>("{bad").unwrap_err());
+        assert!(matches!(codec_err, BridgeError::Codec(_)));
+        assert!(codec_err.source().is_some());
+
+        let restart = BridgeError::RestartRequired;
+        assert!(restart.source().is_none());
+        let exited = BridgeError::Exited {
+            stderr: " [stderr: segfault]".to_string(),
+        };
+        assert!(exited.source().is_none());
+        assert!(exited.to_string().contains("exited unexpectedly"));
     }
 }

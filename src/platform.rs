@@ -1,6 +1,6 @@
 //! Isolated OS & platform abstraction layer (`pdx-tools` sibling module style).
 //!
-//! Pure Rust with zero `gtk4`, `glib`, or `anyhow` dependencies. Quarantines all OS/FFI
+//! Pure Rust with zero `gtk4`, `glib`, or external error-crate dependencies. Quarantines all OS/FFI
 //! `unsafe` behind safe RAII handles and audited leaf helpers.
 
 pub(crate) mod fs;

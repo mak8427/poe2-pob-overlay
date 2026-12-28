@@ -1,11 +1,10 @@
 use crate::config::cache_dir;
 use crate::platform::time::now_epoch_secs;
 use crate::platform::{AtomicWriteOptions, atomic_write_file_with};
-use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -13,6 +12,62 @@ use std::process::Command;
 use std::time::{Duration, SystemTime};
 #[cfg(test)]
 use std::time::UNIX_EPOCH;
+
+/// Structured error type for economy API fetches, league detection, and offline price benchmarks.
+#[derive(Debug)]
+pub enum EconomyError {
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Json(serde_json::Error),
+    Http {
+        status: Option<u16>,
+        detail: String,
+    },
+    CurlSpawn(std::io::Error),
+    InvalidData(String),
+}
+
+impl fmt::Display for EconomyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => {
+                write!(f, "economy I/O error at {}: {source}", path.display())
+            }
+            Self::Json(source) => write!(f, "invalid economy JSON: {source}"),
+            Self::Http {
+                status: Some(code),
+                detail,
+            } => write!(f, "HTTP {code} for {detail}"),
+            Self::Http {
+                status: None,
+                detail,
+            } => f.write_str(detail),
+            Self::CurlSpawn(source) => {
+                write!(f, "failed to spawn curl for economy API: {source}")
+            }
+            Self::InvalidData(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for EconomyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Json(source) => Some(source),
+            Self::CurlSpawn(source) => Some(source),
+            Self::Http { .. } | Self::InvalidData(_) => None,
+        }
+    }
+}
+
+impl From<serde_json::Error> for EconomyError {
+    fn from(source: serde_json::Error) -> Self {
+        Self::Json(source)
+    }
+}
 
 const ECONOMY_TTL_SECS: u64 = 15 * 60;
 pub(crate) const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
@@ -1075,7 +1130,7 @@ fn save_cached_economy(snap: &EconomySnapshot) {
     }
 }
 
-fn curl_get_bytes(url: &str) -> Result<Vec<u8>> {
+fn curl_get_bytes(url: &str) -> Result<Vec<u8>, EconomyError> {
     let out = Command::new("curl")
         .args([
             "-sS",
@@ -1097,34 +1152,43 @@ fn curl_get_bytes(url: &str) -> Result<Vec<u8>> {
             url,
         ])
         .output()
-        .context("failed to spawn curl for economy API")?;
+        .map_err(EconomyError::CurlSpawn)?;
 
     if !out.status.success() {
-        return Err(anyhow!(
-            "curl error for {url}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        return Err(EconomyError::Http {
+            status: None,
+            detail: format!(
+                "curl error for {url}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        });
     }
     let split_pos = out
         .stdout
         .iter()
         .rposition(|&b| b == b'\n')
-        .ok_or_else(|| anyhow!("unexpected curl output for {url}"))?;
+        .ok_or_else(|| EconomyError::Http {
+            status: None,
+            detail: format!("unexpected curl output for {url}"),
+        })?;
     let code_str = std::str::from_utf8(&out.stdout[split_pos + 1..])
         .unwrap_or("")
         .trim();
     let code: u16 = code_str.parse().unwrap_or(0);
     if code != 200 {
-        return Err(anyhow!("HTTP {code} for {url}"));
+        return Err(EconomyError::Http {
+            status: Some(code),
+            detail: url.to_string(),
+        });
     }
     let mut body = out.stdout;
     body.truncate(split_pos);
     Ok(body)
 }
 
-fn curl_get_json(url: &str) -> Result<Value> {
+fn curl_get_json(url: &str) -> Result<Value, EconomyError> {
     let body = curl_get_bytes(url)?;
-    serde_json::from_slice::<Value>(&body).with_context(|| format!("invalid JSON from {url}"))
+    Ok(serde_json::from_slice::<Value>(&body)?)
 }
 
 /// Reads the last auto-detected current PoE 2 league from disk cache without network I/O.
@@ -1140,7 +1204,7 @@ pub fn load_cached_detected_league() -> Option<String> {
 }
 
 /// Auto-detects the active non-HC PoE 2 league from `api.poe2scout.com/poe2/Leagues`.
-pub fn detect_current_league() -> Result<String> {
+pub fn detect_current_league() -> Result<String, EconomyError> {
     let league_cache = cache_dir().join("economy_current_league.txt");
     if let Ok(meta) = fs::metadata(&league_cache)
         && let Ok(mt) = meta.modified()
@@ -1160,7 +1224,9 @@ pub fn detect_current_league() -> Result<String> {
     {
         name
     } else {
-        return Err(anyhow!("no leagues returned by poe2scout or GGG Trade2"));
+        return Err(EconomyError::InvalidData(
+            "no leagues returned by poe2scout or GGG Trade2".to_string(),
+        ));
     };
     let _ = atomic_write_file_with(&league_cache, picked.as_bytes(), AtomicWriteOptions::CACHE);
     Ok(picked)
@@ -1865,7 +1931,10 @@ enum FetchedPayload {
 /// Fetches a fresh economy snapshot for `league` from `poe.ninja` + `poe2scout` (using small
 /// parallel worker threads) and persists it atomically to disk.
 /// Falls back to stale disk cache if all live fetches fail.
-pub fn fetch_or_load_economy(league: &str, force_refresh: bool) -> Result<EconomySnapshot> {
+pub fn fetch_or_load_economy(
+    league: &str,
+    force_refresh: bool,
+) -> Result<EconomySnapshot, EconomyError> {
     let stale_fallback = if let Some((cached, fresh)) = load_cached_economy(league) {
         if fresh && !force_refresh {
             return Ok(cached);
@@ -1904,36 +1973,39 @@ pub fn fetch_or_load_economy(league: &str, force_refresh: bool) -> Result<Econom
 
     // Fetch & deserialize directly into compact typed DTOs across up to 6 scoped threads
     let chunk_size = tasks.len().div_ceil(6).max(1);
-    let results: Vec<(FetchKind, Result<FetchedPayload>)> = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for chunk in tasks.chunks(chunk_size) {
-            handles.push(scope.spawn(move || {
-                chunk
-                    .iter()
-                    .map(|(kind, url)| {
-                        let parsed = curl_get_bytes(url).and_then(|bytes| match *kind {
-                            FetchKind::Ninja(_) => serde_json::from_slice::<NinjaOverviewDto>(&bytes)
-                                .map(FetchedPayload::Ninja)
-                                .with_context(|| format!("invalid JSON from {url}")),
-                            FetchKind::ScoutUnique(_) => {
-                                serde_json::from_slice::<ScoutUniquesDto>(&bytes)
-                                    .map(FetchedPayload::Scout)
-                                    .with_context(|| format!("invalid JSON from {url}"))
-                            }
-                        });
-                        (*kind, parsed)
-                    })
-                    .collect::<Vec<_>>()
-            }));
-        }
-        let mut all = Vec::with_capacity(tasks.len());
-        for h in handles {
-            if let Ok(part) = h.join() {
-                all.extend(part);
+    let results: Vec<(FetchKind, Result<FetchedPayload, EconomyError>)> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in tasks.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|(kind, url)| {
+                            let parsed = curl_get_bytes(url).and_then(|bytes| match *kind {
+                                FetchKind::Ninja(_) => {
+                                    serde_json::from_slice::<NinjaOverviewDto>(&bytes)
+                                        .map(FetchedPayload::Ninja)
+                                        .map_err(EconomyError::Json)
+                                }
+                                FetchKind::ScoutUnique(_) => {
+                                    serde_json::from_slice::<ScoutUniquesDto>(&bytes)
+                                        .map(FetchedPayload::Scout)
+                                        .map_err(EconomyError::Json)
+                                }
+                            });
+                            (*kind, parsed)
+                        })
+                        .collect::<Vec<_>>()
+                }));
             }
-        }
-        all
-    });
+            let mut all = Vec::with_capacity(tasks.len());
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    all.extend(part);
+                }
+            }
+            all
+        });
 
     let mut snap = EconomySnapshot {
         league: league.to_string(),
@@ -2006,30 +2078,32 @@ pub fn fetch_or_load_economy(league: &str, force_refresh: bool) -> Result<Econom
             }
         }
         let ov_chunk = overflow_urls.len().div_ceil(6).max(1);
-        let overflow_results: Vec<Result<ScoutUniquesDto>> = std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for chunk in overflow_urls.chunks(ov_chunk) {
-                handles.push(scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|url| {
-                            let bytes = curl_get_bytes(url)?;
-                            serde_json::from_slice::<ScoutUniquesDto>(&bytes)
-                                .with_context(|| format!("invalid JSON from {url}"))
-                        })
-                        .collect::<Vec<_>>()
-                }));
-            }
-            let mut all = Vec::with_capacity(overflow_urls.len());
-            for h in handles {
-                if let Ok(part) = h.join() {
-                    all.extend(part);
-                } else {
-                    all.push(Err(anyhow!("overflow unique fetch thread panicked")));
+        let overflow_results: Vec<Result<ScoutUniquesDto, EconomyError>> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in overflow_urls.chunks(ov_chunk) {
+                    handles.push(scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|url| {
+                                let bytes = curl_get_bytes(url)?;
+                                Ok(serde_json::from_slice::<ScoutUniquesDto>(&bytes)?)
+                            })
+                            .collect::<Vec<_>>()
+                    }));
                 }
-            }
-            all
-        });
+                let mut all = Vec::with_capacity(overflow_urls.len());
+                for h in handles {
+                    if let Ok(part) = h.join() {
+                        all.extend(part);
+                    } else {
+                        all.push(Err(EconomyError::InvalidData(
+                            "overflow unique fetch thread panicked".to_string(),
+                        )));
+                    }
+                }
+                all
+            });
         for res in overflow_results {
             if let Ok(dto) = res {
                 let (added, _) = ingest_scout_dto(&dto, &mut snap);
@@ -2044,9 +2118,9 @@ pub fn fetch_or_load_economy(league: &str, force_refresh: bool) -> Result<Econom
         if let Some(stale) = stale_fallback {
             return Ok(stale);
         }
-        return Err(anyhow!(
+        return Err(EconomyError::InvalidData(format!(
             "Failed to fetch live economy data for league '{league}'"
-        ));
+        )));
     }
 
     // Merge partial upstream outages with stale_fallback per data source so a poe.ninja

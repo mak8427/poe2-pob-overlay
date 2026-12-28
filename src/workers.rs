@@ -1967,12 +1967,12 @@ pub(crate) fn spawn_ui_action_worker(
                             &rt,
                         );
                     }
-                    Err(err_msg) => {
+                    Err(err) => {
                         rt.ui.send(UiEvent::GuideStatus {
                             loading: false,
                             source: None,
                             status: None,
-                            error: Some(err_msg),
+                            error: Some(err.to_string()),
                             stage_manual: None,
                         });
                     }
@@ -2440,7 +2440,7 @@ pub(crate) fn spawn_ui_action_worker(
                         }
                         Err(e) => {
                             rt.ui.send(UiEvent::StatusToast {
-                                message: e,
+                                message: e.to_string(),
                                 is_err: true,
                             });
                         }
@@ -2518,7 +2518,7 @@ pub(crate) fn spawn_ui_action_worker(
                     if let Err(err) = copy_text_to_wayland_clipboard(&text) {
                         eprintln!("Warning: {err}");
                         rt.ui.send(UiEvent::StatusToast {
-                            message: err,
+                            message: err.to_string(),
                             is_err: true,
                         });
                     }
@@ -2527,7 +2527,7 @@ pub(crate) fn spawn_ui_action_worker(
                     if let Err(err) = copy_text_to_wayland_clipboard(&text) {
                         eprintln!("Warning: {err}");
                         rt.ui.send(UiEvent::StatusToast {
-                            message: err,
+                            message: err.to_string(),
                             is_err: true,
                         });
                     }

@@ -1163,9 +1163,11 @@ pub fn build_craft_target_trade_query(
     min_ilvl: u8,
     targets: &[CraftTargetSpec],
     league: &str,
-) -> Result<(serde_json::Value, String), String> {
+) -> Result<(serde_json::Value, String), crate::craft::sim::CraftSimError> {
     if targets.is_empty() {
-        return Err("No target modifiers selected for Trade2 buy check.".to_string());
+        return Err(crate::craft::sim::CraftSimError::InvalidTradeTarget {
+            detail: "No target modifiers selected for Trade2 buy check.".to_string(),
+        });
     }
 
     let mut stat_filters: Vec<serde_json::Value> = Vec::new();
@@ -1216,16 +1218,18 @@ pub fn build_craft_target_trade_query(
     }
 
     if !unmapped_targets.is_empty() {
-        return Err(format!(
-            "Target modifier(s) [{}] have no mapped Trade2 stat filters, so a live buy search cannot be built.",
-            unmapped_targets.join(", ")
-        ));
+        return Err(crate::craft::sim::CraftSimError::InvalidTradeTarget {
+            detail: format!(
+                "Target modifier(s) [{}] have no mapped Trade2 stat filters, so a live buy search cannot be built.",
+                unmapped_targets.join(", ")
+            ),
+        });
     }
     if stat_filters.is_empty() {
-        return Err(
-            "Target modifiers have no mapped Trade2 stat filters, so a live buy search cannot be built."
+        return Err(crate::craft::sim::CraftSimError::InvalidTradeTarget {
+            detail: "Target modifiers have no mapped Trade2 stat filters, so a live buy search cannot be built."
                 .to_string(),
-        );
+        });
     }
 
     let sub_type = infer_trade2_subtype_from_base(base_name);
@@ -1270,8 +1274,11 @@ pub fn build_craft_target_trade_query(
         "sort": { "price": "asc" },
     });
 
-    let compact = serde_json::to_string(&payload)
-        .map_err(|e| format!("failed to serialize Trade2 query JSON: {e}"))?;
+    let compact = serde_json::to_string(&payload).map_err(|e| {
+        crate::craft::sim::CraftSimError::InvalidTradeTarget {
+            detail: format!("failed to serialize Trade2 query JSON: {e}"),
+        }
+    })?;
     let clean_league = if league.trim().is_empty() {
         "Standard"
     } else {

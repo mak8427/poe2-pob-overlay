@@ -12,6 +12,45 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+/// Structured error type for Virtual Crafting Bench actions, What-If edits, and craft Trade2 queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CraftSimError {
+    ItemLocked { reason: String },
+    InvalidRarity { detail: &'static str },
+    NoOpenSlot { detail: String },
+    NoRemovableMod { detail: &'static str },
+    ModConflict { detail: String },
+    IlvlConstraint { detail: &'static str },
+    ModNotFound { mod_id: String },
+    IndexOutOfBounds { index: usize },
+    InvalidAction { detail: &'static str },
+    InvalidTradeTarget { detail: String },
+}
+
+impl fmt::Display for CraftSimError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ItemLocked { reason } => f.write_str(reason),
+            Self::InvalidRarity { detail } => f.write_str(detail),
+            Self::NoOpenSlot { detail } => f.write_str(detail),
+            Self::NoRemovableMod { detail } => f.write_str(detail),
+            Self::ModConflict { detail } => f.write_str(detail),
+            Self::IlvlConstraint { detail } => f.write_str(detail),
+            Self::ModNotFound { mod_id } => {
+                write!(f, "Modifier '{mod_id}' not found in database.")
+            }
+            Self::IndexOutOfBounds { index } => {
+                write!(f, "Mod index {index} out of bounds.")
+            }
+            Self::InvalidAction { detail } => f.write_str(detail),
+            Self::InvalidTradeTarget { detail } => f.write_str(detail),
+        }
+    }
+}
+
+impl std::error::Error for CraftSimError {}
 use std::time::Instant;
 
 use crate::craft::data::{
@@ -2495,13 +2534,15 @@ impl VirtualBenchState {
         db: &CraftDatabase,
         weights: &WeightTable,
         econ: Option<&EconomySnapshot>,
-    ) -> Result<VirtualBenchStepResult, String> {
+    ) -> Result<VirtualBenchStepResult, CraftSimError> {
         if !matches!(action, CraftPlanAction::RestartFreshBase) && !self.item.is_craftable() {
-            return Err(self
-                .item
-                .lock_reason()
-                .unwrap_or("Item cannot be crafted in its current state.")
-                .to_string());
+            return Err(CraftSimError::ItemLocked {
+                reason: self
+                    .item
+                    .lock_reason()
+                    .unwrap_or("Item cannot be crafted in its current state.")
+                    .to_string(),
+            });
         }
 
         let action_label = action.display_label(&self.item.item_type, Some(db));
@@ -2558,7 +2599,7 @@ impl VirtualBenchState {
         db: &CraftDatabase,
         weights: &WeightTable,
         rng: &mut SplitMix64,
-    ) -> Result<(String, Vec<String>, Vec<String>), String> {
+    ) -> Result<(String, Vec<String>, Vec<String>), CraftSimError> {
         let ilvl = if self.item.ilvl > 0 { self.item.ilvl } else { 82 };
         let is_jewel = self.item.item_type.eq_ignore_ascii_case("Jewel");
         let is_flask = self.item.item_type.eq_ignore_ascii_case("Flask");
@@ -2662,7 +2703,9 @@ impl VirtualBenchState {
             | CraftPlanAction::GreaterTransmute
             | CraftPlanAction::PerfectTransmute => {
                 if self.item.rarity != ItemRarity::Normal {
-                    return Err("Orb of Transmutation only works on Normal items.".to_string());
+                    return Err(CraftSimError::InvalidRarity {
+                        detail: "Orb of Transmutation only works on Normal items.",
+                    });
                 }
                 let mut extra_cap_lines: Vec<String> =
                     Vec::with_capacity(self.item.runes.len() + self.item.enchant_lines.len());
@@ -2684,10 +2727,12 @@ impl VirtualBenchState {
                     slots.push(AffixSlot::Suffix);
                 }
                 if slots.is_empty() {
-                    return Err(format!(
-                        "{} cannot hold Magic modifiers (0P/0S Magic cap).",
-                        self.item.base_name
-                    ));
+                    return Err(CraftSimError::NoOpenSlot {
+                        detail: format!(
+                            "{} cannot hold Magic modifiers (0P/0S Magic cap).",
+                            self.item.base_name
+                        ),
+                    });
                 }
                 let floor = match action {
                     CraftPlanAction::GreaterTransmute => Some(44),
@@ -2697,7 +2742,9 @@ impl VirtualBenchState {
                 let rolled = roll_concrete_virtual_mod(
                     db, &self.item, item_pools, &slots, ilvl, floor, false, weights, base_bucket, rng,
                 )
-                .ok_or_else(|| "No eligible modifier found in pool.".to_string())?;
+                .ok_or(CraftSimError::InvalidAction {
+                    detail: "No eligible modifier found in pool.",
+                })?;
                 added.push(rolled.line.clone());
                 self.item.rarity = ItemRarity::Magic;
                 self.item.explicit_mods.push(rolled);
@@ -2708,7 +2755,9 @@ impl VirtualBenchState {
             | CraftPlanAction::GreaterAugment
             | CraftPlanAction::PerfectAugment => {
                 if self.item.rarity != ItemRarity::Magic {
-                    return Err("Orb of Augmentation only works on Magic items.".to_string());
+                    return Err(CraftSimError::InvalidRarity {
+                        detail: "Orb of Augmentation only works on Magic items.",
+                    });
                 }
                 let mut slots = Vec::new();
                 if self.item.open_prefixes > 0 {
@@ -2718,7 +2767,9 @@ impl VirtualBenchState {
                     slots.push(AffixSlot::Suffix);
                 }
                 if slots.is_empty() {
-                    return Err("Magic item already has all allowed Magic affixes.".to_string());
+                    return Err(CraftSimError::NoOpenSlot {
+                        detail: "Magic item already has all allowed Magic affixes.".to_string(),
+                    });
                 }
                 let floor = match action {
                     CraftPlanAction::GreaterAugment => Some(44),
@@ -2728,7 +2779,9 @@ impl VirtualBenchState {
                 let rolled = roll_concrete_virtual_mod(
                     db, &self.item, item_pools, &slots, ilvl, floor, false, weights, base_bucket, rng,
                 )
-                .ok_or_else(|| "No eligible modifier found for Augment.".to_string())?;
+                .ok_or(CraftSimError::InvalidAction {
+                    detail: "No eligible modifier found for Augment.",
+                })?;
                 added.push(rolled.line.clone());
                 self.item.explicit_mods.push(rolled);
                 Ok((format!("Augmented: {}", added[0]), added, removed))
@@ -2736,10 +2789,14 @@ impl VirtualBenchState {
 
             CraftPlanAction::Regal | CraftPlanAction::GreaterRegal | CraftPlanAction::PerfectRegal => {
                 if is_flask_or_charm {
-                    return Err("Regal Orb cannot be used on Flasks or Charms.".to_string());
+                    return Err(CraftSimError::InvalidAction {
+                        detail: "Regal Orb cannot be used on Flasks or Charms.",
+                    });
                 }
                 if self.item.rarity != ItemRarity::Magic {
-                    return Err("Regal Orb only works on Magic items.".to_string());
+                    return Err(CraftSimError::InvalidRarity {
+                        detail: "Regal Orb only works on Magic items.",
+                    });
                 }
                 let floor = match action {
                     CraftPlanAction::GreaterRegal => Some(35),
@@ -2758,7 +2815,9 @@ impl VirtualBenchState {
                 let rolled = roll_concrete_virtual_mod(
                     db, &self.item, item_pools, &slots, ilvl, floor, false, weights, base_bucket, rng,
                 )
-                .ok_or_else(|| "No eligible modifier found for Regal.".to_string())?;
+                .ok_or(CraftSimError::InvalidAction {
+                    detail: "No eligible modifier found for Regal.",
+                })?;
                 added.push(rolled.line.clone());
                 self.item.explicit_mods.push(rolled);
                 Ok((format!("Regaled to Rare: {}", added[0]), added, removed))
@@ -2766,14 +2825,20 @@ impl VirtualBenchState {
 
             CraftPlanAction::Alchemy => {
                 if is_flask_or_charm {
-                    return Err("Orb of Alchemy cannot be used on Flasks or Charms.".to_string());
+                    return Err(CraftSimError::InvalidAction {
+                        detail: "Orb of Alchemy cannot be used on Flasks or Charms.",
+                    });
                 }
                 if self.item.rarity != ItemRarity::Normal {
-                    return Err("Orb of Alchemy only works on Normal items.".to_string());
+                    return Err(CraftSimError::InvalidRarity {
+                        detail: "Orb of Alchemy only works on Normal items.",
+                    });
                 }
                 let splits = alchemy_affix_splits(self.item.max_prefixes, self.item.max_suffixes);
                 if splits.is_empty() {
-                    return Err("Base cannot hold Rare modifiers.".to_string());
+                    return Err(CraftSimError::NoOpenSlot {
+                        detail: "Base cannot hold Rare modifiers.".to_string(),
+                    });
                 }
                 let (np, ns) = splits[rng.gen_range_usize(splits.len())];
                 self.item.rarity = ItemRarity::Rare;
@@ -2819,7 +2884,9 @@ impl VirtualBenchState {
                     }
                 }
                 if added.is_empty() {
-                    return Err("No eligible modifiers found in pool for Orb of Alchemy.".to_string());
+                    return Err(CraftSimError::InvalidAction {
+                        detail: "No eligible modifiers found in pool for Orb of Alchemy.",
+                    });
                 }
                 self.recompute_item_bookkeeping(Some(db));
                 Ok((
@@ -2840,7 +2907,9 @@ impl VirtualBenchState {
             | CraftPlanAction::ExaltPerfectDextral
             | CraftPlanAction::LegacyHomogenisingExalt => {
                 if self.item.rarity != ItemRarity::Rare {
-                    return Err("Exalted Orb only works on Rare items.".to_string());
+                    return Err(CraftSimError::InvalidRarity {
+                        detail: "Exalted Orb only works on Rare items.",
+                    });
                 }
                 let is_homog = matches!(action, CraftPlanAction::LegacyHomogenisingExalt);
                 let (side, floor) = match action {
@@ -2875,12 +2944,16 @@ impl VirtualBenchState {
                     _ => Vec::new(),
                 };
                 if slots.is_empty() {
-                    return Err("No open affix slot on the targeted side.".to_string());
+                    return Err(CraftSimError::NoOpenSlot {
+                        detail: "No open affix slot on the targeted side.".to_string(),
+                    });
                 }
                 let rolled = roll_concrete_virtual_mod(
                     db, &self.item, item_pools, &slots, ilvl, floor, is_homog, weights, base_bucket, rng,
                 )
-                .ok_or_else(|| "No eligible modifier remaining in pool.".to_string())?;
+                .ok_or(CraftSimError::InvalidAction {
+                    detail: "No eligible modifier remaining in pool.",
+                })?;
                 added.push(rolled.line.clone());
                 self.item.explicit_mods.push(rolled);
                 Ok((format!("Exalted: {}", added[0]), added, removed))
@@ -2893,7 +2966,9 @@ impl VirtualBenchState {
             | CraftPlanAction::WhittleSinistralErasure
             | CraftPlanAction::WhittleDextralErasure => {
                 if self.item.rarity != ItemRarity::Rare {
-                    return Err("Chaos Orb only works on Rare items.".to_string());
+                    return Err(CraftSimError::InvalidRarity {
+                        detail: "Chaos Orb only works on Rare items.",
+                    });
                 }
                 let (whittling, erasure, floor) = match action {
                     CraftPlanAction::Chaos => (false, None, None),
@@ -2905,14 +2980,15 @@ impl VirtualBenchState {
                     _ => (false, None, None),
                 };
                 if whittling && self.item.has_unrevealed_desecrated() {
-                    return Err(
-                        "Reveal the Desecrated modifier at the Well of Souls before Whittling."
-                            .to_string(),
-                    );
+                    return Err(CraftSimError::InvalidAction {
+                        detail: "Reveal the Desecrated modifier at the Well of Souls before Whittling.",
+                    });
                 }
                 let rem_dist = chaos_removal_distribution(&self.item, ChaosOmens { whittling, erasure });
                 if rem_dist.is_empty() {
-                    return Err("No removable non-fractured modifier on the targeted side.".to_string());
+                    return Err(CraftSimError::NoRemovableMod {
+                        detail: "No removable non-fractured modifier on the targeted side.",
+                    });
                 }
                 let pick_pos = rng.gen_range_usize(rem_dist.len());
                 let rem_idx = rem_dist[pick_pos].0;
@@ -2925,7 +3001,9 @@ impl VirtualBenchState {
                 let rolled = roll_concrete_virtual_mod(
                     db, &self.item, item_pools, &add_slots, ilvl, floor, false, weights, base_bucket, rng,
                 )
-                .ok_or_else(|| "No eligible replacement modifier in pool.".to_string())?;
+                .ok_or(CraftSimError::InvalidAction {
+                    detail: "No eligible replacement modifier in pool.",
+                })?;
                 added.push(rolled.line.clone());
                 self.item.explicit_mods.push(rolled);
                 Ok((
@@ -2937,7 +3015,9 @@ impl VirtualBenchState {
 
             CraftPlanAction::Annul | CraftPlanAction::AnnulSinistral | CraftPlanAction::AnnulDextral => {
                 if !matches!(self.item.rarity, ItemRarity::Magic | ItemRarity::Rare) {
-                    return Err("Orb of Annulment requires a Magic or Rare item.".to_string());
+                    return Err(CraftSimError::InvalidRarity {
+                        detail: "Orb of Annulment requires a Magic or Rare item.",
+                    });
                 }
                 let side_filter = match action {
                     CraftPlanAction::AnnulSinistral => Some(AffixSlot::Prefix),
@@ -2953,7 +3033,9 @@ impl VirtualBenchState {
                     .map(|(i, _)| i)
                     .collect();
                 if cands.is_empty() {
-                    return Err("No removable non-fractured modifier.".to_string());
+                    return Err(CraftSimError::NoRemovableMod {
+                        detail: "No removable non-fractured modifier.",
+                    });
                 }
                 let rem_idx = cands[rng.gen_range_usize(cands.len())];
                 let rm = self.item.explicit_mods.remove(rem_idx);
@@ -2963,7 +3045,9 @@ impl VirtualBenchState {
 
             CraftPlanAction::AnnulLight => {
                 if !self.item.has_desecrated() {
-                    return Err("Omen of Light requires a Desecrated modifier on the item.".to_string());
+                    return Err(CraftSimError::InvalidAction {
+                        detail: "Omen of Light requires a Desecrated modifier on the item.",
+                    });
                 }
                 let Some(idx) = self
                     .item
@@ -2971,7 +3055,9 @@ impl VirtualBenchState {
                     .iter()
                     .position(|m| (m.is_desecrated || m.is_unrevealed_desecrated) && !m.is_fractured)
                 else {
-                    return Err("Desecrated modifier is fractured and cannot be removed.".to_string());
+                    return Err(CraftSimError::NoRemovableMod {
+                        detail: "Desecrated modifier is fractured and cannot be removed.",
+                    });
                 };
                 let rm = self.item.explicit_mods.remove(idx);
                 removed.push(rm.line.clone());
@@ -2980,21 +3066,32 @@ impl VirtualBenchState {
 
             CraftPlanAction::EssenceMagic { essence_id, .. } => {
                 if self.item.rarity != ItemRarity::Magic {
-                    return Err("Lesser/Normal/Greater Essences only apply to Magic items in PoE 2 1.0.".to_string());
+                    return Err(CraftSimError::InvalidRarity {
+                        detail: "Lesser/Normal/Greater Essences only apply to Magic items in PoE 2 1.0.",
+                    });
                 }
                 let ess = db
                     .essences
                     .iter()
                     .find(|e| e.id == *essence_id || e.name.eq_ignore_ascii_case(essence_id))
-                    .ok_or_else(|| format!("Essence '{essence_id}' not found in database."))?;
+                    .ok_or_else(|| CraftSimError::ModNotFound {
+                        mod_id: essence_id.clone(),
+                    })?;
                 if !ess.tier_enum().is_magic_only() {
-                    return Err("Expected a Magic-tier Essence (Lesser/Normal/Greater).".to_string());
+                    return Err(CraftSimError::InvalidAction {
+                        detail: "Expected a Magic-tier Essence (Lesser/Normal/Greater).",
+                    });
                 }
                 let base = db
                     .find_base(&self.item.base_name)
-                    .ok_or_else(|| format!("Unknown base '{}'.", self.item.base_name))?;
-                let outcome = EssenceResolver::resolve_with_pool(ess, base, db)
-                    .ok_or_else(|| format!("{} does not apply to {}.", ess.name, base.name))?;
+                    .ok_or_else(|| CraftSimError::ItemLocked {
+                        reason: format!("Unknown base '{}'.", self.item.base_name),
+                    })?;
+                let outcome = EssenceResolver::resolve_with_pool(ess, base, db).ok_or_else(|| {
+                    CraftSimError::ModConflict {
+                        detail: format!("{} does not apply to {}.", ess.name, base.name),
+                    }
+                })?;
                 let cm = pick_essence_mod(db, &outcome, &self.item.explicit_mods, rng)?;
                 if self
                     .item
@@ -3002,7 +3099,9 @@ impl VirtualBenchState {
                     .iter()
                     .any(|m| !cm.group.is_empty() && m.group.eq_ignore_ascii_case(&cm.group))
                 {
-                    return Err(format!("Item already has modifier group '{}'.", cm.group));
+                    return Err(CraftSimError::ModConflict {
+                        detail: format!("Item already has modifier group '{}'.", cm.group),
+                    });
                 }
                 self.item.rarity = ItemRarity::Rare;
                 self.recompute_item_bookkeeping(Some(db));
@@ -3010,12 +3109,14 @@ impl VirtualBenchState {
                 if (cm_slot == AffixSlot::Prefix && self.item.open_prefixes == 0)
                     || (cm_slot == AffixSlot::Suffix && self.item.open_suffixes == 0)
                 {
-                    return Err(format!(
-                        "No open Rare {} slot available on {} for {}.",
-                        cm_slot.short_label(),
-                        base.name,
-                        ess.name
-                    ));
+                    return Err(CraftSimError::NoOpenSlot {
+                        detail: format!(
+                            "No open Rare {} slot available on {} for {}.",
+                            cm_slot.short_label(),
+                            base.name,
+                            ess.name
+                        ),
+                    });
                 }
                 let roll_pct = rng.next_f64();
                 let inst = craft_mod_to_resolved(cm, roll_pct, false, false, None, db, &self.item, ilvl);
@@ -3030,21 +3131,32 @@ impl VirtualBenchState {
                 ..
             } => {
                 if self.item.rarity != ItemRarity::Rare {
-                    return Err("Perfect/Corrupted Essences only apply to Rare items in PoE 2 1.0.".to_string());
+                    return Err(CraftSimError::InvalidRarity {
+                        detail: "Perfect/Corrupted Essences only apply to Rare items in PoE 2 1.0.",
+                    });
                 }
                 let ess = db
                     .essences
                     .iter()
                     .find(|e| e.id == *essence_id || e.name.eq_ignore_ascii_case(essence_id))
-                    .ok_or_else(|| format!("Essence '{essence_id}' not found in database."))?;
+                    .ok_or_else(|| CraftSimError::ModNotFound {
+                        mod_id: essence_id.clone(),
+                    })?;
                 if !ess.tier_enum().is_rare_only() {
-                    return Err("Expected a Perfect or Corrupted Essence.".to_string());
+                    return Err(CraftSimError::InvalidAction {
+                        detail: "Expected a Perfect or Corrupted Essence.",
+                    });
                 }
                 let base = db
                     .find_base(&self.item.base_name)
-                    .ok_or_else(|| format!("Unknown base '{}'.", self.item.base_name))?;
-                let outcome = EssenceResolver::resolve_with_pool(ess, base, db)
-                    .ok_or_else(|| format!("{} does not apply to {}.", ess.name, base.name))?;
+                    .ok_or_else(|| CraftSimError::ItemLocked {
+                        reason: format!("Unknown base '{}'.", self.item.base_name),
+                    })?;
+                let outcome = EssenceResolver::resolve_with_pool(ess, base, db).ok_or_else(|| {
+                    CraftSimError::ModConflict {
+                        detail: format!("{} does not apply to {}.", ess.name, base.name),
+                    }
+                })?;
                 let cm = pick_essence_mod(db, &outcome, &self.item.explicit_mods, rng)?;
                 // Check group collision BEFORE removing a random mod (matches PoE 2 in-game rules!).
                 if !cm.group.is_empty()
@@ -3054,10 +3166,12 @@ impl VirtualBenchState {
                         .iter()
                         .any(|m| m.group.eq_ignore_ascii_case(&cm.group))
                 {
-                    return Err(format!(
-                        "Item already has modifier group '{}' (Perfect Essence cannot create duplicate mod groups).",
-                        cm.group
-                    ));
+                    return Err(CraftSimError::ModConflict {
+                        detail: format!(
+                            "Item already has modifier group '{}' (Perfect Essence cannot create duplicate mod groups).",
+                            cm.group
+                        ),
+                    });
                 }
                 let target_slot = db.mod_slot(cm);
                 let target_open = if target_slot == AffixSlot::Prefix {
@@ -3069,10 +3183,11 @@ impl VirtualBenchState {
                     && *c_side != target_slot
                     && !target_open
                 {
-                    return Err(
-                        "Target side is full and Crystallisation removes from the opposite side."
-                            .to_string(),
-                    );
+                    return Err(CraftSimError::NoOpenSlot {
+                        detail:
+                            "Target side is full and Crystallisation removes from the opposite side."
+                                .to_string(),
+                    });
                 }
                 let rem_side = crystallisation.or_else(|| (!target_open).then_some(target_slot));
                 let cands: Vec<usize> = self
@@ -3084,7 +3199,9 @@ impl VirtualBenchState {
                     .map(|(i, _)| i)
                     .collect();
                 if cands.is_empty() {
-                    return Err("No removable non-fractured modifier on the Crystallisation side.".to_string());
+                    return Err(CraftSimError::NoRemovableMod {
+                        detail: "No removable non-fractured modifier on the Crystallisation side.",
+                    });
                 }
                 let rem_idx = cands[rng.gen_range_usize(cands.len())];
                 let rm = self.item.explicit_mods.remove(rem_idx);
@@ -3108,19 +3225,27 @@ impl VirtualBenchState {
                 echoes,
             } => {
                 if CraftPlanAction::bone_noun_for_type(&self.item.item_type).is_none() {
-                    return Err(format!(
-                        "Abyssal Bones cannot be applied to {} items.",
-                        self.item.item_type
-                    ));
+                    return Err(CraftSimError::ItemLocked {
+                        reason: format!(
+                            "Abyssal Bones cannot be applied to {} items.",
+                            self.item.item_type
+                        ),
+                    });
                 }
                 if self.item.rarity != ItemRarity::Rare {
-                    return Err("Abyssal Bones require a Rare item.".to_string());
+                    return Err(CraftSimError::InvalidRarity {
+                        detail: "Abyssal Bones require a Rare item.",
+                    });
                 }
                 if self.item.has_desecrated() {
-                    return Err("Item already has a Desecrated modifier (clear with Omen of Light + Annul first).".to_string());
+                    return Err(CraftSimError::ModConflict {
+                        detail: "Item already has a Desecrated modifier (clear with Omen of Light + Annul first).".to_string(),
+                    });
                 }
                 if *bone_tier == AbyssalBoneTier::Gnawed && ilvl > 64 {
-                    return Err("Gnawed Abyssal Bones only apply up to iLv 64.".to_string());
+                    return Err(CraftSimError::IlvlConstraint {
+                        detail: "Gnawed Abyssal Bones only apply up to iLv 64.",
+                    });
                 }
                 let is_full = self.item.open_prefixes == 0 && self.item.open_suffixes == 0;
                 let side = if is_full {
@@ -3133,7 +3258,9 @@ impl VirtualBenchState {
                         .map(|(i, _)| i)
                         .collect();
                     if cands.is_empty() {
-                        return Err("No removable non-fractured mod on the targeted Necromancy side.".to_string());
+                        return Err(CraftSimError::NoRemovableMod {
+                            detail: "No removable non-fractured mod on the targeted Necromancy side.",
+                        });
                     }
                     let rm = self.item.explicit_mods.remove(cands[rng.gen_range_usize(cands.len())]);
                     removed.push(rm.line.clone());
@@ -3153,16 +3280,26 @@ impl VirtualBenchState {
                             }
                             (true, false) => AffixSlot::Prefix,
                             (false, true) => AffixSlot::Suffix,
-                            (false, false) => return Err("No open affix slots.".to_string()),
+                            (false, false) => {
+                                return Err(CraftSimError::NoOpenSlot {
+                                    detail: "No open affix slots.".to_string(),
+                                });
+                            }
                         },
-                        _ => return Err("Targeted Necromancy side has no open slot.".to_string()),
+                        _ => {
+                            return Err(CraftSimError::NoOpenSlot {
+                                detail: "Targeted Necromancy side has no open slot.".to_string(),
+                            });
+                        }
                     }
                 };
                 let floor = orb_level_floor(CurrencyOrb::AbyssalBone(*bone_tier));
                 let rolled = unveil_concrete_virtual_mod(
                     db, &self.item, side, ilvl, floor, *echoes, weights, base_bucket, rng,
                 )
-                .ok_or_else(|| "No eligible unveil modifiers available.".to_string())?;
+                .ok_or(CraftSimError::InvalidAction {
+                    detail: "No eligible unveil modifiers available.",
+                })?;
                 added.push(rolled.line.clone());
                 self.item.explicit_mods.push(rolled);
                 Ok((format!("Desecrated & unveiled: {}", added[0]), added, removed))
@@ -3170,19 +3307,27 @@ impl VirtualBenchState {
 
             CraftPlanAction::DesecrateStageUnrevealed { bone_tier, necro } => {
                 if CraftPlanAction::bone_noun_for_type(&self.item.item_type).is_none() {
-                    return Err(format!(
-                        "Abyssal Bones cannot be applied to {} items.",
-                        self.item.item_type
-                    ));
+                    return Err(CraftSimError::ItemLocked {
+                        reason: format!(
+                            "Abyssal Bones cannot be applied to {} items.",
+                            self.item.item_type
+                        ),
+                    });
                 }
                 if self.item.rarity != ItemRarity::Rare {
-                    return Err("Abyssal Bones require a Rare item.".to_string());
+                    return Err(CraftSimError::InvalidRarity {
+                        detail: "Abyssal Bones require a Rare item.",
+                    });
                 }
                 if self.item.has_desecrated() {
-                    return Err("Item already has a Desecrated modifier.".to_string());
+                    return Err(CraftSimError::ModConflict {
+                        detail: "Item already has a Desecrated modifier.".to_string(),
+                    });
                 }
                 if *bone_tier == AbyssalBoneTier::Gnawed && ilvl > 64 {
-                    return Err("Gnawed Abyssal Bones only apply up to iLv 64.".to_string());
+                    return Err(CraftSimError::IlvlConstraint {
+                        detail: "Gnawed Abyssal Bones only apply up to iLv 64.",
+                    });
                 }
                 let is_full = self.item.open_prefixes == 0 && self.item.open_suffixes == 0;
                 let side = if is_full {
@@ -3195,7 +3340,9 @@ impl VirtualBenchState {
                         .map(|(i, _)| i)
                         .collect();
                     if cands.is_empty() {
-                        return Err("No removable non-fractured mod on Necromancy side.".to_string());
+                        return Err(CraftSimError::NoRemovableMod {
+                            detail: "No removable non-fractured mod on Necromancy side.",
+                        });
                     }
                     let rm = self.item.explicit_mods.remove(cands[rng.gen_range_usize(cands.len())]);
                     removed.push(rm.line.clone());
@@ -3215,9 +3362,17 @@ impl VirtualBenchState {
                             }
                             (true, false) => AffixSlot::Prefix,
                             (false, true) => AffixSlot::Suffix,
-                            (false, false) => return Err("No open affix slots.".to_string()),
+                            (false, false) => {
+                                return Err(CraftSimError::NoOpenSlot {
+                                    detail: "No open affix slots.".to_string(),
+                                });
+                            }
                         },
-                        _ => return Err("Targeted Necromancy side has no open slot.".to_string()),
+                        _ => {
+                            return Err(CraftSimError::NoOpenSlot {
+                                detail: "Targeted Necromancy side has no open slot.".to_string(),
+                            });
+                        }
                     }
                 };
                 let label = if side == AffixSlot::Suffix {
@@ -3257,7 +3412,9 @@ impl VirtualBenchState {
                     .iter()
                     .position(|m| m.is_unrevealed_desecrated)
                 else {
-                    return Err("Item has no unrevealed Desecrated modifier.".to_string());
+                    return Err(CraftSimError::InvalidAction {
+                        detail: "Item has no unrevealed Desecrated modifier.",
+                    });
                 };
                 let rm = self.item.explicit_mods.remove(pos);
                 let side = rm.slot;
@@ -3267,7 +3424,9 @@ impl VirtualBenchState {
                 let rolled = unveil_concrete_virtual_mod(
                     db, &self.item, side, ilvl, floor, *echoes, weights, base_bucket, rng,
                 )
-                .ok_or_else(|| "No eligible unveil modifiers available.".to_string())?;
+                .ok_or(CraftSimError::InvalidAction {
+                    detail: "No eligible unveil modifiers available.",
+                })?;
                 added.push(rolled.line.clone());
                 self.item.explicit_mods.push(rolled);
                 Ok((format!("Unveiled at Well of Souls: {}", added[0]), added, removed))
@@ -3276,9 +3435,11 @@ impl VirtualBenchState {
             CraftPlanAction::FractureOrb => {
                 let outcome = evaluate_fracturing_orb(&self.item);
                 if !outcome.eligible || outcome.fracturable_mod_indices.is_empty() {
-                    return Err(outcome
-                        .ineligible_reason
-                        .unwrap_or_else(|| "Item cannot be Fractured.".to_string()));
+                    return Err(CraftSimError::ItemLocked {
+                        reason: outcome
+                            .ineligible_reason
+                            .unwrap_or_else(|| "Item cannot be Fractured.".to_string()),
+                    });
                 }
                 let pick = outcome.fracturable_mod_indices
                     [rng.gen_range_usize(outcome.fracturable_mod_indices.len())];
@@ -3303,23 +3464,29 @@ impl VirtualBenchState {
         mod_id: &str,
         roll_pct: f64,
         db: &CraftDatabase,
-    ) -> Result<(), String> {
-        let cm = db
-            .find_mod(mod_id)
-            .ok_or_else(|| format!("Modifier '{mod_id}' not found in database."))?;
+    ) -> Result<(), CraftSimError> {
+        let cm = db.find_mod(mod_id).ok_or_else(|| CraftSimError::ModNotFound {
+            mod_id: mod_id.to_string(),
+        })?;
         let slot = db.mod_slot(cm);
         if !matches!(slot, AffixSlot::Prefix | AffixSlot::Suffix) {
-            return Err(format!(
-                "Modifier '{mod_id}' is not a Prefix or Suffix explicit modifier."
-            ));
+            return Err(CraftSimError::ModConflict {
+                detail: format!(
+                    "Modifier '{mod_id}' is not a Prefix or Suffix explicit modifier."
+                ),
+            });
         }
         if cm.pool == ModPoolKind::Veiled && self.item.has_desecrated() {
-            return Err("Item already has a Desecrated modifier (max 1 allowed).".to_string());
+            return Err(CraftSimError::ModConflict {
+                detail: "Item already has a Desecrated modifier (max 1 allowed).".to_string(),
+            });
         }
         if cm.pool == ModPoolKind::Bloodmarked
             && self.item.explicit_mods.iter().any(|m| m.is_bloodmarked)
         {
-            return Err("Item already has a Bloodmarked modifier (max 1 allowed).".to_string());
+            return Err(CraftSimError::ModConflict {
+                detail: "Item already has a Bloodmarked modifier (max 1 allowed).".to_string(),
+            });
         }
         if !cm.group.is_empty()
             && self
@@ -3328,10 +3495,9 @@ impl VirtualBenchState {
                 .iter()
                 .any(|m| m.group.eq_ignore_ascii_case(&cm.group))
         {
-            return Err(format!(
-                "Item already has a modifier from group '{}'.",
-                cm.group
-            ));
+            return Err(CraftSimError::ModConflict {
+                detail: format!("Item already has a modifier from group '{}'.", cm.group),
+            });
         }
 
         let is_flask_or_charm = self.item.item_type.eq_ignore_ascii_case("Flask")
@@ -3359,7 +3525,9 @@ impl VirtualBenchState {
             || (slot == AffixSlot::Suffix && self.item.open_suffixes == 0)
         {
             self.restore_snapshot(pre_snap);
-            return Err(format!("No open {} slot remaining on item.", slot.short_label()));
+            return Err(CraftSimError::NoOpenSlot {
+                detail: format!("No open {} slot remaining on item.", slot.short_label()),
+            });
         }
 
         let safe_pct = if roll_pct.is_finite() {
@@ -3385,7 +3553,7 @@ impl VirtualBenchState {
     }
 
     /// What-If Editor: removes explicit modifier at `mod_index`.
-    pub fn remove_what_if_mod(&mut self, mod_index: usize) -> Result<(), String> {
+    pub fn remove_what_if_mod(&mut self, mod_index: usize) -> Result<(), CraftSimError> {
         self.remove_what_if_mod_with_db(mod_index, None)
     }
 
@@ -3395,9 +3563,9 @@ impl VirtualBenchState {
         &mut self,
         mod_index: usize,
         db: Option<&CraftDatabase>,
-    ) -> Result<(), String> {
+    ) -> Result<(), CraftSimError> {
         if mod_index >= self.item.explicit_mods.len() {
-            return Err(format!("Mod index {mod_index} out of bounds."));
+            return Err(CraftSimError::IndexOutOfBounds { index: mod_index });
         }
         self.push_undo_snapshot();
         self.item.explicit_mods.remove(mod_index);
@@ -3411,9 +3579,9 @@ impl VirtualBenchState {
         mod_index: usize,
         roll_pct: f64,
         db: &CraftDatabase,
-    ) -> Result<(), String> {
+    ) -> Result<(), CraftSimError> {
         if mod_index >= self.item.explicit_mods.len() {
-            return Err(format!("Mod index {mod_index} out of bounds."));
+            return Err(CraftSimError::IndexOutOfBounds { index: mod_index });
         }
         let pct = if roll_pct.is_finite() {
             roll_pct.clamp(0.0, 1.0)
@@ -3423,10 +3591,12 @@ impl VirtualBenchState {
         let mod_id = self.item.explicit_mods[mod_index]
             .mod_id
             .clone()
-            .ok_or_else(|| "Selected modifier has no template mod_id to re-roll.".to_string())?;
+            .ok_or(CraftSimError::InvalidAction {
+                detail: "Selected modifier has no template mod_id to re-roll.",
+            })?;
         let cm = db
             .find_mod(&mod_id)
-            .ok_or_else(|| format!("Template '{mod_id}' not found in database."))?;
+            .ok_or(CraftSimError::ModNotFound { mod_id })?;
 
         self.push_undo_snapshot();
         self.item.explicit_mods[mod_index].line = render_mod_stats_at_roll(&cm.stats, pct);
@@ -3841,14 +4011,18 @@ fn pick_essence_mod<'a>(
     outcome: &ResolvedEssenceOutcome,
     existing_mods: &[ResolvedCraftMod],
     rng: &mut SplitMix64,
-) -> Result<&'a CraftMod, String> {
+) -> Result<&'a CraftMod, CraftSimError> {
     match outcome {
-        ResolvedEssenceOutcome::GuaranteedMod(mid) => db
-            .find_mod(mid)
-            .ok_or_else(|| format!("Essence mod '{mid}' not found in database.")),
+        ResolvedEssenceOutcome::GuaranteedMod(mid) => {
+            db.find_mod(mid).ok_or_else(|| CraftSimError::ModNotFound {
+                mod_id: mid.clone(),
+            })
+        }
         ResolvedEssenceOutcome::AttributeChoice(mids) => {
             if mids.is_empty() {
-                return Err("Essence yielded no attribute mods.".to_string());
+                return Err(CraftSimError::InvalidAction {
+                    detail: "Essence yielded no attribute mods.",
+                });
             }
             let candidates: Vec<&CraftMod> = mids
                 .iter()
@@ -3861,13 +4035,16 @@ fn pick_essence_mod<'a>(
                 })
                 .collect();
             if candidates.is_empty() {
-                return Err("Item already has all attribute modifier groups from this Essence.".to_string());
+                return Err(CraftSimError::ModConflict {
+                    detail: "Item already has all attribute modifier groups from this Essence."
+                        .to_string(),
+                });
             }
             Ok(candidates[rng.gen_range_usize(candidates.len())])
         }
-        ResolvedEssenceOutcome::MarkOfTheAbyssalLord => {
-            Err("Essence of the Abyss applies Mark of the Abyssal Lord rather than a direct stat mod.".to_string())
-        }
+        ResolvedEssenceOutcome::MarkOfTheAbyssalLord => Err(CraftSimError::InvalidAction {
+            detail: "Essence of the Abyss applies Mark of the Abyssal Lord rather than a direct stat mod.",
+        }),
     }
 }
 
@@ -5110,5 +5287,35 @@ mod tests {
             ],
             "Fists of Stone RestartFreshBase must strip leading {{unscalable}} tags before interpolation"
         );
+    }
+
+    #[test]
+    fn craft_sim_error_display_and_variant_matching() {
+        let locked = CraftSimError::ItemLocked {
+            reason: "Item is Corrupted.".to_string(),
+        };
+        assert_eq!(locked.to_string(), "Item is Corrupted.");
+
+        let rarity = CraftSimError::InvalidRarity {
+            detail: "Exalted Orb only works on Rare items.",
+        };
+        assert_eq!(rarity.to_string(), "Exalted Orb only works on Rare items.");
+
+        let not_found = CraftSimError::ModNotFound {
+            mod_id: "MissingMod1".to_string(),
+        };
+        assert_eq!(
+            not_found.to_string(),
+            "Modifier 'MissingMod1' not found in database."
+        );
+
+        let oob = CraftSimError::IndexOutOfBounds { index: 7 };
+        assert_eq!(oob.to_string(), "Mod index 7 out of bounds.");
+
+        let trade = CraftSimError::InvalidTradeTarget {
+            detail: "No target modifiers selected for Trade2 buy check.".to_string(),
+        };
+        assert!(matches!(trade, CraftSimError::InvalidTradeTarget { .. }));
+        assert!(trade.to_string().contains("Trade2"));
     }
 }

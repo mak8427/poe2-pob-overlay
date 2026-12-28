@@ -14,12 +14,52 @@ use crate::platform::time::{days_from_civil, now_epoch_secs};
 use crate::platform::{AtomicWriteOptions, atomic_write_file_with};
 use crate::pob::parse_item_header;
 use crate::price::economy::{parse_stack_size, sanitize_league_filename};
-use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+
+/// Structured error type for map session persistence and validation.
+#[derive(Debug)]
+pub enum MapSessionError {
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Json(serde_json::Error),
+    #[allow(dead_code)]
+    Invalid(String),
+}
+
+impl fmt::Display for MapSessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => {
+                write!(f, "failed to persist map session {}: {source}", path.display())
+            }
+            Self::Json(source) => write!(f, "failed to serialize map session JSON: {source}"),
+            Self::Invalid(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for MapSessionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Json(source) => Some(source),
+            Self::Invalid(_) => None,
+        }
+    }
+}
+
+impl From<serde_json::Error> for MapSessionError {
+    fn from(source: serde_json::Error) -> Self {
+        Self::Json(source)
+    }
+}
 #[cfg(test)]
 use std::fs::OpenOptions;
 #[cfg(test)]
@@ -978,16 +1018,19 @@ impl SessionTracker {
     }
 
     /// Atomically persists the session tracker JSON to `path` with `0600` permissions on Unix.
-    pub fn save_to_path(&self, path: &Path) -> Result<()> {
-        let body =
-            serde_json::to_string_pretty(self).context("failed to serialize map session JSON")?;
-        atomic_write_file_with(path, body.as_bytes(), AtomicWriteOptions::PRIVATE)
-            .with_context(|| format!("failed to persist map session {}", path.display()))?;
+    pub fn save_to_path(&self, path: &Path) -> Result<(), MapSessionError> {
+        let body = serde_json::to_string_pretty(self)?;
+        atomic_write_file_with(path, body.as_bytes(), AtomicWriteOptions::PRIVATE).map_err(
+            |source| MapSessionError::Io {
+                path: path.to_path_buf(),
+                source,
+            },
+        )?;
         Ok(())
     }
 
     /// Saves to `~/.cache/poe2-pob-overlay/map_session_<sanitized_league>.json`.
-    pub fn save(&self) -> Result<PathBuf> {
+    pub fn save(&self) -> Result<PathBuf, MapSessionError> {
         let path = Self::path_for_league(&self.league);
         self.save_to_path(&path)?;
         Ok(path)

@@ -11,10 +11,53 @@
 //!   (`EssenceDisplayDefences1..3`, `EssenceDisplayAttributes1..5`, `Greater Essence of the Body`
 //!   on Ring, and `Essence of the Abyss` -> Mark of the Abyssal Lord).
 
-use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::PathBuf;
+
+/// Structured error type for PoB 2 crafting pool loading and parsing.
+#[derive(Debug)]
+pub enum CraftPoolError {
+    #[allow(dead_code)]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Json(serde_json::Error),
+    #[allow(dead_code)]
+    InvalidFormat(String),
+}
+
+impl fmt::Display for CraftPoolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => {
+                write!(f, "failed to read craft pool {}: {source}", path.display())
+            }
+            Self::Json(source) => {
+                write!(f, "failed to parse export_craft_pool JSON bytes: {source}")
+            }
+            Self::InvalidFormat(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for CraftPoolError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Json(source) => Some(source),
+            Self::InvalidFormat(_) => None,
+        }
+    }
+}
+
+impl From<serde_json::Error> for CraftPoolError {
+    fn from(source: serde_json::Error) -> Self {
+        Self::Json(source)
+    }
+}
 
 /// Source table a modifier came from in PoB 2 `Data/Mod*.lua`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -480,14 +523,13 @@ fn shrink_string(s: &mut String) {
 impl CraftPool {
     /// Parses the UTF-8 JSON bytes produced by `export_craft_pool` directly into a `CraftPool`,
     /// bypassing any intermediate `serde_json::Value` DOM allocation.
-    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
-        let export: CraftPoolExport = serde_json::from_slice(bytes)
-            .context("failed to parse export_craft_pool JSON bytes")?;
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, CraftPoolError> {
+        let export: CraftPoolExport = serde_json::from_slice(bytes)?;
         Ok(Self::from_export(export))
     }
 
     /// Parses the JSON output produced by `export_craft_pool`.
-    pub fn from_json(json_str: &str) -> Result<Self> {
+    pub fn from_json(json_str: &str) -> Result<Self, CraftPoolError> {
         Self::from_json_bytes(json_str.as_bytes())
     }
 

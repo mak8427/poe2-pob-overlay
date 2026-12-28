@@ -498,7 +498,8 @@ pub(crate) fn normalize_pasted_guide_source(raw: &str) -> String {
     trimmed.to_string()
 }
 
-pub(crate) fn read_clipboard_guide_source() -> Result<String, String> {
+pub(crate) fn read_clipboard_guide_source() -> Result<String, crate::clipboard::ClipboardError> {
+    use crate::clipboard::ClipboardError;
     let out = match Command::new("wl-paste")
         .args(["--no-newline", "--type", "text"])
         .output()
@@ -507,24 +508,17 @@ pub(crate) fn read_clipboard_guide_source() -> Result<String, String> {
         _ => Command::new("wl-paste")
             .arg("--no-newline")
             .output()
-            .map_err(|e| {
-                format!(
-                    "Could not read clipboard via wl-paste ({e}) — paste directly into the text box and press Enter."
-                )
+            .map_err(|source| ClipboardError::Spawn {
+                tool: "wl-paste",
+                source,
             })?,
     };
     if !out.status.success() {
-        return Err(
-            "Clipboard is empty — copy a Maxroll/pobb.in/poe.ninja link, PoB code, or .xml/.build path first."
-                .to_string(),
-        );
+        return Err(ClipboardError::EmptyOrUnsupported);
     }
     let normalized = normalize_pasted_guide_source(&String::from_utf8_lossy(&out.stdout));
     if normalized.is_empty() {
-        return Err(
-            "Clipboard is empty — copy a Maxroll/pobb.in/poe.ninja link, PoB code, or .xml/.build path first."
-                .to_string(),
-        );
+        return Err(ClipboardError::EmptyOrUnsupported);
     }
     Ok(normalized)
 }
@@ -1104,10 +1098,9 @@ Usage:\n  \
                 }
                 Err(DaemonRpcError::NotRunning(_)) => {
                     let cfg = AppConfig::try_load().map(|(c, _)| c).unwrap_or_default();
-                    let league = resolve_cli_price_league(
-                        &cfg.price,
-                        crate::price::economy::detect_current_league,
-                    );
+                    let league = resolve_cli_price_league(&cfg.price, || {
+                        Ok(crate::price::economy::detect_current_league()?)
+                    });
                     let svc = PriceService::new(&cfg.price);
                     let opts = default_price_options(&cfg.price);
                     let est = svc

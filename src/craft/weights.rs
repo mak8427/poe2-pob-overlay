@@ -10,12 +10,12 @@
 //! - `UnweightedRange`: Uncalibrated pool sweeping tier-decay `alpha in [0.15, 0.35, 0.55]`
 //!   to report an honest `(low, high)` sensitivity range.
 
-use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::craft::CraftError;
 use crate::craft::data::{EligibleMod, ModPoolKind};
 
 /// Lower tier-decay sweep bound (flatter weights -> T1 mods relatively more common).
@@ -348,9 +348,8 @@ impl WeightTable {
     }
 
     /// Parses and merges user weight overrides from JSON. Returns number of entries merged.
-    pub fn apply_override_json(&mut self, json: &str) -> Result<usize> {
-        let parsed: WeightOverrideFile =
-            serde_json::from_str(json).context("failed to parse craft_weights_override JSON")?;
+    pub fn apply_override_json(&mut self, json: &str) -> Result<usize, CraftError> {
+        let parsed: WeightOverrideFile = serde_json::from_str(json)?;
         let mut applied = 0usize;
 
         for (raw_key, weight) in parsed.exact {

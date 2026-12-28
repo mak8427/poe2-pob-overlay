@@ -4985,7 +4985,7 @@ fn apply_bench_orb_with_omens(
     pool: &CraftPool,
     weights: &WeightTable,
     econ: Option<&EconomySnapshot>,
-) -> Result<String, String> {
+) -> Result<String, crate::craft::CraftSimError> {
     let (action, _, _) = resolve_bench_orb_action(orb, omens, &bench.item);
     if !omens.greater_ex || !is_exalt_orb_button(orb) {
         return bench
@@ -5447,7 +5447,7 @@ fn refresh_virtual_bench_in_place(
                                                 Some((format!("Set mod roll to {lbl}"), false));
                                             st.cancel_bench_pob_eval();
                                         }
-                                        Err(e) => st.bench_status = Some((e, true)),
+                                        Err(e) => st.bench_status = Some((e.to_string(), true)),
                                     }
                                 }
                             }
@@ -5527,7 +5527,7 @@ fn refresh_virtual_bench_in_place(
                                         Some((format!("Added {short} (75% roll)"), false));
                                     st.cancel_bench_pob_eval();
                                 }
-                                Err(e) => st.bench_status = Some((e, true)),
+                                Err(e) => st.bench_status = Some((e.to_string(), true)),
                             }
                         }
                     }
@@ -6125,7 +6125,7 @@ fn build_virtual_bench_subtab(
                             st.cancel_bench_pob_eval();
                         }
                         Err(err) => {
-                            st.bench_status = Some((err, true));
+                            st.bench_status = Some((err.to_string(), true));
                         }
                     }
                 }
@@ -6286,7 +6286,7 @@ impl PoolRowSlot {
                                 st.sub_tab = CraftSubTab::VirtualBench;
                                 Ok(format!("✓ Added {lbl} to Virtual Bench"))
                             }
-                            Err(e) => Err(e),
+                            Err(e) => Err(e.to_string()),
                         }
                     } else {
                         Err("Craft pool still loading.".to_string())
@@ -6981,7 +6981,7 @@ fn populate_essences_rows(
                                         st.sub_tab = CraftSubTab::VirtualBench;
                                         Ok(msg)
                                     }
-                                    Err(e) => Err(e),
+                                    Err(e) => Err(e.to_string()),
                                 }
                             } else {
                                 match b.add_what_if_mod(&mid, 0.75, p) {
@@ -6992,7 +6992,7 @@ fn populate_essences_rows(
                                         st.sub_tab = CraftSubTab::VirtualBench;
                                         Ok(format!("✓ Added {ename} mod to Virtual Bench"))
                                     }
-                                    Err(e) => Err(e),
+                                    Err(e) => Err(e.to_string()),
                                 }
                             }
                         } else {
