@@ -504,11 +504,16 @@ impl PriceService {
         wealth: Option<&CharacterWealth>,
         cfg_override: Option<&PriceConfig>,
     ) -> SellDecision {
+        let est_tts = estimate
+            .sellability
+            .as_ref()
+            .map(|s| s.expected_sell_hours)
+            .filter(|h| h.is_finite() && *h >= 0.0);
         if let Some(cfg) = cfg_override {
-            wealth::evaluate_sell_decision(price_only, decision, estimate, wealth, cfg, None)
+            wealth::evaluate_sell_decision(price_only, decision, estimate, wealth, cfg, est_tts)
         } else {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            wealth::evaluate_sell_decision(price_only, decision, estimate, wealth, &cfg, None)
+            wealth::evaluate_sell_decision(price_only, decision, estimate, wealth, &cfg, est_tts)
         }
     }
 

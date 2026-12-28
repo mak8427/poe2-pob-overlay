@@ -676,6 +676,9 @@ pub(crate) fn is_sell_callout_threshold(
     if is_rate_limited_price(p) {
         return false;
     }
+    if p.comp_count > 0 && p.comp_count < 3 {
+        return false;
+    }
     if p.sellability
         .as_ref()
         .is_some_and(|s| s.below_trade_friction)
@@ -828,7 +831,7 @@ pub(crate) fn key_changes(d: &StatDeltas) -> Vec<(String, String, &'static str)>
             v.push((
                 prio,
                 lbl.into(),
-                format!("{} → {}%", fmt_int_clean(ov), fmt_int_clean(nv)),
+                format!("{}% → {}%", fmt_int_clean(ov), fmt_int_clean(nv)),
                 if drops { "warn" } else { tone(dv) },
             ));
         }
@@ -857,7 +860,7 @@ pub(crate) fn key_changes(d: &StatDeltas) -> Vec<(String, String, &'static str)>
             72,
             "Hit Chance".into(),
             format!(
-                "{} → {}%",
+                "{}% → {}%",
                 fmt_int_clean(d.old_hit_chance),
                 fmt_int_clean(d.new_hit_chance)
             ),
@@ -1562,9 +1565,9 @@ mod tests {
                 .map(|(_, val, _)| val.as_str())
                 .unwrap_or("")
         };
-        assert_eq!(find("Fire Res"), "0 → 25%");
-        assert_eq!(find("Cold Res"), "10 → 0%");
-        assert_eq!(find("Hit Chance"), "0 → 95%");
+        assert_eq!(find("Fire Res"), "0% → 25%");
+        assert_eq!(find("Cold Res"), "10% → 0%");
+        assert_eq!(find("Hit Chance"), "0% → 95%");
         assert_eq!(find("Strength"), "0 / 50");
     }
 

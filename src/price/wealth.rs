@@ -814,6 +814,7 @@ fn parse_pob_item_block(slot: &str, item_body: &str) -> Option<EquippedSlotItem>
                 || line.starts_with("Fire Damage:")
                 || line.starts_with("Cold Damage:")
                 || line.starts_with("Lightning Damage:")
+                || line.starts_with("Chaos Damage:")
                 || line.starts_with("Attacks per Second:")
             {
                 push_line_str(&mut props, line);
@@ -833,13 +834,6 @@ fn parse_pob_item_block(slot: &str, item_body: &str) -> Option<EquippedSlotItem>
             continue;
         }
 
-        let is_implicit_slot = if implicits_remaining > 0 {
-            implicits_remaining -= 1;
-            true
-        } else {
-            false
-        };
-
         let Some((cleaned_mod, is_rune)) = clean_pob_mod_line(line, selected_variant) else {
             continue;
         };
@@ -849,7 +843,8 @@ fn parse_pob_item_block(slot: &str, item_body: &str) -> Option<EquippedSlotItem>
             }
             implicits.push_str(&cleaned_mod);
             implicits.push_str(" (rune)");
-        } else if is_implicit_slot {
+        } else if implicits_remaining > 0 {
+            implicits_remaining -= 1;
             if !implicits.is_empty() {
                 implicits.push('\n');
             }
@@ -1459,6 +1454,12 @@ fn synthesize_pob_weapon_dps(raw_text: &str, category: &str, ilvl: i64) -> (f64,
     let mut flat_ele = 0.0f64;
 
     for line in raw_text.lines().map(str::trim) {
+        if crate::item_text::strip_ascii_suffix_ci(line, "(rune)").is_some()
+            || strip_ascii_prefix_ci(line, "bonded:").is_some()
+            || contains_ascii_ci(line, "minion")
+        {
+            continue;
+        }
         if contains_ascii_ci(line, "increased physical damage")
             && let Some(v) = first_number(line)
         {
@@ -1688,12 +1689,27 @@ pub fn evaluate_sell_decision(
         0.0
     };
     let is_offline = estimate.source == SOURCE_OFFLINE_MODEL;
+    let is_rate_limited = estimate
+        .error
+        .as_deref()
+        .is_some_and(|e| contains_ascii_ci(e, "rate limit") || contains_ascii_ci(e, "429"));
+    let is_barren_live = estimate.comp_count > 0 && estimate.comp_count < 3;
+    let below_friction = estimate
+        .sellability
+        .as_ref()
+        .is_some_and(|s| s.below_trade_friction);
     let effective_ex = if is_offline {
         if estimate.quick_sell_ex.is_finite() && estimate.quick_sell_ex > 0.0 {
             estimate.quick_sell_ex
         } else {
             0.0
         }
+    } else if let Some(s) = estimate
+        .sellability
+        .as_ref()
+        .filter(|s| s.sell_prob_24h < 0.25 && s.clear_price_ex.is_finite() && s.clear_price_ex > 0.0)
+    {
+        s.clear_price_ex.min(item_fair_ex)
     } else {
         item_fair_ex
     };
@@ -1702,6 +1718,9 @@ pub fn evaluate_sell_decision(
         && matches!(decision, Some("bad" | "unusable"))
         && estimate.ok
         && !estimate.loading
+        && !is_rate_limited
+        && !is_barren_live
+        && !below_friction
         && effective_ex >= threshold_ex;
 
     let wealth_share_pct = if wealth_ex > 0.0 && item_fair_ex > 0.0 {

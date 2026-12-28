@@ -442,31 +442,47 @@ pub(crate) fn build_summary_body(
             ml.add_css_class("axis-meta");
             ml.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             ml.set_max_width_chars(30);
+            let wv_full = wv
+                .replace("Light Max Hit", "Lightning Max Hit")
+                .replace("Phys Max Hit", "Physical Max Hit")
+                .replace("Light Cap Broken", "Lightning Resist Cap Broken")
+                .replace("Phys ", "Physical ");
+            let summary_txt = if !arch.is_empty() {
+                format!(
+                    "Detected defense style: **{arch}** (from your PoB build). This gear slot accounts for **{:.0}%** of your overall upgrade score.",
+                    tr.slot_leverage_pct
+                )
+            } else {
+                format!(
+                    "This gear slot accounts for **{:.0}%** of your overall build upgrade score.",
+                    tr.slot_leverage_pct
+                )
+            };
             let mut prof_tip = RichTooltip::new(
                 if wv.is_empty() {
-                    "Build Profile"
+                    "Build Defense Profile"
                 } else {
-                    "Build Profile & Weakest Vector"
+                    "Build Profile & Weakest Defense"
                 },
                 "defense",
-                format!(
-                    "Scored for a **{arch}** build where this slot carries **{:.0}%** weight.",
-                    tr.slot_leverage_pct
-                ),
+                summary_txt,
             )
             .keywords(&["weakest_vector", "max_hit", "verdict_tiers"]);
             if !wv.is_empty() {
-                let wv_tip = if wv.contains("Cap Broken") {
-                    "• Cap this resist first before scaling other defenses."
+                let wv_body = if wv.contains("Cap Broken") {
+                    format!(
+                        "🛡 **Biggest Survival Gap:** **{wv_full}**.\n• Your resistance is below the 75% cap, so incoming hits of this type deal heavy extra damage.\n✓ Capping this resistance first protects you more than stacking other defenses."
+                    )
                 } else if wv.contains("Spirit") {
-                    "• Free or add [[spirit]] so persistent buffs stay active."
+                    format!(
+                        "🛡 **Active Bottleneck:** **{wv_full}**.\n• Your [[spirit]] reservation is tight.\n✓ Adding or freeing Spirit keeps persistent buffs and auras active."
+                    )
                 } else {
-                    "• Raising this [[max_hit|Max Hit]] improves survival most."
+                    format!(
+                        "🛡 **Lowest One-Shot Limit:** **{wv_full}**.\n• This is the largest single hit of that damage type you can survive without dying, and it is currently your lowest of all damage types.\n✓ Raising this resist or your Life / Energy Shield pool improves survivability most."
+                    )
                 };
-                prof_tip = prof_tip.section(
-                    "Weakest Defense",
-                    format!("🛡 Your [[weakest_vector]] is **{wv}**.\n{wv_tip}"),
-                );
+                prof_tip = prof_tip.section("What This Means", wv_body);
             }
             tips.attach(&ml, prof_tip);
             arow.append(&ml);

@@ -702,7 +702,7 @@ impl CraftItemState {
         let open_suffixes = max_suffixes.saturating_sub(used_suffixes);
 
         // 6. Max Quality & Max Artificer Sockets in PoE 2 1.0 (honoring multi-line Runes & 3-socket bases).
-        let max_quality = compute_max_quality(&base_name, &implicit_lines);
+        let max_quality = compute_max_quality(&item_type, &base_name, &implicit_lines);
         let max_sockets =
             compute_max_artificer_sockets(&item_type, &base_name, &implicit_lines, base_meta);
         let filled_rune_sockets = count_distinct_socketed_runes(&runes, advanced_rune_blocks, pool);
@@ -1648,8 +1648,11 @@ fn fallback_tags_for_item_type(item_type: &str, base_name: &str) -> Vec<&'static
     tags
 }
 
-fn compute_max_quality(base_name: &str, implicit_lines: &[String]) -> u8 {
+fn compute_max_quality(item_type: &str, base_name: &str, implicit_lines: &[String]) -> u8 {
     let lb = base_name.to_ascii_lowercase();
+    if item_type.eq_ignore_ascii_case("Quiver") || lb.contains("quiver") {
+        return 0;
+    }
     if lb == "refined breach ring" {
         return 45;
     }

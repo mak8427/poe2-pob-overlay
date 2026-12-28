@@ -116,18 +116,18 @@ pub fn estimate_offline_price(
     target: &ItemFeatures,
     rates: &CurrencyRates,
 ) -> Option<OfflinePriceEstimate> {
-    if target.is_unique || !is_offline_model_category(&target.category) {
+    if target.is_unique || target.unidentified || !is_offline_model_category(&target.category) {
         return None;
     }
-    let live_div = if rates.divine_ex.is_finite() && rates.divine_ex > 1.0 {
-        rates.divine_ex
-    } else {
-        100.0
-    };
 
     // Fast path: full zero-copy Wave-7/8 `POE2M4` 0..1 CDF ensemble with exact finite-sample
     // disjoint Split-CQR `[Q25, Q75]`.
     if let Some(v3) = target.v3_pred {
+        let live_div = if rates.divine_ex.is_finite() && rates.divine_ex > 1.0 {
+            rates.divine_ex
+        } else {
+            v3.ref_divine_ex
+        };
         let shift = (live_div / v3.ref_divine_ex).ln();
         let q50_ln = (v3.q50_ln + shift).clamp(-10.0, 20.0);
         let q25_ln = (v3.q25_ln + shift).min(q50_ln).clamp(-10.0, 20.0);
@@ -157,6 +157,11 @@ pub fn estimate_offline_price(
     // Fallback for raw-JSON synthetic inputs without clipboard/Trade2 payload (`v3_pred == None`).
     let model = learned_metric_model()?;
     let cm = model.category_model(&target.category);
+    let live_div = if rates.divine_ex.is_finite() && rates.divine_ex > 1.0 {
+        rates.divine_ex
+    } else {
+        model.ref_divine_ex
+    };
     let shift = (live_div / model.ref_divine_ex).ln();
     let x_t = target.nonlinear_features();
     let y50_raw = cm.score(&x_t) + shift;
@@ -580,6 +585,7 @@ impl ItemFeatures {
                             && !l.eq_ignore_ascii_case("twice corrupted")
                             && !l.eq_ignore_ascii_case("mirrored")
                             && !l.eq_ignore_ascii_case("sanctified")
+                            && !l.eq_ignore_ascii_case("unidentified")
                     })
             {
                 continue;
@@ -700,6 +706,7 @@ impl ItemFeatures {
                         || prop_key.eq_ignore_ascii_case("fire damage")
                         || prop_key.eq_ignore_ascii_case("cold damage")
                         || prop_key.eq_ignore_ascii_case("lightning damage")
+                        || prop_key.eq_ignore_ascii_case("chaos damage")
                     {
                         ele_avg += parse_damage_ranges_avg(rest);
                         continue;
@@ -820,6 +827,10 @@ impl ItemFeatures {
             || item
                 .get("doubleCorrupted")
                 .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || item
+                .get("double_corrupted")
+                .and_then(Value::as_bool)
                 .unwrap_or(false);
         let mirrored = item
             .get("duplicated")
@@ -938,6 +949,7 @@ impl ItemFeatures {
                     || clean_name.eq_ignore_ascii_case("fire damage")
                     || clean_name.eq_ignore_ascii_case("cold damage")
                     || clean_name.eq_ignore_ascii_case("lightning damage")
+                    || clean_name.eq_ignore_ascii_case("chaos damage")
                 {
                     if let Some(arr) = values {
                         for pair in arr {
@@ -978,42 +990,48 @@ impl ItemFeatures {
             }
         }
 
-        // Prefer GGG's precomputed `extended` stats when available and positive.
+        // Compute current-quality DPS from raw `properties` first so Trade2 comps match clipboard
+        // quality scaling 1:1. Only fall back to GGG's 20%-quality `extended` stats when raw
+        // `properties` were omitted (e.g. minimal payloads / synthetic tests).
+        let effective_aps = if aps > 0.0 { aps } else { 1.0 };
+        if phys_avg > 0.0 {
+            feat.pdps = phys_avg * effective_aps;
+        }
+        if ele_avg > 0.0 {
+            feat.edps = ele_avg * effective_aps;
+        }
         let ext_obj = item.get("extended");
         if let Some(ext) = ext_obj {
-            if let Some(v) = ext.get("pdps").and_then(Value::as_f64)
+            if feat.pdps <= 0.0
+                && let Some(v) = ext.get("pdps").and_then(Value::as_f64)
                 && v > 0.0
             {
                 feat.pdps = v;
             }
-            if let Some(v) = ext.get("edps").and_then(Value::as_f64)
+            if feat.edps <= 0.0
+                && let Some(v) = ext.get("edps").and_then(Value::as_f64)
                 && v > 0.0
             {
                 feat.edps = v;
             }
-            if let Some(v) = ext.get("ar").and_then(Value::as_f64)
+            if feat.armour <= 0.0
+                && let Some(v) = ext.get("ar").and_then(Value::as_f64)
                 && v > 0.0
             {
                 feat.armour = v;
             }
-            if let Some(v) = ext.get("ev").and_then(Value::as_f64)
+            if feat.evasion <= 0.0
+                && let Some(v) = ext.get("ev").and_then(Value::as_f64)
                 && v > 0.0
             {
                 feat.evasion = v;
             }
-            if let Some(v) = ext.get("es").and_then(Value::as_f64)
+            if prop_es <= 0.0
+                && let Some(v) = ext.get("es").and_then(Value::as_f64)
                 && v > 0.0
             {
                 prop_es = v;
             }
-        }
-
-        let effective_aps = if aps > 0.0 { aps } else { 1.0 };
-        if feat.pdps <= 0.0 && phys_avg > 0.0 {
-            feat.pdps = phys_avg * effective_aps;
-        }
-        if feat.edps <= 0.0 && ele_avg > 0.0 {
-            feat.edps = ele_avg * effective_aps;
         }
 
         let mut explicit_count = 0usize;
@@ -1265,6 +1283,7 @@ impl ItemFeatures {
                 || clean_name.eq_ignore_ascii_case("fire damage")
                 || clean_name.eq_ignore_ascii_case("cold damage")
                 || clean_name.eq_ignore_ascii_case("lightning damage")
+                || clean_name.eq_ignore_ascii_case("chaos damage")
             {
                 for pv in &prop.values {
                     if !pv.0.is_empty() {
@@ -1278,40 +1297,46 @@ impl ItemFeatures {
             }
         }
 
+        // Compute current-quality DPS from raw `properties` first so Trade2 DTO comps match
+        // clipboard scaling 1:1; fall back to 20%-quality `extended` only when raw props absent.
+        let effective_aps = if aps > 0.0 { aps } else { 1.0 };
+        if phys_avg > 0.0 {
+            feat.pdps = phys_avg * effective_aps;
+        }
+        if ele_avg > 0.0 {
+            feat.edps = ele_avg * effective_aps;
+        }
         if let Some(ref ext) = item.extended {
-            if let Some(v) = ext.pdps
+            if feat.pdps <= 0.0
+                && let Some(v) = ext.pdps
                 && v > 0.0
             {
                 feat.pdps = v;
             }
-            if let Some(v) = ext.edps
+            if feat.edps <= 0.0
+                && let Some(v) = ext.edps
                 && v > 0.0
             {
                 feat.edps = v;
             }
-            if let Some(v) = ext.ar
+            if feat.armour <= 0.0
+                && let Some(v) = ext.ar
                 && v > 0.0
             {
                 feat.armour = v;
             }
-            if let Some(v) = ext.ev
+            if feat.evasion <= 0.0
+                && let Some(v) = ext.ev
                 && v > 0.0
             {
                 feat.evasion = v;
             }
-            if let Some(v) = ext.es
+            if prop_es <= 0.0
+                && let Some(v) = ext.es
                 && v > 0.0
             {
                 prop_es = v;
             }
-        }
-
-        let effective_aps = if aps > 0.0 { aps } else { 1.0 };
-        if feat.pdps <= 0.0 && phys_avg > 0.0 {
-            feat.pdps = phys_avg * effective_aps;
-        }
-        if feat.edps <= 0.0 && ele_avg > 0.0 {
-            feat.edps = ele_avg * effective_aps;
         }
 
         let mut explicit_count = 0usize;
@@ -2471,12 +2496,15 @@ pub fn estimate_market_price(
     // -------------------------------------------------------------------------
     // Precompute Learned Hedonic Scores, Mahalanobis d^2, Log Prices & Quality
     // -------------------------------------------------------------------------
-    // Skip Rare-trained Huber model / EB prior on Uniques (`target.is_unique`) so live
-    // Unique comps are never distorted or pulled toward a Rare-item prior!
-    let model_opt = if target.is_unique {
-        None
-    } else {
+    // Strictly restrict Rare-trained ML/Huber priors to identified Rare/Magic equipment & jewels
+    // so Uniques, Unidentified items, Waystones, Tablets, Flasks, Charms, Gems, and Currency
+    // NEVER leak into the global Rare equipment fallback!
+    let use_rare_prior =
+        !target.is_unique && !target.unidentified && is_offline_model_category(&target.category);
+    let model_opt = if use_rare_prior {
         learned_metric_model()
+    } else {
+        None
     };
     let target_q = target.quality_score();
     let all_logs: Vec<f64> = entries.iter().map(|e| e.listing.price_ex.ln()).collect();
@@ -2485,18 +2513,18 @@ pub fn estimate_market_price(
         .map(|e| e.listing.features.quality_score())
         .collect();
 
-    let v3_target_opt = if target.is_unique {
-        None
-    } else {
+    let v3_target_opt = if use_rare_prior {
         target.v3_pred
-    };
-    let live_div = if rates.divine_ex.is_finite() && rates.divine_ex > 1.0 {
-        rates.divine_ex
     } else {
-        100.0
+        None
     };
     let (h_prior_target, h_target, entry_hs, entry_d2_mahal, prior_sigma, use_v3_hedonic) =
         if let Some(v3_t) = v3_target_opt {
+            let live_div = if rates.divine_ex.is_finite() && rates.divine_ex > 1.0 {
+                rates.divine_ex
+            } else {
+                v3_t.ref_divine_ex
+            };
             let shift_v3 = (live_div / v3_t.ref_divine_ex).ln();
             let h_prior = v3_t.q50_ln + shift_v3;
             let h_res = v3_t.nat_q50_ln + shift_v3;
@@ -2505,13 +2533,18 @@ pub fn estimate_market_price(
             let mut x_t_cache: Option<[f64; N_NONLINEAR_FEATS]> = None;
             let mut v1_t_cache: Option<f64> = None;
             for e in &entries {
+                // Gently blend structural feature distance into hedonic d^2 so corrupted,
+                // Runeforged, or mismatched-variant comps lose similarity without crushing
+                // valid same-tier comps under `exp(-d2 / (2 * 0.45^2))`.
+                let struct_d = target.feature_distance(&e.listing.features);
+                let struct_d2 = 0.12 * struct_d.min(2.5).powi(2);
                 if let Some(v3_c) = e.listing.features.v3_pred {
                     let hc = v3_c.nat_q50_ln + shift_v3;
                     hs.push(hc);
-                    d2s.push(((h_res - hc) / 0.85).powi(2));
+                    d2s.push(((h_res - hc) / 0.85).powi(2) + struct_d2);
                 } else if e.listing.features.unidentified {
                     hs.push(h_res);
-                    d2s.push(1.0);
+                    d2s.push(1.0 + struct_d2);
                 } else if let Some(model) = model_opt {
                     let cm = model.category_model(&target.category);
                     let x_t = *x_t_cache.get_or_insert_with(|| target.nonlinear_features());
@@ -2521,7 +2554,7 @@ pub fn estimate_market_price(
                     d2s.push(cm.mahal_d2(&x_t, &x_c));
                 } else {
                     hs.push(h_res);
-                    d2s.push(1.0);
+                    d2s.push(1.0 + struct_d2);
                 }
             }
             let cqr_sig = ((v3_t.q75_ln - v3_t.q25_ln) / 1.349).max(0.0);
@@ -2533,6 +2566,11 @@ pub fn estimate_market_price(
             (h_prior, h_res, hs, d2s, eff_prior_sigma, true)
         } else if let Some(model) = model_opt {
             let cm = model.category_model(&target.category);
+            let live_div = if rates.divine_ex.is_finite() && rates.divine_ex > 1.0 {
+                rates.divine_ex
+            } else {
+                model.ref_divine_ex
+            };
             let shift = (live_div / model.ref_divine_ex).ln();
             let x_t = target.nonlinear_features();
             let ht = cm.score(&x_t) + shift;
@@ -2798,9 +2836,13 @@ pub fn estimate_market_price(
                 &mut scratch.sort_buf,
                 &mut scratch.dev_buf,
             );
-            // Require a meaningful positive quality-price slope (bq2 > 0.20) AND `sl_q`
-            // genuinely beating `sl_h` so narrow live Trade2 queries stay on Learned-Huber-Metric k-NN.
-            bq2 > 0.20 && sl_q < 0.72 * sl_h && sl_q < (0.45 * prior_sigma).min(0.88)
+            // Require strong sample support (>= 10 surviving comps), meaningful quality-price
+            // slope (bq2 > 0.20), AND `sl_q` decisively beating `sl_h` so sparse noisy pools
+            // never abandon ML shrinkage on 5 points.
+            scratch.idx_a.len() >= 10
+                && bq2 > 0.20
+                && sl_q < 0.72 * sl_h
+                && sl_q < (0.45 * prior_sigma).min(0.88)
         } else {
             false
         }
@@ -3097,7 +3139,10 @@ pub fn estimate_market_price(
         };
 
         let weight = (w_bind * w_survival * sim_weight).max(1e-9);
-        let is_fresh_or_instant = l.is_instant || (l.is_online && !l.is_afk && age < 2.0);
+        // Only treat fresh binding listings (Instant <= 96h or fresh online non-AFK <= 24h) as
+        // fresh market consensus so 14-day-old stale dump-tab listings cannot trigger prior overrides.
+        let is_fresh_or_instant =
+            (l.is_instant && age <= 96.0) || (l.is_online && !l.is_afk && age <= 24.0);
 
         inliers.push(WeightedInlier {
             ln_price: all_logs[idx],
@@ -3260,8 +3305,9 @@ pub fn estimate_market_price(
                 + beta_use * (h_target - x.h_score).clamp(-hedonic_clamp, hedonic_clamp);
             scratch.pairs.push((adj, x.weight));
         }
-    } else if target.is_unique {
-        // Unique comps already match the exact Unique item; skip Rare quality extrapolation.
+    } else if !use_rare_prior {
+        // Uniques, Unidentified items, and non-equipment (Waystones, Tablets, Flasks, Gems)
+        // must not run Rare equipment quality extrapolation.
         scratch.pairs.clear();
         for x in &inliers {
             scratch.pairs.push((x.ln_price, x.weight));
@@ -3309,23 +3355,32 @@ pub fn estimate_market_price(
 
     let sum_w: f64 = inliers.iter().map(|x| x.weight).sum();
     let sum_w2: f64 = inliers.iter().map(|x| x.weight * x.weight).sum();
-    let n_eff = if sum_w2 > 0.0 {
+    let sum_w_fresh: f64 = inliers
+        .iter()
+        .filter(|x| x.is_fresh_or_instant)
+        .map(|x| x.weight)
+        .sum();
+    let n_eff_kish = if sum_w2 > 0.0 {
         (sum_w * sum_w) / sum_w2
     } else {
         0.0
     };
-    let infl = (1.0 + 1.0 / n_eff.max(2.0)).sqrt();
+    // Ground-up effective weight mass: Kish `n_eff` alone is scale-invariant (2 stale 14-day AFK
+    // dump-tab listings with w = 0.002 each cancel w and fake n_eff = 2.0). Capping by `sum_w`
+    // (where 1.0 = one fresh, instant, identical twin) ensures stale/AFK/dissimilar pools retain
+    // their true tiny evidence mass when pulling prices UP above the prior.
+    // Economically asymmetric downward ceiling: on a verified flooded commodity floor (`>= 5`
+    // distinct sellers sitting unsold at `<= 2.5 Ex`), old unsold supply strengthens the upper
+    // bound rather than weakening it, so age decay must not erase flooded floor evidence!
+    let n_mass_aged = n_eff_kish.min(sum_w);
+    let n_fresh_mass = n_eff_kish.min(sum_w_fresh);
+    let infl = (1.0 + 1.0 / n_eff_kish.max(2.0)).sqrt();
 
-    let (q25_ln, q50_ln, q75_ln, effective_live_lam) = if let (false, Some(model)) = (use_domain_q, model_opt) {
-        let comp_sig = if n_surv >= 2 {
-            ((raw_q75_ln - raw_q25_ln) / 1.349).max(0.18)
-        } else {
-            prior_sigma.max(0.25)
-        };
-        // P0-8 (refined): Only unlock broad Trade2 queries (`q_gate = 1.0`) when a genuine
-        // commodity floor holds OR a weighted majority (`>= 50%` weight share) of the surviving
-        // pool is equal-or-better / closely comparable to the target — never letting 2 matching
-        // comps unlock 10 inferior junk comps.
+    let (q25_ln, q50_ln, q75_ln, effective_live_lam, n_eff) = if let (false, Some(model)) = (use_domain_q, model_opt) {
+        // Two-sided comparability + one-sided ceiling dominance in `q_gate`:
+        // Overpriced endgame listings (`h_score >> h_target` AND `ln_price >> h_prior_target`)
+        // must NEVER unlock `q_gate = 1.0` on a low-value target, whereas equal-or-better listings
+        // priced at or below the prior DO prove a real competitive substitution ceiling.
         let sum_w_safe = sum_w.max(1e-9);
         let low_ilvl_ood_floor = target.ilvl > 0
             && target.ilvl < 55
@@ -3345,17 +3400,18 @@ pub fn estimate_market_price(
         let mut w_inst_comp = 0.0f64;
         let mut n_ml_inst_at_floor = 0usize;
         let mut n_inst_comp_at_floor = 0usize;
+        let mut w_dom_substitutes = 0.0f64;
         for x in &inliers {
             let at_floor = x.ln_price <= raw_price_q50_ln + 0.35;
-            // Strictly restricted to low-value commodity floors with real domain coverage so
-            // 0-domain-coverage items (e.g. Time-Lost Jewels, caster wands) or corrupted junk
-            // can never crush a multi-Div item via `dom_equal_or_better`.
             let dom_equal_or_better = floor_prior_ok
                 && target_q >= 0.25
                 && (!x.is_uncraftable || target_uncraftable)
                 && x.quality >= target_q - 0.05
                 && (low_ilvl_ood_floor || x.h_score >= h_target - 1.50);
-            if x.h_score >= h_target - 0.65 || x.sim_display >= 0.45 {
+            let two_sided_match = (x.h_score - h_target).abs() <= 1.25 || x.sim_display >= 0.45;
+            let ceiling_substitute =
+                x.h_score >= h_target - 0.65 && x.ln_price <= h_prior_target + 0.35;
+            if two_sided_match || ceiling_substitute {
                 n_comp_or_better += 1;
                 w_comp_or_better += x.weight;
             }
@@ -3364,8 +3420,11 @@ pub fn estimate_market_price(
             }
             if at_floor && (x.h_score >= h_target - 0.65 || dom_equal_or_better) {
                 n_comp_at_floor += 1;
+                w_dom_substitutes += x.weight;
             }
-            if x.is_instant && (x.h_score >= h_target - 0.85 || x.sim_display >= 0.35) {
+            let two_sided_inst = (x.h_score - h_target).abs() <= 1.40 || x.sim_display >= 0.35;
+            let ceiling_inst = x.h_score >= h_target - 0.85 && x.ln_price <= h_prior_target + 0.35;
+            if x.is_instant && (two_sided_inst || ceiling_inst) {
                 n_inst_comp += 1;
                 w_inst_comp += x.weight;
             }
@@ -3398,30 +3457,65 @@ pub fn estimate_market_price(
                 .min((n_comp_or_better.max(n_inst_comp) as f64 / 4.0).clamp(0.0, 1.0));
             base_q.max(share_boost)
         };
+
+        // On a verified flooded commodity floor (5+ distinct sellers sitting unsold at <= 2.5 Ex
+        // below the prior), stale unsold supply is *stronger* proof of the ceiling, so use
+        // `n_eff_kish` rather than age-decayed `sum_w`. Everywhere else (especially upward pulls
+        // above the prior), strictly cap by `sum_w` (`n_mass_aged`) so 2 stale AFK dump-tab
+        // listings (`sum_w = 0.004`) retain zero hijack power!
+        let n_evidence = if is_commodity_floor && q50_live_ln <= h_prior_target + 0.25 {
+            n_eff_kish
+        } else {
+            n_mass_aged
+        };
+        let n_gate_mass = if is_commodity_floor && q50_live_ln <= h_prior_target + 0.25 {
+            n_eff_kish
+        } else {
+            n_fresh_mass
+        };
+
+        // Empirical-Bayes variance shrinkage on `comp_sig`: decays smoothly as `0.40 / n_evidence`
+        // so 1–2 stale/identical dump-tab listings (`n_evidence <= 1`) cannot claim near-zero
+        // variance and explode the Student-t ramp, while genuine `n_evidence >= 5` markets retain
+        // tight IQR precision.
+        let comp_sig_emp = if n_surv >= 2 {
+            ((raw_q75_ln - raw_q25_ln) / 1.349).max(0.18)
+        } else {
+            prior_sigma.max(0.25)
+        };
+        let nu0 = (0.40 / n_evidence.max(0.20)).min(2.0);
+        let comp_sig = ((n_evidence * comp_sig_emp * comp_sig_emp
+            + nu0 * prior_sigma * prior_sigma)
+            / (n_evidence + nu0))
+            .sqrt()
+            .max(0.18);
+
+        // Unified continuous conjugate-Bayes shrinkage across ALL n >= 1:
+        // - Stale 10–15d dump tabs (`n_fresh_mass = 0`, `n_mass_aged <= 0.12`) get `gate = 0`,
+        //   `lam <= 0.007` (zero hijack!).
+        // - A single fresh, binding, high-similarity twin (`n_surv == 1`, `n_fresh_mass ~ 0.9`,
+        //   `is_instant && is_fresh_or_instant`) smoothly blends by its actual fresh weight
+        //   `0.45 * n_fresh_mass` (continuous into n=2 instead of a hard `0.60` jump for stale
+        //   dissimilar listings!).
         let lam_raw = if target.is_unique {
             1.0
-        } else if n_surv == 1 {
-            if inliers[0].is_fresh_or_instant {
-                0.60
-            } else {
-                0.0
-            }
-        } else if n_surv < 2 || n_eff <= 0.5 {
+        } else if n_evidence <= 1e-6 {
             0.0
+        } else if n_surv == 1 {
+            if inliers[0].is_instant && inliers[0].is_fresh_or_instant {
+                (0.45 * n_fresh_mass).clamp(0.0, 0.48)
+            } else {
+                (0.15 * n_fresh_mass).clamp(0.0, 0.15)
+            }
         } else {
-            let se_live = comp_sig / n_eff.max(1.0).sqrt();
+            let se_live = comp_sig / n_evidence.max(0.5).sqrt();
             let z_shift = (q50_live_ln - h_prior_target).abs()
                 / (prior_sigma * prior_sigma + se_live * se_live).sqrt();
-            // Smooth Student-t prior-conflict ramp starting above n_eff = 1.0 (combined with
-            // per-item epistemic + CQR `prior_sigma`) so tight, comparable live comps naturally
-            // override an uncertain OOD prior at any item level or price tier.
-            let gate = ((n_eff - 1.0) / 2.5).clamp(0.0, 1.0) * q_gate;
-            // Variance-guarded Student-t prior expansion: tracks uniform live inflation shocks
-            // strongly when live comps agree, while resisting high-variance noisy/attacked pools.
+            let gate = ((n_gate_mass - 1.5) / 2.5).clamp(0.0, 1.0) * q_gate;
             let tightness = 1.0 / (1.0 + (comp_sig / 0.70).powi(2));
             let tau_eff = prior_sigma
                 * (1.0 + gate * tightness * model.kappa_shift * z_shift * z_shift).sqrt();
-            n_eff / (n_eff + model.prior_c * (comp_sig / tau_eff.max(0.20)).powi(2))
+            n_evidence / (n_evidence + model.prior_c * (comp_sig / tau_eff.max(0.20)).powi(2))
         };
         let lam = if target.is_unique {
             1.0
@@ -3429,7 +3523,25 @@ pub fn estimate_market_price(
             (lam_raw * q_gate).clamp(0.0, 1.0)
         };
 
-        let y50 = (1.0 - lam) * h_prior_target + lam * q50_live_ln;
+        let mut y50 = (1.0 - lam) * h_prior_target + lam * q50_live_ln;
+        // Economic no-arbitrage substitution ceiling: when verified equal-or-better substitutes
+        // (`n_comp_at_floor >= 3`) sit actively available below our hedonic blend, smoothly pull
+        // `y50` toward the competitive substitute median so OOD ML priors cannot float far above
+        // strictly better available listings.
+        let eff_sub_mass = if is_commodity_floor {
+            n_comp_at_floor as f64
+        } else {
+            w_dom_substitutes
+        };
+        if !target.is_unique
+            && n_comp_at_floor >= 3
+            && eff_sub_mass >= 2.5
+            && raw_price_q50_ln < y50 - 0.15
+        {
+            let ceil_ln = raw_price_q50_ln + 0.15;
+            let pull = ((eff_sub_mass - 2.0) / 4.0).clamp(0.0, 0.85);
+            y50 = y50 * (1.0 - pull) + ceil_ln * pull;
+        }
 
         // Locally-scaled Split-CQR predictive interval: uses v3's real asymmetric CQR half-widths
         // when `v3_pred` is present, falling back to `learned_metric_model` otherwise!
@@ -3453,11 +3565,13 @@ pub fn estimate_market_price(
         };
         let s_lo = (iqr_w * half_lo_live + (1.0 - iqr_w) * half_prior_lo + cqr_extra).max(0.04);
         let s_hi = (iqr_w * half_hi_live + (1.0 - iqr_w) * half_prior_hi + cqr_extra).max(0.04);
-        (y50 - s_lo, y50, y50 + s_hi, lam)
+        (y50 - s_lo, y50, y50 + s_hi, lam, n_evidence)
     } else {
-        let q25 = q50_live_ln - infl * (q50_live_ln - raw_q25_ln);
-        let q75 = q50_live_ln + infl * (raw_q75_ln - q50_live_ln);
-        (q25, q50_live_ln, q75, 1.0)
+        // Prevent single-listing Unique/non-equipment comps from fabricating 0% IQR spread.
+        let min_half = if n_surv <= 1 { 0.22 } else { 0.0 };
+        let q25 = q50_live_ln - (infl * (q50_live_ln - raw_q25_ln)).max(min_half);
+        let q75 = q50_live_ln + (infl * (raw_q75_ln - q50_live_ln)).max(min_half);
+        (q25, q50_live_ln, q75, 1.0, n_eff_kish)
     };
 
     if !q25_ln.is_finite() || !q50_ln.is_finite() || !q75_ln.is_finite() {
@@ -3536,17 +3650,23 @@ pub fn estimate_market_price(
 
     // Compute first-principles Renewal Theory + McFadden discrete-choice sellability metrics
     // while `inliers` and `comps_inlier` are still 1-to-1 aligned (before sorting by price).
-    let sellability = compute_sellability_metrics(
-        &inliers,
-        &comps_inlier,
-        target,
-        h_target,
-        target_q,
-        use_domain_q,
-        fair_ex,
-        patient_ex,
-        params.query_total.unwrap_or(inliers.len() as u64),
-    );
+    // Skip when the estimate is dominated by the offline prior (`live_weight < 0.15`) so comp
+    // ages from a different price tier are never misattributed to the prior estimate.
+    let sellability = if effective_live_lam >= 0.15 {
+        compute_sellability_metrics(
+            &inliers,
+            &comps_inlier,
+            target,
+            h_target,
+            target_q,
+            use_domain_q,
+            fair_ex,
+            patient_ex,
+            params.query_total.unwrap_or(inliers.len() as u64),
+        )
+    } else {
+        None
+    };
 
     // Sort comps: legitimate inliers by ascending price first, then rejected listings at bottom.
     comps_inlier.sort_by(|a, b| a.price_ex.total_cmp(&b.price_ex));
@@ -3643,11 +3763,15 @@ fn compute_sellability_metrics(
     age_sample.sort_by(f64::total_cmp);
     let front_median_age_hours = median_sorted(&age_sample);
 
-    // McFadden discrete-choice buyer preference across surviving active-front listings
+    // McFadden discrete-choice buyer preference across surviving active-front listings,
+    // including explicit price utility `-PRICE_LOGIT_ETA * ln(price_i / fair_ex)` so overpriced
+    // stronger listings do not falsely crush buyer choice while cheaper undercuts do.
     let mut dominating_front_count = 0usize;
+    let mut competing_front_count = 0usize;
     let mut exp_adv_sum = 0.0f64;
     let dom_price_cap = fair_ex * 1.15;
     const LOGIT_BETA: f64 = 1.5;
+    const PRICE_LOGIT_ETA: f64 = 1.2;
 
     for &i in &front_idx {
         let x = &inliers[i];
@@ -3666,24 +3790,47 @@ fn compute_sellability_metrics(
                 q_log
             }
         };
-        if x.price_ex <= dom_price_cap && adv > 0.15 {
-            dominating_front_count += 1;
+        if x.price_ex <= dom_price_cap {
+            if adv > 0.15 {
+                dominating_front_count += 1;
+            }
+            if adv >= -0.15 {
+                competing_front_count += 1;
+            }
         }
-        exp_adv_sum += (LOGIT_BETA * adv.clamp(-1.2, 2.0)).exp();
+        let price_term = if x.price_ex > 0.0 {
+            (x.price_ex / fair_ex).ln().clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let utility = (LOGIT_BETA * adv.clamp(-1.2, 2.0) - PRICE_LOGIT_ETA * price_term)
+            .clamp(-1.8, 3.0);
+        exp_adv_sum += utility.exp();
     }
 
     let front_count = front_idx.len();
     let dominating_share = (dominating_front_count as f64 / front_count as f64).clamp(0.0, 1.0);
+    let competing_share = (competing_front_count as f64 / front_count as f64).clamp(0.0, 1.0);
     let mean_exp_adv = (exp_adv_sum / front_count as f64).max(1e-6);
     let choice_weight = (1.0 / mean_exp_adv).clamp(0.05, 2.5);
 
-    // Logarithmic queue congestion only when stronger unsold listings occupy deep supply
+    // Logarithmic queue congestion across competing equal-or-better listings in deep supply
+    // (weighted stronger for strictly dominating listings, plus moderate congestion when
+    // thousands of identical stale commodities sit unsold at the exact same floor).
     let n_total = total_matches.max(front_count as u64) as f64;
     let queue_ratio = (n_total / front_count as f64).max(1.0);
-    let congestion = 1.0 + dominating_share * queue_ratio.ln();
+    let stale_equal_weight = ((front_median_age_hours - 18.0) / 54.0).clamp(0.0, 0.55);
+    let eff_cong_share = dominating_share.max(competing_share * stale_equal_weight);
+    let congestion = 1.0 + eff_cong_share * queue_ratio.ln();
 
-    // Renewal Theory hazard -> expected wait time, 24h sell probability, and clearing price
-    let lambda_front = std::f64::consts::LN_2 / front_median_age_hours.max(0.5);
+    // Gamma-Poisson conjugate shrinkage on baseline survival age when `front_count < 4`, so a
+    // single 10-minute-old listing cannot claim 100% 24h sell probability.
+    let prior_age_h = 24.0_f64;
+    let prior_pseudo = if front_count < 4 { 2.0 } else { 0.0 };
+    let eff_median_age_hours = (front_count as f64 * front_median_age_hours.max(0.5)
+        + prior_pseudo * prior_age_h)
+        / (front_count as f64 + prior_pseudo);
+    let lambda_front = std::f64::consts::LN_2 / eff_median_age_hours.max(0.5);
     let lambda_eff = (lambda_front * choice_weight / congestion).max(1e-6);
     let expected_sell_hours = 1.0 / lambda_eff;
     let sell_prob_24h = (1.0 - (-24.0 * lambda_eff).exp()).clamp(0.0, 1.0);
@@ -4586,11 +4733,13 @@ fn accumulate_mod_line_clean(
         return;
     }
 
-    // Maximum Life / Mana / flat Energy Shield (Amulets, Rings, Jewels) — guarded by single scan.
-    if low.contains("to maximum ") {
-        if low.contains("to maximum life")
+    // Maximum Life / Mana / flat & % Energy Shield (Amulets, Rings, Jewels)
+    if low.contains("maximum ") {
+        if (low.contains("to maximum life") || low.contains("increased maximum life"))
             && !is_non_player_target_mod(low)
             && !low.contains("leech")
+            && !low.contains("recovered")
+            && !low.contains("regenerat")
         {
             feat.life += signed;
             return;
@@ -4602,9 +4751,12 @@ fn accumulate_mod_line_clean(
             feat.mana += signed;
             return;
         }
-        if low.contains("to maximum energy shield")
+        if (low.contains("to maximum energy shield")
+            || low.contains("increased maximum energy shield"))
             && !is_non_player_target_mod(low)
             && !low.contains("leech")
+            && !low.contains("recharge")
+            && !low.contains("recovered")
         {
             *mod_es += signed;
             return;
@@ -6984,6 +7136,73 @@ Gain 30% of Damage as Extra Lightning Damage
             out_tight.fair_ex <= 2.0,
             "Homogeneous 1-Ex floor with h_iqr < 0.40 must damp beta_use near 1 Ex, got fair={:.2}",
             out_tight.fair_ex
+        );
+    }
+
+    #[test]
+    fn stale_dump_tab_monopolies_and_non_equipment_never_hijack_estimate() {
+        let rates = CurrencyRates {
+            divine_ex: 350.0,
+            chaos_ex: 15.0,
+        };
+        let mut low_target = ItemFeatures::from_clipboard(
+            "Item Class: Body Armours\nRarity: Rare\nCampaign Coat\nVagabond Armour\n--------\nItem Level: 32\n--------\n+75 to maximum Life\n+12% to Fire Resistance",
+        );
+        if let Some(ref mut p) = low_target.v3_pred {
+            p.q50_ln = 2.0_f64.ln();
+            p.q25_ln = 1.0_f64.ln();
+            p.q75_ln = 4.0_f64.ln();
+            p.nat_q50_ln = 2.0_f64.ln();
+            p.ref_divine_ex = 350.0;
+        }
+
+        // Attack 1: 2 identical 14-day-old AFK 1-Div (350 Ex) dump-tab listings
+        let afk_dump = vec![
+            mk_listing(350.0, "afk1", false, true, 336.0, low_target.clone()),
+            mk_listing(350.0, "afk2", false, true, 336.0, low_target.clone()),
+        ];
+        let est_afk = estimate_market_price(&low_target, &afk_dump, &rates, &EstimatorParams::default());
+        assert!(
+            est_afk.fair_ex < 8.0,
+            "2 stale 14d AFK 1-Div listings must not hijack 2 Ex prior, got {:.2} Ex",
+            est_afk.fair_ex
+        );
+
+        // Attack 2: 2 identical 10-day-old Instant 50-Ex dump-tab listings
+        let inst_dump = vec![
+            mk_listing(50.0, "inst1", true, false, 240.0, low_target.clone()),
+            mk_listing(50.0, "inst2", true, false, 240.0, low_target.clone()),
+        ];
+        let est_inst = estimate_market_price(&low_target, &inst_dump, &rates, &EstimatorParams::default());
+        assert!(
+            est_inst.fair_ex < 8.0,
+            "2 stale 10d Instant 50-Ex listings must not hijack 2 Ex prior, got {:.2} Ex",
+            est_inst.fair_ex
+        );
+
+        // Attack 3: 1 stale 15-day Instant 2-Div (700 Ex) twink monopoly
+        let mono_dump = vec![mk_listing(700.0, "twink1", true, false, 360.0, low_target.clone())];
+        let est_mono = estimate_market_price(&low_target, &mono_dump, &rates, &EstimatorParams::default());
+        assert!(
+            est_mono.fair_ex < 8.0,
+            "1 stale 15d 2-Div twink monopoly must not hijack 2 Ex prior, got {:.2} Ex",
+            est_mono.fair_ex
+        );
+
+        // Non-equipment category (map.waystone) must NOT leak into global Rare-equipment prior (~0.5 Ex)
+        let ws_target = ItemFeatures {
+            category: "map.waystone".to_string(),
+            ilvl: 80,
+            ..Default::default()
+        };
+        let ws_comps: Vec<MarketListing> = (0..4)
+            .map(|i| mk_listing(15.0 + i as f64, &format!("ws_{i}"), true, false, 1.0, ws_target.clone()))
+            .collect();
+        let est_ws = estimate_market_price(&ws_target, &ws_comps, &rates, &EstimatorParams::default());
+        assert!(
+            est_ws.fair_ex >= 14.0 && est_ws.fair_ex <= 19.0,
+            "Waystone comps at 15-18 Ex must not shrink toward Rare global prior, got {:.2} Ex",
+            est_ws.fair_ex
         );
     }
 }

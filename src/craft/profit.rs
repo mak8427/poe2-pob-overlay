@@ -2368,37 +2368,86 @@ fn evaluate_unveil_echoes_profit(
         }
         out
     };
-    let roll = stratum_distribution_for_roll(mods, group_max_lvl, strata, allowed_slots, floor);
-    if roll.dist.is_empty() {
-        return None;
-    }
+    // Never pool Prefix and Suffix together into one 3-choice unveil when the slot is unknown
+    // (a Well of Souls unveil always draws 3 choices from one side: 50% Prefix / 50% Suffix).
+    let has_p = allowed_slots.contains(&AffixSlot::Prefix);
+    let has_s = allowed_slots.contains(&AffixSlot::Suffix);
     let (cost_ex, cost_label, owned_all, missing_mats) =
         resolve_mats_cost(mats, wallet, economy, live_div)?;
-    let weights_v: Vec<f64> = roll.dist.iter().map(|(p, _)| *p).collect();
-    let utils_v: Vec<f64> = roll.dist.iter().map(|(_, px)| *px).collect();
-    let d3 = max3(roll.dist);
-    let stop = abyssal_echoes_optimal_stopping(&weights_v, &utils_v);
-    let exp_post = stop.ev_with_echoes;
-    // Probability of beating `current + cost` across first or rerolled unveil
-    let p_win_1: f64 = d3
-        .iter()
-        .filter(|(_, px)| *px - current_price_ex - cost_ex > 0.0)
-        .map(|(p, _)| *p)
-        .sum::<f64>()
-        .clamp(0.0, 1.0);
-    let profit_prob = (1.0 - (1.0 - p_win_1).powi(2)).clamp(0.0, 1.0);
-    let upside = weighted_quantile_price(&d3, 0.90).max(exp_post);
+
+    struct EchoesSideEval {
+        ev: f64,
+        keep_threshold: f64,
+        p_win: f64,
+        upside: f64,
+        prov: WeightProvenance,
+        probe: Option<ProfitVerifyProbe>,
+        avg_sigma: f64,
+        avg_iqr: f64,
+    }
+    let eval_side = |slot: AffixSlot| -> Option<EchoesSideEval> {
+        let roll = stratum_distribution_for_roll(mods, group_max_lvl, strata, &[slot], floor);
+        if roll.dist.is_empty() {
+            return None;
+        }
+        let weights_v: Vec<f64> = roll.dist.iter().map(|(p, _)| *p).collect();
+        let utils_v: Vec<f64> = roll.dist.iter().map(|(_, px)| *px).collect();
+        let d3 = max3(roll.dist);
+        let stop = abyssal_echoes_optimal_stopping(&weights_v, &utils_v);
+        let p_win_1: f64 = d3
+            .iter()
+            .filter(|(_, px)| *px - current_price_ex - cost_ex > 0.0)
+            .map(|(p, _)| *p)
+            .sum::<f64>()
+            .clamp(0.0, 1.0);
+        let p_win = (1.0 - (1.0 - p_win_1).powi(2)).clamp(0.0, 1.0);
+        let up = weighted_quantile_price(&d3, 0.90).max(stop.ev_with_echoes);
+        let mut pr_opt = roll.top_probe;
+        if let Some(ref mut pr) = pr_opt {
+            let p_top = d3.last().map_or(0.15, |(p, _)| *p);
+            pr.probe_stratum_prob = (1.0 - (1.0 - p_top).powi(2)).clamp(0.02, 1.0);
+        }
+        Some(EchoesSideEval {
+            ev: stop.ev_with_echoes,
+            keep_threshold: stop.keep_threshold,
+            p_win,
+            upside: up,
+            prov: roll.prov,
+            probe: pr_opt,
+            avg_sigma: roll.avg_sigma,
+            avg_iqr: roll.avg_iqr,
+        })
+    };
+
+    let rp = if has_p { eval_side(AffixSlot::Prefix) } else { None };
+    let rs = if has_s { eval_side(AffixSlot::Suffix) } else { None };
+    let (exp_post, keep_threshold, profit_prob, upside, prov, top_probe, avg_sigma, avg_iqr) =
+        match (rp, rs) {
+            (Some(a), Some(b)) => (
+                0.5 * (a.ev + b.ev),
+                0.5 * (a.keep_threshold + b.keep_threshold),
+                0.5 * (a.p_win + b.p_win),
+                a.upside.max(b.upside),
+                a.prov.combine(b.prov),
+                match (a.probe, b.probe) {
+                    (Some(pa), Some(pb)) => Some(if pa.ml_probe_price_ex >= pb.ml_probe_price_ex { pa } else { pb }),
+                    (Some(pa), None) => Some(pa),
+                    (None, Some(pb)) => Some(pb),
+                    (None, None) => None,
+                },
+                a.avg_sigma.max(b.avg_sigma),
+                a.avg_iqr.max(b.avg_iqr),
+            ),
+            (Some(a), None) => (a.ev, a.keep_threshold, a.p_win, a.upside, a.prov, a.probe, a.avg_sigma, a.avg_iqr),
+            (None, Some(b)) => (b.ev, b.keep_threshold, b.p_win, b.upside, b.prov, b.probe, b.avg_sigma, b.avg_iqr),
+            (None, None) => return None,
+        };
     let gain = exp_post - current_price_ex;
     let net_profit = gain - cost_ex;
     let verdict = classify_profit_verdict(net_profit, profit_prob, current_price_ex, cost_ex);
-    let mut top_probe = roll.top_probe;
-    if let Some(ref mut pr) = top_probe {
-        let p_top = d3.last().map_or(0.15, |(p, _)| *p);
-        pr.probe_stratum_prob = (1.0 - (1.0 - p_top).powi(2)).clamp(0.02, 1.0);
-    }
     let summary = format!(
         "Reroll below ~{} · Now {} · After {} ({} val, -{} cost, {} net, {}% win)",
-        format_ex_compact(stop.keep_threshold, live_div),
+        format_ex_compact(keep_threshold, live_div),
         format_ex_compact(current_price_ex, live_div),
         format_ex_compact(exp_post, live_div),
         format_signed_ex(gain, live_div),
@@ -2420,12 +2469,12 @@ fn evaluate_unveil_echoes_profit(
         missing_mats,
         summary,
         risk_note: "✓ Safe: 1-time Well of Souls reroll if first 3 choices miss".to_string(),
-        provenance: roll.prov,
+        provenance: prov,
         verification: ProfitVerificationState::MlEstimate,
         ood_reason: None,
         ml_post_price_ex: exp_post,
-        post_family_sigma: roll.avg_sigma,
-        post_iqr_ln: roll.avg_iqr,
+        post_family_sigma: avg_sigma,
+        post_iqr_ln: avg_iqr,
         verified_comp_count: None,
         verified_total_matches: None,
         verified_trade_url: None,
@@ -2465,16 +2514,28 @@ fn evaluate_full_rare_bones_profit(
         .iter()
         .map(|rm| (rm.slot, remove_mod_from_v3_extract(base_ext, rm)))
         .collect();
-    // Pick the best-case stripped side per slot (fast representative + exact removal average).
-    let mut best_p_ext: Option<&V3RawExtract> = None;
-    let mut best_s_ext: Option<&V3RawExtract> = None;
-    for (slot, ext) in &stripped {
-        match slot {
-            AffixSlot::Prefix if best_p_ext.is_none() => best_p_ext = Some(ext),
-            AffixSlot::Suffix if best_s_ext.is_none() => best_s_ext = Some(ext),
-            _ => {}
-        }
-    }
+    // Precompute SideStrata ONCE per removable mod (outside the Preserved/Ancient loop!) so we
+    // both eliminate 2x redundant ML calls AND take the true uniform average across EVERY
+    // removable mod on the target side(s) rather than cherry-picking `rem[0]`.
+    let precomputed_strata: Vec<(AffixSlot, SideStrata)> = stripped
+        .iter()
+        .map(|(slot, ext)| {
+            let st = build_side_strata(
+                item,
+                ext,
+                base_pred,
+                base_cal_ln,
+                None,
+                Some(*slot),
+                bone_pool,
+                true,
+                live_div,
+                price_cap,
+            );
+            (*slot, st)
+        })
+        .collect();
+
     for (tier, bone_name, floor) in [
         (AbyssalBoneTier::Preserved, pres_name, None),
         (AbyssalBoneTier::Ancient, anc_name, Some(40u8)),
@@ -2490,42 +2551,17 @@ fn evaluate_full_rare_bones_profit(
             if !validate_action(item, &act, *rules_cfg).legal {
                 continue;
             }
-            let (target_slots, rep_ext): (Vec<AffixSlot>, &V3RawExtract) = match necro {
-                Some(SideOmen::Sinistral) => {
-                    let Some(e) = best_p_ext else { continue };
-                    (vec![AffixSlot::Prefix], e)
-                }
-                Some(SideOmen::Dextral) => {
-                    let Some(e) = best_s_ext else { continue };
-                    (vec![AffixSlot::Suffix], e)
-                }
-                None => {
-                    let Some(e) = best_p_ext.or(best_s_ext) else {
-                        continue;
-                    };
-                    let mut s = Vec::new();
-                    if best_p_ext.is_some() {
-                        s.push(AffixSlot::Prefix);
-                    }
-                    if best_s_ext.is_some() {
-                        s.push(AffixSlot::Suffix);
-                    }
-                    (s, e)
-                }
-            };
-            let only_side = (target_slots.len() == 1).then_some(target_slots[0]);
-            let strata = build_side_strata(
-                item,
-                rep_ext,
-                base_pred,
-                base_cal_ln,
-                None,
-                only_side,
-                bone_pool,
-                true,
-                live_div,
-                price_cap,
-            );
+            let matching: Vec<&(AffixSlot, SideStrata)> = precomputed_strata
+                .iter()
+                .filter(|(slot, _)| match necro {
+                    Some(SideOmen::Sinistral) => *slot == AffixSlot::Prefix,
+                    Some(SideOmen::Dextral) => *slot == AffixSlot::Suffix,
+                    None => true,
+                })
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
             let (lbl, mats, risk): (String, Vec<(&str, u32)>, &str) = match necro {
                 None => (
                     bone_name.to_string(),
@@ -2543,23 +2579,68 @@ fn evaluate_full_rare_bones_profit(
                     "Replaces 1 random Suffix with a 3-choice Desecrated Suffix",
                 ),
             };
-            if let Some(rec) = evaluate_unveil_bone_profit(
-                &lbl,
-                &mats,
-                bone_pool,
-                bone_max_lvl,
-                &strata,
-                &target_slots,
-                floor,
-                3,
-                current_price_ex,
-                wallet,
-                economy,
-                live_div,
-                risk,
-            ) {
-                out.push(rec);
+            let mut sub_recs: Vec<ProfitMoveRecommendation> = Vec::with_capacity(matching.len());
+            for (slot, strata) in &matching {
+                if let Some(rec) = evaluate_unveil_bone_profit(
+                    &lbl,
+                    &mats,
+                    bone_pool,
+                    bone_max_lvl,
+                    strata,
+                    &[*slot],
+                    floor,
+                    3,
+                    current_price_ex,
+                    wallet,
+                    economy,
+                    live_div,
+                    risk,
+                ) {
+                    sub_recs.push(rec);
+                }
             }
+            if sub_recs.is_empty() {
+                continue;
+            }
+            let n = sub_recs.len() as f64;
+            let avg_post: f64 = sub_recs.iter().map(|r| r.expected_post_price_ex).sum::<f64>() / n;
+            let avg_prob: f64 = sub_recs.iter().map(|r| r.profit_prob).sum::<f64>() / n;
+            let avg_sigma: f64 = sub_recs.iter().map(|r| r.post_family_sigma).sum::<f64>() / n;
+            let avg_iqr: f64 = sub_recs.iter().map(|r| r.post_iqr_ln).sum::<f64>() / n;
+            let max_upside: f64 = sub_recs
+                .iter()
+                .map(|r| r.upside_price_ex)
+                .fold(avg_post, f64::max);
+            let best_probe = sub_recs
+                .iter()
+                .filter_map(|r| r.verify_probe.clone())
+                .max_by(|a, b| a.ml_probe_price_ex.total_cmp(&b.ml_probe_price_ex));
+            let mut merged = sub_recs.swap_remove(0);
+            merged.expected_post_price_ex = avg_post;
+            merged.ml_post_price_ex = avg_post;
+            merged.expected_value_gain_ex = avg_post - current_price_ex;
+            merged.net_profit_ex = merged.expected_value_gain_ex - merged.cost_ex;
+            merged.profit_prob = avg_prob.clamp(0.0, 1.0);
+            merged.upside_price_ex = max_upside;
+            merged.post_family_sigma = avg_sigma;
+            merged.post_iqr_ln = avg_iqr;
+            merged.verdict = classify_profit_verdict(
+                merged.net_profit_ex,
+                merged.profit_prob,
+                current_price_ex,
+                merged.cost_ex,
+            );
+            merged.verify_probe = best_probe;
+            merged.summary = format!(
+                "Now {} · After {} ({} val, -{} cost, {} net, {}% win)",
+                format_ex_compact(current_price_ex, live_div),
+                format_ex_compact(merged.expected_post_price_ex, live_div),
+                format_signed_ex(merged.expected_value_gain_ex, live_div),
+                format_ex_compact(merged.cost_ex, live_div),
+                format_signed_ex(merged.net_profit_ex, live_div),
+                (merged.profit_prob * 100.0).round() as u32,
+            );
+            out.push(merged);
         }
     }
 }
@@ -2623,93 +2704,17 @@ fn evaluate_whittling_and_erasure_profit(
         if rem_dist.is_empty() {
             continue;
         }
-        // Build removal-averaged representative extract (exact for 1 target, uniform for ties/erasure).
-        let (rep_rem_idx, _) = rem_dist[0];
-        let Some(rem_mod) = item.explicit_mods.get(rep_rem_idx) else {
-            continue;
-        };
-        let post_rem_ext = remove_mod_from_v3_extract(base_ext, rem_mod);
-        let mut rem_existing = existing_groups.clone();
-        if !rem_mod.group.is_empty() {
-            rem_existing.remove(rem_mod.group.as_str());
-        }
-        let add_slots = chaos_add_possible_slots(item, rem_mod.slot);
-        if add_slots.is_empty() {
-            continue;
-        }
-        let owned_elig;
-        let w_pool: Vec<MarketMod<'_>> = if rem_mod.added_tags.is_empty() {
-            let mut mods = item_pool_mods.to_vec();
-            if !rem_mod.group.is_empty() && !rem_existing.contains(rem_mod.group.as_str()) {
-                for em in precomputed_eligible {
-                    if em.mod_entry.pool != ModPoolKind::Veiled && em.mod_entry.group == rem_mod.group
-                    {
-                        mods.push(build_market_mod(em, weights, &item.item_type, base_bucket));
-                    }
-                }
-            }
-            mods
-        } else {
-            let mut post_tags: HashSet<String> = if let Some(base) = pool.find_base(&item.base_name)
-            {
-                pool.base_tags_iter(base).map(str::to_string).collect()
-            } else {
-                let mut t = item.effective_tags.clone();
-                for tag in &rem_mod.added_tags {
-                    t.remove(tag);
-                }
-                t
-            };
-            for (idx, m) in item.explicit_mods.iter().enumerate() {
-                if idx != rep_rem_idx {
-                    for tag in &m.added_tags {
-                        post_tags.insert(tag.clone());
-                    }
-                }
-            }
-            let ilvl = if item.ilvl > 0 { item.ilvl } else { 82 };
-            let is_jewel = item.item_type.eq_ignore_ascii_case("Jewel");
-            let pools: &[ModPoolKind] = if is_jewel {
-                &[ModPoolKind::Jewel]
-            } else {
-                &[ModPoolKind::Item]
-            };
-            let post_tag_refs: HashSet<&str> = post_tags.iter().map(String::as_str).collect();
-            owned_elig = pool.eligible_mods_for_item(&post_tag_refs, ilvl, pools, None, !is_jewel);
-            owned_elig
-                .iter()
-                .filter(|em| {
-                    em.mod_entry.group.is_empty()
-                        || !rem_existing.contains(em.mod_entry.group.as_str())
-                })
-                .map(|em| build_market_mod(em, weights, &item.item_type, base_bucket))
-                .collect()
-        };
-        let w_max_lvl = compute_group_max_levels(&w_pool);
-        let w_only_side = (add_slots.len() == 1).then_some(add_slots[0]);
-        let w_strata = build_side_strata(
-            item,
-            &post_rem_ext,
-            base_pred,
-            base_cal_ln,
-            None,
-            w_only_side,
-            &w_pool,
-            false,
-            live_div,
-            price_cap,
-        );
-
+        // Evaluate EVERY removable mod in `rem_dist` and weight-average the post-removal outcome
+        // distributions by `p_rem` (never cherry-picking `rem_dist[0]`!).
+        let first_rem_line = item
+            .explicit_mods
+            .get(rem_dist[0].0)
+            .map(|m| short_mod_snippet(&m.line))
+            .unwrap_or_default();
         let risk = if use_whittle && rem_dist.len() == 1 {
-            format!(
-                "⚒ Removes lowest-iLv mod ({})",
-                short_mod_snippet(&rem_mod.line)
-            )
+            format!("⚒ Removes lowest-iLv mod ({first_rem_line})")
         } else if use_whittle {
-            format!(
-                "⚠ Removes 1 of {} tied lowest-iLv mods",
-                rem_dist.len()
-            )
+            format!("⚠ Removes 1 of {} tied lowest-iLv mods", rem_dist.len())
         } else {
             format!(
                 "⚠ Removes 1 random {} (1-in-{})",
@@ -2717,6 +2722,117 @@ fn evaluate_whittling_and_erasure_profit(
                 rem_dist.len()
             )
         };
+
+        // Precompute any per-removal custom eligible pools BEFORE borrowing into `per_rem`
+        // so `MarketMod<'_>` borrows outlive the entire orb loop cleanly.
+        let mut owned_eligs: Vec<Option<Vec<EligibleMod<'_>>>> = Vec::with_capacity(rem_dist.len());
+        for &(rem_idx, _) in &rem_dist {
+            let Some(rem_mod) = item.explicit_mods.get(rem_idx) else {
+                owned_eligs.push(None);
+                continue;
+            };
+            if rem_mod.added_tags.is_empty() {
+                owned_eligs.push(None);
+            } else {
+                let mut post_tags: HashSet<String> =
+                    if let Some(base) = pool.find_base(&item.base_name) {
+                        pool.base_tags_iter(base).map(str::to_string).collect()
+                    } else {
+                        let mut t = item.effective_tags.clone();
+                        for tag in &rem_mod.added_tags {
+                            t.remove(tag);
+                        }
+                        t
+                    };
+                for (idx, m) in item.explicit_mods.iter().enumerate() {
+                    if idx != rem_idx {
+                        for tag in &m.added_tags {
+                            post_tags.insert(tag.clone());
+                        }
+                    }
+                }
+                let ilvl = if item.ilvl > 0 { item.ilvl } else { 82 };
+                let is_jewel = item.item_type.eq_ignore_ascii_case("Jewel");
+                let pools: &[ModPoolKind] = if is_jewel {
+                    &[ModPoolKind::Jewel]
+                } else {
+                    &[ModPoolKind::Item]
+                };
+                let post_tag_refs: HashSet<&str> = post_tags.iter().map(String::as_str).collect();
+                owned_eligs.push(Some(
+                    pool.eligible_mods_for_item(&post_tag_refs, ilvl, pools, None, !is_jewel),
+                ));
+            }
+        }
+
+        struct RemTargetStrata<'a> {
+            p_rem: f64,
+            w_pool: Vec<MarketMod<'a>>,
+            w_max_lvl: GroupMaxLevels<'a>,
+            w_strata: SideStrata,
+            add_slots: Vec<AffixSlot>,
+        }
+        let mut per_rem: Vec<RemTargetStrata<'_>> = Vec::with_capacity(rem_dist.len());
+        for (ri, &(rem_idx, p_rem)) in rem_dist.iter().enumerate() {
+            let Some(rem_mod) = item.explicit_mods.get(rem_idx) else {
+                continue;
+            };
+            let add_slots = chaos_add_possible_slots(item, rem_mod.slot);
+            if add_slots.is_empty() {
+                continue;
+            }
+            let post_rem_ext = remove_mod_from_v3_extract(base_ext, rem_mod);
+            let mut rem_existing = existing_groups.clone();
+            if !rem_mod.group.is_empty() {
+                rem_existing.remove(rem_mod.group.as_str());
+            }
+            let w_pool: Vec<MarketMod<'_>> = if let Some(ref owned_elig) = owned_eligs[ri] {
+                owned_elig
+                    .iter()
+                    .filter(|em| {
+                        em.mod_entry.group.is_empty()
+                            || !rem_existing.contains(em.mod_entry.group.as_str())
+                    })
+                    .map(|em| build_market_mod(em, weights, &item.item_type, base_bucket))
+                    .collect()
+            } else {
+                let mut mods = item_pool_mods.to_vec();
+                if !rem_mod.group.is_empty() && !rem_existing.contains(rem_mod.group.as_str()) {
+                    for em in precomputed_eligible {
+                        if em.mod_entry.pool != ModPoolKind::Veiled
+                            && em.mod_entry.group == rem_mod.group
+                        {
+                            mods.push(build_market_mod(em, weights, &item.item_type, base_bucket));
+                        }
+                    }
+                }
+                mods
+            };
+            let w_max_lvl = compute_group_max_levels(&w_pool);
+            let w_only_side = (add_slots.len() == 1).then_some(add_slots[0]);
+            let w_strata = build_side_strata(
+                item,
+                &post_rem_ext,
+                base_pred,
+                base_cal_ln,
+                None,
+                w_only_side,
+                &w_pool,
+                false,
+                live_div,
+                price_cap,
+            );
+            per_rem.push(RemTargetStrata {
+                p_rem,
+                w_pool,
+                w_max_lvl,
+                w_strata,
+                add_slots,
+            });
+        }
+        if per_rem.is_empty() {
+            continue;
+        }
 
         for (orb, orb_mat, orb_short) in [
             (CurrencyOrb::Chaos, "Chaos Orb", "Chaos"),
@@ -2740,21 +2856,84 @@ fn evaluate_whittling_and_erasure_profit(
                     1,
                 ));
             }
-            if let Some(rec) = evaluate_stratified_single_roll(
-                &format!("{orb_short} + {omen_lbl}"),
-                &mats,
-                &w_pool,
-                &w_max_lvl,
-                &w_strata,
-                &add_slots,
-                orb_level_floor(orb),
-                current_price_ex,
-                wallet,
-                economy,
-                live_div,
-                &risk,
-            ) {
-                out.push(rec);
+            let lbl = format!("{orb_short} + {omen_lbl}");
+            let mut weighted_recs: Vec<(f64, ProfitMoveRecommendation)> =
+                Vec::with_capacity(per_rem.len());
+            for rt in &per_rem {
+                if let Some(rec) = evaluate_stratified_single_roll(
+                    &lbl,
+                    &mats,
+                    &rt.w_pool,
+                    &rt.w_max_lvl,
+                    &rt.w_strata,
+                    &rt.add_slots,
+                    orb_level_floor(orb),
+                    current_price_ex,
+                    wallet,
+                    economy,
+                    live_div,
+                    &risk,
+                ) {
+                    weighted_recs.push((rt.p_rem, rec));
+                }
+            }
+            if weighted_recs.is_empty() {
+                continue;
+            }
+            if weighted_recs.len() == 1 {
+                out.push(weighted_recs.swap_remove(0).1);
+            } else {
+                let p_sum: f64 = weighted_recs.iter().map(|(p, _)| *p).sum::<f64>().max(1e-9);
+                let avg_post: f64 = weighted_recs
+                    .iter()
+                    .map(|(p, r)| (*p / p_sum) * r.expected_post_price_ex)
+                    .sum();
+                let avg_prob: f64 = weighted_recs
+                    .iter()
+                    .map(|(p, r)| (*p / p_sum) * r.profit_prob)
+                    .sum();
+                let avg_sigma: f64 = weighted_recs
+                    .iter()
+                    .map(|(p, r)| (*p / p_sum) * r.post_family_sigma)
+                    .sum();
+                let avg_iqr: f64 = weighted_recs
+                    .iter()
+                    .map(|(p, r)| (*p / p_sum) * r.post_iqr_ln)
+                    .sum();
+                let max_upside: f64 = weighted_recs
+                    .iter()
+                    .map(|(_, r)| r.upside_price_ex)
+                    .fold(avg_post, f64::max);
+                let best_probe = weighted_recs
+                    .iter()
+                    .filter_map(|(_, r)| r.verify_probe.clone())
+                    .max_by(|a, b| a.ml_probe_price_ex.total_cmp(&b.ml_probe_price_ex));
+                let mut merged = weighted_recs.swap_remove(0).1;
+                merged.expected_post_price_ex = avg_post;
+                merged.ml_post_price_ex = avg_post;
+                merged.expected_value_gain_ex = avg_post - current_price_ex;
+                merged.net_profit_ex = merged.expected_value_gain_ex - merged.cost_ex;
+                merged.profit_prob = avg_prob.clamp(0.0, 1.0);
+                merged.upside_price_ex = max_upside;
+                merged.post_family_sigma = avg_sigma;
+                merged.post_iqr_ln = avg_iqr;
+                merged.verdict = classify_profit_verdict(
+                    merged.net_profit_ex,
+                    merged.profit_prob,
+                    current_price_ex,
+                    merged.cost_ex,
+                );
+                merged.verify_probe = best_probe;
+                merged.summary = format!(
+                    "Now {} · After {} ({} val, -{} cost, {} net, {}% win)",
+                    format_ex_compact(current_price_ex, live_div),
+                    format_ex_compact(merged.expected_post_price_ex, live_div),
+                    format_signed_ex(merged.expected_value_gain_ex, live_div),
+                    format_ex_compact(merged.cost_ex, live_div),
+                    format_signed_ex(merged.net_profit_ex, live_div),
+                    (merged.profit_prob * 100.0).round() as u32,
+                );
+                out.push(merged);
             }
         }
     }
@@ -2940,6 +3119,9 @@ fn evaluate_annul_profit(
             "⚠ Removes 1 random non-fractured mod",
         ),
     ];
+    // Memoize post-removal `POE2M4` evaluation by explicit mod index across all 4 Annul omens
+    // (cuts up to 13 redundant ML calls down to <= 6 with bit-identical outcomes!).
+    let mut annul_cache: HashMap<usize, Option<(f64, f64, f64)>> = HashMap::new();
     for (omen, label, mats, risk) in omens_to_try {
         if !validate_action(item, &CraftAction::Annul { omen }, *rules_cfg).legal {
             continue;
@@ -2957,11 +3139,10 @@ fn evaluate_annul_profit(
         let mut sum_sigma = 0.0f64;
         let mut sum_iqr = 0.0f64;
         for &(idx, p_rem) in &dist {
-            let Some(rm) = item.explicit_mods.get(idx) else {
-                continue;
-            };
-            let sim = remove_mod_from_v3_extract(base_ext, rm);
-            if let Some(pred) = evaluate_v3_raw_mode(&sim, V3EvalMode::RawPointOnly) {
+            let cached = *annul_cache.entry(idx).or_insert_with(|| {
+                let rm = item.explicit_mods.get(idx)?;
+                let sim = remove_mod_from_v3_extract(base_ext, rm);
+                let pred = evaluate_v3_raw_mode(&sim, V3EvalMode::RawPointOnly)?;
                 let (fair, _, fam_sig, iqr) = v3_pred_post_lcb(
                     pred,
                     base_pred,
@@ -2970,11 +3151,12 @@ fn evaluate_annul_profit(
                     price_cap,
                     item.ilvl,
                 );
-                if fair.is_finite() && fair > 0.0 {
-                    outcomes.push((p_rem, fair));
-                    sum_sigma += p_rem * fam_sig;
-                    sum_iqr += p_rem * iqr;
-                }
+                (fair.is_finite() && fair > 0.0).then_some((fair, fam_sig, iqr))
+            });
+            if let Some((fair, fam_sig, iqr)) = cached {
+                outcomes.push((p_rem, fair));
+                sum_sigma += p_rem * fam_sig;
+                sum_iqr += p_rem * iqr;
             }
         }
         if outcomes.is_empty() {
@@ -3054,7 +3236,8 @@ fn evaluate_quality_and_socket_value_add_profit(
     if item.ilvl < 65 || current_price_ex < 3.0 {
         return;
     }
-    let is_armour = base_ext.category.starts_with("armour.");
+    let is_armour =
+        base_ext.category.starts_with("armour.") && base_ext.category != "armour.quiver";
     let is_weapon = base_ext.category.starts_with("weapon.");
     if !is_armour && !is_weapon {
         return;
@@ -3082,6 +3265,8 @@ fn evaluate_quality_and_socket_value_add_profit(
                 sim.armour *= ratio;
                 sim.evasion *= ratio;
                 sim.prop_es *= ratio;
+            } else if item.item_type.eq_ignore_ascii_case("Sceptre") {
+                sim.prop_spirit *= ratio;
             } else if is_weapon {
                 sim.phys_avg *= ratio;
             }
@@ -3557,6 +3742,11 @@ fn evaluate_perfect_essences_profit(
             AffixSlot::Suffix => item.open_suffixes == 0,
             _ => false,
         };
+        // Memoize `(stripped_idx, cand_mod_idx) -> Option<(fair, fam_sig, iqr, sim_clip, forced_lines, label, cat, ilvl)>`
+        // across `[None, Sinistral, Dextral]` Crystallisation modes: cuts Essence `POE2M4` evals
+        // by 2x with bit-identical outputs!
+        type EssEvalOutcome = (f64, f64, f64, ProfitVerifyProbe);
+        let mut ess_eval_cache: HashMap<(usize, usize), Option<EssEvalOutcome>> = HashMap::new();
 
         for crystal in [None, Some(SideOmen::Sinistral), Some(SideOmen::Dextral)] {
             // Skip redundant Crystallisation if target side is already full and forces that same side.
@@ -3577,16 +3767,17 @@ fn evaluate_perfect_essences_profit(
             let forced_rem_slot = crystal
                 .map(SideOmen::target_slot)
                 .or_else(|| target_full.then_some(target_slot));
-            let applicable_exts: Vec<&V3RawExtract> = stripped_exts
+            let applicable_indices: Vec<usize> = stripped_exts
                 .iter()
-                .filter(|(rm_slot, _)| forced_rem_slot.is_none_or(|req| *rm_slot == req))
-                .map(|(_, ext)| ext)
+                .enumerate()
+                .filter(|(_, (rm_slot, _))| forced_rem_slot.is_none_or(|req| *rm_slot == req))
+                .map(|(si, _)| si)
                 .collect();
-            if applicable_exts.is_empty() {
+            if applicable_indices.is_empty() {
                 continue;
             }
             // Skip Crystallisation if it doesn't narrow the removal set at all.
-            if crystal.is_some() && applicable_exts.len() == stripped_exts.len() {
+            if crystal.is_some() && applicable_indices.len() == stripped_exts.len() {
                 continue;
             }
 
@@ -3613,16 +3804,18 @@ fn evaluate_perfect_essences_profit(
                 continue;
             };
 
-            let n_total = applicable_exts.len() * cand_mods.len();
+            let n_total = applicable_indices.len() * cand_mods.len();
             let mut outcomes: Vec<(f64, f64)> = Vec::with_capacity(n_total);
             let mut sum_sigma = 0.0f64;
             let mut sum_iqr = 0.0f64;
             let mut best_probe: Option<(f64, ProfitVerifyProbe)> = None;
             let p_each = 1.0 / (n_total as f64);
-            for s_ext in &applicable_exts {
-                for cm in cand_mods {
-                    let sim = apply_mod_to_v3_extract(s_ext, None, cm, false);
-                    if let Some(pred) = evaluate_v3_raw_mode(&sim, V3EvalMode::RawPointOnly) {
+            for &si in &applicable_indices {
+                let s_ext = &stripped_exts[si].1;
+                for (ci, cm) in cand_mods.iter().enumerate() {
+                    let cached = ess_eval_cache.entry((si, ci)).or_insert_with(|| {
+                        let sim = apply_mod_to_v3_extract(s_ext, None, cm, false);
+                        let pred = evaluate_v3_raw_mode(&sim, V3EvalMode::RawPointOnly)?;
                         let (fair, _, fam_sig, iqr) = v3_pred_post_lcb(
                             pred,
                             base_pred,
@@ -3631,33 +3824,42 @@ fn evaluate_perfect_essences_profit(
                             price_cap,
                             item.ilvl,
                         );
-                        if fair.is_finite() && fair > 0.0 {
-                            outcomes.push((p_each, fair));
-                            sum_sigma += p_each * fam_sig;
-                            sum_iqr += p_each * iqr;
-                            if best_probe.as_ref().is_none_or(|(bp, _)| fair > *bp) {
-                                let forced_lines: Vec<String> = cm
-                                    .stats
-                                    .iter()
-                                    .map(|s| interpolate_stat_line(s, 0.5))
-                                    .filter(|s| !s.trim().is_empty())
-                                    .collect();
-                                best_probe = Some((
-                                    fair,
-                                    ProfitVerifyProbe {
-                                        post_clipboard: render_post_craft_clipboard(item, &sim),
-                                        forced_mod_lines: forced_lines,
-                                        is_anchor_ratio: n_total > 1,
-                                        is_deterministic_mod: true,
-                                        ml_probe_price_ex: fair,
-                                        probe_stratum_prob: 1.0,
-                                        probe_label: short_mod_snippet(&cm.joined_stats()),
-                                        category: sim.category.clone(),
-                                        base_name: item.base_name.clone(),
-                                        ilvl: sim.ilvl.clamp(0, 100) as u8,
-                                    },
-                                ));
-                            }
+                        if !fair.is_finite() || fair <= 0.0 {
+                            return None;
+                        }
+                        let forced_lines: Vec<String> = cm
+                            .stats
+                            .iter()
+                            .map(|s| interpolate_stat_line(s, 0.5))
+                            .filter(|s| !s.trim().is_empty())
+                            .collect();
+                        Some((
+                            fair,
+                            fam_sig,
+                            iqr,
+                            ProfitVerifyProbe {
+                                post_clipboard: render_post_craft_clipboard(item, &sim),
+                                forced_mod_lines: forced_lines,
+                                is_anchor_ratio: false,
+                                is_deterministic_mod: true,
+                                ml_probe_price_ex: fair,
+                                probe_stratum_prob: 1.0,
+                                probe_label: short_mod_snippet(&cm.joined_stats()),
+                                category: sim.category.clone(),
+                                base_name: item.base_name.clone(),
+                                ilvl: sim.ilvl.clamp(0, 100) as u8,
+                            },
+                        ))
+                    });
+                    if let Some((fair, fam_sig, iqr, probe_tpl)) = cached {
+                        let fair = *fair;
+                        outcomes.push((p_each, fair));
+                        sum_sigma += p_each * *fam_sig;
+                        sum_iqr += p_each * *iqr;
+                        if best_probe.as_ref().is_none_or(|(bp, _)| fair > *bp) {
+                            let mut pr = probe_tpl.clone();
+                            pr.is_anchor_ratio = n_total > 1;
+                            best_probe = Some((fair, pr));
                         }
                     }
                 }
@@ -3714,12 +3916,12 @@ fn evaluate_perfect_essences_profit(
                 format!(
                     "⚠ Removes 1 random non-fractured {} (1-in-{})",
                     req.short_label(),
-                    applicable_exts.len()
+                    applicable_indices.len()
                 )
             } else {
                 format!(
                     "⚠ Removes 1 random non-fractured mod (1-in-{})",
-                    applicable_exts.len()
+                    applicable_indices.len()
                 )
             };
 
@@ -4250,14 +4452,35 @@ pub(crate) fn reanchor_profit_report_to_live_price(
             );
             continue;
         }
-        mv.expected_post_price_ex = (mv.expected_post_price_ex * scale).max(0.05);
+        // Damped multiplicative re-anchor so large live-vs-ML ratios do not explode additive
+        // mod value gains unboundedly, plus log-normal profit_prob recalculation so win odds
+        // never stay stale after re-anchoring to live Trade2!
+        let old_post = mv.expected_post_price_ex.max(0.05);
+        let damped_scale = if scale > 1.0 {
+            let ln_s = scale.ln();
+            (ln_s / (1.0 + ln_s / 3.0)).exp()
+        } else {
+            scale
+        };
+        mv.expected_post_price_ex = (old_post * damped_scale).max(0.05);
         mv.ml_post_price_ex = mv.expected_post_price_ex;
-        mv.upside_price_ex = (mv.upside_price_ex * scale).max(mv.expected_post_price_ex);
+        mv.upside_price_ex = (mv.upside_price_ex * damped_scale).max(mv.expected_post_price_ex);
         if let Some(ref mut pr) = mv.verify_probe {
-            pr.ml_probe_price_ex = (pr.ml_probe_price_ex * scale).max(0.05);
+            pr.ml_probe_price_ex = (pr.ml_probe_price_ex * damped_scale).max(0.05);
         }
         mv.expected_value_gain_ex = mv.expected_post_price_ex - live_fair_ex;
         mv.net_profit_ex = mv.expected_value_gain_ex - mv.cost_ex;
+        if mv.provenance == WeightProvenance::Deterministic {
+            mv.profit_prob = if mv.net_profit_ex > 0.0 { 1.0 } else { 0.0 };
+        } else {
+            // Re-estimate break-even win probability from post-craft dispersion (`upside` vs `post`)
+            let breakeven = (live_fair_ex + mv.cost_ex).max(0.05);
+            let spread_ln = (mv.upside_price_ex / mv.expected_post_price_ex.max(0.05))
+                .ln()
+                .max(0.25);
+            let z = (mv.expected_post_price_ex.ln() - breakeven.ln()) / spread_ln;
+            mv.profit_prob = (1.0 / (1.0 + (-1.7 * z).exp())).clamp(0.0, 1.0);
+        }
         mv.verdict = classify_profit_verdict(
             mv.net_profit_ex,
             mv.profit_prob,
@@ -4947,8 +5170,16 @@ fn add_mod_line_values(existing: &str, added: &str, sign: f64) -> Option<String>
         let bytes = s.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
-            if bytes[i].is_ascii_digit() {
+            if bytes[i].is_ascii_digit()
+                || (bytes[i] == b'-'
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1].is_ascii_digit()
+                    && (i == 0 || !bytes[i - 1].is_ascii_digit()))
+            {
                 let st = i;
+                if bytes[i] == b'-' {
+                    i += 1;
+                }
                 while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                     i += 1;
                 }
@@ -4969,10 +5200,18 @@ fn add_mod_line_values(existing: &str, added: &str, sign: f64) -> Option<String>
     let bytes = existing.as_bytes();
     let mut i = 0;
     let mut k = 0;
-    let mut any_pos = false;
+    let mut any_nonzero = false;
     while i < bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            let st = i;
+        if bytes[i].is_ascii_digit()
+            || (bytes[i] == b'-'
+                && i + 1 < bytes.len()
+                && bytes[i + 1].is_ascii_digit()
+                && (i == 0 || !bytes[i - 1].is_ascii_digit()))
+        {
+            let was_neg = bytes[i] == b'-';
+            if was_neg {
+                i += 1;
+            }
             let mut has_dot = false;
             while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                 if bytes[i] == b'.' {
@@ -4980,9 +5219,14 @@ fn add_mod_line_values(existing: &str, added: &str, sign: f64) -> Option<String>
                 }
                 i += 1;
             }
-            let val = (nums_a[k] + sign * nums_b[k]).max(0.0);
-            if val > 0.05 {
-                any_pos = true;
+            let raw_val = nums_a[k] + sign * nums_b[k];
+            let val = if was_neg || nums_a[k] < 0.0 || nums_b[k] < 0.0 {
+                raw_val
+            } else {
+                raw_val.max(0.0)
+            };
+            if val.abs() > 0.05 {
+                any_nonzero = true;
             }
             if has_dot {
                 out.push_str(&format!("{val:.1}"));
@@ -4990,13 +5234,12 @@ fn add_mod_line_values(existing: &str, added: &str, sign: f64) -> Option<String>
                 out.push_str(&format!("{}", val.round() as i64));
             }
             k += 1;
-            let _ = st;
         } else {
             out.push(bytes[i] as char);
             i += 1;
         }
     }
-    if sign < 0.0 && !any_pos {
+    if sign < 0.0 && !any_nonzero {
         return Some(String::new());
     }
     Some(out)
