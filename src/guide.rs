@@ -9,12 +9,11 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -78,7 +77,6 @@ fn lowercase_into(s: &str, buf: &mut String) {
 
 const GUIDE_CACHE_TTL_SECS: u64 = 24 * 3600;
 const MAX_LOCAL_GUIDE_BYTES: u64 = 20 * 1024 * 1024;
-static GUIDE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 const OVERLAY_UA: &str = concat!(
     "poe2-pob-overlay/",
     env!("CARGO_PKG_VERSION"),
@@ -410,30 +408,7 @@ fn guide_has_content(guide: &ParsedGuide) -> bool {
 }
 
 fn atomic_write_file(path: &Path, content: &str) -> Result<()> {
-    let seq = GUIDE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("guide.json"),
-        std::process::id(),
-        seq
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)?;
-    if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
-        drop(f);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e.into());
-    }
-    drop(f);
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e.into());
-    }
+    crate::platform::atomic_write_file(path, content.as_bytes())?;
     Ok(())
 }
 
@@ -4924,7 +4899,7 @@ Item Level: 75
         let tmp_cache = std::env::temp_dir().join(format!(
             "poe2_wave3_guide_cache_{}_{}",
             std::process::id(),
-            GUIDE_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+            crate::platform::next_unique_id()
         ));
         let _ = fs::create_dir_all(&tmp_cache);
 
@@ -5024,7 +4999,7 @@ Item Level: 75
         let tmp_cache = std::env::temp_dir().join(format!(
             "poe2_wave3_stale_cf_{}_{}",
             std::process::id(),
-            GUIDE_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+            crate::platform::next_unique_id()
         ));
         let _ = fs::create_dir_all(&tmp_cache);
         let stale_guide = ParsedGuide {
@@ -5805,7 +5780,7 @@ Chance to Block: 26%
         let tmp_cache = std::env::temp_dir().join(format!(
             "poe2_ninja_char_test_{}_{}",
             std::process::id(),
-            GUIDE_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+            crate::platform::next_unique_id()
         ));
         let _ = fs::create_dir_all(&tmp_cache);
         let valid_code =

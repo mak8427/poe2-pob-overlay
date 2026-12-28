@@ -17,46 +17,19 @@
 //! present and fall back instantly to the embedded SVG orbs otherwise (offline, first launch,
 //! opt-out via `POE2_OVERLAY_NO_CDN_ICONS=1`).
 
+use crate::platform::{AtomicWriteOptions, atomic_write_file_with, unique_sibling_tmp_path};
 use gtk4::glib;
-use gtk4::glib::translate::ToGlibPtr;
 use gtk4::prelude::*;
-use gtk4::{Box as GtkBox, Image, Label, Orientation, Picture, Widget, gdk, gio};
+use gtk4::{Box as GtkBox, Image, Label, Orientation, Picture, gdk, gio};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::CStr;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-/// Zero-allocation static `CStr` CSS class helpers (avoids `CString` heap allocation per call
-/// inside `gtk4-rs` `WidgetExt::add_css_class` / `has_css_class` / `remove_css_class`).
-#[inline]
-fn add_css_class_cstr(w: &impl IsA<Widget>, cls: &CStr) {
-    // SAFETY: `w` is a live `GtkWidget` and `cls` is a NUL-terminated C string.
-    unsafe {
-        gtk4::ffi::gtk_widget_add_css_class(w.as_ref().to_glib_none().0, cls.as_ptr());
-    }
-}
-
-#[inline]
-fn has_css_class_cstr(w: &impl IsA<Widget>, cls: &CStr) -> bool {
-    // SAFETY: `w` is a live `GtkWidget` and `cls` is a NUL-terminated C string.
-    unsafe {
-        gtk4::ffi::gtk_widget_has_css_class(w.as_ref().to_glib_none().0, cls.as_ptr()) != 0
-    }
-}
-
-#[inline]
-fn remove_css_class_cstr(w: &impl IsA<Widget>, cls: &CStr) {
-    // SAFETY: `w` is a live `GtkWidget` and `cls` is a NUL-terminated C string.
-    unsafe {
-        gtk4::ffi::gtk_widget_remove_css_class(w.as_ref().to_glib_none().0, cls.as_ptr());
-    }
-}
 
 /// Versioned cache sub-directory; bump together with the crate version when assets change so
 /// stale files from older releases are never reused.
@@ -72,7 +45,6 @@ pub(crate) const CDN_MAX_BYTES: u64 = 262_144;
 pub(crate) const CORE_CURRENCIES: [&str; 4] = ["divine", "exalted", "chaos", "mirror"];
 const CDN_UA: &str = "poe2-pob-overlay/0.5.1 (+https://github.com/mak8427/poe2-pob-overlay)";
 const CDN_OPT_OUT_ENV: &str = "POE2_OVERLAY_NO_CDN_ICONS";
-static CDN_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static CDN_WARM_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn cdn_icons_opted_out() -> bool {
@@ -470,9 +442,7 @@ pub(crate) fn materialize_into(dir: &Path) -> io::Result<usize> {
             }
         });
         if !up_to_date {
-            let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
-            if let Err(e) = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, &target)) {
-                let _ = fs::remove_file(&tmp);
+            if let Err(e) = atomic_write_file_with(&target, bytes, AtomicWriteOptions::CACHE) {
                 target.pop();
                 return Err(e);
             }
@@ -524,9 +494,10 @@ pub(crate) fn file_uri(path: &Path) -> String {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/'
         );
         if !safe {
-            if copy_start < i {
-                // SAFETY: all bytes in copy_start..i are printable ASCII.
-                out.push_str(unsafe { std::str::from_utf8_unchecked(&bytes[copy_start..i]) });
+            if copy_start < i
+                && let Ok(s) = std::str::from_utf8(&bytes[copy_start..i])
+            {
+                out.push_str(s);
             }
             out.push('%');
             out.push(HEX[(b >> 4) as usize] as char);
@@ -534,9 +505,10 @@ pub(crate) fn file_uri(path: &Path) -> String {
             copy_start = i + 1;
         }
     }
-    if copy_start < bytes.len() {
-        // SAFETY: all remaining bytes are printable ASCII.
-        out.push_str(unsafe { std::str::from_utf8_unchecked(&bytes[copy_start..]) });
+    if copy_start < bytes.len()
+        && let Ok(s) = std::str::from_utf8(&bytes[copy_start..])
+    {
+        out.push_str(s);
     }
     out
 }
@@ -578,7 +550,7 @@ pub(crate) fn emblem_widget(name: &str, size_px: i32) -> Image {
         None => Image::new(),
     };
     img.set_pixel_size(size_px);
-    add_css_class_cstr(&img, c"eu5-tip-emblem");
+    img.add_css_class("eu5-tip-emblem");
     img.set_can_target(false);
     img
 }
@@ -607,7 +579,7 @@ pub(crate) fn icon_widget(name: &str, size_px: i32) -> Image {
         None => Image::new(),
     };
     img.set_pixel_size(size_px);
-    add_css_class_cstr(&img, c"asset-icon");
+    img.add_css_class("asset-icon");
     img.set_can_target(false);
     img
 }
@@ -630,7 +602,7 @@ pub(crate) fn picture_widget(name: &str, width: i32, height: i32) -> Picture {
     pic.set_can_shrink(true);
     pic.set_size_request(width, height);
     pic.set_can_target(false);
-    add_css_class_cstr(&pic, c"asset-picture");
+    pic.add_css_class("asset-picture");
     pic
 }
 
@@ -638,7 +610,7 @@ pub(crate) fn picture_widget(name: &str, width: i32, height: i32) -> Picture {
 /// update the text later without `Button::set_label` (which would drop the icon).
 pub(crate) fn icon_label(name: &str, size_px: i32, text: &str) -> (GtkBox, Label) {
     let row = GtkBox::new(Orientation::Horizontal, 4);
-    add_css_class_cstr(&row, c"icon-label");
+    row.add_css_class("icon-label");
     let img = icon_widget(name, size_px);
     img.set_valign(gtk4::Align::Center);
     let lbl = Label::new(Some(text));
@@ -812,11 +784,7 @@ pub(crate) fn download_icon_into(dir: &Path, key: &str, url: &str) -> io::Result
     let k = sanitize_icon_key_cow(key).ok_or_else(|| invalid("empty icon key"))?;
     fs::create_dir_all(dir)?;
     let target = dir.join(format!("{k}.{ext}"));
-    let tmp = dir.join(format!(
-        ".{k}.{ext}.tmp-{}-{}",
-        std::process::id(),
-        CDN_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
+    let tmp = unique_sibling_tmp_path(&target, "cdn_icon");
     let max_bytes = CDN_MAX_BYTES.to_string();
     let status = Command::new("curl")
         .args([
@@ -986,8 +954,8 @@ pub(crate) fn cdn_or_svg_icon(key: &str, svg: &str, size_px: i32) -> Image {
     };
     let img = Image::from_paintable(Some(&tex));
     img.set_pixel_size(size_px);
-    add_css_class_cstr(&img, c"asset-icon");
-    add_css_class_cstr(&img, c"cdn-icon");
+    img.add_css_class("asset-icon");
+    img.add_css_class("cdn-icon");
     img.set_can_target(false);
     img
 }
@@ -997,14 +965,14 @@ pub(crate) fn set_cdn_or_svg(img: &Image, key: &str, svg: &str) {
     match cdn_texture(key) {
         Some(tex) => {
             img.set_paintable(Some(&tex));
-            if !has_css_class_cstr(img, c"cdn-icon") {
-                add_css_class_cstr(img, c"cdn-icon");
+            if !img.has_css_class("cdn-icon") {
+                img.add_css_class("cdn-icon");
             }
         }
         None => {
             set_icon(img, svg);
-            if has_css_class_cstr(img, c"cdn-icon") {
-                remove_css_class_cstr(img, c"cdn-icon");
+            if img.has_css_class("cdn-icon") {
+                img.remove_css_class("cdn-icon");
             }
         }
     }

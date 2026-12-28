@@ -560,7 +560,7 @@ impl OverlayUi {
             win.set_keyboard_mode(KeyboardMode::None);
         }
         win.set_visible(false);
-        crate::trim_process_heap();
+        crate::platform::trim_process_heap();
     }
 
     /// Re-evaluates monitor resolution, applies CSS/icon/layout scaling, and updates the
@@ -983,7 +983,7 @@ impl OverlayUi {
                                 win.set_keyboard_mode(KeyboardMode::None);
                             }
                             win.set_visible(false);
-                            crate::trim_process_heap();
+                            crate::platform::trim_process_heap();
                         }
                     },
                 );
@@ -1000,7 +1000,7 @@ impl OverlayUi {
                     win.set_keyboard_mode(KeyboardMode::None);
                 }
                 win.set_visible(false);
-                crate::trim_process_heap();
+                crate::platform::trim_process_heap();
             }
             Action::Restore { win } => {
                 let (has_current, need_full, need_body, on_craft) = self
@@ -1234,7 +1234,7 @@ impl OverlayUi {
                         win.set_keyboard_mode(KeyboardMode::None);
                     }
                     win.set_visible(false);
-                    crate::trim_process_heap();
+                    crate::platform::trim_process_heap();
                 }
             },
         );

@@ -12,19 +12,20 @@
 //! Zero Public Stash Trade2 scraping — includes `WalletSyncProvider` ready for future
 //! official GGG PoE 2 `account:stashes` OAuth.
 
+use crate::platform::time::now_epoch_secs;
+use crate::platform::{AtomicWriteOptions, atomic_write_file_with};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::price::economy::{parse_stack_size, sanitize_league_filename};
 
 const MAX_WALLET_FILE_BYTES: u64 = 16 * 1024 * 1024;
-static WALLET_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Budget constraint mode for craft recommendations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -244,73 +245,9 @@ impl WalletState {
 
     /// Atomically persists the wallet to disk (tmp + `0600` fd perms + rename; `0700` dir on Unix).
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)
-                    .with_context(|| format!("failed to create wallet dir {}", parent.display()))?;
-            }
-            #[cfg(not(unix))]
-            {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("failed to create wallet dir {}", parent.display()))?;
-            }
-        }
         let body = serde_json::to_string_pretty(self).context("failed to serialize wallet JSON")?;
-        let seq = WALLET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(
-            ".{}.tmp.{}.{}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("wallet.json"),
-            std::process::id(),
-            seq
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-
-        let mut file = opts
-            .open(&tmp_path)
-            .with_context(|| format!("failed to create tmp wallet {}", tmp_path.display()))?;
-
-        // Enforce 0600 explicitly on the open fd regardless of process umask (avoids path TOCTOU).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
-                drop(file);
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err).context("failed setting 0600 permissions on wallet tmp file");
-            }
-        }
-
-        if let Err(err) = file
-            .write_all(body.as_bytes())
-            .and_then(|_| file.sync_all())
-        {
-            drop(file);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err).context("failed writing wallet tmp file");
-        }
-        drop(file);
-
-        if let Err(err) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err).context("failed renaming wallet tmp file");
-        }
+        atomic_write_file_with(path, body.as_bytes(), AtomicWriteOptions::PRIVATE)
+            .with_context(|| format!("failed to persist wallet {}", path.display()))?;
         Ok(())
     }
 
@@ -544,13 +481,6 @@ fn backup_corrupt_wallet_file(path: &Path, reason: &str) {
             bak_path.display()
         );
     }
-}
-
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

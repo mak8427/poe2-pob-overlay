@@ -545,6 +545,7 @@ unsafe fn eval_be_layer8_f16_avx2(
         }
         while i < d_in {
             let off = i * 2;
+            // SAFETY: AVX2/FMA/F16C enabled by caller; `i < d_in <= xr.len()` and `off + 2 <= stride`.
             unsafe {
                 let xv = _mm256_loadu_ps(xr[i].as_ptr());
                 let w0 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
@@ -571,6 +572,7 @@ unsafe fn eval_be_layer8_f16_avx2(
         let mut s1 = [0.0f32; 8];
         let mut s2 = [0.0f32; 8];
         let mut s3 = [0.0f32; 8];
+        // SAFETY: AVX2 enabled by caller; `s0..s3` are valid 8-element `f32` stack arrays.
         unsafe {
             _mm256_storeu_ps(s0.as_mut_ptr(), a0);
             _mm256_storeu_ps(s1.as_mut_ptr(), a1);
@@ -596,6 +598,7 @@ unsafe fn eval_be_layer8_f16_avx2(
         let mut i = 0usize;
         while i + 4 <= d_in {
             let off = i * 2;
+            // SAFETY: AVX2/FMA/F16C enabled by caller; `i + 3 < d_in <= xr.len()` and `off + 8 <= stride`.
             unsafe {
                 let mut wf = [0.0f32; 4];
                 let u = i64::from_le_bytes(row[off..off + 8].try_into().unwrap());
@@ -621,6 +624,7 @@ unsafe fn eval_be_layer8_f16_avx2(
         }
         while i < d_in {
             let off = i * 2;
+            // SAFETY: AVX2/FMA/F16C enabled by caller; `i < d_in <= xr.len()` and `off + 2 <= stride`.
             unsafe {
                 let w = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
                     u16::from_le_bytes([row[off], row[off + 1]]) as i32,
@@ -630,6 +634,7 @@ unsafe fn eval_be_layer8_f16_avx2(
             i += 1;
         }
         let mut buf = [0.0f32; 8];
+        // SAFETY: AVX2 enabled by caller; `buf` is a valid 8-element `f32` stack array.
         unsafe {
             _mm256_storeu_ps(buf.as_mut_ptr(), acc);
         }

@@ -9,6 +9,7 @@ mod game_watch;
 mod guide;
 mod item_text;
 pub mod maps;
+pub(crate) mod platform;
 mod pob;
 mod price;
 mod sync;
@@ -80,54 +81,6 @@ pub(crate) static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 pub(crate) static SOCKET_IDENTITY: OnceLock<Mutex<Option<(u64, u64)>>> = OnceLock::new();
 pub(crate) static DAEMON_ENGINE: OnceLock<Arc<Mutex<PobEngine>>> = OnceLock::new();
 pub(crate) static CLIPBOARD_CHILD: OnceLock<Mutex<Option<std::process::Child>>> = OnceLock::new();
-
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-mod glibc_mem {
-    use std::ffi::c_int;
-
-    // glibc `<malloc.h>` tuning constants:
-    // - `M_TRIM_THRESHOLD = -1`: return freed top-of-heap pages aggressively above 128 KiB.
-    // - `M_MMAP_THRESHOLD = -3`: serve >= 128 KiB transient JSON/XML/HTML buffers via direct
-    //   `mmap`/`munmap` so they immediately return to the OS instead of fragmenting arenas.
-    // - `M_ARENA_MAX = -8`: cap per-thread malloc arenas to 2.
-    const M_TRIM_THRESHOLD: c_int = -1;
-    const M_MMAP_THRESHOLD: c_int = -3;
-    const M_ARENA_MAX: c_int = -8;
-
-    unsafe extern "C" {
-        fn mallopt(param: c_int, value: c_int) -> c_int;
-        fn malloc_trim(pad: usize) -> c_int;
-    }
-
-    /// Cap glibc per-thread malloc arenas and tighten mmap/trim thresholds before worker threads
-    /// spawn so transient JSON/XML/HTTP buffers do not hoard multi-megabyte per-arena heaps.
-    pub(crate) fn configure_arenas() {
-        // SAFETY: invoked once on the main thread before spawning threads or initializing GTK.
-        unsafe {
-            let _ = mallopt(M_ARENA_MAX, 2);
-            let _ = mallopt(M_MMAP_THRESHOLD, 128 * 1024);
-            let _ = mallopt(M_TRIM_THRESHOLD, 128 * 1024);
-        }
-    }
-
-    /// Return unused glibc heap pages back to the OS kernel (thread-safe in glibc).
-    pub(crate) fn trim_heap() {
-        // SAFETY: `malloc_trim(0)` is a standard glibc thread-safe memory reclamation call.
-        unsafe {
-            let _ = malloc_trim(0);
-        }
-    }
-}
-
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-mod glibc_mem {
-    pub(crate) fn configure_arenas() {}
-    pub(crate) fn trim_heap() {}
-}
-
-pub(crate) fn trim_process_heap() {
-    glibc_mem::trim_heap();
-}
 
 /// Resolves the `GSK_RENDERER` value to set before GTK4 initializes.
 /// Precedence:
@@ -561,7 +514,7 @@ fn main() {
 
     // Configure glibc malloc arenas & GSK renderer BEFORE GTK4 initializes or any
     // threads spawn (strictly single-threaded here -> sound to call `mallopt` / `env::set_var`).
-    glibc_mem::configure_arenas();
+    platform::configure_glibc_allocator();
     let (boot_cfg, _) = AppConfig::load_or_create();
     let env_overlay_gsk = env::var("POE2_OVERLAY_GSK_RENDERER").ok();
     if let Some(rend) =
@@ -756,7 +709,7 @@ fn main() {
                             }
                             Err(e) => eprintln!("Startup sync skipped: {e}"),
                         }
-                        trim_process_heap();
+                        platform::trim_process_heap();
                     });
             }
 
@@ -813,7 +766,7 @@ fn main() {
             );
             spawn_control_socket(engine, price_svc, craft_svc, last_base_stats);
             // Reclaim transient cold-startup TOML/JSON/XML parse heap pages back to the OS.
-            trim_process_heap();
+            platform::trim_process_heap();
         }) {
             eprintln!("Fatal: failed to spawn daemon-init thread: {err}");
             std::process::exit(1);

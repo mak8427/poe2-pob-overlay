@@ -9,6 +9,8 @@ use crate::daemon::{
     resolve_active_league_cached, resolve_league_with_hint, spawn_background_guide_fetch,
     spawn_background_guide_fetch_with_item, sync_engine_after_ui_self_persist,
 };
+use crate::platform::time::now_epoch_secs;
+use crate::platform::trim_process_heap;
 use crate::pob::{PobEngine, is_poe_item};
 use crate::price::{PriceService, SellStrictness};
 use crate::types::{ComparisonResult, PriceEstimate, PriceQueryOptions};
@@ -16,7 +18,7 @@ use crate::ui::UiAction;
 use crate::{
     BENCH_POB_GEN, CRAFT_PLAN_GEN, CRAFT_REQ_GEN, DOCTOR_REQ_GEN, PROFIT_VERIFY_GEN,
     SHUTDOWN_REQUESTED, SUMMARY_PROFIT_GEN, UiEvent,
-    dispatch_ui, lock_engine, next_price_generation, trim_process_heap, watch_file_stamp,
+    dispatch_ui, lock_engine, next_price_generation, watch_file_stamp,
     worker_stack_medium, worker_stack_small,
 };
 use std::path::{Path, PathBuf};
@@ -420,13 +422,6 @@ pub(crate) struct DaemonMapSession {
     pub(crate) tracker: crate::maps::SessionTracker,
     pub(crate) seeded_log_path: Option<PathBuf>,
     log_configured: bool,
-}
-
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 pub(crate) fn ensure_map_session_loaded(

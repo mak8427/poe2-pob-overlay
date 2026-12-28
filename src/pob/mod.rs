@@ -4127,25 +4127,11 @@ fn pob_craft_pool_hash(pob_dir: &Path) -> String {
 }
 
 fn atomic_write_craft_cache_bytes(path: &Path, content: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let tmp_name = format!(
-        ".{}.tmp.{}.{stamp}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("craft_pool.json"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, content)?;
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e.into());
-    }
+    crate::platform::atomic_write_file_with(
+        path,
+        content,
+        crate::platform::AtomicWriteOptions::CACHE,
+    )?;
     Ok(())
 }
 
@@ -4253,12 +4239,9 @@ fn read_cached_guide_fallback(src: &str) -> Option<ParsedGuide> {
 mod tests {
     use super::*;
     use crate::guide::ParsedGuideStage;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TEST_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
     fn unique_test_dir(prefix: &str) -> PathBuf {
-        let seq = TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = crate::platform::next_unique_id();
         let dir = std::env::temp_dir().join(format!(
             "poe2-overlay-{prefix}-{}-{seq}",
             std::process::id()

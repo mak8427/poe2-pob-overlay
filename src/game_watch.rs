@@ -342,8 +342,7 @@ fn format_proc_cmdline_path(pid: u32, buf: &mut [u8; 32]) -> &str {
     }
     buf[pos..pos + 8].copy_from_slice(b"/cmdline");
     pos += 8;
-    // SAFETY: all written bytes are pure ASCII.
-    unsafe { std::str::from_utf8_unchecked(&buf[..pos]) }
+    std::str::from_utf8(&buf[..pos]).expect("ASCII /proc/<pid>/cmdline path")
 }
 
 /// Checks `/proc/<pid>/cmdline` without allocating a `Vec` when cmdline fits in 4 KiB (99.9%+ of
@@ -458,49 +457,16 @@ enum PidfdWaitResult {
     Shutdown,
 }
 
-#[cfg(target_os = "linux")]
 fn wait_for_pid_exit_pidfd(pid: u32) -> PidfdWaitResult {
-    use std::ffi::{c_int, c_long, c_short, c_ulong};
+    use crate::platform::process::{PidFd, PidFdOpenError};
 
-    // Standardized across Linux architectures since kernel 5.3 (`__NR_pidfd_open = 434`).
-    const SYS_PIDFD_OPEN: c_long = 434;
-    const POLLIN: c_short = 0x0001;
-    const ESRCH: i32 = 3;
-
-    #[repr(C)]
-    struct PollFd {
-        fd: c_int,
-        events: c_short,
-        revents: c_short,
-    }
-
-    struct FdGuard(c_int);
-    impl Drop for FdGuard {
-        fn drop(&mut self) {
-            // SAFETY: `self.0` is a valid file descriptor owned solely by this guard.
-            unsafe {
-                let _ = close(self.0);
-            }
+    let pidfd = match PidFd::open(pid) {
+        Ok(fd) => fd,
+        Err(PidFdOpenError::Exited) => return PidfdWaitResult::Exited,
+        Err(PidFdOpenError::InvalidPid) | Err(PidFdOpenError::Unsupported) => {
+            return PidfdWaitResult::Unsupported;
         }
-    }
-
-    unsafe extern "C" {
-        fn syscall(num: c_long, ...) -> c_long;
-        fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
-        fn close(fd: c_int) -> c_int;
-    }
-
-    // SAFETY: `pidfd_open(pid, 0)` takes a PID and flags (0), returning a new fd or -1.
-    let raw_fd = unsafe { syscall(SYS_PIDFD_OPEN, pid as c_long, 0 as c_long) as c_int };
-    if raw_fd < 0 {
-        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        return if errno == ESRCH {
-            PidfdWaitResult::Exited
-        } else {
-            PidfdWaitResult::Unsupported
-        };
-    }
-    let _guard = FdGuard(raw_fd);
+    };
 
     // Re-verify cmdline after opening pidfd to close any PID-reuse window.
     let mut overflow_buf = Vec::new();
@@ -508,34 +474,32 @@ fn wait_for_pid_exit_pidfd(pid: u32) -> PidfdWaitResult {
         return PidfdWaitResult::Exited;
     }
 
-    let mut pfd = PollFd {
-        fd: raw_fd,
-        events: POLLIN,
-        revents: 0,
-    };
-    // Block with 0 CPU wakeups until the watched PoE 2 PID exits!
-    loop {
-        if crate::SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
-            return PidfdWaitResult::Shutdown;
-        }
-        // SAFETY: `pfd` points to 1 valid `PollFd` with an open pidfd.
-        let rc = unsafe { poll(&mut pfd, 1, -1) };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
+    if crate::SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        return PidfdWaitResult::Shutdown;
+    }
+
+    #[cfg(unix)]
+    {
+        use crate::platform::process::PidWaitOutcome;
+        // Block with 0 CPU wakeups until the watched PoE 2 PID exits!
+        match pidfd.wait_exit(None) {
+            PidWaitOutcome::Exited => {
+                if crate::SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                    PidfdWaitResult::Shutdown
+                } else {
+                    PidfdWaitResult::Exited
+                }
             }
-            return PidfdWaitResult::Unsupported;
-        }
-        if rc > 0 {
-            return PidfdWaitResult::Exited;
+            PidWaitOutcome::Woken => PidfdWaitResult::Shutdown,
+            PidWaitOutcome::Unsupported => PidfdWaitResult::Unsupported,
         }
     }
-}
 
-#[cfg(not(target_os = "linux"))]
-fn wait_for_pid_exit_pidfd(_pid: u32) -> PidfdWaitResult {
-    PidfdWaitResult::Unsupported
+    #[cfg(not(unix))]
+    {
+        let _ = pidfd;
+        PidfdWaitResult::Unsupported
+    }
 }
 
 fn sleep_game_watch(total: Duration) -> bool {

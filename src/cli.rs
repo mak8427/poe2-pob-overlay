@@ -1320,34 +1320,13 @@ mod tests {
             |_pre_cfg| {
                 #[cfg(unix)]
                 {
-                    use std::ffi::c_int;
-                    use std::os::unix::io::AsRawFd;
-                    const LOCK_EX: c_int = 2;
-                    const LOCK_NB: c_int = 4;
-                    const LOCK_UN: c_int = 8;
-                    unsafe extern "C" {
-                        fn flock(fd: c_int, operation: c_int) -> c_int;
-                    }
-                    let cfg_p = config_path();
-                    let mut lock_name = cfg_p.file_name().unwrap().to_os_string();
-                    lock_name.push(".lock");
-                    let lock_path = cfg_p.with_file_name(lock_name);
-                    let f = fs::OpenOptions::new()
-                        .create(true)
-                        .read(true)
-                        .write(true)
-                        .truncate(false)
-                        .open(&lock_path)
+                    let probe = crate::platform::FileLock::try_acquire(&config_path())
                         .expect("open lock probe");
-                    // SAFETY: valid open fd.
-                    let rc = unsafe { flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) };
-                    assert_eq!(
-                        rc, 0,
+                    assert!(
+                        probe.is_some(),
                         "config.toml.lock must NOT be held while detecting active build"
                     );
-                    unsafe {
-                        let _ = flock(f.as_raw_fd(), LOCK_UN);
-                    }
+                    drop(probe);
                 }
 
                 // Simulate a concurrent daemon config save happening during the unlocked RPC.

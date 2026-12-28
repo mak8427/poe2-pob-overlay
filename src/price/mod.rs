@@ -339,7 +339,7 @@ impl PriceService {
                 // first Rare hover never stalls 30–70 ms loading binary model tables.
                 let _ = crate::price::model_v3::model_v3();
                 crate::price::estimator::warm_learned_metric_model();
-                crate::trim_process_heap();
+                crate::platform::trim_process_heap();
             });
     }
 
@@ -2231,7 +2231,7 @@ impl PriceService {
                                 let mut store = eco_arc.lock().unwrap_or_else(|e| e.into_inner());
                                 store.insert_snapshot(key, Arc::new(snap));
                             }
-                            crate::trim_process_heap();
+                            crate::platform::trim_process_heap();
                         }
                     }
                     _ => {
@@ -2295,7 +2295,7 @@ impl PriceService {
                         store.record_refresh_attempt(key_owned, Instant::now());
                     }
                 }
-                crate::trim_process_heap();
+                crate::platform::trim_process_heap();
             });
         if spawned.is_err() {
             {
@@ -2490,7 +2490,7 @@ impl PriceService {
         let loaded = load_cached_trade_stats_with_age();
         let (index, next_refresh_after) = match loaded {
             Some((idx, age_opt)) => {
-                crate::trim_process_heap();
+                crate::platform::trim_process_heap();
                 let remaining = age_opt
                     .and_then(|age| ttl.checked_sub(age))
                     .unwrap_or(Duration::ZERO);
@@ -2600,7 +2600,7 @@ impl PriceService {
         };
         let fetched = fetch_fn();
         if fetched.loaded_from_api {
-            crate::trim_process_heap();
+            crate::platform::trim_process_heap();
         }
         let refreshed_now = Instant::now().max(now);
         let ttl = if fetched.loaded_from_api {

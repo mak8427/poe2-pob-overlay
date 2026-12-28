@@ -1,19 +1,18 @@
+use crate::platform::{AtomicWriteOptions, atomic_write_file_with};
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 #[cfg(test)]
 use serde_json::Value;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static SYNC_LOCK: Mutex<()> = Mutex::new(());
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const GGG_UA: &str = "OAuth pob/0.27.0 (contact: pob@pathofbuilding.community)";
 const MAX_GGG_API_BYTES: &str = "2097152";
@@ -451,31 +450,7 @@ fn ggg_api_get(url: &str, access_token: &str) -> Result<(u16, String)> {
 }
 
 fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<()> {
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("Settings.xml"),
-        std::process::id(),
-        seq
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp_path)?;
-    if let Err(e) = f.write_all(content).and_then(|_| f.sync_all()) {
-        drop(f);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e.into());
-    }
-    drop(f);
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e.into());
-    }
+    atomic_write_file_with(path, content, AtomicWriteOptions::PRIVATE)?;
     Ok(())
 }
 

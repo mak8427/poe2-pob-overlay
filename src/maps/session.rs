@@ -10,15 +10,21 @@
 
 use crate::affix::contains_ascii_ci;
 use crate::config::cache_dir;
+use crate::platform::time::{days_from_civil, now_epoch_secs};
+use crate::platform::{AtomicWriteOptions, atomic_write_file_with};
 use crate::pob::parse_item_header;
 use crate::price::economy::{parse_stack_size, sanitize_league_filename};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::fs::OpenOptions;
+#[cfg(test)]
+use std::io::Write;
+#[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum completed map runs kept in rolling session history (strictly bounded RAM).
@@ -40,8 +46,6 @@ pub const STALE_ACTIVE_MAP_SECS: u64 = 3 * 3600;
 const MAX_DEDUP_ENTRIES: usize = 256;
 const MAX_READ_BYTES_PER_POLL: usize = 4 * 1024 * 1024;
 const MAX_SESSION_FILE_BYTES: u64 = 16 * 1024 * 1024;
-
-static SESSION_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Reusable persistent `Client.txt` tail handle + line buffer (non-serialized, re-opened
 /// automatically on clone, rotation, truncation, or path switch).
@@ -975,57 +979,10 @@ impl SessionTracker {
 
     /// Atomically persists the session tracker JSON to `path` with `0600` permissions on Unix.
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create session dir {}", parent.display()))?;
-        }
         let body =
             serde_json::to_string_pretty(self).context("failed to serialize map session JSON")?;
-        let seq = SESSION_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(
-            ".{}.tmp.{}.{}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("map_session.json"),
-            std::process::id(),
-            seq
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-
-        let mut file = opts
-            .open(&tmp_path)
-            .with_context(|| format!("failed to create tmp session {}", tmp_path.display()))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-        }
-
-        if let Err(err) = file
-            .write_all(body.as_bytes())
-            .and_then(|_| file.sync_all())
-        {
-            drop(file);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err).context("failed writing map session tmp file");
-        }
-        drop(file);
-
-        if let Err(err) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err).context("failed renaming map session tmp file");
-        }
+        atomic_write_file_with(path, body.as_bytes(), AtomicWriteOptions::PRIVATE)
+            .with_context(|| format!("failed to persist map session {}", path.display()))?;
         Ok(())
     }
 
@@ -1408,30 +1365,8 @@ pub fn parse_poe_log_timestamp_local(line: &str) -> Option<u64> {
     local_civil_to_utc_epoch(year, month, day, hour, min, sec)
 }
 
-#[cfg(unix)]
-#[repr(C)]
-struct LibcTm {
-    tm_sec: std::ffi::c_int,
-    tm_min: std::ffi::c_int,
-    tm_hour: std::ffi::c_int,
-    tm_mday: std::ffi::c_int,
-    tm_mon: std::ffi::c_int,
-    tm_year: std::ffi::c_int,
-    tm_wday: std::ffi::c_int,
-    tm_yday: std::ffi::c_int,
-    tm_isdst: std::ffi::c_int,
-    tm_gmtoff: std::ffi::c_long,
-    tm_zone: *const std::ffi::c_char,
-}
-
-#[cfg(unix)]
-unsafe extern "C" {
-    fn mktime(tm: *mut LibcTm) -> std::ffi::c_long;
-}
-
 /// Converts a local civil wall-clock date/time (`YYYY-MM-DD HH:MM:SS`) into UTC Unix
-/// seconds via POSIX `mktime` (`tm_isdst = -1`, DST-safe across all timezones UTC-12..UTC+14
-/// with zero external crate dependencies), falling back to civil UTC on non-Unix targets.
+/// seconds via [`crate::platform::time::local_civil_to_utc_epoch`].
 pub fn local_civil_to_utc_epoch(
     year: i64,
     month: u32,
@@ -1440,57 +1375,13 @@ pub fn local_civil_to_utc_epoch(
     min: u64,
     sec: u64,
 ) -> Option<u64> {
-    if !(1970..=2100).contains(&year)
-        || !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || min > 59
-        || sec > 59
-    {
-        return None;
-    }
-
-    #[cfg(unix)]
-    {
-        let mut tm = LibcTm {
-            tm_sec: sec as std::ffi::c_int,
-            tm_min: min as std::ffi::c_int,
-            tm_hour: hour as std::ffi::c_int,
-            tm_mday: day as std::ffi::c_int,
-            tm_mon: (month - 1) as std::ffi::c_int,
-            tm_year: (year - 1900) as std::ffi::c_int,
-            tm_wday: 0,
-            tm_yday: 0,
-            tm_isdst: -1,
-            tm_gmtoff: 0,
-            tm_zone: std::ptr::null(),
-        };
-        let t = unsafe { mktime(&mut tm) };
-        if t >= 0 {
-            Some(t as u64)
-        } else {
-            None
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        let days = days_from_civil(year, month, day);
-        if days < 0 {
-            return None;
-        }
-        Some((days as u64) * 86_400 + hour * 3600 + min * 60 + sec)
-    }
-}
-
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = month as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
+    let year_i32 = i32::try_from(year).ok()?;
+    let hour_u32 = u32::try_from(hour).ok()?;
+    let min_u32 = u32::try_from(min).ok()?;
+    let sec_u32 = u32::try_from(sec).ok()?;
+    crate::platform::time::local_civil_to_utc_epoch(
+        year_i32, month, day, hour_u32, min_u32, sec_u32,
+    )
 }
 
 /// Deterministic 64-bit FNV-1a fingerprint over `(name, base, mods, stack_size)`.
@@ -1566,19 +1457,12 @@ fn finite_or_zero(v: f64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
 }
 
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn temp_test_path(tag: &str) -> PathBuf {
-        let seq = SESSION_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = crate::platform::next_unique_id();
         std::env::temp_dir().join(format!(
             "poe2_maps_session_{}_{}_{}.tmp",
             tag,
@@ -1981,62 +1865,23 @@ mod tests {
 
         // Format `now` in OS local wall-clock time (exactly how PoE 2 writes Client.txt)
         // and verify `local_civil_to_utc_epoch` + `poll_client_log` roundtrip cleanly to UTC!
-        #[cfg(unix)]
-        let local_stamp = {
-            unsafe extern "C" {
-                fn localtime_r(
-                    timep: *const std::ffi::c_long,
-                    result: *mut LibcTm,
-                ) -> *mut LibcTm;
-            }
-            let raw_t = now as std::ffi::c_long;
-            let mut tm = LibcTm {
-                tm_sec: 0,
-                tm_min: 0,
-                tm_hour: 0,
-                tm_mday: 0,
-                tm_mon: 0,
-                tm_year: 0,
-                tm_wday: 0,
-                tm_yday: 0,
-                tm_isdst: 0,
-                tm_gmtoff: 0,
-                tm_zone: std::ptr::null(),
-            };
-            let ptr = unsafe { localtime_r(&raw_t, &mut tm) };
-            assert!(!ptr.is_null(), "localtime_r must succeed for current epoch");
-            let converted = local_civil_to_utc_epoch(
-                (tm.tm_year + 1900) as i64,
-                (tm.tm_mon + 1) as u32,
-                tm.tm_mday as u32,
-                tm.tm_hour as u64,
-                tm.tm_min as u64,
-                tm.tm_sec as u64,
-            )
-            .expect("local_civil_to_utc_epoch must convert local wall clock");
-            assert_eq!(
-                converted, now,
-                "local wall-clock roundtrip must match exact UTC epoch without timezone skew"
-            );
-            format!(
-                "{:04}/{:02}/{:02} {:02}:{:02}:{:02}",
-                tm.tm_year + 1900,
-                tm.tm_mon + 1,
-                tm.tm_mday,
-                tm.tm_hour,
-                tm.tm_min,
-                tm.tm_sec
-            )
-        };
-        #[cfg(not(unix))]
-        let local_stamp = {
-            let converted = local_civil_to_utc_epoch(2026, 4, 12, 19, 42, 10).unwrap();
-            assert_eq!(
-                converted,
-                parse_poe_log_timestamp("2026/04/12 19:42:10").unwrap()
-            );
-            "2026/04/12 19:42:10".to_string()
-        };
+        let (year, month, day, hour, min, sec) =
+            crate::platform::time::utc_epoch_to_local_civil(now)
+                .expect("utc_epoch_to_local_civil must succeed for current epoch");
+        let converted = local_civil_to_utc_epoch(
+            i64::from(year),
+            month,
+            day,
+            u64::from(hour),
+            u64::from(min),
+            u64::from(sec),
+        )
+        .expect("local_civil_to_utc_epoch must convert local wall clock");
+        assert_eq!(
+            converted, now,
+            "local wall-clock roundtrip must match exact UTC epoch without timezone skew"
+        );
+        let local_stamp = format!("{year:04}/{month:02}/{day:02} {hour:02}:{min:02}:{sec:02}");
 
         let log_path = temp_test_path("local_tz");
         fs::write(

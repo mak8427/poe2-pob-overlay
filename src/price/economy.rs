@@ -1,4 +1,6 @@
 use crate::config::cache_dir;
+use crate::platform::time::now_epoch_secs;
+use crate::platform::{AtomicWriteOptions, atomic_write_file_with};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -8,8 +10,9 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
+#[cfg(test)]
+use std::time::UNIX_EPOCH;
 
 const ECONOMY_TTL_SECS: u64 = 15 * 60;
 pub(crate) const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
@@ -18,7 +21,6 @@ const ECONOMY_UA: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     " (https://github.com/mak8427/poe2-pob-overlay)"
 );
-static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const POE_NINJA_CATEGORIES: &[&str] = &[
     "Currency",
@@ -981,25 +983,6 @@ pub(crate) fn percent_encode_component(s: &str) -> String {
     out
 }
 
-pub(crate) fn atomic_write_file(path: &Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("cache.json"),
-        std::process::id(),
-        seq
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, content)?;
-    fs::rename(&tmp_path, path)?;
-    Ok(())
-}
-
 pub fn economy_cache_path(league: &str) -> PathBuf {
     cache_dir().join(format!("economy_{}.json", sanitize_league_filename(league)))
 }
@@ -1088,7 +1071,7 @@ fn save_cached_economy(snap: &EconomySnapshot) {
     }
     let path = economy_cache_path(&snap.league);
     if let Ok(json) = serde_json::to_string(snap) {
-        let _ = atomic_write_file(&path, &json);
+        let _ = atomic_write_file_with(&path, json.as_bytes(), AtomicWriteOptions::CACHE);
     }
 }
 
@@ -1179,7 +1162,7 @@ pub fn detect_current_league() -> Result<String> {
     } else {
         return Err(anyhow!("no leagues returned by poe2scout or GGG Trade2"));
     };
-    let _ = atomic_write_file(&league_cache, &picked);
+    let _ = atomic_write_file_with(&league_cache, picked.as_bytes(), AtomicWriteOptions::CACHE);
     Ok(picked)
 }
 
@@ -2221,12 +2204,6 @@ fn merge_partial_stale_fallback(
     } else if scout_failures > 0 {
         snap.uniques.merge_missing_from(&stale.uniques);
     }
-}
-
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]

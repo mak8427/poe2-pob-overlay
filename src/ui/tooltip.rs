@@ -22,7 +22,6 @@ use crate::ui::tooltip_content::{
 use crate::ui::tooltip_style::{eu5_bold_markup_color, eu5_keyword_markup_colors};
 use gtk4::gdk;
 use gtk4::glib;
-use gtk4::glib::translate::ToGlibPtr;
 use gtk4::pango;
 use gtk4::prelude::*;
 use gtk4::{
@@ -32,35 +31,10 @@ use gtk4::{
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::ffi::CStr;
 use std::ops::Range;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-
-#[inline]
-fn add_css_class_cstr(w: &impl IsA<Widget>, cls: &CStr) {
-    // SAFETY: `w` is a live `GtkWidget` and `cls` is a NUL-terminated C string.
-    unsafe {
-        gtk4::ffi::gtk_widget_add_css_class(w.as_ref().to_glib_none().0, cls.as_ptr());
-    }
-}
-
-#[inline]
-fn has_css_class_cstr(w: &impl IsA<Widget>, cls: &CStr) -> bool {
-    // SAFETY: `w` is a live `GtkWidget` and `cls` is a NUL-terminated C string.
-    unsafe {
-        gtk4::ffi::gtk_widget_has_css_class(w.as_ref().to_glib_none().0, cls.as_ptr()) != 0
-    }
-}
-
-#[inline]
-fn remove_css_class_cstr(w: &impl IsA<Widget>, cls: &CStr) {
-    // SAFETY: `w` is a live `GtkWidget` and `cls` is a NUL-terminated C string.
-    unsafe {
-        gtk4::ffi::gtk_widget_remove_css_class(w.as_ref().to_glib_none().0, cls.as_ptr());
-    }
-}
 
 /// Maximum nested tooltip stack depth (`0` = primary HUD tooltip, `1..=3` = nested glossary cards).
 pub(crate) const MAX_DEPTH: usize = 4;
@@ -98,11 +72,11 @@ fn next_trigger_id() -> u64 {
     NEXT_TRIGGER_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-const DEPTH_CSS_CLASSES: [&CStr; MAX_DEPTH] = [
-    c"eu5-depth-0",
-    c"eu5-depth-1",
-    c"eu5-depth-2",
-    c"eu5-depth-3",
+const DEPTH_CSS_CLASSES: [&str; MAX_DEPTH] = [
+    "eu5-depth-0",
+    "eu5-depth-1",
+    "eu5-depth-2",
+    "eu5-depth-3",
 ];
 
 enum TooltipSource {
@@ -224,7 +198,7 @@ fn render_tooltip_text<F: FnMut(&str) -> bool>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TooltipPhrase<'a> {
     icon: Option<&'static str>,
-    tone_class: &'static CStr,
+    tone_class: &'static str,
     body: &'a str,
 }
 
@@ -233,27 +207,27 @@ fn parse_tooltip_phrase_line(raw: &str) -> TooltipPhrase<'_> {
     let Some(first) = trimmed.chars().next() else {
         return TooltipPhrase {
             icon: None,
-            tone_class: c"row-neutral",
+            tone_class: "row-neutral",
             body: "",
         };
     };
-    let mapped: Option<(&'static str, &'static CStr)> = match first {
-        '✓' => Some((assets::TIP_CHECK, c"row-pos")),
-        '⚠' => Some((assets::TIP_WARN, c"row-warn")),
-        '⏳' => Some((assets::TIP_CLOCK, c"row-warn")),
-        '✕' | '×' | '✗' => Some((assets::TIP_CROSS, c"row-neg")),
-        '🛡' => Some((assets::TIP_SHIELD, c"row-def")),
-        '⚔' => Some((assets::TIP_SWORD, c"row-off")),
-        '⚒' => Some((assets::TIP_CRAFT, c"row-craft")),
-        '✦' | '★' | '✧' => Some((assets::TIP_SPARK, c"row-craft")),
-        '◈' | '⚖' => Some((assets::TIP_VALUE, c"row-price")),
-        '•' | '·' => Some((assets::TIP_BULLET, c"row-neutral")),
+    let mapped: Option<(&'static str, &'static str)> = match first {
+        '✓' => Some((assets::TIP_CHECK, "row-pos")),
+        '⚠' => Some((assets::TIP_WARN, "row-warn")),
+        '⏳' => Some((assets::TIP_CLOCK, "row-warn")),
+        '✕' | '×' | '✗' => Some((assets::TIP_CROSS, "row-neg")),
+        '🛡' => Some((assets::TIP_SHIELD, "row-def")),
+        '⚔' => Some((assets::TIP_SWORD, "row-off")),
+        '⚒' => Some((assets::TIP_CRAFT, "row-craft")),
+        '✦' | '★' | '✧' => Some((assets::TIP_SPARK, "row-craft")),
+        '◈' | '⚖' => Some((assets::TIP_VALUE, "row-price")),
+        '•' | '·' => Some((assets::TIP_BULLET, "row-neutral")),
         _ => None,
     };
     let Some((icon, tone_class)) = mapped else {
         return TooltipPhrase {
             icon: None,
-            tone_class: c"row-neutral",
+            tone_class: "row-neutral",
             body: trimmed,
         };
     };
@@ -266,7 +240,7 @@ fn parse_tooltip_phrase_line(raw: &str) -> TooltipPhrase<'_> {
     if body.is_empty() {
         TooltipPhrase {
             icon: None,
-            tone_class: c"row-neutral",
+            tone_class: "row-neutral",
             body: trimmed,
         }
     } else {
@@ -489,10 +463,10 @@ pub(crate) fn trigger_leave_grace_ms(
 fn should_add_hoverable_class(w: &Widget) -> bool {
     !w.is::<Button>()
         && !w.is::<Entry>()
-        && !has_css_class_cstr(w, c"header-plate")
-        && !has_css_class_cstr(w, c"drag-grip")
-        && !has_css_class_cstr(w, c"resize-grip")
-        && !has_css_class_cstr(w, c"prop-chip")
+        && !w.has_css_class("header-plate")
+        && !w.has_css_class("drag-grip")
+        && !w.has_css_class("resize-grip")
+        && !w.has_css_class("prop-chip")
 }
 
 /// Filters `candidates` to unique keywords not already open in `active_keys[..=depth]`,
@@ -583,8 +557,8 @@ fn populate_lock_pill(pill: &GtkBox, locked: bool, scale: f64) {
         pill.remove(&child);
     }
     if locked {
-        remove_css_class_cstr(pill, c"locking");
-        add_css_class_cstr(pill, c"locked");
+        pill.remove_css_class("locking");
+        pill.add_css_class("locked");
         let icon = assets::icon_widget(assets::ICON_LOCK, scale_px(11, scale, 9));
         icon.set_valign(Align::Center);
         let lbl = Label::new(Some("Locked"));
@@ -592,8 +566,8 @@ fn populate_lock_pill(pill: &GtkBox, locked: bool, scale: f64) {
         pill.append(&icon);
         pill.append(&lbl);
     } else {
-        remove_css_class_cstr(pill, c"locked");
-        add_css_class_cstr(pill, c"locking");
+        pill.remove_css_class("locked");
+        pill.add_css_class("locking");
         let lbl = Label::new(Some("Locking…"));
         lbl.set_valign(Align::Center);
         pill.append(&lbl);
@@ -893,7 +867,7 @@ impl TooltipManager {
 
     fn attach_source(&self, w: &Widget, source: TooltipSource) {
         if should_add_hoverable_class(w) {
-            add_css_class_cstr(w, c"eu5-hoverable");
+            w.add_css_class("eu5-hoverable");
         }
 
         let trigger_id = next_trigger_id();
@@ -1493,9 +1467,9 @@ impl TooltipManager {
         for (chip_kw, btn_w) in buttons {
             if let Some(btn) = btn_w.upgrade() {
                 if kw == Some(chip_kw) {
-                    add_css_class_cstr(&btn, c"eu5-kw-active");
+                    btn.add_css_class("eu5-kw-active");
                 } else {
-                    remove_css_class_cstr(&btn, c"eu5-kw-active");
+                    btn.remove_css_class("eu5-kw-active");
                 }
             }
         }
@@ -1627,10 +1601,10 @@ impl TooltipManager {
             id.remove();
         }
         if let Some(card) = card_w.and_then(|w| w.upgrade()) {
-            add_css_class_cstr(&card, c"eu5-locked");
+            card.add_css_class("eu5-locked");
         }
         if let Some(bar) = bar_w.and_then(|w| w.upgrade()) {
-            add_css_class_cstr(&bar, c"eu5-locked");
+            bar.add_css_class("eu5-locked");
             bar.set_fraction(1.0);
         }
         if let Some(pill) = pill_w.and_then(|w| w.upgrade()) {
@@ -1775,12 +1749,12 @@ impl TooltipManager {
         }
         for aw in anchors_to_unhighlight {
             if let Some(w) = aw.upgrade() {
-                remove_css_class_cstr(&w, c"eu5-kw-active");
+                w.remove_css_class("eu5-kw-active");
             }
         }
         for btn_w in parent_chips_to_clear {
             if let Some(btn) = btn_w.upgrade() {
-                remove_css_class_cstr(&btn, c"eu5-kw-active");
+                btn.remove_css_class("eu5-kw-active");
             }
         }
 
@@ -1805,17 +1779,17 @@ impl TooltipManager {
         let allow_nested = depth + 1 < MAX_DEPTH;
 
         let card = GtkBox::new(Orientation::Vertical, 0);
-        add_css_class_cstr(&card, c"eu5-tip-card");
-        add_css_class_cstr(&card, DEPTH_CSS_CLASSES[depth.min(MAX_DEPTH - 1)]);
+        card.add_css_class("eu5-tip-card");
+        card.add_css_class(DEPTH_CSS_CLASSES[depth.min(MAX_DEPTH - 1)]);
         if start_locked {
-            add_css_class_cstr(&card, c"eu5-locked");
+            card.add_css_class("eu5-locked");
         }
 
         let lock_bar = ProgressBar::new();
-        add_css_class_cstr(&lock_bar, c"eu5-lock-bar");
+        lock_bar.add_css_class("eu5-lock-bar");
         lock_bar.set_hexpand(true);
         if start_locked {
-            add_css_class_cstr(&lock_bar, c"eu5-locked");
+            lock_bar.add_css_class("eu5-locked");
             lock_bar.set_fraction(1.0);
         } else {
             lock_bar.set_fraction(0.0);
@@ -1823,12 +1797,12 @@ impl TooltipManager {
         card.append(&lock_bar);
 
         let body = GtkBox::new(Orientation::Vertical, 4);
-        add_css_class_cstr(&body, c"eu5-tip-body");
+        body.add_css_class("eu5-tip-body");
         card.append(&body);
 
         if depth >= 1 && !breadcrumb.is_empty() {
             let bc_lbl = Label::new(Some(breadcrumb));
-            add_css_class_cstr(&bc_lbl, c"eu5-breadcrumb");
+            bc_lbl.add_css_class("eu5-breadcrumb");
             bc_lbl.set_xalign(0.0);
             bc_lbl.set_wrap(true);
             bc_lbl.set_wrap_mode(pango::WrapMode::WordChar);
@@ -1838,7 +1812,7 @@ impl TooltipManager {
 
         // Header row: bespoke 32px PoE 2 medallion beside Title + Lock pill (and optional subtle badge underneath).
         let hdr_row = GtkBox::new(Orientation::Horizontal, 9);
-        add_css_class_cstr(&hdr_row, c"eu5-tip-hdr-row");
+        hdr_row.add_css_class("eu5-tip-hdr-row");
 
         let emblem_name = assets::tooltip_emblem_for(tip.category, &tip.title);
         let emblem = assets::emblem_widget(emblem_name, scale_px(32, scale, 26));
@@ -1846,13 +1820,13 @@ impl TooltipManager {
         hdr_row.append(&emblem);
 
         let hdr = GtkBox::new(Orientation::Vertical, 3);
-        add_css_class_cstr(&hdr, c"eu5-tip-hdr");
+        hdr.add_css_class("eu5-tip-hdr");
         hdr.set_hexpand(true);
         hdr.set_valign(Align::Center);
 
         let title_row = GtkBox::new(Orientation::Horizontal, 6);
         let title_lbl = Label::new(Some(&tip.title));
-        add_css_class_cstr(&title_lbl, c"eu5-tip-title");
+        title_lbl.add_css_class("eu5-tip-title");
         title_lbl.set_wrap(true);
         title_lbl.set_wrap_mode(pango::WrapMode::WordChar);
         title_lbl.set_max_width_chars(26);
@@ -1862,7 +1836,7 @@ impl TooltipManager {
         title_row.append(&title_lbl);
 
         let lock_pill = GtkBox::new(Orientation::Horizontal, 3);
-        add_css_class_cstr(&lock_pill, c"eu5-tip-lock-pill");
+        lock_pill.add_css_class("eu5-tip-lock-pill");
         lock_pill.set_valign(Align::Start);
         lock_pill.set_halign(Align::End);
         populate_lock_pill(&lock_pill, start_locked, scale);
@@ -1876,7 +1850,7 @@ impl TooltipManager {
             .filter(|s| !s.is_empty())
         {
             let badge_lbl = Label::new(Some(badge));
-            add_css_class_cstr(&badge_lbl, c"eu5-tip-badge");
+            badge_lbl.add_css_class("eu5-tip-badge");
             if badge.chars().count() > 28 {
                 badge_lbl.set_ellipsize(pango::EllipsizeMode::End);
                 badge_lbl.set_max_width_chars(28);
@@ -1893,14 +1867,14 @@ impl TooltipManager {
 
         // Divider
         let divider = GtkBox::new(Orientation::Horizontal, 0);
-        add_css_class_cstr(&divider, c"eu5-tip-divider");
+        divider.add_css_class("eu5-tip-divider");
         divider.set_hexpand(true);
         body.append(&divider);
 
         // Summary
         if !tip.summary.trim().is_empty() {
             let sum_lbl = Label::new(None);
-            add_css_class_cstr(&sum_lbl, c"eu5-tip-summary");
+            sum_lbl.add_css_class("eu5-tip-summary");
             match render_tooltip_text(&tip.summary, kw_fg, kw_ul, Some(bold_fg), |key| {
                 allow_nested && !ancestors.contains(&Some(key))
             }) {
@@ -1927,7 +1901,7 @@ impl TooltipManager {
                 continue;
             }
             let sec_box = GtkBox::new(Orientation::Vertical, 4);
-            add_css_class_cstr(&sec_box, c"eu5-tip-section");
+            sec_box.add_css_class("eu5-tip-section");
             if !sec.heading.trim().is_empty() {
                 let sec_hdr_txt: Cow<'_, str> = if sec
                     .heading
@@ -1939,7 +1913,7 @@ impl TooltipManager {
                     Cow::Borrowed(&sec.heading)
                 };
                 let sec_hdr = Label::new(Some(&sec_hdr_txt));
-                add_css_class_cstr(&sec_hdr, c"eu5-tip-sec-hdr");
+                sec_hdr.add_css_class("eu5-tip-sec-hdr");
                 sec_hdr.set_xalign(0.0);
                 sec_hdr.set_wrap(true);
                 sec_hdr.set_wrap_mode(pango::WrapMode::WordChar);
@@ -1947,23 +1921,23 @@ impl TooltipManager {
                 sec_box.append(&sec_hdr);
             }
             let rows_box = GtkBox::new(Orientation::Vertical, 5);
-            add_css_class_cstr(&rows_box, c"eu5-tip-rows");
+            rows_box.add_css_class("eu5-tip-rows");
             for line in sec.body.lines() {
                 let phrase = parse_tooltip_phrase_line(line);
                 if phrase.body.is_empty() {
                     continue;
                 }
                 let row = GtkBox::new(Orientation::Horizontal, 7);
-                add_css_class_cstr(&row, c"eu5-tip-row");
-                add_css_class_cstr(&row, phrase.tone_class);
+                row.add_css_class("eu5-tip-row");
+                row.add_css_class(phrase.tone_class);
                 if let Some(ico_name) = phrase.icon {
                     let ico = assets::icon_widget(ico_name, phrase_icon_px);
-                    add_css_class_cstr(&ico, c"eu5-tip-row-ico");
+                    ico.add_css_class("eu5-tip-row-ico");
                     ico.set_valign(Align::Start);
                     row.append(&ico);
                 }
                 let row_lbl = Label::new(None);
-                add_css_class_cstr(&row_lbl, c"eu5-tip-row-lbl");
+                row_lbl.add_css_class("eu5-tip-row-lbl");
                 match render_tooltip_text(phrase.body, kw_fg, kw_ul, Some(bold_fg), |key| {
                     allow_nested && !ancestors.contains(&Some(key))
                 }) {
@@ -1999,17 +1973,17 @@ impl TooltipManager {
                 None => (assets::TIP_TIP, None, note),
             };
             let note_wrap = GtkBox::new(Orientation::Horizontal, 7);
-            add_css_class_cstr(&note_wrap, c"eu5-tip-note-wrap");
+            note_wrap.add_css_class("eu5-tip-note-wrap");
             if let Some(tone_cls) = note_tone_cls {
-                add_css_class_cstr(&note_wrap, tone_cls);
+                note_wrap.add_css_class(tone_cls);
             }
             let note_ico = assets::icon_widget(note_ico_name, scale_px(14, scale, 11));
-            add_css_class_cstr(&note_ico, c"eu5-tip-note-ico");
+            note_ico.add_css_class("eu5-tip-note-ico");
             note_ico.set_valign(Align::Start);
             note_wrap.append(&note_ico);
 
             let note_lbl = Label::new(None);
-            add_css_class_cstr(&note_lbl, c"eu5-tip-note-lbl");
+            note_lbl.add_css_class("eu5-tip-note-lbl");
             match render_tooltip_text(note_text, kw_fg, kw_ul, Some(bold_fg), |key| {
                 allow_nested && !ancestors.contains(&Some(key))
             }) {
@@ -2036,7 +2010,7 @@ impl TooltipManager {
 
         // Footer row: hint + optional clickable PoE 2 Wiki / Forum reference buttons
         let footer_row = GtkBox::new(Orientation::Horizontal, 6);
-        add_css_class_cstr(&footer_row, c"eu5-tip-footer-row");
+        footer_row.add_css_class("eu5-tip-footer-row");
 
         let wiki_url = tip
             .resolved_wiki_url()
@@ -2055,7 +2029,7 @@ impl TooltipManager {
             FOOTER_UNLOCKED
         };
         let footer_lbl = Label::new(Some(footer_text));
-        add_css_class_cstr(&footer_lbl, c"eu5-tip-footer");
+        footer_lbl.add_css_class("eu5-tip-footer");
         footer_lbl.set_xalign(0.0);
         footer_lbl.set_hexpand(true);
         footer_lbl.set_valign(Align::Center);
@@ -2077,7 +2051,7 @@ impl TooltipManager {
                 let btn = Button::new();
                 let (btn_row, _) = assets::icon_label(icon_name, ref_icon_px, label);
                 btn.set_child(Some(&btn_row));
-                add_css_class_cstr(&btn, c"eu5-wiki-btn");
+                btn.add_css_class("eu5-wiki-btn");
                 btn.set_focusable(false);
                 btn.set_focus_on_click(false);
                 btn.set_cursor_from_name(Some("pointer"));
@@ -3209,19 +3183,19 @@ mod tests {
     #[test]
     fn tooltip_phrase_line_parser_extracts_icons_tones_and_variation_selectors() {
         let cases = [
-            ("🛡\u{fe0f} Uses entropy.", Some(assets::TIP_SHIELD), c"row-def", "Uses entropy."),
-            ("🛡 Offsets bleed.", Some(assets::TIP_SHIELD), c"row-def", "Offsets bleed."),
-            ("⚔\u{fe0f} Hits harder.", Some(assets::TIP_SWORD), c"row-off", "Hits harder."),
-            ("✓ Dodges spells.", Some(assets::TIP_CHECK), c"row-pos", "Dodges spells."),
-            ("⚠\u{fe0f} Zero max hit.", Some(assets::TIP_WARN), c"row-warn", "Zero max hit."),
-            ("⏳ Trade rate limited.", Some(assets::TIP_CLOCK), c"row-warn", "Trade rate limited."),
-            ("✕ Cannot whittle.", Some(assets::TIP_CROSS), c"row-neg", "Cannot whittle."),
-            ("⚒\u{fe0f} Rerolls lowest mod.", Some(assets::TIP_CRAFT), c"row-craft", "Rerolls lowest mod."),
-            ("✦ Scales from flat.", Some(assets::TIP_SPARK), c"row-craft", "Scales from flat."),
-            ("★ High value mod.", Some(assets::TIP_SPARK), c"row-craft", "High value mod."),
-            ("◈ Now: ~3.8 Ex.", Some(assets::TIP_VALUE), c"row-price", "Now: ~3.8 Ex."),
-            ("• Plain bullet.", Some(assets::TIP_BULLET), c"row-neutral", "Plain bullet."),
-            ("Plain text paragraph.", None, c"row-neutral", "Plain text paragraph."),
+            ("🛡\u{fe0f} Uses entropy.", Some(assets::TIP_SHIELD), "row-def", "Uses entropy."),
+            ("🛡 Offsets bleed.", Some(assets::TIP_SHIELD), "row-def", "Offsets bleed."),
+            ("⚔\u{fe0f} Hits harder.", Some(assets::TIP_SWORD), "row-off", "Hits harder."),
+            ("✓ Dodges spells.", Some(assets::TIP_CHECK), "row-pos", "Dodges spells."),
+            ("⚠\u{fe0f} Zero max hit.", Some(assets::TIP_WARN), "row-warn", "Zero max hit."),
+            ("⏳ Trade rate limited.", Some(assets::TIP_CLOCK), "row-warn", "Trade rate limited."),
+            ("✕ Cannot whittle.", Some(assets::TIP_CROSS), "row-neg", "Cannot whittle."),
+            ("⚒\u{fe0f} Rerolls lowest mod.", Some(assets::TIP_CRAFT), "row-craft", "Rerolls lowest mod."),
+            ("✦ Scales from flat.", Some(assets::TIP_SPARK), "row-craft", "Scales from flat."),
+            ("★ High value mod.", Some(assets::TIP_SPARK), "row-craft", "High value mod."),
+            ("◈ Now: ~3.8 Ex.", Some(assets::TIP_VALUE), "row-price", "Now: ~3.8 Ex."),
+            ("• Plain bullet.", Some(assets::TIP_BULLET), "row-neutral", "Plain bullet."),
+            ("Plain text paragraph.", None, "row-neutral", "Plain text paragraph."),
         ];
         for (raw, want_ico, want_cls, want_body) in cases {
             let parsed = parse_tooltip_phrase_line(raw);

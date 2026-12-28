@@ -5,7 +5,8 @@ use crate::item_text::{
     clean_mod_line, first_signed_num as first_signed_number, strip_ascii_suffix_ci,
     strip_bracket_markup_into,
 };
-use crate::price::economy::{atomic_write_file, percent_encode_component};
+use crate::platform::{AtomicWriteOptions, atomic_write_file_with};
+use crate::price::economy::percent_encode_component;
 use crate::price::estimator::{
     ItemFeatures, MarketListing, format_age_hours, format_price_ex,
 };
@@ -4377,7 +4378,11 @@ pub fn fetch_or_load_trade_stats(limiter: &Mutex<TradeRateLimiter>) -> TradeStat
         && resp.status == 200
         && let Some(idx) = TradeStatsIndex::from_stats_str(&resp.body)
     {
-        let _ = atomic_write_file(&trade_stats_cache_path(), &resp.body);
+        let _ = atomic_write_file_with(
+            &trade_stats_cache_path(),
+            resp.body.as_bytes(),
+            AtomicWriteOptions::CACHE,
+        );
         return idx;
     }
 
@@ -5323,19 +5328,10 @@ pub fn parse_iso8601_utc_epoch(ts: &str) -> Option<i64> {
         0
     };
 
-    let days = days_from_civil(year, month, day);
+    let month_u32 = u32::try_from(month).ok()?;
+    let day_u32 = u32::try_from(day).ok()?;
+    let days = crate::platform::time::days_from_civil(year, month_u32, day_u32);
     Some(days * 86_400 + hour * 3600 + minute * 60 + second - tz_offset_secs)
-}
-
-/// Howard Hinnant's civil-to-days algorithm (`1970-01-01` -> `0`).
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let y = year - if month <= 2 { 1 } else { 0 };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = month + if month > 2 { -3 } else { 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 pub(crate) fn sha256_digest(input: &[u8]) -> [u32; 8] {

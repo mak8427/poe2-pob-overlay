@@ -475,8 +475,9 @@ fn push_u64(mut n: u64, buf: &mut [u8; 20], out: &mut String) {
         buf[idx] = b'0' + (n % 10) as u8;
         n /= 10;
     }
-    // SAFETY: digits are pure ASCII.
-    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[idx..]) });
+    if let Ok(s) = std::str::from_utf8(&buf[idx..]) {
+        out.push_str(s);
+    }
 }
 
 /// Scales a CSS stylesheet's typographic and layout `px` values by `scale`.

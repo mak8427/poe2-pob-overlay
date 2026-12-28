@@ -534,8 +534,7 @@ pub(crate) fn explain_stat_metric(name: &str, now_s: Option<&str>, new_s: Option
         for (dst, &src) in stack_buf.iter_mut().zip(clean.as_bytes()) {
             *dst = src.to_ascii_lowercase();
         }
-        // SAFETY: `clean` is ASCII and `to_ascii_lowercase` preserves ASCII validity.
-        unsafe { std::str::from_utf8_unchecked(&stack_buf[..clean.len()]) }
+        std::str::from_utf8(&stack_buf[..clean.len()]).unwrap_or(clean)
     } else {
         owned_lower = clean.to_ascii_lowercase();
         owned_lower.as_str()

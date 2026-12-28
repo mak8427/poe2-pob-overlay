@@ -1,5 +1,6 @@
 use crate::cli::{prepare_sock_dir, run_sync_unlocked, runtime_sock_path};
 use crate::config::{AppConfig, PriceConfig, SyncConfig, config_path};
+use crate::platform::trim_process_heap;
 use crate::pob::{PobEngine, is_poe_item, parse_item_header};
 use crate::price::{PriceService, SellStrictness};
 use crate::types::{
@@ -9,7 +10,7 @@ use crate::workers::attach_base_craft_hint;
 use crate::{
     ACTIVE_SOCKET_CONNS, CLIPBOARD_CHILD, DAEMON_ENGINE, MAX_SOCKET_CONNS, MAX_SOCKET_REQ_BYTES,
     SHUTDOWN_REQUESTED, SOCKET_IDENTITY, UiEvent, dispatch_ui, focus_watch, lock_engine, sync,
-    trim_process_heap, watch_file_stamp, worker_stack_medium, worker_stack_small,
+    watch_file_stamp, worker_stack_medium, worker_stack_small,
 };
 use serde_json::{Value, json};
 use std::fs::{self, File};

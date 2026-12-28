@@ -647,17 +647,17 @@ fn lookup_glossary_index(raw: &str) -> Option<usize> {
             lbl_buf[i] = low;
             norm_buf[i] = if low == b' ' || low == b'-' { b'_' } else { low };
         }
-        // SAFETY: `trimmed` is valid UTF-8 and we only transformed ASCII bytes (< 0x80) to ASCII.
-        let norm_s = unsafe { std::str::from_utf8_unchecked(&norm_buf[..trimmed.len()]) };
-        if norm_s == "other" {
-            return None;
+        if let Ok(norm_s) = std::str::from_utf8(&norm_buf[..trimmed.len()]) {
+            if norm_s == "other" {
+                return None;
+            }
+            if let Some(&i) = idx.by_key.get(norm_s) {
+                return Some(i);
+            }
         }
-        if let Some(&i) = idx.by_key.get(norm_s) {
-            return Some(i);
+        if let Ok(lbl_s) = std::str::from_utf8(&lbl_buf[..trimmed.len()]) {
+            return idx.by_label_lower.get(lbl_s).copied();
         }
-        // SAFETY: `trimmed` is valid UTF-8 and `to_ascii_lowercase` only modifies ASCII A-Z.
-        let lbl_s = unsafe { std::str::from_utf8_unchecked(&lbl_buf[..trimmed.len()]) };
-        return idx.by_label_lower.get(lbl_s).copied();
     }
 
     let lbl_low = trimmed.to_ascii_lowercase();

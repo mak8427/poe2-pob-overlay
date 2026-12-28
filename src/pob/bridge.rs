@@ -1,5 +1,7 @@
 use super::PobEngine;
 use super::scoring::render_markdown;
+use crate::platform::process::ProcessHandle;
+use crate::platform::{AtomicWriteOptions, atomic_write_file_with};
 use crate::types::ComparisonResult;
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
@@ -9,86 +11,12 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-#[cfg(target_os = "linux")]
-static ACTIVE_BRIDGE_PIDFD: Mutex<Option<std::os::fd::OwnedFd>> = Mutex::new(None);
-static ACTIVE_BRIDGE_PID: AtomicU32 = AtomicU32::new(0);
-
-#[cfg(target_os = "linux")]
-fn open_pidfd(pid: u32) -> Option<std::os::fd::OwnedFd> {
-    use std::ffi::{c_int, c_long, c_uint};
-    use std::os::fd::{FromRawFd, OwnedFd};
-
-    const SYS_PIDFD_OPEN: c_long = 434;
-    let pid_i32 = c_int::try_from(pid).ok()?;
-    if pid_i32 <= 1 {
-        return None;
-    }
-    let flags: c_uint = 0;
-    unsafe extern "C" {
-        fn syscall(num: c_long, ...) -> c_long;
-    }
-    // SAFETY: `pidfd_open(pid, 0)` returns either a new O_CLOEXEC pidfd >= 0 or -1 on error
-    // (including ENOSYS on pre-5.3 kernels).
-    let ret = unsafe { syscall(SYS_PIDFD_OPEN, pid_i32, flags) };
-    if ret < 0 {
-        return None;
-    }
-    let raw_fd = c_int::try_from(ret).ok()?;
-    // SAFETY: `raw_fd >= 0` is a freshly created file descriptor exclusively owned here.
-    Some(unsafe { OwnedFd::from_raw_fd(raw_fd) })
-}
-
-#[cfg(target_os = "linux")]
-#[allow(dead_code)]
-fn send_sigkill_pidfd(fd: &std::os::fd::OwnedFd) -> bool {
-    use std::ffi::{c_int, c_long, c_uint, c_void};
-    use std::os::fd::AsRawFd;
-
-    const SYS_PIDFD_SEND_SIGNAL: c_long = 424;
-    const SIGKILL: c_int = 9;
-    let flags: c_uint = 0;
-    unsafe extern "C" {
-        fn syscall(num: c_long, ...) -> c_long;
-    }
-    // SAFETY: `fd` is a valid open pidfd; NULL `siginfo` with flags=0 is the documented
-    // `pidfd_send_signal(2)` signature for SIGKILL and returns ESRCH if the process exited.
-    let ret = unsafe {
-        syscall(
-            SYS_PIDFD_SEND_SIGNAL,
-            fd.as_raw_fd(),
-            SIGKILL,
-            std::ptr::null::<c_void>(),
-            flags,
-        )
-    };
-    ret == 0
-}
-
-#[cfg(unix)]
-#[allow(dead_code)]
-fn send_sigkill_pid(pid: u32) {
-    use std::ffi::c_int;
-
-    if pid <= 1 {
-        return;
-    }
-    let Ok(pid_i32) = c_int::try_from(pid) else {
-        return;
-    };
-    unsafe extern "C" {
-        fn kill(pid: c_int, sig: c_int) -> c_int;
-    }
-    const SIGKILL: c_int = 9;
-    // SAFETY: `pid_i32 > 1` is the live LuaJIT child PID cleared before `c.wait()` reaps it.
-    unsafe {
-        let _ = kill(pid_i32, SIGKILL);
-    }
-}
+static ACTIVE_BRIDGE_PROC: Mutex<Option<ProcessHandle>> = Mutex::new(None);
 
 pub(crate) type StdinWriteReq = (Vec<u8>, mpsc::SyncSender<std::io::Result<()>>);
 
@@ -290,22 +218,24 @@ pub(crate) fn spawn_state_writer(state_dir: PathBuf) -> mpsc::Sender<Arc<Compari
         .spawn(move || {
             let json_path = state_dir.join("last_comparison.json");
             let md_path = state_dir.join("last_comparison.md");
-            let json_tmp = state_dir.join(".last_comparison.json.tmp");
-            let md_tmp = state_dir.join(".last_comparison.md.tmp");
             while let Ok(mut latest) = rx.recv() {
                 // Drain any queued older writes BEFORE serializing so rapid Ctrl+C only formats & persists the latest
                 while let Ok(newer) = rx.try_recv() {
                     latest = newer;
                 }
-                if let Ok(json_str) = serde_json::to_string(latest.as_ref())
-                    && fs::write(&json_tmp, &json_str).is_ok()
-                {
-                    let _ = fs::rename(&json_tmp, &json_path);
+                if let Ok(json_str) = serde_json::to_string(latest.as_ref()) {
+                    let _ = atomic_write_file_with(
+                        &json_path,
+                        json_str.as_bytes(),
+                        AtomicWriteOptions::CACHE,
+                    );
                 }
                 let md_str = render_markdown(latest.as_ref());
-                if fs::write(&md_tmp, &md_str).is_ok() {
-                    let _ = fs::rename(&md_tmp, &md_path);
-                }
+                let _ = atomic_write_file_with(
+                    &md_path,
+                    md_str.as_bytes(),
+                    AtomicWriteOptions::CACHE,
+                );
             }
         });
     tx
@@ -366,28 +296,19 @@ impl PobEngine {
         if let Some(mut c) = self.child.take() {
             let pid = c.id();
             let _ = c.kill();
-            // Clear active pidfd + fallback PID *before* `c.wait()` reaps the child and
+            // Clear active handle *before* `c.wait()` reaps the child and
             // releases its PID back to the OS for reuse.
-            #[cfg(target_os = "linux")]
-            let old_fd = {
-                let mut guard = ACTIVE_BRIDGE_PIDFD
+            let old_handle = {
+                let mut guard = ACTIVE_BRIDGE_PROC
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if ACTIVE_BRIDGE_PID
-                    .compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-                {
+                if guard.as_ref().is_some_and(|h| h.pid() == pid) {
                     guard.take()
                 } else {
                     None
                 }
             };
-            #[cfg(target_os = "linux")]
-            drop(old_fd);
-            #[cfg(not(target_os = "linux"))]
-            ACTIVE_BRIDGE_PID
-                .compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Relaxed)
-                .ok();
+            drop(old_handle);
             let _ = c.wait();
         }
         self.loaded_path = None;
@@ -492,54 +413,28 @@ impl PobEngine {
         self.stderr_ring = stderr_ring;
         self.stdin_tx = child.stdin.take().map(spawn_stdin_writer);
         self.stdout_rx = Some(stdout_rx);
-        let pid = child.id();
-        #[cfg(target_os = "linux")]
-        {
-            let pidfd = open_pidfd(pid);
-            let old_fd = {
-                let mut guard = ACTIVE_BRIDGE_PIDFD
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let prev = std::mem::replace(&mut *guard, pidfd);
-                ACTIVE_BRIDGE_PID.store(pid, Ordering::Release);
-                prev
-            };
-            drop(old_fd);
-        }
-        #[cfg(not(target_os = "linux"))]
-        ACTIVE_BRIDGE_PID.store(pid, Ordering::Release);
+        let handle = ProcessHandle::for_pid(child.id());
+        let old_handle = {
+            let mut guard = ACTIVE_BRIDGE_PROC
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.replace(handle)
+        };
+        drop(old_handle);
         self.child = Some(child);
         Ok(())
     }
 
     /// PID-reuse-proof emergency SIGKILL for daemon shutdown when `Mutex<PobEngine>` is contended.
-    /// Uses Linux `pidfd_send_signal` under `ACTIVE_BRIDGE_PIDFD` lock (never signals a recycled PID),
-    /// gracefully falling back to `ACTIVE_BRIDGE_PID` only when `pidfd_open` is unavailable.
-    #[allow(dead_code)]
+    /// Uses [`ProcessHandle::send_sigkill`] under `ACTIVE_BRIDGE_PROC` lock (prefers Linux
+    /// `pidfd_send_signal`, falling back to `kill(pid, SIGKILL)` only when `pidfd_open` is
+    /// unsupported while the lock prevents `kill_bridge()` from reaping the child).
     pub(crate) fn kill_active_bridge_emergency() {
-        #[cfg(target_os = "linux")]
-        {
-            let guard = ACTIVE_BRIDGE_PIDFD
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(ref fd) = *guard {
-                let _ = send_sigkill_pidfd(fd);
-                return;
-            }
-            // Fallback only when `pidfd_open` was unavailable (pre-5.3 kernel); holding
-            // `ACTIVE_BRIDGE_PIDFD` lock ensures `kill_bridge()` cannot reach `c.wait()`
-            // and release this PID for OS reuse while we signal it.
-            let pid = ACTIVE_BRIDGE_PID.load(Ordering::Acquire);
-            if pid > 1 {
-                send_sigkill_pid(pid);
-            }
-        }
-        #[cfg(all(unix, not(target_os = "linux")))]
-        {
-            let pid = ACTIVE_BRIDGE_PID.load(Ordering::Acquire);
-            if pid > 1 {
-                send_sigkill_pid(pid);
-            }
+        let guard = ACTIVE_BRIDGE_PROC
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref handle) = *guard {
+            let _ = handle.send_sigkill();
         }
     }
 
@@ -810,6 +705,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn pidfd_open_and_send_sigkill_kills_live_child_and_rejects_reaped_pid() {
+        use crate::platform::process::PidFd;
+
         let mut child = Command::new("sleep")
             .arg("30")
             .stdin(Stdio::null())
@@ -818,20 +715,20 @@ mod tests {
             .spawn()
             .expect("spawn dummy sleep child");
         let pid = child.id();
-        let Some(fd) = open_pidfd(pid) else {
+        let Ok(fd) = PidFd::open(pid) else {
             // Older kernel without pidfd_open: clean up and skip.
             let _ = child.kill();
             let _ = child.wait();
             return;
         };
         assert!(
-            send_sigkill_pidfd(&fd),
+            fd.send_sigkill(),
             "pidfd_send_signal(SIGKILL) must succeed on live child"
         );
         let status = child.wait().expect("reap killed child");
         assert!(!status.success(), "SIGKILLed child must not exit 0");
         assert!(
-            !send_sigkill_pidfd(&fd),
+            !fd.send_sigkill(),
             "pidfd_send_signal must fail (ESRCH) after child is reaped and never target a recycled PID"
         );
         // No-op when no active bridge is registered

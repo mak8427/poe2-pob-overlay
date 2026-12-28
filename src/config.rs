@@ -1,87 +1,11 @@
+use crate::platform::{FileLock, atomic_write_file};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
-
-#[cfg(unix)]
-mod config_lock {
-    use std::ffi::c_int;
-    use std::fs::{self, File, OpenOptions};
-    use std::os::unix::io::AsRawFd;
-    use std::path::Path;
-
-    const LOCK_EX: c_int = 2;
-    const LOCK_UN: c_int = 8;
-
-    unsafe extern "C" {
-        fn flock(fd: c_int, operation: c_int) -> c_int;
-    }
-
-    pub(crate) struct ConfigFileLock {
-        file: File,
-    }
-
-    impl ConfigFileLock {
-        pub(crate) fn acquire(cfg_path: &Path) -> Option<Self> {
-            if let Some(parent) = cfg_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                let _ = fs::create_dir_all(parent);
-            }
-            let mut lock_name = cfg_path
-                .file_name()
-                .map(|n| n.to_os_string())
-                .unwrap_or_else(|| "config.toml".into());
-            lock_name.push(".lock");
-            let lock_path = cfg_path.with_file_name(lock_name);
-            let file = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(&lock_path)
-                .ok()?;
-            loop {
-                // SAFETY: `file.as_raw_fd()` is a valid open file descriptor for the lock file.
-                let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
-                if rc == 0 {
-                    return Some(Self { file });
-                }
-                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                    return None;
-                }
-            }
-        }
-    }
-
-    impl Drop for ConfigFileLock {
-        fn drop(&mut self) {
-            // SAFETY: `self.file` remains open until after `flock(LOCK_UN)` returns.
-            unsafe {
-                let _ = flock(self.file.as_raw_fd(), LOCK_UN);
-            }
-        }
-    }
-}
-
-#[cfg(not(unix))]
-mod config_lock {
-    use std::path::Path;
-
-    pub(crate) struct ConfigFileLock;
-
-    impl ConfigFileLock {
-        pub(crate) fn acquire(_cfg_path: &Path) -> Option<Self> {
-            Some(Self)
-        }
-    }
-}
-
-static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(test)]
 static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -610,7 +534,7 @@ impl AppConfig {
     /// Runs `f` while holding an advisory `flock` on `<config.toml>.lock` so concurrent
     /// read-modify-write updates across daemon threads and CLI invocations never clobber each other.
     pub(crate) fn with_file_lock<T>(f: impl FnOnce() -> T) -> T {
-        let _lock = config_lock::ConfigFileLock::acquire(&config_path());
+        let _lock = FileLock::acquire(&config_path()).ok();
         f()
     }
 
@@ -691,11 +615,6 @@ impl AppConfig {
 
     pub fn save(&self) -> Result<()> {
         let path = config_path();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
         let body = toml::to_string_pretty(self)?;
         let header = "# poe2-pob-overlay configuration (auto-reloaded on save)\n\
 # Supported guide_source formats:\n\
@@ -707,34 +626,10 @@ impl AppConfig {
 # Themes:  \"t3\" (T3 Code black/white), \"poe2\" (alias \"poe-gold\"), \"noctalia\", \"obsidian\"\n\
 # Renderer: [ui] renderer = \"auto\" (default, GPU-accelerated; or \"vulkan\" / \"gl\" / \"cairo\" for low-RAM CPU)\n\
 # Lifecycle: [sync] exit_when_game_closes = true (auto-stops when PoE 2 closes; pass --always-on to stay running)\n\n";
-        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(
-            ".{}.tmp.{}.{}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("config.toml"),
-            std::process::id(),
-            seq
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        if let Err(e) = f
-            .write_all(header.as_bytes())
-            .and_then(|_| f.write_all(body.as_bytes()))
-            .and_then(|_| f.sync_all())
-        {
-            drop(f);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e.into());
-        }
-        drop(f);
-        if let Err(e) = fs::rename(&tmp_path, &path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e.into());
-        }
+        let mut full = String::with_capacity(header.len() + body.len());
+        full.push_str(header);
+        full.push_str(&body);
+        atomic_write_file(&path, full.as_bytes())?;
         Ok(())
     }
 
@@ -1749,7 +1644,7 @@ match_corrupted_default = false
             }
         }
 
-        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = crate::platform::next_unique_id();
         let root = env::temp_dir().join(format!(
             "poe2_overlay_bridge_res_{}_{}",
             std::process::id(),
@@ -1924,7 +1819,7 @@ match_corrupted_default = false
         }
 
         let _lock = test_env_lock();
-        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = crate::platform::next_unique_id();
         let root = env::temp_dir().join(format!(
             "poe2_overlay_path_res_{}_{}",
             std::process::id(),
@@ -2017,7 +1912,7 @@ match_corrupted_default = false
     #[test]
     fn config_env_guard_restores_prior_value_and_unset_state() {
         let _lock = test_env_lock();
-        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = crate::platform::next_unique_id();
         let sentinel = OsString::from("/tmp/poe2_overlay_outer_sentinel.toml");
 
         // 1. When POE2_OVERLAY_CONFIG was previously set, dropping ConfigEnvGuard restores it
@@ -2137,7 +2032,7 @@ exit_when_game_closes = false
     #[test]
     fn ui_persist_position_scale_and_anchor_round_trip_preserves_unrelated_settings() {
         let _lock = test_env_lock();
-        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = crate::platform::next_unique_id();
         let tmp = env::temp_dir().join(format!(
             "poe2_overlay_test_ui_persist_{}_{}.toml",
             std::process::id(),
@@ -2247,7 +2142,7 @@ exit_when_game_closes = false
     #[test]
     fn guide_source_stage_and_preset_update_active_profile_without_shadowing() {
         let _lock = test_env_lock();
-        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = crate::platform::next_unique_id();
         let tmp = env::temp_dir().join(format!(
             "poe2_overlay_test_guide_profile_{}_{}.toml",
             std::process::id(),
@@ -2407,7 +2302,7 @@ exit_when_game_closes = false
         }
 
         let _lock = test_env_lock();
-        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = crate::platform::next_unique_id();
         let root = env::temp_dir().join(format!(
             "poe2_overlay_client_log_no_hijack_{}_{}",
             std::process::id(),
@@ -2436,7 +2331,7 @@ exit_when_game_closes = false
     #[test]
     fn legacy_cairo_renderer_migrates_once_while_v1_opt_in_persists() {
         let _lock = test_env_lock();
-        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = crate::platform::next_unique_id();
         let tmp = env::temp_dir().join(format!(
             "poe2_overlay_renderer_mig_{}_{}.toml",
             std::process::id(),
