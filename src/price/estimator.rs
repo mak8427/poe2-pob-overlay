@@ -1954,6 +1954,8 @@ pub struct EstimatorOutput {
     pub fixer_warning: Option<String>,
     pub histogram: Vec<PriceBucket>,
     pub comps: Vec<ComparableListing>,
+    #[serde(default)]
+    pub sellability: Option<crate::types::SellabilityInfo>,
 }
 
 struct DedupEntry<'a> {
@@ -3436,6 +3438,20 @@ pub fn estimate_market_price(
     }
     .to_string();
 
+    // Compute first-principles Renewal Theory + McFadden discrete-choice sellability metrics
+    // while `inliers` and `comps_inlier` are still 1-to-1 aligned (before sorting by price).
+    let sellability = compute_sellability_metrics(
+        &inliers,
+        &comps_inlier,
+        target,
+        h_target,
+        target_q,
+        use_domain_q,
+        fair_ex,
+        patient_ex,
+        params.query_total.unwrap_or(inliers.len() as u64),
+    );
+
     // Sort comps: legitimate inliers by ascending price first, then rejected listings at bottom.
     comps_inlier.sort_by(|a, b| a.price_ex.total_cmp(&b.price_ex));
     comps_rejected.sort_by(|a, b| a.price_ex.total_cmp(&b.price_ex));
@@ -3457,7 +3473,147 @@ pub fn estimate_market_price(
         fixer_warning,
         histogram,
         comps,
+        sellability,
     }
+}
+
+/// First-principles Renewal Theory + McFadden Discrete Choice + Posted-Price Elasticity
+/// sellability model.
+///
+/// Estimates:
+/// 1. Baseline clearing hazard `lambda_front = ln(2) / t_floor` from the uncapped median survival
+///    age of active-front listings (preferring binding Instant Buyouts when >= 3 exist).
+/// 2. Buyer selection share `choice_weight = 1 / mean(exp(beta * adv_i))` measuring how strongly
+///    surviving floor comps dominate (or trail) the target item at the same or lower price.
+/// 3. Logarithmic queue congestion `1 + dom_share * ln(N / k)` when stronger unsold listings fill
+///    deep competing supply (`total_matches`).
+/// 4. Continuous implied fast-clear ("steal") price via posted-price hazard elasticity (`eta = 4.5`)
+///    to reach ~12h expected clear time (`P_24 ~ 86%`), naturally revealing when clearing value
+///    drops below PoE 2's ~1 Ex gear trade-friction floor without artificial price clamps.
+#[allow(clippy::too_many_arguments)]
+fn compute_sellability_metrics(
+    inliers: &[WeightedInlier],
+    comps_inlier: &[ComparableListing],
+    target: &ItemFeatures,
+    h_target: f64,
+    target_q: f64,
+    use_domain_q: bool,
+    fair_ex: f64,
+    patient_ex: f64,
+    total_matches: u64,
+) -> Option<crate::types::SellabilityInfo> {
+    if inliers.is_empty()
+        || inliers.len() != comps_inlier.len()
+        || !fair_ex.is_finite()
+        || fair_ex <= 0.0
+    {
+        return None;
+    }
+
+    let front_cap = patient_ex.max(fair_ex) * 1.05;
+    let mut front_idx: Vec<usize> = inliers
+        .iter()
+        .enumerate()
+        .filter(|(i, x)| {
+            x.price_ex <= front_cap
+                && comps_inlier[*i].age_hours.is_finite()
+                && comps_inlier[*i].age_hours >= 0.0
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if front_idx.len() < 3 {
+        front_idx = (0..inliers.len())
+            .filter(|&i| comps_inlier[i].age_hours.is_finite() && comps_inlier[i].age_hours >= 0.0)
+            .collect();
+    }
+    if front_idx.is_empty() {
+        return None;
+    }
+
+    // Prefer binding Instant Buyout listings on the active front when >= 3 exist
+    let mut inst_ages: Vec<f64> = front_idx
+        .iter()
+        .filter(|&&i| inliers[i].is_instant)
+        .map(|&i| comps_inlier[i].age_hours)
+        .collect();
+    let mut age_sample = if inst_ages.len() >= 3 {
+        std::mem::take(&mut inst_ages)
+    } else {
+        front_idx
+            .iter()
+            .map(|&i| comps_inlier[i].age_hours)
+            .collect()
+    };
+    age_sample.sort_by(f64::total_cmp);
+    let front_median_age_hours = median_sorted(&age_sample);
+
+    // McFadden discrete-choice buyer preference across surviving active-front listings
+    let mut dominating_front_count = 0usize;
+    let mut exp_adv_sum = 0.0f64;
+    let dom_price_cap = fair_ex * 1.15;
+    const LOGIT_BETA: f64 = 1.5;
+
+    for &i in &front_idx {
+        let x = &inliers[i];
+        let adv = if target.is_unique {
+            0.0
+        } else {
+            let q_log = 1.4 * (x.quality - target_q);
+            if !use_domain_q {
+                let h_diff = x.h_score - h_target;
+                if q_log > 0.0 || h_diff > 0.0 {
+                    q_log.max(h_diff)
+                } else {
+                    0.5 * (q_log + h_diff)
+                }
+            } else {
+                q_log
+            }
+        };
+        if x.price_ex <= dom_price_cap && adv > 0.15 {
+            dominating_front_count += 1;
+        }
+        exp_adv_sum += (LOGIT_BETA * adv.clamp(-1.2, 2.0)).exp();
+    }
+
+    let front_count = front_idx.len();
+    let dominating_share = (dominating_front_count as f64 / front_count as f64).clamp(0.0, 1.0);
+    let mean_exp_adv = (exp_adv_sum / front_count as f64).max(1e-6);
+    let choice_weight = (1.0 / mean_exp_adv).clamp(0.05, 2.5);
+
+    // Logarithmic queue congestion only when stronger unsold listings occupy deep supply
+    let n_total = total_matches.max(front_count as u64) as f64;
+    let queue_ratio = (n_total / front_count as f64).max(1.0);
+    let congestion = 1.0 + dominating_share * queue_ratio.ln();
+
+    // Renewal Theory hazard -> expected wait time, 24h sell probability, and clearing price
+    let lambda_front = std::f64::consts::LN_2 / front_median_age_hours.max(0.5);
+    let lambda_eff = (lambda_front * choice_weight / congestion).max(1e-6);
+    let expected_sell_hours = 1.0 / lambda_eff;
+    let sell_prob_24h = (1.0 - (-24.0 * lambda_eff).exp()).clamp(0.0, 1.0);
+
+    const TAU_CLEAR_HOURS: f64 = 12.0;
+    const PRICE_ELASTICITY: f64 = 4.5;
+    let clear_price_ex = if expected_sell_hours <= TAU_CLEAR_HOURS {
+        fair_ex
+    } else {
+        fair_ex * (TAU_CLEAR_HOURS / expected_sell_hours).powf(1.0 / PRICE_ELASTICITY)
+    };
+
+    // Real PoE 2 rare/gear trade friction (~1 Ex minimum practical clearing unit)
+    let below_trade_friction = clear_price_ex < 0.95 && sell_prob_24h < 0.15;
+
+    Some(crate::types::SellabilityInfo {
+        front_median_age_hours,
+        front_count,
+        dominating_front_count,
+        dominating_share,
+        choice_weight,
+        expected_sell_hours,
+        sell_prob_24h,
+        clear_price_ex,
+        below_trade_friction,
+    })
 }
 
 fn format_bucket_label(min_ex: f64, max_ex: f64, div_rate: f64) -> String {
@@ -4744,6 +4900,113 @@ mod tests {
             hg
         );
         assert!(hg.len() >= 4 && hg.len() <= 6, "got {:?}", hg);
+    }
+
+    #[test]
+    fn sellability_model_distinguishes_liquid_1ex_from_stale_dominated_floor_and_stale_high_tier() {
+        let mk_inlier = |price_ex: f64, quality: f64, h_score: f64| WeightedInlier {
+            ln_price: price_ex.ln(),
+            price_ex,
+            weight: 1.0,
+            quality,
+            h_score,
+            sim_display: 0.9,
+            is_instant: true,
+            is_fresh_or_instant: true,
+            is_uncraftable: false,
+        };
+        let mk_comp = |price_ex: f64, age_hours: f64| ComparableListing {
+            price_ex,
+            is_instant: true,
+            age_hours,
+            similarity_pct: 95,
+            ..Default::default()
+        };
+        let target_boots = sample_boots(0.0, 17.0, 15.0, 0.0);
+
+        // 1. Fresh, competitive 1 Ex boots (not dominated, 2h old) -> liquid, WILL sell!
+        let in_fresh: Vec<_> = (0..10).map(|_| mk_inlier(1.0, 0.45, 0.0)).collect();
+        let co_fresh: Vec<_> = (0..10).map(|_| mk_comp(1.0, 2.0)).collect();
+        let s_fresh = compute_sellability_metrics(
+            &in_fresh,
+            &co_fresh,
+            &target_boots,
+            0.0,
+            0.45,
+            false,
+            1.0,
+            1.1,
+            80,
+        )
+        .expect("fresh sellability");
+        assert!(s_fresh.sell_prob_24h > 0.90, "fresh 1Ex should sell fast: {:?}", s_fresh);
+        assert!(!s_fresh.below_trade_friction);
+        assert!((s_fresh.clear_price_ex - 1.0).abs() < 0.05);
+
+        // 2. Saturated stale 1 Ex dump floor (Hale Studded Boots: 8d-12d unsold, 80% stronger
+        //    comps at 1 Ex, 10,000 total matches) -> naturally unsellable below 1 Ex trade friction!
+        let in_dead: Vec<_> = (0..20)
+            .map(|i| mk_inlier(1.0, if i < 16 { 0.85 } else { 0.15 }, if i < 16 { 0.5 } else { 0.0 }))
+            .collect();
+        let co_dead: Vec<_> = (0..20).map(|i| mk_comp(1.0, if i < 5 { 48.0 } else { 240.0 })).collect();
+        let s_dead = compute_sellability_metrics(
+            &in_dead,
+            &co_dead,
+            &target_boots,
+            0.0,
+            0.15,
+            false,
+            1.0,
+            1.1,
+            10_000,
+        )
+        .expect("dead floor sellability");
+        assert!(s_dead.sell_prob_24h < 0.05, "dominated 10d floor should have tiny 24h odds: {:?}", s_dead);
+        assert!(s_dead.dominating_share >= 0.75);
+        assert!(s_dead.clear_price_ex < 0.60, "clearing price should fall well below 1 Ex: {:?}", s_dead);
+        assert!(s_dead.below_trade_friction);
+
+        // 3. Stale 20 Ex mid-tier item (7d unsold) -> actionable fast-clear steal price, NOT vendor!
+        let in_mid: Vec<_> = (0..12).map(|_| mk_inlier(20.0, 1.1, 3.0)).collect();
+        let co_mid: Vec<_> = (0..12).map(|_| mk_comp(20.0, 168.0)).collect();
+        let s_mid = compute_sellability_metrics(
+            &in_mid,
+            &co_mid,
+            &target_boots,
+            3.0,
+            1.1,
+            false,
+            20.0,
+            24.0,
+            120,
+        )
+        .expect("stale mid sellability");
+        assert!(s_mid.sell_prob_24h < 0.15, "7d stale 20Ex should be slow: {:?}", s_mid);
+        assert!(
+            s_mid.clear_price_ex > 6.0 && s_mid.clear_price_ex < 15.0,
+            "stale 20Ex should have a real steal price: {:?}",
+            s_mid
+        );
+        assert!(!s_mid.below_trade_friction);
+
+        // 4. Scale invariance at 10 Div (3450 Ex) with stronger 8d unsold comps -> discounts cleanly
+        let in_hi: Vec<_> = (0..12).map(|_| mk_inlier(3450.0, 2.2, 8.6)).collect();
+        let co_hi: Vec<_> = (0..12).map(|_| mk_comp(3450.0, 192.0)).collect();
+        let s_hi = compute_sellability_metrics(
+            &in_hi,
+            &co_hi,
+            &target_boots,
+            8.0,
+            1.5,
+            false,
+            3450.0,
+            4000.0,
+            120,
+        )
+        .expect("dominated 10div sellability");
+        assert!(s_hi.sell_prob_24h < 0.05);
+        assert!(s_hi.clear_price_ex < 2200.0 && s_hi.clear_price_ex > 500.0);
+        assert!(!s_hi.below_trade_friction);
     }
 
     #[test]

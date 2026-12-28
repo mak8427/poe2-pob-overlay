@@ -7,19 +7,19 @@ use crate::types::{
 };
 use crate::ui::OverlayUi;
 use crate::ui::assets::{
-    ICON_FIXER_WARN, ICON_MERCHANT, ICON_SYNC, ICON_TRADE_EXT, currency_orb_widget, icon_button,
-    icon_widget,
+    ICON_CERT_ORANGE, ICON_CERT_RED, ICON_FIXER_WARN, ICON_MERCHANT, ICON_SYNC, ICON_TRADE_EXT,
+    currency_orb_widget, icon_button, icon_widget,
 };
 use crate::ui::format::{
-    diff_cls, fmt_pct, format_age_hours, format_price_alt, format_price_ex, has_price_spread,
-    is_offline_estimate, make_kpi, section_header_with_tip, wrap_scroll_scaled,
+    diff_cls, fmt_pct, format_age_hours, format_price_alt, format_price_ex, format_wait_hours,
+    has_price_spread, is_offline_estimate, make_kpi, section_header_with_tip, wrap_scroll_scaled,
 };
 use crate::ui::scaling::scale_px;
 use crate::ui::tooltip::TooltipManager;
 use crate::ui::tooltip_content::{
     RichTooltip, explain_comp_listing, explain_control, explain_dump_queue_button,
     explain_histogram_bucket, explain_meta_demand, explain_price_error, explain_price_filter_row,
-    explain_price_kpi, explain_reforge_ev, glossary_tooltip,
+    explain_price_kpi, explain_reforge_ev, explain_sellability_strip, glossary_tooltip,
 };
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -992,13 +992,19 @@ pub(crate) fn build_price_body(
     }
 
     // 1c. Anti-Snipe Ange Merchant Tab Safe Floor & Meta Sleeper Strip
+    // Suppress non-sleeper floor guidance on dead dump-floor items where clearing value is below trade friction.
+    let dead_non_sleeper = p
+        .sellability
+        .as_ref()
+        .is_some_and(|s| s.below_trade_friction);
     if let Some(ange) = p.ange_safety.as_ref().filter(|a| {
-        (a.safe_floor_ex.is_finite() && a.safe_floor_ex > 0.0)
-            || (a.patient_list_ex.is_finite() && a.patient_list_ex > 0.0)
-            || a.is_meta_sleeper
-            || a.fixer_callout
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
+        (!dead_non_sleeper || a.is_meta_sleeper)
+            && ((a.safe_floor_ex.is_finite() && a.safe_floor_ex > 0.0)
+                || (a.patient_list_ex.is_finite() && a.patient_list_ex > 0.0)
+                || a.is_meta_sleeper
+                || a.fixer_callout
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()))
     }) {
         build_ange_safety_strip(&inner, ange, rate, tips);
     }
@@ -1188,6 +1194,63 @@ pub(crate) fn build_price_body(
     if meta_row.first_child().is_some() {
         tips.attach(&meta_row, explain_price_kpi("CONFIDENCE", p));
         inner.append(&meta_row);
+    }
+
+    // 3b. First-principles Sellability & Fast-Clear ("Steal") strip when asking floor is stalled
+    if let Some(s) = p
+        .sellability
+        .as_ref()
+        .filter(|s| s.below_trade_friction || (s.sell_prob_24h < 0.25 && s.clear_price_ex < p.fair_ex * 0.88))
+    {
+        let sbox = GtkBox::new(Orientation::Horizontal, 6);
+        sbox.add_css_class("price-sellability-strip");
+        let clear_str = format_price_ex(s.clear_price_ex, rate);
+        let p24 = (s.sell_prob_24h * 100.0).round() as u32;
+        let p24_txt = if p24 < 1 {
+            "<1%".to_string()
+        } else {
+            format!("~{p24}%")
+        };
+        let (icon_name, msg) = if s.below_trade_friction {
+            sbox.add_css_class("sell-dead");
+            let dom_part = if s.dominating_front_count > 0 && s.dominating_share >= 0.25 {
+                format!(" · {:.0}% stronger comps", s.dominating_share * 100.0)
+            } else {
+                String::new()
+            };
+            (
+                ICON_CERT_RED,
+                format!(
+                    "Almost unsellable ({p24_txt} / 24h{dom_part}) · Clearing ~{clear_str} · Vendor"
+                ),
+            )
+        } else {
+            sbox.add_css_class("sell-stalled");
+            let wait = format_wait_hours(s.expected_sell_hours);
+            (
+                ICON_CERT_ORANGE,
+                format!(
+                    "Stalled asking floor ({p24_txt} / 24h · {wait} wait) · Fast-Clear: ~{clear_str}"
+                ),
+            )
+        };
+        let sigil = icon_widget(icon_name, scale_px(14, scale, 12));
+        sigil.set_valign(Align::Center);
+        sbox.append(&sigil);
+
+        let sl = Label::new(Some(&msg));
+        sl.add_css_class("price-sellability-text");
+        sl.set_xalign(0.0);
+        sl.set_hexpand(true);
+        sl.set_wrap(true);
+        sl.set_max_width_chars(56);
+        sbox.append(&sl);
+
+        tips.attach(
+            &sbox,
+            explain_sellability_strip(s, p.fair_ex, p.total_matches, rate),
+        );
+        inner.append(&sbox);
     }
 
     if let Some(note) = p

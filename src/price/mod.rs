@@ -648,6 +648,7 @@ impl PriceService {
             options: self.default_query_options(),
             reforge_ev,
             ange_safety: None,
+            sellability: None,
         };
         if hit.is_unique {
             estimate.ange_safety = compute_ange_safety(raw_text, &estimate);
@@ -1405,6 +1406,7 @@ impl PriceService {
             options,
             reforge_ev: None,
             ange_safety: None,
+            sellability: None,
         };
         // Compute Ange Safety even when `loading == true` whenever `est.ok && est.fair_ex > 0.0`
         // so rapid Dump Queue triage (`PriceCancelled`) never loses Safe Floor or Meta Sleeper alerts!
@@ -1551,6 +1553,7 @@ impl PriceService {
             options: clean_opts,
             reforge_ev: None,
             ange_safety: None,
+            sellability: None,
         }
     }
 
@@ -1598,6 +1601,7 @@ impl PriceService {
             options,
             reforge_ev: None,
             ange_safety: None,
+            sellability: None,
         }
     }
 
@@ -1785,6 +1789,7 @@ impl PriceService {
                         options: opts,
                         reforge_ev: None,
                         ange_safety: None,
+                        sellability: est.sellability,
                     };
                     estimate.ange_safety =
                         compute_ange_safety_with_features(raw_text, &target_features, &estimate);
@@ -1853,6 +1858,7 @@ impl PriceService {
                         options: opts,
                         reforge_ev: None,
                         ange_safety: None,
+                        sellability: None,
                     }
                 }
             }

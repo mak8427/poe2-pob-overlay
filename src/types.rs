@@ -540,6 +540,35 @@ pub struct AngeSafetyInfo {
     pub fixer_callout: Option<String>,
 }
 
+/// First-principles market-clearing & sellability metrics derived from surviving Trade2 listing
+/// ages (Renewal Theory), competing stat dominance (McFadden discrete choice), queue depth, and
+/// posted-price sale-hazard elasticity.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SellabilityInfo {
+    /// Median survival age (hours, uncapped) of active-front listings (`p <= patient_ex * 1.05`),
+    /// preferring binding Instant Buyouts when >= 3 exist.
+    pub front_median_age_hours: f64,
+    /// Number of active-front comps evaluated.
+    pub front_count: usize,
+    /// Number of active-front comps strictly stronger than the target at the same or lower price.
+    pub dominating_front_count: usize,
+    /// Share of active-front comps strictly stronger than the target (`0.0..=1.0`).
+    pub dominating_share: f64,
+    /// McFadden discrete-choice selection weight of target vs active-front comps (`1.0` = par).
+    pub choice_weight: f64,
+    /// Implied expected wait time (hours) to clear at `fair_ex`.
+    pub expected_sell_hours: f64,
+    /// Implied probability of selling within 24 hours at `fair_ex` (`0.0..=1.0`).
+    pub sell_prob_24h: f64,
+    /// Implied fast-clear ("steal") price in Exalted Orbs that brings expected sell time down
+    /// to ~12h (`P_24 ~ 86%`) via continuous posted-price hazard elasticity.
+    pub clear_price_ex: f64,
+    /// True when the continuous implied clearing price falls below PoE 2's practical ~1 Ex gear
+    /// trade friction while 24h sell odds are tiny (`< 15%`), leaving no viable undercut.
+    pub below_trade_friction: bool,
+}
+
 /// Single diagnostic finding from the live PoB 2 Build Doctor survivability & campaign audit.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DoctorFinding {
@@ -783,6 +812,8 @@ pub struct PriceEstimate {
     pub reforge_ev: Option<ReforgeEvInfo>,
     #[serde(default)]
     pub ange_safety: Option<AngeSafetyInfo>,
+    #[serde(default)]
+    pub sellability: Option<SellabilityInfo>,
 }
 
 impl PriceEstimate {

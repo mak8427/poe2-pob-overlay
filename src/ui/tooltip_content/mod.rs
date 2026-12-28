@@ -2359,6 +2359,80 @@ mod tests {
         assert!(red.badge.as_deref().unwrap_or("").contains("Barren Market"));
         assert!(red.sections.iter().any(|s| s.body.contains("Barren market")));
 
+        // Orange: stalled asking floor at real mid-tier value (actionable Fast-Clear steal price)
+        let stalled_sell = SellabilityInfo {
+            front_median_age_hours: 168.0,
+            front_count: 14,
+            dominating_front_count: 5,
+            dominating_share: 0.36,
+            choice_weight: 0.65,
+            expected_sell_hours: 380.0,
+            sell_prob_24h: 0.06,
+            clear_price_ex: 9.2,
+            below_trade_friction: false,
+        };
+        let orange = explain_price_pill(
+            &mk(PriceEstimate {
+                ok: true,
+                source: "trade2-comps".into(),
+                divine_ex_rate: 345.0,
+                quick_sell_ex: 18.0,
+                fair_ex: 20.0,
+                patient_ex: 24.0,
+                confidence: "HIGH".into(),
+                confidence_pct: 84,
+                comp_count: 14,
+                instant_count: 11,
+                in_person_count: 3,
+                total_matches: 180,
+                sellability: Some(stalled_sell.clone()),
+                ..Default::default()
+            }),
+            false,
+        );
+        assert_clean_tooltip("price_pill_orange_stalled", &orange);
+        assert!(orange.badge.as_deref().unwrap_or("").contains("Stalled"));
+        assert!(orange.sections.iter().any(|s| s.body.contains("Fast-Clear")));
+        let strip_orange = explain_sellability_strip(&stalled_sell, 20.0, 180, 345.0);
+        assert_clean_tooltip("sellability_strip_stalled", &strip_orange);
+
+        // Red: dominated 1 Ex dump floor below trade friction (Almost Unsellable -> Vendor)
+        let dead_sell = SellabilityInfo {
+            front_median_age_hours: 240.0,
+            front_count: 20,
+            dominating_front_count: 16,
+            dominating_share: 0.80,
+            choice_weight: 0.20,
+            expected_sell_hours: 3200.0,
+            sell_prob_24h: 0.007,
+            clear_price_ex: 0.28,
+            below_trade_friction: true,
+        };
+        let dead_floor = explain_price_pill(
+            &mk(PriceEstimate {
+                ok: true,
+                source: "trade2-comps".into(),
+                divine_ex_rate: 345.0,
+                quick_sell_ex: 0.95,
+                fair_ex: 1.0,
+                patient_ex: 1.1,
+                confidence: "HIGH".into(),
+                confidence_pct: 94,
+                comp_count: 20,
+                instant_count: 15,
+                in_person_count: 5,
+                total_matches: 10_000,
+                sellability: Some(dead_sell.clone()),
+                ..Default::default()
+            }),
+            false,
+        );
+        assert_clean_tooltip("price_pill_dead_floor", &dead_floor);
+        assert!(dead_floor.badge.as_deref().unwrap_or("").contains("Almost Unsellable"));
+        assert!(dead_floor.note.as_deref().unwrap_or("").contains("vendor"));
+        let strip_dead = explain_sellability_strip(&dead_sell, 1.0, 10_000, 345.0);
+        assert_clean_tooltip("sellability_strip_dead", &strip_dead);
+
         // Red: no live match at all
         let miss = explain_price_pill(
             &mk(PriceEstimate {

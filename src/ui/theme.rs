@@ -899,6 +899,26 @@ fn write_t3_css(css: &mut String) {
     color: #96d6a4;
     border-color: rgba(122, 199, 139, 0.42);
 }}
+.price-sellability-strip.sell-dead {{
+    background-color: rgba(217, 117, 117, 0.11);
+    border: 1px solid rgba(217, 117, 117, 0.26);
+    border-left: 2px solid #d97575;
+    border-radius: 5px;
+    padding: 5px 8px;
+}}
+.price-sellability-strip.sell-dead .price-sellability-text {{
+    color: #eab3b3;
+}}
+.price-sellability-strip.sell-stalled {{
+    background-color: rgba(232, 145, 74, 0.11);
+    border: 1px solid rgba(232, 145, 74, 0.28);
+    border-left: 2px solid #e8914a;
+    border-radius: 5px;
+    padding: 5px 8px;
+}}
+.price-sellability-strip.sell-stalled .price-sellability-text {{
+    color: #f0c29a;
+}}
 .hist-card {{
     background-color: #15161a;
     border: 1px solid rgba(226, 228, 233, 0.08);
@@ -1881,6 +1901,24 @@ window {{
     font-size: 11px;
     font-weight: 700;
     color: #e6cc80;
+}}
+.price-sellability-strip {{
+    border-radius: 4px;
+    padding: 4px 8px;
+    margin-top: 2px;
+}}
+.price-sellability-strip.sell-dead {{
+    border-left: 2px solid #d97575;
+    background-color: rgba(217, 117, 117, 0.12);
+}}
+.price-sellability-strip.sell-stalled {{
+    border-left: 2px solid #e8914a;
+    background-color: rgba(232, 145, 74, 0.12);
+}}
+.price-sellability-text {{
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #ecd2b0;
 }}
 
 /* ── Price Distribution Histogram ── */

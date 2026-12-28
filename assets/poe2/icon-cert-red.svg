@@ -1,13 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
-  <!-- Price certainty low sigil: low-fatigue muted coral-crimson triangle with alert mark -->
+  <!-- Price certainty dead/barren sigil: muted coral-crimson triangle with cross mark -->
   <defs>
     <linearGradient id="certRed" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ee9393"/>
-      <stop offset="1" stop-color="#b64f4f"/>
+      <stop offset="0" stop-color="#ef8282"/>
+      <stop offset="1" stop-color="#b63e3e"/>
     </linearGradient>
   </defs>
-  <path d="M8 1.6 L14.5 13.6 Q14.8 14.2 14.1 14.2 L1.9 14.2 Q1.2 14.2 1.5 13.6 Z" fill="#301517" stroke="url(#certRed)" stroke-width="1.25" stroke-linejoin="round"/>
-  <path d="M7.3 5.7 L8.7 5.7 L8.4 9.85 L7.6 9.85 Z" fill="#f2a2a2"/>
-  <circle cx="8" cy="11.7" r="0.9" fill="#f2a2a2"/>
+  <path d="M8 1.6 L14.5 13.6 Q14.8 14.2 14.1 14.2 L1.9 14.2 Q1.2 14.2 1.5 13.6 Z" fill="#321315" stroke="url(#certRed)" stroke-width="1.25" stroke-linejoin="round"/>
+  <path d="M5.9 7.3 L10.1 11.5 M10.1 7.3 L5.9 11.5" fill="none" stroke="#f29292" stroke-width="1.45" stroke-linecap="round"/>
 </svg>

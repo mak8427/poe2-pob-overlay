@@ -9,8 +9,8 @@ use crate::types::{
     ComparisonResult, GuideItemMatch, GuideProgress, PriceEstimate, SlotEvaluation,
 };
 use crate::ui::assets::{
-    ICON_CERT_GREEN, ICON_CERT_RED, ICON_CERT_YELLOW, ICON_PRICE, header_endcaps, plate_variant,
-    set_currency_orb, set_icon,
+    ICON_CERT_GREEN, ICON_CERT_ORANGE, ICON_CERT_RED, ICON_CERT_YELLOW, ICON_PRICE, header_endcaps,
+    plate_variant, set_currency_orb, set_icon,
 };
 use crate::ui::craft_tab::{build_craft_body, compute_expanded_scroll_max_height};
 use crate::ui::format::{
@@ -1121,8 +1121,9 @@ impl OverlayUi {
 
         let cert_icon = |level: PriceCertainty| match level {
             PriceCertainty::High => ICON_CERT_GREEN,
-            PriceCertainty::Medium => ICON_CERT_YELLOW,
-            PriceCertainty::Low => ICON_CERT_RED,
+            PriceCertainty::Moderate => ICON_CERT_YELLOW,
+            PriceCertainty::Weak => ICON_CERT_ORANGE,
+            PriceCertainty::Dead => ICON_CERT_RED,
         };
 
         if p.loading {

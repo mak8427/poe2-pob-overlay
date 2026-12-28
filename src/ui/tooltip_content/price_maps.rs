@@ -3,11 +3,11 @@
 use super::{RichTooltip, explain_modifier_line};
 use crate::types::{
     ComparableListing, ComparisonResult, PriceBucket, PriceEstimate, PriceFilterSpec,
-    WaystoneModRisk, WaystoneReport,
+    SellabilityInfo, WaystoneModRisk, WaystoneReport,
 };
 use crate::ui::format::{
     MarketLiquidity, PriceCertainty, classify_price_certainty, format_age_hours, format_price_ex,
-    format_price_range,
+    format_price_range, format_wait_hours,
 };
 
 pub(crate) fn explain_waystone_kpi(kpi_label: &str, ws: &WaystoneReport) -> RichTooltip {
@@ -597,7 +597,9 @@ pub(crate) fn explain_price_pill(res: &ComparisonResult, is_sell: bool) -> RichT
             }
         }
 
-        if let Some(age_h) = cert.median_age_hours {
+        if p.sellability.is_none()
+            && let Some(age_h) = cert.median_age_hours
+        {
             let age_str = format_age_hours(age_h);
             if age_h >= 72.0 {
                 signals.push(format!(
@@ -737,17 +739,28 @@ pub(crate) fn explain_price_pill(res: &ComparisonResult, is_sell: bool) -> RichT
     }
 
     let is_offline = p.source == crate::price::SOURCE_OFFLINE_MODEL;
+    let sell_info = p.sellability.as_ref();
     let title = if is_sell {
         format!("SELL! Worth {tilde}{fair}")
     } else if is_offline {
         format!("Offline Estimate: ~{fair}")
+    } else if sell_info.is_some_and(|s| s.below_trade_friction) {
+        format!("Asking Floor: {tilde}{fair} (Low Demand)")
     } else if cert.level == PriceCertainty::High {
         format!("Fair Value: {tilde}{fair}")
     } else {
         format!("Estimated Value: {tilde}{fair}")
     };
 
-    let badge = if p.confidence_pct > 0 && cert.liquidity != MarketLiquidity::LeagueIndex {
+    let badge = if let Some(s) = sell_info.filter(|s| s.below_trade_friction || s.sell_prob_24h < 0.25)
+    {
+        let p24 = (s.sell_prob_24h * 100.0).round() as u32;
+        if p24 < 1 {
+            format!("{} · <1% / 24h", cert.badge_label)
+        } else {
+            format!("{} · ~{p24}% / 24h", cert.badge_label)
+        }
+    } else if p.confidence_pct > 0 && cert.liquidity != MarketLiquidity::LeagueIndex {
         format!("{} · {}%", cert.badge_label, p.confidence_pct)
     } else {
         cert.badge_label.to_string()
@@ -755,16 +768,21 @@ pub(crate) fn explain_price_pill(res: &ComparisonResult, is_sell: bool) -> RichT
 
     let summary = if is_sell {
         "Downgrade for your build, yet its market value clears your [[sell_callout|SELL! threshold]]: list it instead of vendoring."
+    } else if sell_info.is_some_and(|s| s.below_trade_friction) {
+        "Surviving listings sit unsold with stronger comps at the same floor, pushing real clearing value below PoE 2's 1 Ex gear trade friction."
     } else {
         match cert.level {
             PriceCertainty::High => {
-                "High-certainty [[fair_value|Fair Value]] backed by strong market consensus. Click to open the Price tab."
+                "High-certainty [[fair_value|Fair Value]] backed by strong, liquid market consensus. Click to open the Price tab."
             }
-            PriceCertainty::Medium => {
-                "Moderate pricing uncertainty: check the [[price_spread|IQR range]] and market signals below before listing."
+            PriceCertainty::Moderate => {
+                "Real tradeable item with moderate uncertainty: check the [[price_spread|IQR range]] and market signals below before listing."
             }
-            PriceCertainty::Low => {
-                "High pricing uncertainty: thin or barren supply, wide spread, or heavy noise makes one number unreliable."
+            PriceCertainty::Weak => {
+                "Stalled, dominated, or noisy asking floor: listing at asking price will sit unsold unless you undercut toward Fast-Clear."
+            }
+            PriceCertainty::Dead => {
+                "Barren or unsellable market: almost zero active clearing demand makes this unreliable or not worth listing."
             }
         }
     };
@@ -783,6 +801,51 @@ pub(crate) fn explain_price_pill(res: &ComparisonResult, is_sell: bool) -> RichT
         tip = tip.section("IQR Price Range", iqr);
     }
 
+    if let Some(s) = sell_info {
+        let mut s_lines = Vec::new();
+        let p24 = (s.sell_prob_24h * 100.0).round() as u32;
+        let wait = format_wait_hours(s.expected_sell_hours);
+        let floor_age = format_age_hours(s.front_median_age_hours);
+        if s.sell_prob_24h >= 0.65 {
+            s_lines.push(format!(
+                "✓ **Liquid (~{p24}% in 24h · {wait} wait):** active floor comps turn over fast (median age {floor_age})."
+            ));
+        } else if s.sell_prob_24h >= 0.25 {
+            s_lines.push(format!(
+                "⏳ **Moderate turnover (~{p24}% in 24h · {wait} wait):** front listings sit around {floor_age}."
+            ));
+        } else {
+            let p24_txt = if p24 < 1 {
+                "<1%".to_string()
+            } else {
+                format!("~{p24}%")
+            };
+            s_lines.push(format!(
+                "✕ **Stalled asking floor ({p24_txt} in 24h · {wait} wait):** front listings sit unsold for {floor_age}."
+            ));
+        }
+
+        if s.dominating_front_count > 0 && s.dominating_share >= 0.25 {
+            let dom_pct = (s.dominating_share * 100.0).round() as u32;
+            s_lines.push(format!(
+                "⚠ **Stronger comps ahead:** **{}/{}** floor listings ({dom_pct}%) beat your rolls at the same or lower price.",
+                s.dominating_front_count, s.front_count
+            ));
+        }
+
+        let clear_str = format_price_ex(s.clear_price_ex, p.divine_ex_rate);
+        if s.below_trade_friction {
+            s_lines.push(format!(
+                "✕ **Implied fast-sell value (~{clear_str}):** below 1 Ex gear trade friction, so buyers will not bother purchasing."
+            ));
+        } else if s.clear_price_ex < p.fair_ex * 0.88 {
+            s_lines.push(format!(
+                "✦ **Fast-Clear ('Steal') Price: ~{clear_str}** to clear within ~12–24h instead of waiting {wait}."
+            ));
+        }
+        tip = tip.section("Sellability & Clearing Speed", s_lines.join("\n"));
+    }
+
     let signals = build_signal_lines(p);
     if !signals.is_empty() {
         tip = tip.section("Market & Uncertainty Signals", signals.join("\n"));
@@ -794,22 +857,101 @@ pub(crate) fn explain_price_pill(res: &ComparisonResult, is_sell: bool) -> RichT
 
     let note = if is_offline && let Some(err) = p.error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         format!("⚠ {err}")
+    } else if let Some(s) = sell_info.filter(|s| s.below_trade_friction) {
+        let clear_str = format_price_ex(s.clear_price_ex, p.divine_ex_rate);
+        format!(
+            "✕ Realistic clearing value (~{clear_str}) sits below trade friction: vendor or disenchant instead of wasting a stash slot."
+        )
+    } else if let Some(s) = sell_info.filter(|s| s.sell_prob_24h < 0.20 && s.clear_price_ex < p.fair_ex * 0.88) {
+        let clear_str = format_price_ex(s.clear_price_ex, p.divine_ex_rate);
+        format!(
+            "⚠ Asking pool is stalled. List near ~{clear_str} as a fast-clear steal, or expect a multi-day wait."
+        )
     } else {
         match cert.level {
             PriceCertainty::High => format!(
-                "✓ Strong market agreement. Safe to list near **{fair}**, or click to inspect comps."
+                "✓ Strong liquid consensus. Safe to list near **{fair}**, or click to inspect comps."
             ),
-            PriceCertainty::Medium => {
-                "⚠ Moderate uncertainty. Click to check Top Comps and filters before setting a buyout."
+            PriceCertainty::Moderate => {
+                "⚠ Normal tradeable item with moderate spread or niche supply. Click to inspect comps before listing."
                     .to_string()
             }
-            PriceCertainty::Low => {
-                "✕ Barren or highly uncertain market. Start high near Patient Price or click **Trade** to check live offers."
+            PriceCertainty::Weak => {
+                "⚠ High asking noise or slow turnover. Inspect Top Comps and undercut stalled sellers if you want fast currency."
+                    .to_string()
+            }
+            PriceCertainty::Dead => {
+                "✕ Barren market with too few live offers. Start high near Patient Price or click **Trade** to check manually."
                     .to_string()
             }
         }
     };
     tip.note(note)
+}
+
+pub(crate) fn explain_sellability_strip(
+    s: &SellabilityInfo,
+    fair_ex: f64,
+    total_matches: u64,
+    div_rate: f64,
+) -> RichTooltip {
+    let fair = format_price_ex(fair_ex, div_rate);
+    let clear = format_price_ex(s.clear_price_ex, div_rate);
+    let wait = format_wait_hours(s.expected_sell_hours);
+    let floor_age = format_age_hours(s.front_median_age_hours);
+    let p24 = (s.sell_prob_24h * 100.0).round() as u32;
+    let p24_txt = if p24 < 1 {
+        "<1%".to_string()
+    } else {
+        format!("~{p24}%")
+    };
+
+    let (title, badge, summary, note) = if s.below_trade_friction {
+        (
+            "Almost Unsellable Floor",
+            format!("{p24_txt} / 24h · Vendor"),
+            format!(
+                "Live listings ask **{fair}**, but unsold ages and stronger comps push true fast-sell value to **~{clear}**, below PoE 2's 1 Ex gear trade friction."
+            ),
+            "✕ Better rolls sit unsold ahead of this item at the same floor: vendor or disenchant instead of burning a stash slot.".to_string(),
+        )
+    } else {
+        (
+            "Stalled Asking Floor · Fast-Clear Price",
+            format!("Steal ~{clear}"),
+            format!(
+                "Surviving comps ask **{fair}** but sit unsold for **{floor_age}** ({p24_txt} 24h clear odds, est. **{wait}** wait)."
+            ),
+            format!(
+                "✦ List near **~{clear}** to clear within ~12–24h, or hold near **{fair}** if you do not mind waiting {wait}."
+            ),
+        )
+    };
+
+    let mut reasoning = vec![format!(
+        "⏳ **Surviving floor age:** median **{floor_age}** unsold across active front listings (Renewal Theory clear rate: **{p24_txt}** in 24h)."
+    )];
+    if s.dominating_front_count > 0 {
+        let dom_pct = (s.dominating_share * 100.0).round() as u32;
+        reasoning.push(format!(
+            "⚠ **Competing roll quality:** **{}/{}** floor comps ({dom_pct}%) have stronger stats at the same or lower price.",
+            s.dominating_front_count, s.front_count
+        ));
+    }
+    if total_matches > s.front_count as u64 {
+        reasoning.push(format!(
+            "◈ **Supply queue depth:** **{total_matches}** matching listings compete for buyers in this search."
+        ));
+    }
+    reasoning.push(format!(
+        "✦ **Implied 12h clearing value:** **~{clear}** (derived smoothly from survival hazard and posted-price elasticity)."
+    ));
+
+    RichTooltip::new(title, "pricing", summary)
+        .badge(badge)
+        .section("How Clearing Speed Is Derived", reasoning.join("\n"))
+        .note(note)
+        .keywords(&["fair_value", "quick_sell", "instant_buyout", "confidence"])
 }
 
 pub(crate) fn explain_ange_safety(

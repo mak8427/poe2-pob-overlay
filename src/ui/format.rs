@@ -294,15 +294,25 @@ pub(crate) fn is_offline_estimate(p: &PriceEstimate) -> bool {
     p.ok && p.source == crate::price::SOURCE_OFFLINE_MODEL
 }
 
-/// Traffic-light price certainty tier shown as a crisp triangle icon inside the header Price Pill.
+/// 4-tier price certainty & sellability scale shown as a crisp colored triangle inside the
+/// header Price Pill:
+/// - **Green (`High`)**: solid, liquid consensus (or stable league index).
+/// - **Yellow (`Moderate`)**: normal tradeable item with moderate spread, thin supply, offline
+///   estimate, or slightly slower turnover.
+/// - **Orange (`Weak`)**: stalled/dominated asking floor needing a fast-clear undercut, very
+///   wide 3×+ spread, heavy price-fixer noise, mostly AFK sellers, or low confidence.
+/// - **Red (`Dead`)**: almost unsellable (implied clearing value drops below PoE 2 trade friction
+///   with tiny 24h sell odds) or barren market (0–2 live offers / no match).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PriceCertainty {
-    /// Green: solid live consensus or standardized league index.
+    /// Green (`✓`): solid live consensus or standardized league index.
     High,
-    /// Yellow: moderate uncertainty (thin supply, wider spread, offline estimate, relaxed filters, or volatility).
-    Medium,
-    /// Red: high uncertainty or barren market (0–2 live offers, 3×+ wide IQR, heavy manipulation, or low-conf guess).
-    Low,
+    /// Yellow (`~`): real tradeable item with moderate uncertainty (thin supply, mild spread, offline est, or slower niche turnover).
+    Moderate,
+    /// Orange (`!`): stalled/dominated asking floor (needs fast-clear undercut), 3×+ spread, heavy fixer bait, or low confidence.
+    Weak,
+    /// Red (`✕`): almost unsellable floor (below trade friction) or barren market (0–2 live offers / no match).
+    Dead,
 }
 
 /// Liquidity / depth classification of the market behind a price quote.
@@ -360,7 +370,7 @@ pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyRepor
 
     if !p.ok {
         return PriceCertaintyReport {
-            level: PriceCertainty::Low,
+            level: PriceCertainty::Dead,
             liquidity: MarketLiquidity::Barren,
             iqr_ratio: None,
             instant_share: None,
@@ -384,9 +394,9 @@ pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyRepor
         let huge_spread = iqr_ratio.is_some_and(|r| r >= 3.0);
         let low_conf = conf_upper == "LOW" || (p.confidence_pct > 0 && p.confidence_pct < 45);
         let (level, badge_label) = if huge_spread || low_conf {
-            (PriceCertainty::Low, "Uncertain · Offline")
+            (PriceCertainty::Weak, "Uncertain · Offline")
         } else {
-            (PriceCertainty::Medium, "Offline Estimate")
+            (PriceCertainty::Moderate, "Offline Estimate")
         };
         return PriceCertaintyReport {
             level,
@@ -405,7 +415,7 @@ pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyRepor
     if p.comp_count == 0 {
         if trend_abs >= 25.0 {
             return PriceCertaintyReport {
-                level: PriceCertainty::Medium,
+                level: PriceCertainty::Moderate,
                 liquidity: MarketLiquidity::LeagueIndex,
                 iqr_ratio,
                 instant_share: None,
@@ -491,37 +501,53 @@ pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyRepor
         .is_some_and(|s| !s.trim().is_empty());
     let is_meta_sleeper = p.ange_safety.as_ref().is_some_and(|a| a.is_meta_sleeper);
     let heavy_fixers = p.filtered_outliers >= 3 && outlier_share >= 0.35;
+    let sell = p.sellability.as_ref();
 
-    let (level, badge_label) = if liquidity == MarketLiquidity::Barren {
-        (PriceCertainty::Low, "Barren Market")
+    // 4-tier cascade:
+    //   Dead (Red)      -> almost unsellable (below trade friction) or barren (0–2 live offers)
+    //   Weak (Orange)   -> stalled/dominated asking floor needing a steal undercut, 3x+ IQR,
+    //                      heavy fixer bait, mostly AFK sellers, or low confidence
+    //   Moderate (Yel)  -> normal bought/tradeable gear with moderate spread, thin supply,
+    //                      widened search, slower niche turnover, volatility, or Meta Sleeper
+    //   High (Green)    -> solid, liquid consensus
+    let (level, badge_label) = if sell.is_some_and(|s| s.below_trade_friction) {
+        (PriceCertainty::Dead, "Almost Unsellable")
+    } else if liquidity == MarketLiquidity::Barren {
+        (PriceCertainty::Dead, "Barren Market")
+    } else if sell.is_some_and(|s| s.sell_prob_24h < 0.08 && s.dominating_share >= 0.45) {
+        (PriceCertainty::Weak, "Stalled · Dominated")
+    } else if sell.is_some_and(|s| s.sell_prob_24h < 0.20) {
+        (PriceCertainty::Weak, "Stalled Asking")
     } else if heavy_fixers {
-        (PriceCertainty::Low, "Heavy Fixer Bait")
+        (PriceCertainty::Weak, "Heavy Fixer Bait")
     } else if iqr_ratio.is_some_and(|r| r >= 3.0) {
-        (PriceCertainty::Low, "Very Wide Spread")
-    } else if conf_upper == "LOW" || (p.confidence_pct > 0 && p.confidence_pct < 45) {
-        (PriceCertainty::Low, "Low Certainty")
-    } else if liquidity == MarketLiquidity::Thin {
-        (PriceCertainty::Medium, "Thin Market")
-    } else if is_meta_sleeper {
-        (PriceCertainty::Medium, "Meta Sleeper")
-    } else if has_relaxation {
-        (PriceCertainty::Medium, "Widened Search")
-    } else if iqr_ratio.is_some_and(|r| r >= 1.75) {
-        (PriceCertainty::Medium, "Wide Spread")
-    } else if avg_similarity_pct.is_some_and(|s| s < 60) {
-        (PriceCertainty::Medium, "Loose Comps")
-    } else if median_age_hours.is_some_and(|h| h >= 72.0) {
-        (PriceCertainty::Medium, "Stale Market")
+        (PriceCertainty::Weak, "Very Wide Spread")
     } else if afk_share.is_some_and(|s| s >= 0.50) {
-        (PriceCertainty::Medium, "Mostly AFK")
+        (PriceCertainty::Weak, "Mostly AFK")
+    } else if conf_upper == "LOW" || (p.confidence_pct > 0 && p.confidence_pct < 45) {
+        (PriceCertainty::Weak, "Low Certainty")
+    } else if liquidity == MarketLiquidity::Thin {
+        (PriceCertainty::Moderate, "Thin Market")
+    } else if is_meta_sleeper {
+        (PriceCertainty::Moderate, "Meta Sleeper")
+    } else if has_relaxation {
+        (PriceCertainty::Moderate, "Widened Search")
+    } else if iqr_ratio.is_some_and(|r| r >= 1.85) {
+        (PriceCertainty::Moderate, "Wide Spread")
+    } else if avg_similarity_pct.is_some_and(|s| s < 60) {
+        (PriceCertainty::Moderate, "Loose Comps")
+    } else if sell.is_some_and(|s| s.sell_prob_24h < 0.45)
+        || (sell.is_none() && median_age_hours.is_some_and(|h| h >= 72.0))
+    {
+        (PriceCertainty::Moderate, "Slow Market")
     } else if instant_share.is_some_and(|s| s < 0.25) && p.comp_count >= 3 {
-        (PriceCertainty::Medium, "Few Instant Buyouts")
-    } else if p.filtered_outliers >= 2 {
-        (PriceCertainty::Medium, "Fixer Bait Filtered")
+        (PriceCertainty::Moderate, "Few Instant Buyouts")
+    } else if p.filtered_outliers >= 3 {
+        (PriceCertainty::Moderate, "Fixer Bait Filtered")
     } else if trend_abs >= 25.0 {
-        (PriceCertainty::Medium, "Volatile Market")
-    } else if conf_upper == "MEDIUM" || (p.confidence_pct > 0 && p.confidence_pct < 75) {
-        (PriceCertainty::Medium, "Moderate Certainty")
+        (PriceCertainty::Moderate, "Volatile Market")
+    } else if conf_upper == "MEDIUM" || (p.confidence_pct > 0 && p.confidence_pct < 70) {
+        (PriceCertainty::Moderate, "Moderate Certainty")
     } else {
         (PriceCertainty::High, "Solid Market")
     };
@@ -595,8 +621,17 @@ pub(crate) fn is_sell_callout_threshold(
     } else {
         30.0
     };
+    if p.sellability
+        .as_ref()
+        .is_some_and(|s| s.below_trade_friction)
+    {
+        return false;
+    }
     let effective_ex = if is_offline_estimate(p) {
         p.quick_sell_ex
+    } else if let Some(s) = p.sellability.as_ref().filter(|s| s.sell_prob_24h < 0.25) {
+        // Stalled asking pools must clear the SELL! threshold at their realistic clearing price.
+        s.clear_price_ex.min(p.fair_ex)
     } else {
         p.fair_ex
     };
@@ -631,6 +666,22 @@ pub(crate) fn format_age_hours(age_hours: f64) -> String {
         format!("{}h", age_hours.round().max(1.0) as u64)
     } else {
         format!("{}d", (age_hours / 24.0).round().max(1.0) as u64)
+    }
+}
+
+/// Human-friendly expected sell-wait duration (`<1h`, `~6h`, `~5d`, `30d+`).
+pub(crate) fn format_wait_hours(hours: f64) -> String {
+    if !hours.is_finite() || hours <= 0.0 {
+        return String::new();
+    }
+    if hours < 1.0 {
+        "<1h".to_string()
+    } else if hours < 48.0 {
+        format!("~{}h", hours.round().max(1.0) as u64)
+    } else if hours <= 720.0 {
+        format!("~{}d", (hours / 24.0).round().max(1.0) as u64)
+    } else {
+        "30d+".to_string()
     }
 }
 
@@ -1919,7 +1970,7 @@ mod tests {
             ..deep_tight.clone()
         };
         let c_thin = classify_price_certainty(&thin_market);
-        assert_eq!(c_thin.level, PriceCertainty::Medium);
+        assert_eq!(c_thin.level, PriceCertainty::Moderate);
         assert_eq!(c_thin.liquidity, MarketLiquidity::Thin);
         assert!(c_thin.needs_tilde);
         assert_eq!(format_price_pill_text(&thin_market, false), "~1.4 Ex");
@@ -1933,7 +1984,7 @@ mod tests {
             ..deep_tight.clone()
         };
         let c_barren = classify_price_certainty(&barren_market);
-        assert_eq!(c_barren.level, PriceCertainty::Low);
+        assert_eq!(c_barren.level, PriceCertainty::Dead);
         assert_eq!(c_barren.liquidity, MarketLiquidity::Barren);
         assert!(c_barren.needs_tilde);
 
@@ -1943,7 +1994,10 @@ mod tests {
             patient_ex: 40.0,
             ..deep_tight.clone()
         };
-        assert_eq!(classify_price_certainty(&wide_iqr).level, PriceCertainty::Low);
+        assert_eq!(
+            classify_price_certainty(&wide_iqr).level,
+            PriceCertainty::Weak
+        );
 
         let cartel_hit = PriceEstimate {
             comp_count: 6,
@@ -1952,7 +2006,7 @@ mod tests {
         };
         assert_eq!(
             classify_price_certainty(&cartel_hit).level,
-            PriceCertainty::Low
+            PriceCertainty::Weak
         );
 
         let league_quote = PriceEstimate {
@@ -1968,7 +2022,7 @@ mod tests {
         assert!(!c_idx.needs_tilde);
         assert_eq!(format_price_pill_text(&league_quote, false), "1 Div");
 
-        // Stale multi-day listings downgrade an otherwise deep market to Medium
+        // Stale multi-day listings without sellability downgrade to Moderate (Yellow)
         let stale_market = PriceEstimate {
             comps: vec![
                 crate::types::ComparableListing {
@@ -1987,11 +2041,61 @@ mod tests {
             ..deep_tight.clone()
         };
         let c_stale = classify_price_certainty(&stale_market);
-        assert_eq!(c_stale.level, PriceCertainty::Medium);
-        assert_eq!(c_stale.badge_label, "Stale Market");
+        assert_eq!(c_stale.level, PriceCertainty::Moderate);
+        assert_eq!(c_stale.badge_label, "Slow Market");
         assert!(c_stale.needs_tilde);
 
-        // Loose comps (< 60% avg similarity) also flag Medium
+        // Stalled asking price on real 20 Ex item -> Weak (Orange), distinct from Yellow & Red!
+        let stalled_mid = PriceEstimate {
+            fair_ex: 20.0,
+            quick_sell_ex: 18.0,
+            patient_ex: 22.0,
+            sellability: Some(crate::types::SellabilityInfo {
+                front_median_age_hours: 168.0,
+                front_count: 12,
+                dominating_front_count: 4,
+                dominating_share: 0.33,
+                choice_weight: 0.7,
+                expected_sell_hours: 350.0,
+                sell_prob_24h: 0.06,
+                clear_price_ex: 9.5,
+                below_trade_friction: false,
+            }),
+            ..deep_tight.clone()
+        };
+        let c_stalled = classify_price_certainty(&stalled_mid);
+        assert_eq!(c_stalled.level, PriceCertainty::Weak);
+        assert_eq!(c_stalled.badge_label, "Stalled Asking");
+
+        // Dominated 1 Ex dump-tab floor below trade friction -> Dead (Red) & blocks SELL!
+        let dead_floor = PriceEstimate {
+            fair_ex: 1.0,
+            quick_sell_ex: 0.95,
+            patient_ex: 1.1,
+            sellability: Some(crate::types::SellabilityInfo {
+                front_median_age_hours: 240.0,
+                front_count: 20,
+                dominating_front_count: 16,
+                dominating_share: 0.80,
+                choice_weight: 0.2,
+                expected_sell_hours: 3000.0,
+                sell_prob_24h: 0.008,
+                clear_price_ex: 0.28,
+                below_trade_friction: true,
+            }),
+            ..deep_tight.clone()
+        };
+        let c_dead = classify_price_certainty(&dead_floor);
+        assert_eq!(c_dead.level, PriceCertainty::Dead);
+        assert_eq!(c_dead.badge_label, "Almost Unsellable");
+        assert!(!is_sell_callout_threshold(
+            false,
+            Some("bad"),
+            &dead_floor,
+            0.5
+        ));
+
+        // Loose comps (< 60% avg similarity) also flag Moderate (Yellow)
         let loose_market = PriceEstimate {
             comps: vec![crate::types::ComparableListing {
                 similarity_pct: 52,
@@ -2002,7 +2106,7 @@ mod tests {
             ..deep_tight
         };
         let c_loose = classify_price_certainty(&loose_market);
-        assert_eq!(c_loose.level, PriceCertainty::Medium);
+        assert_eq!(c_loose.level, PriceCertainty::Moderate);
         assert_eq!(c_loose.badge_label, "Loose Comps");
     }
 
