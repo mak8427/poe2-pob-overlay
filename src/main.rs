@@ -24,6 +24,9 @@ mod tests;
 #[cfg(test)]
 mod golden_tests;
 
+#[cfg(test)]
+mod characterization_tests;
+
 pub(crate) use daemon::{
     attach_sell_policy, default_price_options, reload_config_and_notify_ui,
     resolve_active_league, resolve_league_with_hint, spawn_background_guide_fetch,
