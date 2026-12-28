@@ -425,6 +425,8 @@ pub struct ItemFeatures {
     pub base_type: String,
     pub is_unique: bool,
     pub ilvl: i64,
+    #[serde(default)]
+    pub req_lvl: i64,
     pub corrupted: bool,
     #[serde(default)]
     pub mirrored: bool,
@@ -639,6 +641,18 @@ impl ItemFeatures {
                             feat.ilvl = v.round() as i64;
                         }
                         continue;
+                    } else if prop_key.eq_ignore_ascii_case("requires")
+                        || prop_key.eq_ignore_ascii_case("requirements")
+                    {
+                        if let Some(lv) = parse_inline_req_level(rest) {
+                            feat.req_lvl = lv;
+                        }
+                        continue;
+                    } else if prop_key.eq_ignore_ascii_case("level") {
+                        if let Some(v) = parse_leading_number(rest) {
+                            feat.req_lvl = v.round() as i64;
+                        }
+                        continue;
                     } else if prop_key.eq_ignore_ascii_case("sockets") {
                         // Count ONLY 'S' (rune/soul core) and 'A' (abyssal/augment) tokens;
                         // ignore 'J' jewel sockets (matching `pob::item_parse`).
@@ -693,6 +707,14 @@ impl ItemFeatures {
                         }
                         continue;
                     }
+                }
+
+                if starts_with_ascii_ci(line, "requires ") {
+                    let rest = &line["requires ".len()..];
+                    if let Some(lv) = parse_inline_req_level(rest) {
+                        feat.req_lvl = lv;
+                    }
+                    continue;
                 }
 
                 if in_flavor_or_note || is_property_line(line) || line == hdr_name || line == hdr_base
@@ -920,6 +942,26 @@ impl ItemFeatures {
                     && let Some(v) = parse_leading_number(first_val)
                 {
                     aps = v;
+                }
+            }
+        }
+
+        if let Some(reqs) = item.get("requirements").and_then(Value::as_array) {
+            for r in reqs {
+                let r_name = r.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                if r_name.eq_ignore_ascii_case("level") {
+                    if let Some(first_val) = r
+                        .get("values")
+                        .and_then(Value::as_array)
+                        .and_then(|v| v.first())
+                        .and_then(Value::as_array)
+                        .and_then(|p| p.first())
+                        .and_then(Value::as_str)
+                        && let Some(lv) = parse_leading_number(first_val)
+                    {
+                        feat.req_lvl = lv.round() as i64;
+                    }
+                    break;
                 }
             }
         }
@@ -1153,6 +1195,17 @@ impl ItemFeatures {
         let mut bracket_buf = String::new();
         let mut clean_buf = String::new();
         let mut low_buf = String::new();
+
+        for req in &item.requirements {
+            if req.name.trim().eq_ignore_ascii_case("level") {
+                if let Some(first_val) = req.values.first().map(|v| v.0.as_str())
+                    && let Some(lv) = parse_leading_number(first_val)
+                {
+                    feat.req_lvl = lv.round() as i64;
+                }
+                break;
+            }
+        }
 
         for prop in &item.properties {
             let raw_name = prop.name.trim();
@@ -4240,7 +4293,29 @@ fn extract_trade_json_category(item: &Value, fallback_category: &str) -> String 
     fb
 }
 
-pub(crate) fn parse_leading_number(s: &str) -> Option<f64> {
+pub(crate) fn parse_inline_req_level(rest: &str) -> Option<i64> {
+    for part in rest.split(',') {
+        let p = part.trim();
+        let mut saw_level = false;
+        for tok in p.split(|c: char| c.is_whitespace() || matches!(c, ':' | '(' | ')')) {
+            if tok.is_empty() {
+                continue;
+            }
+            if tok.eq_ignore_ascii_case("level") {
+                saw_level = true;
+                continue;
+            }
+            if saw_level
+                && let Some(v) = parse_leading_number(tok)
+            {
+                return Some(v.round() as i64);
+            }
+        }
+    }
+    None
+}
+
+fn parse_leading_number(s: &str) -> Option<f64> {
     let t = s.trim_start().trim_start_matches('+');
     let mut end = 0;
     let bytes = t.as_bytes();

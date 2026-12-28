@@ -508,7 +508,7 @@ impl Default for PriceConfig {
             enabled: true,
             auto_price_rares: true,
             rare_debounce_ms: 900,
-            default_min_roll_ratio: 0.75,
+            default_min_roll_ratio: 0.85,
             instant_only_default: false,
             same_base_default: false,
             match_corrupted_default: false,
@@ -1528,7 +1528,7 @@ mod tests {
         assert!(def.enabled);
         assert!(def.auto_price_rares);
         assert_eq!(def.rare_debounce_ms, 900);
-        assert!((def.default_min_roll_ratio - 0.75).abs() < 1e-9);
+        assert!((def.default_min_roll_ratio - 0.85).abs() < 1e-9);
         assert!(!def.instant_only_default);
         assert!(!def.same_base_default);
         assert!(!def.match_corrupted_default);

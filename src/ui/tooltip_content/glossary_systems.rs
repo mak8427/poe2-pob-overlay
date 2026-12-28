@@ -260,11 +260,11 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
     },
     GlossaryEntry {
         key: "roll_floor",
-        label: "Roll Floor (65% / 75% / 85%)",
+        label: "Roll Floor (75% / 85% / 95%)",
         category: "pricing",
         summary: "Sets the minimum stat percentage comparable Trade2 listings must match relative to your rolls.",
-        in_practice: "• Default **75%** searches for comps holding at least **75%** of each checked stat.\n✓ Drop to **65%** when too few comps match on niche multi-mod rares.\n✦ Raise to **85%** when your [[roll_pct|rolls]] sit near top [[mod_tier|T1]] caps.",
-        note: Some("Tighten to **85%** on near-max **T1** gear so weak rolls do not drag prices down."),
+        in_practice: "• Default **85%** searches tightly for comps holding at least **85%** of each checked stat.\n✓ Drop to **75%** when too few comps match on niche multi-mod rares.\n✦ Raise to **95%** when your [[roll_pct|rolls]] sit near top [[mod_tier|T1]] caps.",
+        note: Some("Tighten to **95%** on near-max **T1** gear so weak rolls do not drag prices down."),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {

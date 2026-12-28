@@ -306,7 +306,7 @@ pub(crate) fn explain_price_error(err: &str) -> RichTooltip {
     } else {
         (
             "No Match",
-            "⚠ No live listing matched every active filter at once.\n• Click **Edit all**, uncheck **1–2** niche mods, or lower [[roll_floor|Roll]] to **65%**.\n• Turn off [[same_base]] for rares, then click **Retry** or **Trade**.",
+            "⚠ No live listing matched every active filter at once.\n• Click **Edit all**, uncheck **1–2** niche mods, or lower [[roll_floor|Roll]] to **75%**.\n• Turn off [[same_base]] for rares, then click **Retry** or **Trade**.",
         )
     };
     RichTooltip::new("Why Pricing Missed", "pricing", summary)
@@ -346,6 +346,36 @@ pub(crate) fn explain_waystone_mod(m: &WaystoneModRisk) -> RichTooltip {
 }
 
 pub(crate) fn explain_price_filter_row(spec: &PriceFilterSpec, slot_hint: Option<&str>) -> RichTooltip {
+    if spec.id == "req.lvl_max" {
+        let cap_txt = spec
+            .min_value
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| format!("{:.0}", v.round()))
+            .unwrap_or_else(|| "any".to_string());
+        let state = if spec.enabled {
+            format!(
+                "✓ Active in PoE 2 Trade search: caps comparable listings to **Requires Level ≤ {cap_txt}**.\n• Stops Lv 65+ endgame dump-tab gear from polluting leveling item prices."
+            )
+        } else {
+            "• Disabled in PoE 2 Trade search (any character level).\n• Check the box or enter a level cap to restrict comparables to your level bracket.".to_string()
+        };
+        let mut tip = RichTooltip::new(
+            "Max Required Character Level",
+            "pricing",
+            "Limits Trade2 comparables to items equipable at or below this character level.",
+        )
+        .badge(format!("Req Lv ≤ {cap_txt}"))
+        .section("Trade Search Filter", state)
+        .keywords(&["fair_value", "confidence"]);
+        if spec.item_value.is_finite() && spec.item_value > 0.0 {
+            tip = tip.note(format!(
+                "◈ Your item requires **Level {:.0}**. Leveling items auto-cap to **+4 levels** (up to Lv 64) so high-level endgame gear cannot distort the price.",
+                spec.item_value
+            ));
+        }
+        return tip;
+    }
+
     let mut tip = explain_modifier_line(&spec.label, None, None, None, None, slot_hint);
     let state_desc = match (spec.enabled, spec.min_value) {
         (true, Some(mv)) if mv.is_finite() && mv >= 0.0 => format!(
@@ -357,7 +387,7 @@ pub(crate) fn explain_price_filter_row(spec: &PriceFilterSpec, slot_hint: Option
     tip = tip.section("Trade Search Filter", state_desc);
     if spec.item_value.is_finite() && spec.item_value > 0.0 {
         tip = tip.note(format!(
-            "◈ Your item rolled **{:.1}**. Use [[roll_floor|Roll 65% / 75% / 85%]] below to scale all minimums together.",
+            "◈ Your item rolled **{:.1}**. Use [[roll_floor|Roll 75% / 85% / 95%]] below to scale all minimums together.",
             spec.item_value
         ));
     }
@@ -627,9 +657,13 @@ pub(crate) fn explain_price_pill(res: &ComparisonResult, is_sell: bool) -> RichT
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            signals.push(format!(
-                "⚠ **Scarce exact matches:** widened search ({rel})."
-            ));
+            if rel.starts_with("Auto-tightened") {
+                signals.push(format!("✓ **Tightened search:** {rel}."));
+            } else {
+                signals.push(format!(
+                    "⚠ **Scarce exact matches:** widened search ({rel})."
+                ));
+            }
         }
 
         if p.filtered_outliers > 0 {

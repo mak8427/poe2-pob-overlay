@@ -759,7 +759,7 @@ impl Default for PriceQueryOptions {
             same_base: false,
             instant_only: false,
             match_corrupted: false,
-            min_roll_ratio: 0.75,
+            min_roll_ratio: 0.85,
             custom_filters: None,
         }
     }

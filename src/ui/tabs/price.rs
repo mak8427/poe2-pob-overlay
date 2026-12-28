@@ -62,7 +62,7 @@ impl PriceDraft {
             {
                 p.options.min_roll_ratio
             } else {
-                0.75
+                0.85
             },
         }
     }
@@ -176,12 +176,18 @@ pub(super) fn format_min_entry_value(min_value: Option<f64>) -> String {
     }
 }
 
+fn is_upper_bound_filter(id: &str) -> bool {
+    id == "req.lvl_max" || id == "type.ilvl_max" || id.ends_with("#max")
+}
+
 pub(super) fn format_item_roll_suffix(spec: &PriceFilterSpec) -> Option<String> {
     if !spec.item_value.is_finite() || spec.item_value <= 0.0 {
         return None;
     }
     let num = format_filter_number(spec.item_value);
-    if spec.label.contains('%') {
+    if spec.id == "req.lvl_max" {
+        Some(format!("(Lv {num})"))
+    } else if spec.label.contains('%') {
         Some(format!("({num}%)"))
     } else {
         Some(format!("({num})"))
@@ -253,6 +259,10 @@ pub(super) fn apply_roll_ratio_to_draft(draft: &mut PriceDraft, ratio: f64) -> V
     draft.filters_edited = true;
     let mut updates = Vec::new();
     for (fi, spec) in draft.filters.iter_mut().enumerate() {
+        // Keep Item Level and Character Level Cap intact when adjusting stat roll floor tolerance
+        if matches!(spec.id.as_str(), "type.ilvl" | "misc.ilvl" | "req.lvl_max") {
+            continue;
+        }
         if spec.min_value.is_some() && spec.item_value.is_finite() && spec.item_value > 0.0 {
             let scaled = scaled_min_value(spec.item_value, ratio);
             spec.min_value = Some(scaled);
@@ -387,9 +397,14 @@ fn trigger_reprice(
 
 fn format_filter_pill_label(f: &PriceFilterSpec) -> String {
     let mark = if f.enabled { "✓" } else { "○" };
+    let op = if is_upper_bound_filter(&f.id) {
+        "≤"
+    } else {
+        "≥"
+    };
     match f.min_value {
         Some(mv) if mv.is_finite() && mv > 0.0 => {
-            format!("{mark} {} ≥ {}", f.label, format_filter_number(mv))
+            format!("{mark} {} {op} {}", f.label, format_filter_number(mv))
         }
         _ => format!("{mark} {}", f.label),
     }
@@ -1264,20 +1279,36 @@ pub(crate) fn build_price_body(
         nl.set_xalign(0.0);
         nl.set_wrap(true);
         nl.set_max_width_chars(62);
+        let is_tightened = note.starts_with("Auto-tightened");
         tips.attach(
             &nl,
-            RichTooltip::new(
-                "Automatic Filter Relaxation",
-                "pricing",
-                "Widened your search slightly because strict filters returned too few live listings.",
-            )
-            .section(
-                "Applied Change",
-                format!(
-                    "◈ {note}\n• Edit any [[roll_floor|Roll Floor]] or filter below to lock a strict exact search.\n⚠ Fewer strict matches can lower [[confidence]]."
-                ),
-            )
-            .keywords(&["roll_floor", "confidence"]),
+            if is_tightened {
+                RichTooltip::new(
+                    "Automatic Search Tightening",
+                    "pricing",
+                    "Enabled extra strong item stats because the first strict search still returned 250+ broad listings.",
+                )
+                .section(
+                    "Applied Change",
+                    format!(
+                        "✓ {note}\n• Keeps comparables tightly matched to your item's full stat profile.\n• Click **Edit all** below to adjust any filter manually."
+                    ),
+                )
+                .keywords(&["roll_floor", "confidence"])
+            } else {
+                RichTooltip::new(
+                    "Automatic Iterative Relaxation",
+                    "pricing",
+                    "Started strict (matching every checked mod via AND) and stepped down only until enough live listings matched.",
+                )
+                .section(
+                    "Applied Change",
+                    format!(
+                        "◈ {note}\n• Edit any [[roll_floor|Roll Floor]] or filter below to lock a strict custom search.\n⚠ Fewer strict matches can lower [[confidence]]."
+                    ),
+                )
+                .keywords(&["roll_floor", "confidence"])
+            },
         );
         inner.append(&nl);
     }
@@ -1587,7 +1618,12 @@ pub(crate) fn build_price_body(
                     row.append(&roll_lbl);
                 }
 
-                let ge_lbl = Label::new(Some("≥"));
+                let op_txt = if is_upper_bound_filter(&spec.id) {
+                    "≤"
+                } else {
+                    "≥"
+                };
+                let ge_lbl = Label::new(Some(op_txt));
                 ge_lbl.add_css_class("filter-ge-lbl");
                 ge_lbl.set_valign(Align::Center);
                 row.append(&ge_lbl);
@@ -1753,7 +1789,7 @@ pub(crate) fn build_price_body(
             inner.append(&filter_list);
         }
 
-        // Compact option toggles row: Same Base · Instant Only · Corrupted · Roll 65%/75%/85%
+        // Compact option toggles row: Same Base · Instant Only · Corrupted · Roll 75%/85%/95%
         let opt_row = GtkBox::new(Orientation::Horizontal, 4);
         opt_row.add_css_class("price-opt-row");
 
@@ -1842,7 +1878,7 @@ pub(crate) fn build_price_body(
         tips.attach(&roll_lbl, explain_control("opt_roll", None));
         opt_row.append(&roll_lbl);
 
-        const ROLL_STEPS: [(f64, &str); 3] = [(0.65, "65%"), (0.75, "75%"), (0.85, "85%")];
+        const ROLL_STEPS: [(f64, &str); 3] = [(0.75, "75%"), (0.85, "85%"), (0.95, "95%")];
         let init_ratio = draft_snap.min_roll_ratio;
         let active_roll_idx = ROLL_STEPS
             .iter()

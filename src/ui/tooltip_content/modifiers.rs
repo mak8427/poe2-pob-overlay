@@ -1008,7 +1008,7 @@ pub(crate) fn explain_section_header(title: &str) -> RichTooltip {
         )
         .section(
             "Quick Controls",
-            "• Shows top **2** active filters by default; click **Edit all** to expand every mod.\n• Uncheck **1–2** niche mods or drop [[roll_floor|Roll %]] to **65%** if comps are scarce.",
+            "• Shows top **2** active filters by default; click **Edit all** to expand every mod.\n• Starts strict (AND) and auto-tightens or auto-relaxes iteratively; drop [[roll_floor|Roll %]] to **75%** if comps are scarce.",
         )
         .keywords(&["roll_floor", "same_base"])
     } else if up.contains("COMPARABLE") {

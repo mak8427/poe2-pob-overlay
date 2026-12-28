@@ -495,10 +495,10 @@ pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyRepor
         Some((afk_cnt as f64 / accepted.len() as f64).clamp(0.0, 1.0))
     };
 
-    let has_relaxation = p
-        .relaxation_note
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
+    let has_relaxation = p.relaxation_note.as_deref().is_some_and(|s| {
+        let t = s.trim();
+        !t.is_empty() && !t.starts_with("Auto-tightened")
+    });
     let is_meta_sleeper = p.ange_safety.as_ref().is_some_and(|a| a.is_meta_sleeper);
     let heavy_fixers = p.filtered_outliers >= 3 && outlier_share >= 0.35;
     let sell = p.sellability.as_ref();

@@ -2583,7 +2583,7 @@ fn sanitize_roll_ratio(ratio: f64) -> f64 {
     if ratio.is_finite() {
         ratio.clamp(0.30, 1.0)
     } else {
-        0.75
+        0.85
     }
 }
 
