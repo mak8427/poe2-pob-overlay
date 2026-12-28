@@ -334,12 +334,11 @@ pub fn estimate_market_price(
                 }
             }
             scratch.pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let h_iqr =
-                (weighted_quantile(&scratch.pairs, 0.75) - weighted_quantile(&scratch.pairs, 0.25))
-                    .max(0.0);
+            let h_iqr = (weighted_quantile(&scratch.pairs, 0.75)
+                - weighted_quantile(&scratch.pairs, 0.25))
+            .max(0.0);
             let ml_confirmed_floor = n_ml_floor >= 3 || n_ml_inst_floor >= 2;
-            let dom_confirmed_floor =
-                floor_prior_ok && (n_dom_floor >= 3 || n_dom_inst_floor >= 2);
+            let dom_confirmed_floor = floor_prior_ok && (n_dom_floor >= 3 || n_dom_inst_floor >= 2);
             let is_tight_1ex_floor = raw_price_q50_ln <= 1.5_f64.ln()
                 && raw_price_iqr <= 0.10
                 && (ml_confirmed_floor || dom_confirmed_floor);
@@ -425,221 +424,215 @@ pub fn estimate_market_price(
     let n_fresh_mass = n_eff_kish.min(sum_evidence_fresh);
     let infl = (1.0 + 1.0 / n_eff_kish.max(2.0)).sqrt();
 
-    let (q25_ln, q50_ln, q75_ln, effective_live_lam, n_eff) =
-        if let (false, Some(model)) = (use_domain_q, pre.model_opt) {
-            // Two-sided comparability + one-sided ceiling dominance in `q_gate`:
-            // Overpriced endgame listings (`h_score >> h_target` AND `ln_price >> h_prior_target`)
-            // must NEVER unlock `q_gate = 1.0` on a low-value target, whereas equal-or-better listings
-            // priced at or below the prior DO prove a real competitive substitution ceiling.
-            let sum_w_safe = sum_w.max(1e-9);
-            let low_ilvl_ood_floor = target.ilvl > 0
-                && target.ilvl < 55
-                && !target.is_unique
-                && target.plus_skills < 3.0
-                && target.move_speed < 30.0
-                && raw_price_iqr <= 0.75
-                && raw_price_q50_ln <= 5.0_f64.ln();
-            let floor_prior_ok = (pre.h_prior_target <= 25.0_f64.ln()
-                && pre.h_target <= 25.0_f64.ln())
-                || low_ilvl_ood_floor;
-            let target_uncraftable = target.is_uncraftable();
-            let mut n_comp_or_better = 0usize;
-            let mut w_comp_or_better = 0.0f64;
-            let mut n_ml_at_floor = 0usize;
-            let mut n_comp_at_floor = 0usize;
-            let mut n_inst_comp = 0usize;
-            let mut w_inst_comp = 0.0f64;
-            let mut n_ml_inst_at_floor = 0usize;
-            let mut n_inst_comp_at_floor = 0usize;
-            let mut w_dom_substitutes = 0.0f64;
-            for x in &inliers {
-                let at_floor = x.ln_price <= raw_price_q50_ln + 0.35;
-                let dom_equal_or_better = floor_prior_ok
-                    && pre.target_q >= 0.25
-                    && (!x.is_uncraftable || target_uncraftable)
-                    && x.quality >= pre.target_q - 0.05
-                    && (low_ilvl_ood_floor || x.h_score >= pre.h_target - 1.50);
-                let two_sided_match =
-                    (x.h_score - pre.h_target).abs() <= 1.25 || x.sim_display >= 0.45;
-                let ceiling_substitute =
-                    x.h_score >= pre.h_target - 0.65 && x.ln_price <= pre.h_prior_target + 0.35;
-                if two_sided_match || ceiling_substitute {
-                    n_comp_or_better += 1;
-                    w_comp_or_better += x.weight;
-                }
-                if at_floor && x.h_score >= pre.h_target - 0.65 {
-                    n_ml_at_floor += 1;
-                }
-                if at_floor && (x.h_score >= pre.h_target - 0.65 || dom_equal_or_better) {
-                    n_comp_at_floor += 1;
-                    w_dom_substitutes += x.weight;
-                }
-                let two_sided_inst =
-                    (x.h_score - pre.h_target).abs() <= 1.40 || x.sim_display >= 0.35;
-                let ceiling_inst =
-                    x.h_score >= pre.h_target - 0.85 && x.ln_price <= pre.h_prior_target + 0.35;
-                if x.is_instant && (two_sided_inst || ceiling_inst) {
-                    n_inst_comp += 1;
-                    w_inst_comp += x.weight;
-                }
-                if x.is_instant && at_floor && x.h_score >= pre.h_target - 0.85 {
-                    n_ml_inst_at_floor += 1;
-                }
-                if x.is_instant
-                    && at_floor
-                    && (x.h_score >= pre.h_target - 0.85 || dom_equal_or_better)
-                {
-                    n_inst_comp_at_floor += 1;
-                }
+    let (q25_ln, q50_ln, q75_ln, effective_live_lam, n_eff) = if let (false, Some(model)) =
+        (use_domain_q, pre.model_opt)
+    {
+        // Two-sided comparability + one-sided ceiling dominance in `q_gate`:
+        // Overpriced endgame listings (`h_score >> h_target` AND `ln_price >> h_prior_target`)
+        // must NEVER unlock `q_gate = 1.0` on a low-value target, whereas equal-or-better listings
+        // priced at or below the prior DO prove a real competitive substitution ceiling.
+        let sum_w_safe = sum_w.max(1e-9);
+        let low_ilvl_ood_floor = target.ilvl > 0
+            && target.ilvl < 55
+            && !target.is_unique
+            && target.plus_skills < 3.0
+            && target.move_speed < 30.0
+            && raw_price_iqr <= 0.75
+            && raw_price_q50_ln <= 5.0_f64.ln();
+        let floor_prior_ok = (pre.h_prior_target <= 25.0_f64.ln() && pre.h_target <= 25.0_f64.ln())
+            || low_ilvl_ood_floor;
+        let target_uncraftable = target.is_uncraftable();
+        let mut n_comp_or_better = 0usize;
+        let mut w_comp_or_better = 0.0f64;
+        let mut n_ml_at_floor = 0usize;
+        let mut n_comp_at_floor = 0usize;
+        let mut n_inst_comp = 0usize;
+        let mut w_inst_comp = 0.0f64;
+        let mut n_ml_inst_at_floor = 0usize;
+        let mut n_inst_comp_at_floor = 0usize;
+        let mut w_dom_substitutes = 0.0f64;
+        for x in &inliers {
+            let at_floor = x.ln_price <= raw_price_q50_ln + 0.35;
+            let dom_equal_or_better = floor_prior_ok
+                && pre.target_q >= 0.25
+                && (!x.is_uncraftable || target_uncraftable)
+                && x.quality >= pre.target_q - 0.05
+                && (low_ilvl_ood_floor || x.h_score >= pre.h_target - 1.50);
+            let two_sided_match = (x.h_score - pre.h_target).abs() <= 1.25 || x.sim_display >= 0.45;
+            let ceiling_substitute =
+                x.h_score >= pre.h_target - 0.65 && x.ln_price <= pre.h_prior_target + 0.35;
+            if two_sided_match || ceiling_substitute {
+                n_comp_or_better += 1;
+                w_comp_or_better += x.weight;
             }
-            let comp_weight_share = (w_comp_or_better / sum_w_safe).clamp(0.0, 1.0);
-            let inst_comp_weight_share = (w_inst_comp / sum_w_safe).clamp(0.0, 1.0);
-            let is_commodity_floor = n_surv >= 5
-                && raw_price_iqr <= 0.35
-                && raw_price_q50_ln <= 2.5_f64.ln()
-                && raw_price_q50_ln <= pre.h_prior_target + 0.25
-                && ((n_ml_at_floor >= 3 || n_ml_inst_at_floor >= 2)
-                    || (floor_prior_ok && (n_comp_at_floor >= 3 || n_inst_comp_at_floor >= 2)));
-            let q_gate = if is_commodity_floor
-                || (n_comp_or_better >= 4 && comp_weight_share >= 0.50)
-                || (n_inst_comp >= 2 && inst_comp_weight_share >= 0.50)
-            {
-                1.0
-            } else {
-                let base_q = params
-                    .query_total
-                    .map_or(1.0, |qt| 1.0 / (1.0 + (qt as f64) / 150.0));
-                let share_boost = comp_weight_share
-                    .max(inst_comp_weight_share)
-                    .min((n_comp_or_better.max(n_inst_comp) as f64 / 4.0).clamp(0.0, 1.0));
-                base_q.max(share_boost)
-            };
-
-            // No-arbitrage asymmetric evidence mass:
-            // - Flooded commodity floor below prior: `n_eff_kish`.
-            // - Any live market priced BELOW the ML prior (`q50_live_ln <= h_prior_target + 0.25`):
-            //   binding unsold Instant Buyouts at a cheaper price are buyable right now, so use
-            //   `n_mass_ceiling` (not age-decayed!).
-            // - Upward pulls ABOVE the ML prior: strictly use `n_mass_aged` / `n_fresh_mass` so
-            //   1–2 stale 10–15d dump-tab asks retain near-zero hijack power!
-            let live_below_prior = q50_live_ln <= pre.h_prior_target + 0.25;
-            let n_evidence = if is_commodity_floor && live_below_prior {
-                n_eff_kish
-            } else if live_below_prior {
-                n_mass_ceiling
-            } else {
-                n_mass_aged
-            };
-            let n_gate_mass = if is_commodity_floor && live_below_prior {
-                n_eff_kish
-            } else if live_below_prior {
-                n_mass_ceiling
-            } else {
-                n_fresh_mass
-            };
-
-            // Empirical-Bayes variance shrinkage on `comp_sig`: decays smoothly as `0.40 / n_evidence`
-            // so 1–2 stale/identical dump-tab listings (`n_evidence <= 1`) cannot claim near-zero
-            // variance and explode the Student-t ramp, while genuine `n_evidence >= 5` markets retain
-            // tight IQR precision.
-            let comp_sig_emp = if n_surv >= 2 {
-                ((raw_q75_ln - raw_q25_ln) / 1.349).max(0.18)
-            } else {
-                pre.prior_sigma.max(0.25)
-            };
-            let nu0 = (0.40 / n_evidence.max(0.20)).min(2.0);
-            let comp_sig = ((n_evidence * comp_sig_emp * comp_sig_emp
-                + nu0 * pre.prior_sigma * pre.prior_sigma)
-                / (n_evidence + nu0))
-                .sqrt()
-                .max(0.18);
-
-            // Unified continuous conjugate-Bayes shrinkage across ALL n >= 1:
-            // - Stale 10–15d dump tabs (`n_fresh_mass = 0`, `n_mass_aged <= 0.12`) get `gate = 0`,
-            //   `lam <= 0.007` (zero hijack!).
-            // - A single fresh, binding, high-similarity twin (`n_surv == 1`, `n_fresh_mass ~ 0.9`,
-            //   `is_instant && is_fresh_or_instant`) smoothly blends by its actual fresh weight
-            //   `0.45 * n_fresh_mass` (continuous into n=2 instead of a hard `0.60` jump for stale
-            //   dissimilar listings!).
-            let lam_raw = if target.is_unique {
-                1.0
-            } else if n_evidence <= 1e-6 {
-                0.0
-            } else if n_surv == 1 {
-                let s1 = inliers[0].sim_display.clamp(0.05, 1.0);
-                if inliers[0].is_instant && inliers[0].is_fresh_or_instant {
-                    (0.45 * n_fresh_mass * s1).clamp(0.0, 0.48)
-                } else {
-                    (0.15 * n_fresh_mass * s1).clamp(0.0, 0.15)
-                }
-            } else {
-                let se_live = comp_sig / n_evidence.max(0.5).sqrt();
-                let z_shift = (q50_live_ln - pre.h_prior_target).abs()
-                    / (pre.prior_sigma * pre.prior_sigma + se_live * se_live).sqrt();
-                let gate = ((n_gate_mass - 1.5) / 2.5).clamp(0.0, 1.0) * q_gate;
-                let tightness = 1.0 / (1.0 + (comp_sig / 0.70).powi(2));
-                let tau_eff = pre.prior_sigma
-                    * (1.0 + gate * tightness * model.kappa_shift * z_shift * z_shift).sqrt();
-                n_evidence / (n_evidence + model.prior_c * (comp_sig / tau_eff.max(0.20)).powi(2))
-            };
-            let lam = if target.is_unique {
-                1.0
-            } else {
-                (lam_raw * q_gate).clamp(0.0, 1.0)
-            };
-
-            let mut y50 = (1.0 - lam) * pre.h_prior_target + lam * q50_live_ln;
-            // Economic no-arbitrage substitution ceiling: when verified equal-or-better substitutes
-            // (`n_comp_at_floor >= 3`) sit actively available below our hedonic blend, smoothly pull
-            // `y50` toward the competitive substitute median so OOD ML priors cannot float far above
-            // strictly better available listings.
-            let eff_sub_mass = if is_commodity_floor {
-                n_comp_at_floor as f64
-            } else {
-                w_dom_substitutes
-            };
-            if !target.is_unique
-                && n_comp_at_floor >= 3
-                && eff_sub_mass >= 2.5
-                && raw_price_q50_ln < y50 - 0.15
-            {
-                let ceil_ln = raw_price_q50_ln + 0.15;
-                let pull = ((eff_sub_mass - 2.0) / 4.0).clamp(0.0, 0.85);
-                y50 = y50 * (1.0 - pull) + ceil_ln * pull;
+            if at_floor && x.h_score >= pre.h_target - 0.65 {
+                n_ml_at_floor += 1;
             }
-
-            // Locally-scaled Split-CQR predictive interval: uses v3's real asymmetric CQR half-widths
-            // when `v3_pred` is present, falling back to `learned_metric_model` otherwise!
-            let half_lo_live = (q50_live_ln - raw_q25_ln).max(0.05) * infl;
-            let half_hi_live = (raw_q75_ln - q50_live_ln).max(0.05) * infl;
-            let (half_prior_lo, half_prior_hi, cqr_extra) = if let Some(v3_t) = pre.v3_target_opt {
-                (
-                    (v3_t.q50_ln - v3_t.q25_ln).max(0.10),
-                    (v3_t.q75_ln - v3_t.q50_ln).max(0.10),
-                    0.0,
-                )
-            } else {
-                let hp = 0.6745 * pre.prior_sigma;
-                let scale_cqr = (comp_sig / pre.prior_sigma.max(0.25)).clamp(0.15, 1.0);
-                (hp, hp, model.cqr_margin * scale_cqr)
-            };
-            let iqr_w = if pre.use_v3_hedonic {
-                lam * lam
-            } else {
-                model.iqr_blend.max(lam * lam)
-            };
-            let s_lo =
-                (iqr_w * half_lo_live + (1.0 - iqr_w) * half_prior_lo + cqr_extra).max(0.04);
-            let s_hi =
-                (iqr_w * half_hi_live + (1.0 - iqr_w) * half_prior_hi + cqr_extra).max(0.04);
-            (y50 - s_lo, y50, y50 + s_hi, lam, n_evidence)
+            if at_floor && (x.h_score >= pre.h_target - 0.65 || dom_equal_or_better) {
+                n_comp_at_floor += 1;
+                w_dom_substitutes += x.weight;
+            }
+            let two_sided_inst = (x.h_score - pre.h_target).abs() <= 1.40 || x.sim_display >= 0.35;
+            let ceiling_inst =
+                x.h_score >= pre.h_target - 0.85 && x.ln_price <= pre.h_prior_target + 0.35;
+            if x.is_instant && (two_sided_inst || ceiling_inst) {
+                n_inst_comp += 1;
+                w_inst_comp += x.weight;
+            }
+            if x.is_instant && at_floor && x.h_score >= pre.h_target - 0.85 {
+                n_ml_inst_at_floor += 1;
+            }
+            if x.is_instant && at_floor && (x.h_score >= pre.h_target - 0.85 || dom_equal_or_better)
+            {
+                n_inst_comp_at_floor += 1;
+            }
+        }
+        let comp_weight_share = (w_comp_or_better / sum_w_safe).clamp(0.0, 1.0);
+        let inst_comp_weight_share = (w_inst_comp / sum_w_safe).clamp(0.0, 1.0);
+        let is_commodity_floor = n_surv >= 5
+            && raw_price_iqr <= 0.35
+            && raw_price_q50_ln <= 2.5_f64.ln()
+            && raw_price_q50_ln <= pre.h_prior_target + 0.25
+            && ((n_ml_at_floor >= 3 || n_ml_inst_at_floor >= 2)
+                || (floor_prior_ok && (n_comp_at_floor >= 3 || n_inst_comp_at_floor >= 2)));
+        let q_gate = if is_commodity_floor
+            || (n_comp_or_better >= 4 && comp_weight_share >= 0.50)
+            || (n_inst_comp >= 2 && inst_comp_weight_share >= 0.50)
+        {
+            1.0
         } else {
-            // Prevent single-listing Unique/non-equipment comps from fabricating 0% IQR spread.
-            let min_half = if n_surv <= 1 { 0.22 } else { 0.0 };
-            let q25 = q50_live_ln - (infl * (q50_live_ln - raw_q25_ln)).max(min_half);
-            let q75 = q50_live_ln + (infl * (raw_q75_ln - q50_live_ln)).max(min_half);
-            (q25, q50_live_ln, q75, 1.0, n_eff_kish)
+            let base_q = params
+                .query_total
+                .map_or(1.0, |qt| 1.0 / (1.0 + (qt as f64) / 150.0));
+            let share_boost = comp_weight_share
+                .max(inst_comp_weight_share)
+                .min((n_comp_or_better.max(n_inst_comp) as f64 / 4.0).clamp(0.0, 1.0));
+            base_q.max(share_boost)
         };
+
+        // No-arbitrage asymmetric evidence mass:
+        // - Flooded commodity floor below prior: `n_eff_kish`.
+        // - Any live market priced BELOW the ML prior (`q50_live_ln <= h_prior_target + 0.25`):
+        //   binding unsold Instant Buyouts at a cheaper price are buyable right now, so use
+        //   `n_mass_ceiling` (not age-decayed!).
+        // - Upward pulls ABOVE the ML prior: strictly use `n_mass_aged` / `n_fresh_mass` so
+        //   1–2 stale 10–15d dump-tab asks retain near-zero hijack power!
+        let live_below_prior = q50_live_ln <= pre.h_prior_target + 0.25;
+        let n_evidence = if is_commodity_floor && live_below_prior {
+            n_eff_kish
+        } else if live_below_prior {
+            n_mass_ceiling
+        } else {
+            n_mass_aged
+        };
+        let n_gate_mass = if is_commodity_floor && live_below_prior {
+            n_eff_kish
+        } else if live_below_prior {
+            n_mass_ceiling
+        } else {
+            n_fresh_mass
+        };
+
+        // Empirical-Bayes variance shrinkage on `comp_sig`: decays smoothly as `0.40 / n_evidence`
+        // so 1–2 stale/identical dump-tab listings (`n_evidence <= 1`) cannot claim near-zero
+        // variance and explode the Student-t ramp, while genuine `n_evidence >= 5` markets retain
+        // tight IQR precision.
+        let comp_sig_emp = if n_surv >= 2 {
+            ((raw_q75_ln - raw_q25_ln) / 1.349).max(0.18)
+        } else {
+            pre.prior_sigma.max(0.25)
+        };
+        let nu0 = (0.40 / n_evidence.max(0.20)).min(2.0);
+        let comp_sig = ((n_evidence * comp_sig_emp * comp_sig_emp
+            + nu0 * pre.prior_sigma * pre.prior_sigma)
+            / (n_evidence + nu0))
+            .sqrt()
+            .max(0.18);
+
+        // Unified continuous conjugate-Bayes shrinkage across ALL n >= 1:
+        // - Stale 10–15d dump tabs (`n_fresh_mass = 0`, `n_mass_aged <= 0.12`) get `gate = 0`,
+        //   `lam <= 0.007` (zero hijack!).
+        // - A single fresh, binding, high-similarity twin (`n_surv == 1`, `n_fresh_mass ~ 0.9`,
+        //   `is_instant && is_fresh_or_instant`) smoothly blends by its actual fresh weight
+        //   `0.45 * n_fresh_mass` (continuous into n=2 instead of a hard `0.60` jump for stale
+        //   dissimilar listings!).
+        let lam_raw = if target.is_unique {
+            1.0
+        } else if n_evidence <= 1e-6 {
+            0.0
+        } else if n_surv == 1 {
+            let s1 = inliers[0].sim_display.clamp(0.05, 1.0);
+            if inliers[0].is_instant && inliers[0].is_fresh_or_instant {
+                (0.45 * n_fresh_mass * s1).clamp(0.0, 0.48)
+            } else {
+                (0.15 * n_fresh_mass * s1).clamp(0.0, 0.15)
+            }
+        } else {
+            let se_live = comp_sig / n_evidence.max(0.5).sqrt();
+            let z_shift = (q50_live_ln - pre.h_prior_target).abs()
+                / (pre.prior_sigma * pre.prior_sigma + se_live * se_live).sqrt();
+            let gate = ((n_gate_mass - 1.5) / 2.5).clamp(0.0, 1.0) * q_gate;
+            let tightness = 1.0 / (1.0 + (comp_sig / 0.70).powi(2));
+            let tau_eff = pre.prior_sigma
+                * (1.0 + gate * tightness * model.kappa_shift * z_shift * z_shift).sqrt();
+            n_evidence / (n_evidence + model.prior_c * (comp_sig / tau_eff.max(0.20)).powi(2))
+        };
+        let lam = if target.is_unique {
+            1.0
+        } else {
+            (lam_raw * q_gate).clamp(0.0, 1.0)
+        };
+
+        let mut y50 = (1.0 - lam) * pre.h_prior_target + lam * q50_live_ln;
+        // Economic no-arbitrage substitution ceiling: when verified equal-or-better substitutes
+        // (`n_comp_at_floor >= 3`) sit actively available below our hedonic blend, smoothly pull
+        // `y50` toward the competitive substitute median so OOD ML priors cannot float far above
+        // strictly better available listings.
+        let eff_sub_mass = if is_commodity_floor {
+            n_comp_at_floor as f64
+        } else {
+            w_dom_substitutes
+        };
+        if !target.is_unique
+            && n_comp_at_floor >= 3
+            && eff_sub_mass >= 2.5
+            && raw_price_q50_ln < y50 - 0.15
+        {
+            let ceil_ln = raw_price_q50_ln + 0.15;
+            let pull = ((eff_sub_mass - 2.0) / 4.0).clamp(0.0, 0.85);
+            y50 = y50 * (1.0 - pull) + ceil_ln * pull;
+        }
+
+        // Locally-scaled Split-CQR predictive interval: uses v3's real asymmetric CQR half-widths
+        // when `v3_pred` is present, falling back to `learned_metric_model` otherwise!
+        let half_lo_live = (q50_live_ln - raw_q25_ln).max(0.05) * infl;
+        let half_hi_live = (raw_q75_ln - q50_live_ln).max(0.05) * infl;
+        let (half_prior_lo, half_prior_hi, cqr_extra) = if let Some(v3_t) = pre.v3_target_opt {
+            (
+                (v3_t.q50_ln - v3_t.q25_ln).max(0.10),
+                (v3_t.q75_ln - v3_t.q50_ln).max(0.10),
+                0.0,
+            )
+        } else {
+            let hp = 0.6745 * pre.prior_sigma;
+            let scale_cqr = (comp_sig / pre.prior_sigma.max(0.25)).clamp(0.15, 1.0);
+            (hp, hp, model.cqr_margin * scale_cqr)
+        };
+        let iqr_w = if pre.use_v3_hedonic {
+            lam * lam
+        } else {
+            model.iqr_blend.max(lam * lam)
+        };
+        let s_lo = (iqr_w * half_lo_live + (1.0 - iqr_w) * half_prior_lo + cqr_extra).max(0.04);
+        let s_hi = (iqr_w * half_hi_live + (1.0 - iqr_w) * half_prior_hi + cqr_extra).max(0.04);
+        (y50 - s_lo, y50, y50 + s_hi, lam, n_evidence)
+    } else {
+        // Prevent single-listing Unique/non-equipment comps from fabricating 0% IQR spread.
+        let min_half = if n_surv <= 1 { 0.22 } else { 0.0 };
+        let q25 = q50_live_ln - (infl * (q50_live_ln - raw_q25_ln)).max(min_half);
+        let q75 = q50_live_ln + (infl * (raw_q75_ln - q50_live_ln)).max(min_half);
+        (q25, q50_live_ln, q75, 1.0, n_eff_kish)
+    };
 
     if !q25_ln.is_finite() || !q50_ln.is_finite() || !q75_ln.is_finite() {
         return EstimatorOutput {

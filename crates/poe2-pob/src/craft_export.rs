@@ -52,11 +52,13 @@ impl PobEngine {
         let bytes = match self.run_oneshot_export_craft_pool() {
             Ok(raw) => raw,
             Err(oneshot_err) => {
-                let val = self.rpc("export_craft_pool", json!({})).map_err(|rpc_err| {
-                    PobError::Invalid(format!(
-                        "craft pool export failed (one-shot: {oneshot_err}): {rpc_err}"
-                    ))
-                })?;
+                let val = self
+                    .rpc("export_craft_pool", json!({}))
+                    .map_err(|rpc_err| {
+                        PobError::Invalid(format!(
+                            "craft pool export failed (one-shot: {oneshot_err}): {rpc_err}"
+                        ))
+                    })?;
                 serde_json::to_vec(&val)?
             }
         };
@@ -318,10 +320,7 @@ impl CraftPoolExportSpec {
         self.load_or_export_oneshot_bytes_in(&poe2_core::config::cache_dir())
     }
 
-    pub fn load_or_export_oneshot_bytes_in(
-        &self,
-        cache_root: &Path,
-    ) -> Result<Vec<u8>, PobError> {
+    pub fn load_or_export_oneshot_bytes_in(&self, cache_root: &Path) -> Result<Vec<u8>, PobError> {
         let cache_path = self.cache_path_in(cache_root);
         if let Ok(bytes) = fs::read(&cache_path) {
             if is_valid_craft_pool_bytes(&bytes) {
@@ -465,7 +464,10 @@ pub(super) fn pob_craft_pool_hash(pob_dir: &Path) -> String {
     if let Some((rel_label, path)) = find_latest_tree_lua(pob_dir) {
         hash_file(&rel_label, &path);
     } else {
-        hash_file("TreeData/1_0/tree.lua", &pob_dir.join("TreeData/1_0/tree.lua"));
+        hash_file(
+            "TreeData/1_0/tree.lua",
+            &pob_dir.join("TreeData/1_0/tree.lua"),
+        );
     }
 
     format!("{hash:016x}")

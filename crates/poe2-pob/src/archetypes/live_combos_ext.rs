@@ -187,10 +187,7 @@ pub(super) fn check_rule_curses_and_marks(
                         matched_setup: Vec::new(),
                         missing_setup: vec![format!(
                             "Matching {} curse",
-                            main_shares
-                                .dominant()
-                                .map(|(d, _)| d)
-                                .unwrap_or("element")
+                            main_shares.dominant().map(|(d, _)| d).unwrap_or("element")
                         )],
                         matched_payoff: vec![target_name.clone()],
                         missing_payoff: Vec::new(),

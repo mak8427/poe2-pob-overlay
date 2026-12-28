@@ -67,9 +67,7 @@ use crate::solver::{
     CraftAbstractState, CraftPlanAction, FloorBucket, MAX_TARGETS, SSF_BASE_STOCK_KEY, SolveMode,
     SolvedCraftPolicy, action_cost_ex, concrete_mod_matches_target,
 };
-use crate::wallet::{
-    BudgetMode, WalletState, WalletValuationMode, canonicalize_currency_name,
-};
+use crate::wallet::{BudgetMode, WalletState, WalletValuationMode, canonicalize_currency_name};
 use crate::weights::{ALPHA_MID, WeightTable, normalize_base_bucket};
 use poe2_price::economy::EconomySnapshot;
 
@@ -420,7 +418,8 @@ impl SimItem {
 
     #[inline]
     fn has_desecrated(&self) -> bool {
-        (0..(self.len as usize)).any(|i| self.mods[i].is_desecrated || self.mods[i].is_unrevealed_desec)
+        (0..(self.len as usize))
+            .any(|i| self.mods[i].is_desecrated || self.mods[i].is_unrevealed_desec)
     }
 
     #[inline]
@@ -448,7 +447,11 @@ impl SimItem {
 
     #[inline]
     fn is_goal(&self, k: usize) -> bool {
-        let goal_mask = if k == 0 { 0 } else { (1u8 << k.min(MAX_TARGETS)) - 1 };
+        let goal_mask = if k == 0 {
+            0
+        } else {
+            (1u8 << k.min(MAX_TARGETS)) - 1
+        };
         (self.target_mask & goal_mask) == goal_mask
     }
 
@@ -860,7 +863,8 @@ impl ConcreteSimPool {
                     if include_veiled && !matches!(fb, FloorBucket::None | FloorBucket::F40) {
                         continue;
                     }
-                    let retained = filter_mods_with_floor_and_retention(&raw_side, ilvl, fb.level());
+                    let retained =
+                        filter_mods_with_floor_and_retention(&raw_side, ilvl, fb.level());
                     let mut mod_indices = Vec::with_capacity(retained.len());
                     let mut slice_w = Vec::with_capacity(retained.len());
                     let mut acc = 0.0f64;
@@ -884,7 +888,8 @@ impl ConcreteSimPool {
         let mut target_group_ids = [u16::MAX; MAX_TARGETS];
         let mut target_slots = [AffixSlot::Unknown; MAX_TARGETS];
         for i in 0..k {
-            if let Some(&gid) = group_name_to_id.get(&policy.targets[i].group.to_ascii_lowercase()) {
+            if let Some(&gid) = group_name_to_id.get(&policy.targets[i].group.to_ascii_lowercase())
+            {
                 target_group_ids[i] = gid;
             }
             target_slots[i] = policy.targets[i].affix_type;
@@ -1242,31 +1247,32 @@ impl ConcreteSimPool {
             (chosen, count)
         };
 
-        let pick_best_from_batch = |batch: &[Option<SimModInst>; 3], cnt: usize| -> (Option<SimModInst>, bool) {
-            // 1. Prefer any unhit target mod!
-            for inst in batch.iter().take(cnt).flatten() {
-                if inst.target_idx >= 0 && (cur_tmask & (1u8 << (inst.target_idx as u8))) == 0 {
-                    return (Some(*inst), true);
+        let pick_best_from_batch =
+            |batch: &[Option<SimModInst>; 3], cnt: usize| -> (Option<SimModInst>, bool) {
+                // 1. Prefer any unhit target mod!
+                for inst in batch.iter().take(cnt).flatten() {
+                    if inst.target_idx >= 0 && (cur_tmask & (1u8 << (inst.target_idx as u8))) == 0 {
+                        return (Some(*inst), true);
+                    }
                 }
-            }
-            // 2. On a miss, a rational crafter NEVER picks a low-tier roll of an unhit target group
-            //    if a non-blocking junk option is available (and picks the lowest-iLv junk option).
-            let is_blocking_unhit_target = |m: &SimModInst| -> bool {
-                if m.group_id == u16::MAX {
-                    return false;
-                }
-                (0..self.k).any(|i| {
-                    (cur_tmask & (1u8 << i)) == 0 && self.target_group_ids[i] == m.group_id
-                })
+                // 2. On a miss, a rational crafter NEVER picks a low-tier roll of an unhit target group
+                //    if a non-blocking junk option is available (and picks the lowest-iLv junk option).
+                let is_blocking_unhit_target = |m: &SimModInst| -> bool {
+                    if m.group_id == u16::MAX {
+                        return false;
+                    }
+                    (0..self.k).any(|i| {
+                        (cur_tmask & (1u8 << i)) == 0 && self.target_group_ids[i] == m.group_id
+                    })
+                };
+                let best_junk = batch
+                    .iter()
+                    .take(cnt)
+                    .flatten()
+                    .min_by_key(|m| (is_blocking_unhit_target(m), m.level))
+                    .copied();
+                (best_junk, false)
             };
-            let best_junk = batch
-                .iter()
-                .take(cnt)
-                .flatten()
-                .min_by_key(|m| (is_blocking_unhit_target(m), m.level))
-                .copied();
-            (best_junk, false)
-        };
 
         let (batch1, cnt1) = draw_batch_of_3(rng);
         if cnt1 == 0 {
@@ -1322,14 +1328,9 @@ fn apply_sim_action(
                 CraftPlanAction::PerfectTransmute => FloorBucket::F70,
                 _ => FloorBucket::None,
             };
-            let Some(m) = sp.sample_one_mod(
-                item,
-                sp.magic_max_p > 0,
-                sp.magic_max_s > 0,
-                floor,
-                0,
-                rng,
-            ) else {
+            let Some(m) =
+                sp.sample_one_mod(item, sp.magic_max_p > 0, sp.magic_max_s > 0, floor, 0, rng)
+            else {
                 return false;
             };
             item.rarity = 1;
@@ -1415,9 +1416,13 @@ fn apply_sim_action(
                 CraftPlanAction::PerfectExalt => (open_p > 0, open_s > 0, FloorBucket::F50, 0u64),
                 CraftPlanAction::ExaltSinistral => (open_p > 0, false, FloorBucket::None, 0u64),
                 CraftPlanAction::ExaltDextral => (false, open_s > 0, FloorBucket::None, 0u64),
-                CraftPlanAction::ExaltGreaterSinistral => (open_p > 0, false, FloorBucket::F35, 0u64),
+                CraftPlanAction::ExaltGreaterSinistral => {
+                    (open_p > 0, false, FloorBucket::F35, 0u64)
+                }
                 CraftPlanAction::ExaltGreaterDextral => (false, open_s > 0, FloorBucket::F35, 0u64),
-                CraftPlanAction::ExaltPerfectSinistral => (open_p > 0, false, FloorBucket::F50, 0u64),
+                CraftPlanAction::ExaltPerfectSinistral => {
+                    (open_p > 0, false, FloorBucket::F50, 0u64)
+                }
                 CraftPlanAction::ExaltPerfectDextral => (false, open_s > 0, FloorBucket::F50, 0u64),
                 _ => (false, false, FloorBucket::None, 0u64),
             };
@@ -1490,14 +1495,17 @@ fn apply_sim_action(
 
             let np = item.prefix_count();
             let ns = item.suffix_count();
-            let Some(m) = sp.sample_one_mod(item, np < sp.max_p, ns < sp.max_s, floor, 0, rng) else {
+            let Some(m) = sp.sample_one_mod(item, np < sp.max_p, ns < sp.max_s, floor, 0, rng)
+            else {
                 return false;
             };
             item.push(m);
             true
         }
 
-        CraftPlanAction::Annul | CraftPlanAction::AnnulSinistral | CraftPlanAction::AnnulDextral => {
+        CraftPlanAction::Annul
+        | CraftPlanAction::AnnulSinistral
+        | CraftPlanAction::AnnulDextral => {
             if item.rarity == 0 {
                 return false;
             }
@@ -1579,8 +1587,7 @@ fn apply_sim_action(
         }
 
         CraftPlanAction::PerfectEssence {
-            crystallisation,
-            ..
+            crystallisation, ..
         } => {
             if item.rarity != 2 {
                 return false;
@@ -1651,7 +1658,8 @@ fn apply_sim_action(
             if item.rarity != 2 || item.has_desecrated() {
                 return false;
             }
-            let floor = FloorBucket::from_floor(orb_level_floor(CurrencyOrb::AbyssalBone(*bone_tier)));
+            let floor =
+                FloorBucket::from_floor(orb_level_floor(CurrencyOrb::AbyssalBone(*bone_tier)));
             let is_full = open_p == 0 && open_s == 0;
             let chosen_side = if is_full {
                 let mut cand = [0usize; 8];
@@ -1755,7 +1763,8 @@ fn apply_sim_action(
             };
             let side = item.mods[pos].slot;
             item.remove(pos);
-            let floor = FloorBucket::from_floor(orb_level_floor(CurrencyOrb::AbyssalBone(*bone_tier)));
+            let floor =
+                FloorBucket::from_floor(orb_level_floor(CurrencyOrb::AbyssalBone(*bone_tier)));
             let Some(m) = sp.sample_unveil_on_side(item, side, floor, *echoes, rng) else {
                 return false;
             };
@@ -1964,7 +1973,11 @@ pub fn verify_policy_mc(
     );
     let fast_pol = (!budget_mode || owned_free).then(|| FastPolicyTable::from_policy(policy));
     let overflow_min_ev_aid = policy.graph.overflow_restart_id.and_then(|oid| {
-        let a = policy.min_ev_policy.get(oid as usize).copied().unwrap_or(u8::MAX);
+        let a = policy
+            .min_ev_policy
+            .get(oid as usize)
+            .copied()
+            .unwrap_or(u8::MAX);
         (a != u8::MAX).then_some(a as usize)
     });
     let action_catalog = &policy.graph.action_catalog;
@@ -1983,149 +1996,157 @@ pub fn verify_policy_mc(
         }
     };
 
-    let run_chunk = |chunk_trials: usize, chunk_seed: u64| -> (Vec<f64>, Vec<u64>, usize, usize, f64) {
-        let mut rng = SplitMix64::new(chunk_seed);
-        let mut costs: Vec<f64> = Vec::with_capacity(chunk_trials);
-        let mut action_counts: Vec<u64> = vec![0; num_actions];
-        let mut trial_stock: Vec<u32> = if track_stock {
-            vec![0; num_mats]
-        } else {
-            Vec::new()
-        };
-        let mut successes = 0usize;
-        let mut within_budget_count = 0usize;
-        let mut sum_cost_success = 0.0f64;
+    let run_chunk =
+        |chunk_trials: usize, chunk_seed: u64| -> (Vec<f64>, Vec<u64>, usize, usize, f64) {
+            let mut rng = SplitMix64::new(chunk_seed);
+            let mut costs: Vec<f64> = Vec::with_capacity(chunk_trials);
+            let mut action_counts: Vec<u64> = vec![0; num_actions];
+            let mut trial_stock: Vec<u32> = if track_stock {
+                vec![0; num_mats]
+            } else {
+                Vec::new()
+            };
+            let mut successes = 0usize;
+            let mut within_budget_count = 0usize;
+            let mut sum_cost_success = 0.0f64;
 
-        for _ in 0..chunk_trials {
-            let mut item = initial_sim;
-            let mut spent_ex = 0.0f64;
-            let mut is_step_zero = true;
-            if track_stock {
-                trial_stock.copy_from_slice(&init_stock);
-            }
-
-            for _step in 0..MAX_MC_STEPS_PER_TRIAL {
-                if item.is_goal(sp.k) {
-                    break;
+            for _ in 0..chunk_trials {
+                let mut item = initial_sim;
+                let mut spent_ex = 0.0f64;
+                let mut is_step_zero = true;
+                if track_stock {
+                    trial_stock.copy_from_slice(&init_stock);
                 }
 
-                let mut chosen_aid = if is_step_zero {
-                    step0_aid_cached
-                } else if !budget_mode {
-                    let abs_st = item.project_abstract(&sp);
-                    let fpol = fast_pol.as_ref().unwrap();
-                    fpol.get(&abs_st)
-                        .or_else(|| {
-                            if abs_st.blocked_target_mask != 0 && abs_st.desec_state != 0 {
-                                let mut relaxed = abs_st;
-                                relaxed.blocked_target_mask = 0;
-                                fpol.get(&relaxed)
-                            } else {
-                                None
-                            }
-                        })
-                        .or(overflow_min_ev_aid)
-                } else {
-                    let abs_st = item.project_abstract(&sp);
-                    let rem_b = Some((budget_ex - spent_ex).max(0.0));
-                    // `select_action_id` checks exact state, relaxed desecrated state, AND
-                    // `overflow_restart_id` (impossible fractured brick / max_states restart)!
-                    let mut dp_aid = policy.select_action_id(&abs_st, false, rem_b);
-                    // In OwnedFree + MaxBudgetSurvival, if remaining liquid budget hits a bucket
-                    // where DP has no market-priced action, still allow using owned stash orbs
-                    // whose marginal liquid cost fits within `budget_ex - spent_ex`!
-                    if dp_aid.is_none()
-                        && owned_free
-                        && let Some(ref fpol) = fast_pol
-                        && let Some(cand) = fpol.get(&abs_st)
-                        && spent_ex + calc_step_cost(cand, &trial_stock) <= budget_ex + 1e-6
-                    {
-                        dp_aid = Some(cand);
-                    }
-                    dp_aid
-                };
-
-                if chosen_aid.is_none() {
-                    if budget_mode {
+                for _step in 0..MAX_MC_STEPS_PER_TRIAL {
+                    if item.is_goal(sp.k) {
                         break;
                     }
-                    chosen_aid = restart_aid;
-                }
-                let Some(aid) = chosen_aid else {
-                    break;
-                };
 
-                let step_cost = calc_step_cost(aid, &trial_stock);
-
-                if budget_mode && spent_ex + step_cost > budget_ex + 1e-6 {
-                    break;
-                }
-                if ssf_mode {
-                    let can_pay = act_mats_dense[aid]
-                        .iter()
-                        .all(|&(mid, qty, _)| trial_stock[mid] >= qty);
-                    if !can_pay {
-                        break;
-                    }
-                }
-
-                let act = &action_catalog[aid];
-                let applied = apply_sim_action(&mut item, aid, act, &act_essence_mods, &sp, &mut rng);
-                if !applied {
-                    if let Some(r_aid) = restart_aid
-                        && r_aid != aid
-                    {
-                        let r_cost = calc_step_cost(r_aid, &trial_stock);
-                        if (!budget_mode || spent_ex + r_cost <= budget_ex + 1e-6)
-                            && (!ssf_mode
-                                || act_mats_dense[r_aid]
-                                    .iter()
-                                    .all(|&(mid, qty, _)| trial_stock[mid] >= qty))
-                        {
-                            spent_ex += r_cost;
-                            action_counts[r_aid] += 1;
-                            if track_stock {
-                                for &(mid, qty, _) in &act_mats_dense[r_aid] {
-                                    trial_stock[mid] = trial_stock[mid].saturating_sub(qty);
+                    let mut chosen_aid = if is_step_zero {
+                        step0_aid_cached
+                    } else if !budget_mode {
+                        let abs_st = item.project_abstract(&sp);
+                        let fpol = fast_pol.as_ref().unwrap();
+                        fpol.get(&abs_st)
+                            .or_else(|| {
+                                if abs_st.blocked_target_mask != 0 && abs_st.desec_state != 0 {
+                                    let mut relaxed = abs_st;
+                                    relaxed.blocked_target_mask = 0;
+                                    fpol.get(&relaxed)
+                                } else {
+                                    None
                                 }
-                            }
-                            apply_sim_action(
-                                &mut item,
-                                r_aid,
-                                &CraftPlanAction::RestartFreshBase,
-                                &act_essence_mods,
-                                &sp,
-                                &mut rng,
-                            );
-                            is_step_zero = false;
-                            continue;
+                            })
+                            .or(overflow_min_ev_aid)
+                    } else {
+                        let abs_st = item.project_abstract(&sp);
+                        let rem_b = Some((budget_ex - spent_ex).max(0.0));
+                        // `select_action_id` checks exact state, relaxed desecrated state, AND
+                        // `overflow_restart_id` (impossible fractured brick / max_states restart)!
+                        let mut dp_aid = policy.select_action_id(&abs_st, false, rem_b);
+                        // In OwnedFree + MaxBudgetSurvival, if remaining liquid budget hits a bucket
+                        // where DP has no market-priced action, still allow using owned stash orbs
+                        // whose marginal liquid cost fits within `budget_ex - spent_ex`!
+                        if dp_aid.is_none()
+                            && owned_free
+                            && let Some(ref fpol) = fast_pol
+                            && let Some(cand) = fpol.get(&abs_st)
+                            && spent_ex + calc_step_cost(cand, &trial_stock) <= budget_ex + 1e-6
+                        {
+                            dp_aid = Some(cand);
+                        }
+                        dp_aid
+                    };
+
+                    if chosen_aid.is_none() {
+                        if budget_mode {
+                            break;
+                        }
+                        chosen_aid = restart_aid;
+                    }
+                    let Some(aid) = chosen_aid else {
+                        break;
+                    };
+
+                    let step_cost = calc_step_cost(aid, &trial_stock);
+
+                    if budget_mode && spent_ex + step_cost > budget_ex + 1e-6 {
+                        break;
+                    }
+                    if ssf_mode {
+                        let can_pay = act_mats_dense[aid]
+                            .iter()
+                            .all(|&(mid, qty, _)| trial_stock[mid] >= qty);
+                        if !can_pay {
+                            break;
                         }
                     }
-                    break;
+
+                    let act = &action_catalog[aid];
+                    let applied =
+                        apply_sim_action(&mut item, aid, act, &act_essence_mods, &sp, &mut rng);
+                    if !applied {
+                        if let Some(r_aid) = restart_aid
+                            && r_aid != aid
+                        {
+                            let r_cost = calc_step_cost(r_aid, &trial_stock);
+                            if (!budget_mode || spent_ex + r_cost <= budget_ex + 1e-6)
+                                && (!ssf_mode
+                                    || act_mats_dense[r_aid]
+                                        .iter()
+                                        .all(|&(mid, qty, _)| trial_stock[mid] >= qty))
+                            {
+                                spent_ex += r_cost;
+                                action_counts[r_aid] += 1;
+                                if track_stock {
+                                    for &(mid, qty, _) in &act_mats_dense[r_aid] {
+                                        trial_stock[mid] = trial_stock[mid].saturating_sub(qty);
+                                    }
+                                }
+                                apply_sim_action(
+                                    &mut item,
+                                    r_aid,
+                                    &CraftPlanAction::RestartFreshBase,
+                                    &act_essence_mods,
+                                    &sp,
+                                    &mut rng,
+                                );
+                                is_step_zero = false;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+
+                    spent_ex += step_cost;
+                    action_counts[aid] += 1;
+                    if track_stock {
+                        for &(mid, qty, _) in &act_mats_dense[aid] {
+                            trial_stock[mid] = trial_stock[mid].saturating_sub(qty);
+                        }
+                    }
+                    is_step_zero = false;
                 }
 
-                spent_ex += step_cost;
-                action_counts[aid] += 1;
-                if track_stock {
-                    for &(mid, qty, _) in &act_mats_dense[aid] {
-                        trial_stock[mid] = trial_stock[mid].saturating_sub(qty);
+                if item.is_goal(sp.k) {
+                    successes += 1;
+                    sum_cost_success += spent_ex;
+                    costs.push(spent_ex);
+                    if spent_ex <= budget_ex + 1e-6 {
+                        within_budget_count += 1;
                     }
                 }
-                is_step_zero = false;
             }
 
-            if item.is_goal(sp.k) {
-                successes += 1;
-                sum_cost_success += spent_ex;
-                costs.push(spent_ex);
-                if spent_ex <= budget_ex + 1e-6 {
-                    within_budget_count += 1;
-                }
-            }
-        }
-
-        (costs, action_counts, successes, within_budget_count, sum_cost_success)
-    };
+            (
+                costs,
+                action_counts,
+                successes,
+                within_budget_count,
+                sum_cost_success,
+            )
+        };
 
     let num_threads = if trials >= 2_000 {
         std::thread::available_parallelism()
@@ -2164,7 +2185,13 @@ pub fn verify_policy_mc(
                 merged_within += wb;
                 merged_sum += sc;
             }
-            (merged_costs, merged_counts, total_succ, merged_within, merged_sum)
+            (
+                merged_costs,
+                merged_counts,
+                total_succ,
+                merged_within,
+                merged_sum,
+            )
         } else {
             run_chunk(trials, seed)
         };
@@ -2326,11 +2353,7 @@ impl VirtualBenchState {
     /// Initializes a Virtual Crafting Bench session with optional `CraftDatabase` lookup so
     /// intrinsic base tags (e.g. `Withered Wand` `no_*_spell_mods`) are preserved even when an
     /// explicit mod carries identical `added_tags`.
-    pub fn from_item_with_db(
-        item: CraftItemState,
-        seed: u64,
-        db: Option<&CraftDatabase>,
-    ) -> Self {
+    pub fn from_item_with_db(item: CraftItemState, seed: u64, db: Option<&CraftDatabase>) -> Self {
         let rng = SplitMix64::new(seed);
         let base_tags: HashSet<String> = if let Some(pool) = db
             && let Some(b) = pool.find_base(&item.base_name)
@@ -2412,9 +2435,7 @@ impl VirtualBenchState {
 
     fn recompute_item_bookkeeping(&mut self, db: Option<&CraftDatabase>) {
         let mut extra_cap_lines: Vec<String> = Vec::with_capacity(
-            self.item.runes.len()
-                + self.item.enchant_lines.len()
-                + self.item.explicit_mods.len(),
+            self.item.runes.len() + self.item.enchant_lines.len() + self.item.explicit_mods.len(),
         );
         extra_cap_lines.extend(self.item.runes.iter().cloned());
         extra_cap_lines.extend(self.item.enchant_lines.iter().cloned());
@@ -2502,21 +2523,20 @@ impl VirtualBenchState {
         // Re-evaluate / clear stale `hybrid_ambiguous` once explicit mods are cleanly DB-resolved
         // or the ambiguous original lines are no longer present!
         if self.item.hybrid_ambiguous {
-            let still_ambiguous = if self.item.rarity != ItemRarity::Rare
-                || self.item.explicit_mods.is_empty()
-            {
-                false
-            } else {
-                let has_unresolved = self.item.explicit_mods.iter().any(|m| {
-                    (m.mod_id.is_none() || m.slot == AffixSlot::Unknown)
-                        && !m.is_unrevealed_desecrated
-                });
-                has_unresolved
-                    || has_untouched_initial_hybrid_pair(
-                        &self.item.explicit_mods,
-                        &self.initial_item.explicit_mods,
-                    )
-            };
+            let still_ambiguous =
+                if self.item.rarity != ItemRarity::Rare || self.item.explicit_mods.is_empty() {
+                    false
+                } else {
+                    let has_unresolved = self.item.explicit_mods.iter().any(|m| {
+                        (m.mod_id.is_none() || m.slot == AffixSlot::Unknown)
+                            && !m.is_unrevealed_desecrated
+                    });
+                    has_unresolved
+                        || has_untouched_initial_hybrid_pair(
+                            &self.item.explicit_mods,
+                            &self.initial_item.explicit_mods,
+                        )
+                };
             if !still_ambiguous {
                 self.item.hybrid_ambiguous = false;
                 self.item.hybrid_warning = None;
@@ -2546,7 +2566,15 @@ impl VirtualBenchState {
         }
 
         let action_label = action.display_label(&self.item.item_type, Some(db));
-        let cost_ex = action_cost_ex(action, &self.item.item_type, Some(db), None, econ, 5.0, false);
+        let cost_ex = action_cost_ex(
+            action,
+            &self.item.item_type,
+            Some(db),
+            None,
+            econ,
+            5.0,
+            false,
+        );
 
         // Capture undo snapshot locally and only push onto `undo_stack` on `Ok`
         // (prevents cap-50 history eviction on rejected clicks!).
@@ -2600,7 +2628,11 @@ impl VirtualBenchState {
         weights: &WeightTable,
         rng: &mut SplitMix64,
     ) -> Result<(String, Vec<String>, Vec<String>), CraftSimError> {
-        let ilvl = if self.item.ilvl > 0 { self.item.ilvl } else { 82 };
+        let ilvl = if self.item.ilvl > 0 {
+            self.item.ilvl
+        } else {
+            82
+        };
         let is_jewel = self.item.item_type.eq_ignore_ascii_case("Jewel");
         let is_flask = self.item.item_type.eq_ignore_ascii_case("Flask");
         let is_charm = self.item.item_type.eq_ignore_ascii_case("Charm");
@@ -2621,7 +2653,12 @@ impl VirtualBenchState {
 
         match action {
             CraftPlanAction::RestartFreshBase => {
-                removed = self.item.explicit_mods.iter().map(|m| m.line.clone()).collect();
+                removed = self
+                    .item
+                    .explicit_mods
+                    .iter()
+                    .map(|m| m.line.clone())
+                    .collect();
                 self.item.rarity = ItemRarity::Normal;
                 self.item.item_name = self.item.base_name.clone();
                 self.item.explicit_mods.clear();
@@ -2693,7 +2730,10 @@ impl VirtualBenchState {
                 }
                 self.recompute_item_bookkeeping(Some(db));
                 Ok((
-                    format!("Swapped to a fresh Normal {} (iLv {ilvl})", self.item.base_name),
+                    format!(
+                        "Swapped to a fresh Normal {} (iLv {ilvl})",
+                        self.item.base_name
+                    ),
                     added,
                     removed,
                 ))
@@ -2740,7 +2780,16 @@ impl VirtualBenchState {
                     _ => None,
                 };
                 let rolled = roll_concrete_virtual_mod(
-                    db, &self.item, item_pools, &slots, ilvl, floor, false, weights, base_bucket, rng,
+                    db,
+                    &self.item,
+                    item_pools,
+                    &slots,
+                    ilvl,
+                    floor,
+                    false,
+                    weights,
+                    base_bucket,
+                    rng,
                 )
                 .ok_or(CraftSimError::InvalidAction {
                     detail: "No eligible modifier found in pool.",
@@ -2777,7 +2826,16 @@ impl VirtualBenchState {
                     _ => None,
                 };
                 let rolled = roll_concrete_virtual_mod(
-                    db, &self.item, item_pools, &slots, ilvl, floor, false, weights, base_bucket, rng,
+                    db,
+                    &self.item,
+                    item_pools,
+                    &slots,
+                    ilvl,
+                    floor,
+                    false,
+                    weights,
+                    base_bucket,
+                    rng,
                 )
                 .ok_or(CraftSimError::InvalidAction {
                     detail: "No eligible modifier found for Augment.",
@@ -2787,7 +2845,9 @@ impl VirtualBenchState {
                 Ok((format!("Augmented: {}", added[0]), added, removed))
             }
 
-            CraftPlanAction::Regal | CraftPlanAction::GreaterRegal | CraftPlanAction::PerfectRegal => {
+            CraftPlanAction::Regal
+            | CraftPlanAction::GreaterRegal
+            | CraftPlanAction::PerfectRegal => {
                 if is_flask_or_charm {
                     return Err(CraftSimError::InvalidAction {
                         detail: "Regal Orb cannot be used on Flasks or Charms.",
@@ -2813,7 +2873,16 @@ impl VirtualBenchState {
                     slots.push(AffixSlot::Suffix);
                 }
                 let rolled = roll_concrete_virtual_mod(
-                    db, &self.item, item_pools, &slots, ilvl, floor, false, weights, base_bucket, rng,
+                    db,
+                    &self.item,
+                    item_pools,
+                    &slots,
+                    ilvl,
+                    floor,
+                    false,
+                    weights,
+                    base_bucket,
+                    rng,
                 )
                 .ok_or(CraftSimError::InvalidAction {
                     detail: "No eligible modifier found for Regal.",
@@ -2913,7 +2982,9 @@ impl VirtualBenchState {
                 }
                 let is_homog = matches!(action, CraftPlanAction::LegacyHomogenisingExalt);
                 let (side, floor) = match action {
-                    CraftPlanAction::Exalt | CraftPlanAction::LegacyHomogenisingExalt => (None, None),
+                    CraftPlanAction::Exalt | CraftPlanAction::LegacyHomogenisingExalt => {
+                        (None, None)
+                    }
                     CraftPlanAction::GreaterExalt => (None, Some(35)),
                     CraftPlanAction::PerfectExalt => (None, Some(50)),
                     CraftPlanAction::ExaltSinistral => (Some(AffixSlot::Prefix), None),
@@ -2949,7 +3020,16 @@ impl VirtualBenchState {
                     });
                 }
                 let rolled = roll_concrete_virtual_mod(
-                    db, &self.item, item_pools, &slots, ilvl, floor, is_homog, weights, base_bucket, rng,
+                    db,
+                    &self.item,
+                    item_pools,
+                    &slots,
+                    ilvl,
+                    floor,
+                    is_homog,
+                    weights,
+                    base_bucket,
+                    rng,
                 )
                 .ok_or(CraftSimError::InvalidAction {
                     detail: "No eligible modifier remaining in pool.",
@@ -2975,7 +3055,9 @@ impl VirtualBenchState {
                     CraftPlanAction::GreaterChaos => (false, None, Some(35)),
                     CraftPlanAction::PerfectChaos => (false, None, Some(50)),
                     CraftPlanAction::WhittleChaos => (true, None, None),
-                    CraftPlanAction::WhittleSinistralErasure => (true, Some(SideOmen::Sinistral), None),
+                    CraftPlanAction::WhittleSinistralErasure => {
+                        (true, Some(SideOmen::Sinistral), None)
+                    }
                     CraftPlanAction::WhittleDextralErasure => (true, Some(SideOmen::Dextral), None),
                     _ => (false, None, None),
                 };
@@ -2984,7 +3066,8 @@ impl VirtualBenchState {
                         detail: "Reveal the Desecrated modifier at the Well of Souls before Whittling.",
                     });
                 }
-                let rem_dist = chaos_removal_distribution(&self.item, ChaosOmens { whittling, erasure });
+                let rem_dist =
+                    chaos_removal_distribution(&self.item, ChaosOmens { whittling, erasure });
                 if rem_dist.is_empty() {
                     return Err(CraftSimError::NoRemovableMod {
                         detail: "No removable non-fractured modifier on the targeted side.",
@@ -2999,7 +3082,16 @@ impl VirtualBenchState {
                 self.recompute_item_bookkeeping(Some(db));
 
                 let rolled = roll_concrete_virtual_mod(
-                    db, &self.item, item_pools, &add_slots, ilvl, floor, false, weights, base_bucket, rng,
+                    db,
+                    &self.item,
+                    item_pools,
+                    &add_slots,
+                    ilvl,
+                    floor,
+                    false,
+                    weights,
+                    base_bucket,
+                    rng,
                 )
                 .ok_or(CraftSimError::InvalidAction {
                     detail: "No eligible replacement modifier in pool.",
@@ -3013,7 +3105,9 @@ impl VirtualBenchState {
                 ))
             }
 
-            CraftPlanAction::Annul | CraftPlanAction::AnnulSinistral | CraftPlanAction::AnnulDextral => {
+            CraftPlanAction::Annul
+            | CraftPlanAction::AnnulSinistral
+            | CraftPlanAction::AnnulDextral => {
                 if !matches!(self.item.rarity, ItemRarity::Magic | ItemRarity::Rare) {
                     return Err(CraftSimError::InvalidRarity {
                         detail: "Orb of Annulment requires a Magic or Rare item.",
@@ -3029,7 +3123,9 @@ impl VirtualBenchState {
                     .explicit_mods
                     .iter()
                     .enumerate()
-                    .filter(|(_, m)| !m.is_fractured && side_filter.map(|s| m.slot == s).unwrap_or(true))
+                    .filter(|(_, m)| {
+                        !m.is_fractured && side_filter.map(|s| m.slot == s).unwrap_or(true)
+                    })
                     .map(|(i, _)| i)
                     .collect();
                 if cands.is_empty() {
@@ -3049,19 +3145,20 @@ impl VirtualBenchState {
                         detail: "Omen of Light requires a Desecrated modifier on the item.",
                     });
                 }
-                let Some(idx) = self
-                    .item
-                    .explicit_mods
-                    .iter()
-                    .position(|m| (m.is_desecrated || m.is_unrevealed_desecrated) && !m.is_fractured)
-                else {
+                let Some(idx) = self.item.explicit_mods.iter().position(|m| {
+                    (m.is_desecrated || m.is_unrevealed_desecrated) && !m.is_fractured
+                }) else {
                     return Err(CraftSimError::NoRemovableMod {
                         detail: "Desecrated modifier is fractured and cannot be removed.",
                     });
                 };
                 let rm = self.item.explicit_mods.remove(idx);
                 removed.push(rm.line.clone());
-                Ok((format!("Omen of Light removed '{}'", removed[0]), added, removed))
+                Ok((
+                    format!("Omen of Light removed '{}'", removed[0]),
+                    added,
+                    removed,
+                ))
             }
 
             CraftPlanAction::EssenceMagic { essence_id, .. } => {
@@ -3082,16 +3179,17 @@ impl VirtualBenchState {
                         detail: "Expected a Magic-tier Essence (Lesser/Normal/Greater).",
                     });
                 }
-                let base = db
-                    .find_base(&self.item.base_name)
-                    .ok_or_else(|| CraftSimError::ItemLocked {
+                let base = db.find_base(&self.item.base_name).ok_or_else(|| {
+                    CraftSimError::ItemLocked {
                         reason: format!("Unknown base '{}'.", self.item.base_name),
-                    })?;
-                let outcome = EssenceResolver::resolve_with_pool(ess, base, db).ok_or_else(|| {
-                    CraftSimError::ModConflict {
-                        detail: format!("{} does not apply to {}.", ess.name, base.name),
                     }
                 })?;
+                let outcome =
+                    EssenceResolver::resolve_with_pool(ess, base, db).ok_or_else(|| {
+                        CraftSimError::ModConflict {
+                            detail: format!("{} does not apply to {}.", ess.name, base.name),
+                        }
+                    })?;
                 let cm = pick_essence_mod(db, &outcome, &self.item.explicit_mods, rng)?;
                 if self
                     .item
@@ -3119,10 +3217,15 @@ impl VirtualBenchState {
                     });
                 }
                 let roll_pct = rng.next_f64();
-                let inst = craft_mod_to_resolved(cm, roll_pct, false, false, None, db, &self.item, ilvl);
+                let inst =
+                    craft_mod_to_resolved(cm, roll_pct, false, false, None, db, &self.item, ilvl);
                 added.push(inst.line.clone());
                 self.item.explicit_mods.push(inst);
-                Ok((format!("{} guaranteed '{}'", ess.name, added[0]), added, removed))
+                Ok((
+                    format!("{} guaranteed '{}'", ess.name, added[0]),
+                    added,
+                    removed,
+                ))
             }
 
             CraftPlanAction::PerfectEssence {
@@ -3147,16 +3250,17 @@ impl VirtualBenchState {
                         detail: "Expected a Perfect or Corrupted Essence.",
                     });
                 }
-                let base = db
-                    .find_base(&self.item.base_name)
-                    .ok_or_else(|| CraftSimError::ItemLocked {
+                let base = db.find_base(&self.item.base_name).ok_or_else(|| {
+                    CraftSimError::ItemLocked {
                         reason: format!("Unknown base '{}'.", self.item.base_name),
-                    })?;
-                let outcome = EssenceResolver::resolve_with_pool(ess, base, db).ok_or_else(|| {
-                    CraftSimError::ModConflict {
-                        detail: format!("{} does not apply to {}.", ess.name, base.name),
                     }
                 })?;
+                let outcome =
+                    EssenceResolver::resolve_with_pool(ess, base, db).ok_or_else(|| {
+                        CraftSimError::ModConflict {
+                            detail: format!("{} does not apply to {}.", ess.name, base.name),
+                        }
+                    })?;
                 let cm = pick_essence_mod(db, &outcome, &self.item.explicit_mods, rng)?;
                 // Check group collision BEFORE removing a random mod (matches PoE 2 in-game rules!).
                 if !cm.group.is_empty()
@@ -3195,7 +3299,9 @@ impl VirtualBenchState {
                     .explicit_mods
                     .iter()
                     .enumerate()
-                    .filter(|(_, m)| !m.is_fractured && rem_side.map(|s| m.slot == s).unwrap_or(true))
+                    .filter(|(_, m)| {
+                        !m.is_fractured && rem_side.map(|s| m.slot == s).unwrap_or(true)
+                    })
                     .map(|(i, _)| i)
                     .collect();
                 if cands.is_empty() {
@@ -3209,11 +3315,15 @@ impl VirtualBenchState {
                 self.recompute_item_bookkeeping(Some(db));
 
                 let roll_pct = rng.next_f64();
-                let inst = craft_mod_to_resolved(cm, roll_pct, false, false, None, db, &self.item, ilvl);
+                let inst =
+                    craft_mod_to_resolved(cm, roll_pct, false, false, None, db, &self.item, ilvl);
                 added.push(inst.line.clone());
                 self.item.explicit_mods.push(inst);
                 Ok((
-                    format!("{} removed '{}' -> added '{}'", ess.name, removed[0], added[0]),
+                    format!(
+                        "{} removed '{}' -> added '{}'",
+                        ess.name, removed[0], added[0]
+                    ),
                     added,
                     removed,
                 ))
@@ -3254,7 +3364,9 @@ impl VirtualBenchState {
                         .explicit_mods
                         .iter()
                         .enumerate()
-                        .filter(|(_, m)| !m.is_fractured && necro.map(|s| m.slot == s).unwrap_or(true))
+                        .filter(|(_, m)| {
+                            !m.is_fractured && necro.map(|s| m.slot == s).unwrap_or(true)
+                        })
                         .map(|(i, _)| i)
                         .collect();
                     if cands.is_empty() {
@@ -3262,7 +3374,10 @@ impl VirtualBenchState {
                             detail: "No removable non-fractured mod on the targeted Necromancy side.",
                         });
                     }
-                    let rm = self.item.explicit_mods.remove(cands[rng.gen_range_usize(cands.len())]);
+                    let rm = self
+                        .item
+                        .explicit_mods
+                        .remove(cands[rng.gen_range_usize(cands.len())]);
                     removed.push(rm.line.clone());
                     self.recompute_item_bookkeeping(Some(db));
                     rm.slot
@@ -3295,14 +3410,26 @@ impl VirtualBenchState {
                 };
                 let floor = orb_level_floor(CurrencyOrb::AbyssalBone(*bone_tier));
                 let rolled = unveil_concrete_virtual_mod(
-                    db, &self.item, side, ilvl, floor, *echoes, weights, base_bucket, rng,
+                    db,
+                    &self.item,
+                    side,
+                    ilvl,
+                    floor,
+                    *echoes,
+                    weights,
+                    base_bucket,
+                    rng,
                 )
                 .ok_or(CraftSimError::InvalidAction {
                     detail: "No eligible unveil modifiers available.",
                 })?;
                 added.push(rolled.line.clone());
                 self.item.explicit_mods.push(rolled);
-                Ok((format!("Desecrated & unveiled: {}", added[0]), added, removed))
+                Ok((
+                    format!("Desecrated & unveiled: {}", added[0]),
+                    added,
+                    removed,
+                ))
             }
 
             CraftPlanAction::DesecrateStageUnrevealed { bone_tier, necro } => {
@@ -3336,7 +3463,9 @@ impl VirtualBenchState {
                         .explicit_mods
                         .iter()
                         .enumerate()
-                        .filter(|(_, m)| !m.is_fractured && necro.map(|s| m.slot == s).unwrap_or(true))
+                        .filter(|(_, m)| {
+                            !m.is_fractured && necro.map(|s| m.slot == s).unwrap_or(true)
+                        })
                         .map(|(i, _)| i)
                         .collect();
                     if cands.is_empty() {
@@ -3344,7 +3473,10 @@ impl VirtualBenchState {
                             detail: "No removable non-fractured mod on Necromancy side.",
                         });
                     }
-                    let rm = self.item.explicit_mods.remove(cands[rng.gen_range_usize(cands.len())]);
+                    let rm = self
+                        .item
+                        .explicit_mods
+                        .remove(cands[rng.gen_range_usize(cands.len())]);
                     removed.push(rm.line.clone());
                     self.recompute_item_bookkeeping(Some(db));
                     rm.slot
@@ -3422,14 +3554,26 @@ impl VirtualBenchState {
                 self.recompute_item_bookkeeping(Some(db));
                 let floor = orb_level_floor(CurrencyOrb::AbyssalBone(*bone_tier));
                 let rolled = unveil_concrete_virtual_mod(
-                    db, &self.item, side, ilvl, floor, *echoes, weights, base_bucket, rng,
+                    db,
+                    &self.item,
+                    side,
+                    ilvl,
+                    floor,
+                    *echoes,
+                    weights,
+                    base_bucket,
+                    rng,
                 )
                 .ok_or(CraftSimError::InvalidAction {
                     detail: "No eligible unveil modifiers available.",
                 })?;
                 added.push(rolled.line.clone());
                 self.item.explicit_mods.push(rolled);
-                Ok((format!("Unveiled at Well of Souls: {}", added[0]), added, removed))
+                Ok((
+                    format!("Unveiled at Well of Souls: {}", added[0]),
+                    added,
+                    removed,
+                ))
             }
 
             CraftPlanAction::FractureOrb => {
@@ -3465,15 +3609,15 @@ impl VirtualBenchState {
         roll_pct: f64,
         db: &CraftDatabase,
     ) -> Result<(), CraftSimError> {
-        let cm = db.find_mod(mod_id).ok_or_else(|| CraftSimError::ModNotFound {
-            mod_id: mod_id.to_string(),
-        })?;
+        let cm = db
+            .find_mod(mod_id)
+            .ok_or_else(|| CraftSimError::ModNotFound {
+                mod_id: mod_id.to_string(),
+            })?;
         let slot = db.mod_slot(cm);
         if !matches!(slot, AffixSlot::Prefix | AffixSlot::Suffix) {
             return Err(CraftSimError::ModConflict {
-                detail: format!(
-                    "Modifier '{mod_id}' is not a Prefix or Suffix explicit modifier."
-                ),
+                detail: format!("Modifier '{mod_id}' is not a Prefix or Suffix explicit modifier."),
             });
         }
         if cm.pool == ModPoolKind::Veiled && self.item.has_desecrated() {
@@ -3535,7 +3679,11 @@ impl VirtualBenchState {
         } else {
             0.5
         };
-        let ilvl = if self.item.ilvl > 0 { self.item.ilvl } else { 82 };
+        let ilvl = if self.item.ilvl > 0 {
+            self.item.ilvl
+        } else {
+            82
+        };
         let inst = craft_mod_to_resolved(
             cm,
             safe_pct,
@@ -3588,12 +3736,11 @@ impl VirtualBenchState {
         } else {
             0.5
         };
-        let mod_id = self.item.explicit_mods[mod_index]
-            .mod_id
-            .clone()
-            .ok_or(CraftSimError::InvalidAction {
+        let mod_id = self.item.explicit_mods[mod_index].mod_id.clone().ok_or(
+            CraftSimError::InvalidAction {
                 detail: "Selected modifier has no template mod_id to re-roll.",
-            })?;
+            },
+        )?;
         let cm = db
             .find_mod(&mod_id)
             .ok_or(CraftSimError::ModNotFound { mod_id })?;
@@ -3652,7 +3799,10 @@ impl VirtualBenchState {
         out.push_str(&format!("Rarity: {}\n", self.item.rarity.as_str()));
         if matches!(self.item.rarity, ItemRarity::Rare | ItemRarity::Unique) {
             let title = if !self.item.item_name.is_empty()
-                && !self.item.item_name.eq_ignore_ascii_case(&self.item.base_name)
+                && !self
+                    .item
+                    .item_name
+                    .eq_ignore_ascii_case(&self.item.base_name)
             {
                 self.item.item_name.as_str()
             } else {
@@ -3693,7 +3843,11 @@ impl VirtualBenchState {
 
         // Item Level
         out.push_str("--------\n");
-        let ilvl = if self.item.ilvl > 0 { self.item.ilvl } else { 82 };
+        let ilvl = if self.item.ilvl > 0 {
+            self.item.ilvl
+        } else {
+            82
+        };
         out.push_str(&format!("Item Level: {ilvl}\n"));
 
         // Enchants
@@ -4344,7 +4498,16 @@ mod tests {
         );
         // Inject artificial 25% underestimate in abstract_ev_ex -> gap warning MUST fire!
         pol.abstract_ev_ex = 5.0; // real Greater Essence cost is 8.0 Ex -> 37.5% gap!
-        let mc = verify_policy_mc(&pol, &item, &pool, &weights, &wallet, Some(&eco), 10_000, 99);
+        let mc = verify_policy_mc(
+            &pol,
+            &item,
+            &pool,
+            &weights,
+            &wallet,
+            Some(&eco),
+            10_000,
+            99,
+        );
         assert!(mc.abstract_vs_concrete_gap_pct > 10.0);
         assert!(
             mc.gap_warning.is_some(),
@@ -4553,10 +4716,24 @@ mod tests {
             Some(&eco),
             &CraftSolverConfig::default(),
         );
-        let mc = verify_policy_mc(&pol, &item, &pool, &weights, &wallet, Some(&eco), 10_000, 1337);
+        let mc = verify_policy_mc(
+            &pol,
+            &item,
+            &pool,
+            &weights,
+            &wallet,
+            Some(&eco),
+            10_000,
+            1337,
+        );
         println!(
             "[bench_10k_concrete_mc_only] trials={} elapsed={:.2}ms mean={:.2}Ex p50={:.2}Ex p90={:.2}Ex gap={:.2}%",
-            mc.trials, mc.elapsed_ms, mc.mean_ex, mc.p50_ex, mc.p90_ex, mc.abstract_vs_concrete_gap_pct
+            mc.trials,
+            mc.elapsed_ms,
+            mc.mean_ex,
+            mc.p50_ex,
+            mc.p90_ex,
+            mc.abstract_vs_concrete_gap_pct
         );
         assert_eq!(mc.trials, 10_000);
         assert!(mc.success_rate > 0.99);
@@ -4786,13 +4963,19 @@ mod tests {
 
         // 1. [HIGH #5 + LOW #14] parse_numeric_range / render_mod_stats_at_roll must never panic on
         //    "()", non-ASCII first char, or NaN roll_pct!
-        assert_eq!(render_mod_stats_at_roll(&["Grants () effect".into()], 0.5), "Grants () effect");
+        assert_eq!(
+            render_mod_stats_at_roll(&["Grants () effect".into()], 0.5),
+            "Grants () effect"
+        );
         assert_eq!(
             render_mod_stats_at_roll(&["(–10-20)% reduced Cost".into()], 0.5),
             "(–10-20)% reduced Cost"
         );
         let nan_rendered = render_mod_stats_at_roll(&["+(10.0-20.0) to Life".into()], f64::NAN);
-        assert!(!nan_rendered.contains("NaN"), "NaN roll_pct must default to 0.5, got {nan_rendered}");
+        assert!(
+            !nan_rendered.contains("NaN"),
+            "NaN roll_pct must default to 0.5, got {nan_rendered}"
+        );
         assert_eq!(nan_rendered, "+15.0 to Life");
 
         // 2. [HIGH #8] Withered Wand remove_what_if_mod preserves intrinsic base negative tags!
@@ -4801,12 +4984,20 @@ mod tests {
             Some(&pool),
         );
         let mut w_bench = VirtualBenchState::from_item(withered, 7);
-        w_bench.remove_what_if_mod(0).expect("remove chaos spell mod");
+        w_bench
+            .remove_what_if_mod(0)
+            .expect("remove chaos spell mod");
         assert!(
             w_bench.item.effective_tags.contains("no_fire_spell_mods")
                 && w_bench.item.effective_tags.contains("no_cold_spell_mods")
-                && w_bench.item.effective_tags.contains("no_lightning_spell_mods")
-                && w_bench.item.effective_tags.contains("no_physical_spell_mods"),
+                && w_bench
+                    .item
+                    .effective_tags
+                    .contains("no_lightning_spell_mods")
+                && w_bench
+                    .item
+                    .effective_tags
+                    .contains("no_physical_spell_mods"),
             "Withered Wand base tags must survive remove_what_if_mod: {:?}",
             w_bench.item.effective_tags
         );
@@ -4821,7 +5012,12 @@ mod tests {
         messy.hybrid_warning = Some("ambiguous".into());
         let mut m_bench = VirtualBenchState::from_item(messy, 9);
         m_bench
-            .apply_action(&CraftPlanAction::RestartFreshBase, &pool, &weights, Some(&eco))
+            .apply_action(
+                &CraftPlanAction::RestartFreshBase,
+                &pool,
+                &weights,
+                Some(&eco),
+            )
             .expect("restart fresh base should succeed even on unidentified item");
         assert!(!m_bench.item.unidentified);
         assert!(!m_bench.item.hybrid_ambiguous);
@@ -4843,7 +5039,10 @@ mod tests {
         );
         let fd_bench = VirtualBenchState::from_item(frac_desec, 11);
         let clip = fd_bench.to_pob_clipboard_text();
-        assert!(clip.contains("(desecrated)") && clip.contains("(fractured)"), "clip={clip}");
+        assert!(
+            clip.contains("(desecrated)") && clip.contains("(fractured)"),
+            "clip={clip}"
+        );
         let reparsed = CraftItemState::parse(&clip, Some(&pool));
         assert!(reparsed.explicit_mods[0].is_fractured);
         assert!(reparsed.explicit_mods[0].is_desecrated);
@@ -4976,16 +5175,26 @@ mod tests {
             Some(&db),
         );
         let mut f_bench = VirtualBenchState::from_item_with_db(flask_item, 10, Some(&db));
-        assert!(f_bench.apply_action(&CraftPlanAction::Alchemy, &db, &weights, None).is_err());
+        assert!(
+            f_bench
+                .apply_action(&CraftPlanAction::Alchemy, &db, &weights, None)
+                .is_err()
+        );
         f_bench
             .apply_action(&CraftPlanAction::Transmute, &db, &weights, None)
             .expect("Flask Transmute must roll from ModPoolKind::Flask");
         assert_eq!(f_bench.item.rarity, ItemRarity::Magic);
-        assert!(f_bench.apply_action(&CraftPlanAction::Regal, &db, &weights, None).is_err());
+        assert!(
+            f_bench
+                .apply_action(&CraftPlanAction::Regal, &db, &weights, None)
+                .is_err()
+        );
 
         // R03-21: What-If on Magic Flask cannot promote to Rare or exceed 1 Prefix!
-        assert!(f_bench.add_what_if_mod("FlaskPre1", 0.5, &db).is_err()
-            || f_bench.add_what_if_mod("FlaskPre2", 0.5, &db).is_err());
+        assert!(
+            f_bench.add_what_if_mod("FlaskPre1", 0.5, &db).is_err()
+                || f_bench.add_what_if_mod("FlaskPre2", 0.5, &db).is_err()
+        );
         assert_eq!(f_bench.item.rarity, ItemRarity::Magic);
 
         // R03-11: Alchemy on Normal Ring with ZERO Item mods in pool returns Err!
@@ -4994,7 +5203,11 @@ mod tests {
             Some(&db),
         );
         let mut empty_alch = VirtualBenchState::from_item_with_db(empty_ring, 11, Some(&db));
-        assert!(empty_alch.apply_action(&CraftPlanAction::Alchemy, &db, &weights, None).is_err());
+        assert!(
+            empty_alch
+                .apply_action(&CraftPlanAction::Alchemy, &db, &weights, None)
+                .is_err()
+        );
         assert_eq!(empty_alch.item.rarity, ItemRarity::Normal);
 
         // 2. R03-18: Rejected action at MAX_UNDO_STACK (50) must NOT evict oldest history!
@@ -5008,21 +5221,31 @@ mod tests {
         }
         assert_eq!(bench.undo_stack.len(), MAX_UNDO_STACK);
         let oldest_q = bench.undo_stack[0].catalyst_quality;
-        assert!(bench.apply_action(&CraftPlanAction::Transmute, &db, &weights, None).is_err());
+        assert!(
+            bench
+                .apply_action(&CraftPlanAction::Transmute, &db, &weights, None)
+                .is_err()
+        );
         assert_eq!(bench.undo_stack.len(), MAX_UNDO_STACK);
         assert_eq!(bench.undo_stack[0].catalyst_quality, oldest_q);
 
         // 3. R03-21: add_what_if_mod enforces Prefix|Suffix only, max-1 Desecrated, max-1 Bloodmarked!
         assert!(bench.add_what_if_mod("CorruptedImp", 0.5, &db).is_err());
-        bench.add_what_if_mod("Veiled1", 0.5, &db).expect("first Veiled ok");
+        bench
+            .add_what_if_mod("Veiled1", 0.5, &db)
+            .expect("first Veiled ok");
         assert!(bench.add_what_if_mod("Veiled2", 0.5, &db).is_err());
-        bench.add_what_if_mod("Blood1", 0.5, &db).expect("first Bloodmarked ok");
+        bench
+            .add_what_if_mod("Blood1", 0.5, &db)
+            .expect("first Bloodmarked ok");
         assert!(bench.add_what_if_mod("Blood2", 0.5, &db).is_err());
 
         // 4. R03-19: hybrid_ambiguous clears in recompute_item_bookkeeping once unresolved mod is removed!
         bench.item.hybrid_ambiguous = true;
         bench.item.hybrid_warning = Some("ambig".into());
-        bench.remove_what_if_mod_with_db(0, Some(&db)).expect("remove mod 0");
+        bench
+            .remove_what_if_mod_with_db(0, Some(&db))
+            .expect("remove mod 0");
         assert!(!bench.item.hybrid_ambiguous);
         assert!(bench.item.hybrid_warning.is_none());
 
@@ -5030,14 +5253,20 @@ mod tests {
         bench.item.explicit_mods[0].line = "Line One\nLine Two".into();
         bench.item.explicit_mods[0].is_fractured = true;
         let clip = bench.to_pob_clipboard_text();
-        assert!(clip.contains("Line One (fractured)\nLine Two (fractured)\n"), "clip={clip}");
+        assert!(
+            clip.contains("Line One (fractured)\nLine Two (fractured)\n"),
+            "clip={clip}"
+        );
 
         // 6. R03-25: RestartFreshBase resets corrupted implicit_lines from db.find_base!
         bench.item.implicit_lines = vec!["+1% to maximum Cold Resistance (corrupted)".into()];
         bench
             .apply_action(&CraftPlanAction::RestartFreshBase, &db, &weights, None)
             .expect("restart fresh base");
-        assert_eq!(bench.item.implicit_lines, vec!["+25% to Fire Resistance".to_string()]);
+        assert_eq!(
+            bench.item.implicit_lines,
+            vec!["+25% to Fire Resistance".to_string()]
+        );
 
         // 7. R03-20: from_item_with_db(..., None) preserves element-locked tags on Volatile Wand & Gelid Staff!
         let mut gelid = CraftItemState::parse(
@@ -5051,9 +5280,16 @@ mod tests {
             "no_physical_spell_mods".into(),
         ];
         let mut g_bench = VirtualBenchState::from_item_with_db(gelid, 33, None);
-        g_bench.remove_what_if_mod(0).expect("remove cold spell mod");
+        g_bench
+            .remove_what_if_mod(0)
+            .expect("remove cold spell mod");
         assert!(g_bench.item.effective_tags.contains("no_fire_spell_mods"));
-        assert!(g_bench.item.effective_tags.contains("no_lightning_spell_mods"));
+        assert!(
+            g_bench
+                .item
+                .effective_tags
+                .contains("no_lightning_spell_mods")
+        );
     }
 
     #[test]
@@ -5079,17 +5315,27 @@ mod tests {
         // 1. Defect 3a: Expanded classic hybrid pair families (`% increased Evasion` dual-defence,
         //    flat defence, Sceptre Spirit+Mana, Acc/ManaRegen+Light Radius).
         let ev_es_pair = vec![
-            mk_rcm(0, "65% increased Evasion and Energy Shield", AffixSlot::Prefix),
+            mk_rcm(
+                0,
+                "65% increased Evasion and Energy Shield",
+                AffixSlot::Prefix,
+            ),
             mk_rcm(1, "+45 to Evasion Rating", AffixSlot::Prefix),
         ];
         assert!(has_untouched_initial_hybrid_pair(&ev_es_pair, &ev_es_pair));
-        assert!(!has_untouched_initial_hybrid_pair(&ev_es_pair[..1], &ev_es_pair));
+        assert!(!has_untouched_initial_hybrid_pair(
+            &ev_es_pair[..1],
+            &ev_es_pair
+        ));
 
         let sceptre_pair = vec![
             mk_rcm(0, "40% increased Spirit", AffixSlot::Prefix),
             mk_rcm(1, "+60 to maximum Mana", AffixSlot::Prefix),
         ];
-        assert!(has_untouched_initial_hybrid_pair(&sceptre_pair, &sceptre_pair));
+        assert!(has_untouched_initial_hybrid_pair(
+            &sceptre_pair,
+            &sceptre_pair
+        ));
 
         let light_radius_pair = vec![
             mk_rcm(0, "+120 to Accuracy Rating", AffixSlot::Suffix),
@@ -5171,9 +5417,11 @@ mod tests {
             "Item Class: Rings\nRarity: Rare\nLucky Band\nRuby Ring\n--------\nItem Level: 82\n",
             Some(&db),
         );
-        plain_ambig
-            .explicit_mods
-            .push(mk_rcm(0, "22% increased Rarity of Items found", AffixSlot::Prefix));
+        plain_ambig.explicit_mods.push(mk_rcm(
+            0,
+            "22% increased Rarity of Items found",
+            AffixSlot::Prefix,
+        ));
         plain_ambig.hybrid_ambiguous = true;
         plain_ambig.hybrid_warning = Some("plain slot ambiguous".into());
         let mut plain_bench = VirtualBenchState::from_item_with_db(plain_ambig, 41, Some(&db));

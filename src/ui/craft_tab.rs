@@ -374,7 +374,12 @@ fn build_expanded_craft_bench(
             "Plans multi-step crafting paths with cost spreads, Craft-vs-Buy checks, and PoB 2 risk audits.",
             "Included",
             "⚒ Optimal [[craft_mdp_plan|branching recipe]] and 10,000-trial [[mc_percentiles|cost spread]]\n🛡 Full PoB 2 risk ladder, [[whittling]] targets, and [[fracturing_orb]] odds",
-            &["craft_mdp_plan", "mc_percentiles", "whittling", "fracturing_orb"],
+            &[
+                "craft_mdp_plan",
+                "mc_percentiles",
+                "whittling",
+                "fracturing_orb",
+            ],
         ),
         (
             CraftSubTab::VirtualBench,
@@ -390,7 +395,12 @@ fn build_expanded_craft_bench(
             "Browse every legal modifier group and guaranteed Essence for this base and iLvl.",
             "Quick Actions",
             "⚒ Click **[+Plan]** to add targets to the [[craft_mdp_plan|Craft Planner]]\n✦ Click **[+Sim]** to test any mod in the [[virtual_craft_bench|Virtual Bench]]",
-            &["ilvl_breakpoints", "mod_tier", "craft_mdp_plan", "virtual_craft_bench"],
+            &[
+                "ilvl_breakpoints",
+                "mod_tier",
+                "craft_mdp_plan",
+                "virtual_craft_bench",
+            ],
         ),
         (
             CraftSubTab::Wallet,

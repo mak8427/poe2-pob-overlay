@@ -1,5 +1,7 @@
 use super::orchestrator::{abyssal_bone_names_for_category, resolve_mats_cost};
-use super::strata::{MarketMod, SideStrata, compute_group_max_levels, stratum_distribution_for_roll};
+use super::strata::{
+    MarketMod, SideStrata, compute_group_max_levels, stratum_distribution_for_roll,
+};
 use super::v3_mutate::{
     LocalPctKind, apply_mod_to_v3_extract, line_matches_local_pct, remove_mod_from_v3_extract,
     sum_existing_pct,
@@ -8,9 +10,9 @@ use super::verify::{apply_ood_and_no_arbitrage_gate, classify_profit_verdict};
 use super::*;
 use crate::data::{AffixSlot, CraftMod, ModPoolKind};
 use crate::item_state::ResolvedCraftMod;
+use crate::solver::tests::{build_m3_test_economy, build_m3_test_pool};
 use crate::wallet::WalletValuationMode;
 use poe2_price::model_v3::V3RawExtract;
-use crate::solver::tests::{build_m3_test_economy, build_m3_test_pool};
 
 #[test]
 fn profit_advisor_flags_low_ilvl_magic_chest_honestly() {
@@ -118,9 +120,7 @@ Item Level: 82
         assert!(mv.expected_post_price_ex.is_finite());
         assert!(mv.net_profit_ex.is_finite());
         assert!((0.0..=1.0).contains(&mv.profit_prob));
-        assert!(
-            (mv.net_profit_ex - (mv.expected_value_gain_ex - mv.cost_ex)).abs() < 1e-6
-        );
+        assert!((mv.net_profit_ex - (mv.expected_value_gain_ex - mv.cost_ex)).abs() < 1e-6);
     }
 
     // Unique items must cleanly return Unavailable
@@ -183,7 +183,7 @@ fn r03_02_r03_04_r03_14_r03_15_r03_24_profit_p1_regressions() {
     //    non-local weapon exclusion, Desecrated removal, and Alt+Ctrl+C range-stripped inversion!
     let mut ar_ext = V3RawExtract {
         category: "armour.chest".into(),
-        armour: 200.0, // base 100 * (1 + 100%)
+        armour: 200.0,  // base 100 * (1 + 100%)
         evasion: 200.0, // base 100 * (1 + 100%)
         frac_mods: vec!["100% increased Armour and Evasion".into()],
         ..Default::default()
@@ -228,7 +228,10 @@ fn r03_02_r03_04_r03_14_r03_15_r03_24_profit_p1_regressions() {
         line: "50(45-55)% increased Armour and Evasion (desecrated)".into(),
     };
     let after_rem = remove_mod_from_v3_extract(&after_add, &rem_rcm);
-    assert!(!after_rem.desecrated, "desecrated flag must clear when desec_mods empties");
+    assert!(
+        !after_rem.desecrated,
+        "desecrated flag must clear when desec_mods empties"
+    );
     assert!(after_rem.desec_mods.is_empty());
     assert!((after_rem.armour - 200.0).abs() < 1e-6);
     assert!((after_rem.evasion - 200.0).abs() < 1e-6);
@@ -487,13 +490,8 @@ fn re_eval_03_local_pct_guards_pool_keyed_group_max_and_point_only_v3() {
         iqrs: [0.0; 8],
         probes: std::array::from_fn(|_| None),
     };
-    let roll = stratum_distribution_for_roll(
-        &market_mods,
-        &gmax,
-        &strata,
-        &[AffixSlot::Prefix],
-        Some(40),
-    );
+    let roll =
+        stratum_distribution_for_roll(&market_mods, &gmax, &strata, &[AffixSlot::Prefix], Some(40));
     let dist = roll.dist;
     assert_eq!(
         dist.len(),
@@ -545,7 +543,10 @@ fn ood_no_arbitrage_gate_and_iterative_trade2_disproof_pipeline() {
     };
     apply_ood_and_no_arbitrage_gate(&mut fake_ess, 1.0, 32);
     assert_eq!(fake_ess.verdict, ProfitCraftVerdict::NeedsVerify);
-    assert_eq!(fake_ess.verification, ProfitVerificationState::SuspiciousOod);
+    assert_eq!(
+        fake_ess.verification,
+        ProfitVerificationState::SuspiciousOod
+    );
     assert!(fake_ess.ood_reason.is_some());
 
     // 2. Layer 3 Iterative Trade2 Grounding: probe #1 disproves Perfect Essence of the Body
@@ -793,15 +794,10 @@ fn live_trade2_profit_grounding_benchmark() {
             s.starts_with("craft_pool_") && s.ends_with(".json")
         })
         .collect();
-    pool_files.sort_by_key(|e| {
-        e.metadata()
-            .and_then(|m| m.modified())
-            .ok()
-    });
+    pool_files.sort_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
     let pool_path = pool_files.pop().expect("cached craft_pool json").path();
     let bytes = std::fs::read(&pool_path).expect("read craft_pool");
-    let export: crate::CraftPoolExport =
-        serde_json::from_slice(&bytes).expect("parse craft_pool");
+    let export: crate::CraftPoolExport = serde_json::from_slice(&bytes).expect("parse craft_pool");
     let pool = CraftPool::from_export(export);
     let weights = WeightTable::load_default();
     let wallet = WalletState::default();
@@ -898,11 +894,8 @@ Item Level: 82
             "  [Cold Offline — No Live Price Yet] verdict={:?} | {}",
             cold_rep.verdict, cold_rep.verdict_summary
         );
-        let live_now = price_svc.price_item_live(
-            raw,
-            &league,
-            poe2_core::types::PriceQueryOptions::default(),
-        );
+        let live_now =
+            price_svc.price_item_live(raw, &league, poe2_core::types::PriceQueryOptions::default());
         println!(
             "  Live Price tab: fair={:.2} Ex (band {:.2}-{:.2}, src={}, comps={}, total={})",
             live_now.fair_ex,
@@ -912,9 +905,11 @@ Item Level: 82
             live_now.comp_count,
             live_now.total_matches
         );
-        let live_tuple = live_now
-            .is_live_market_price()
-            .then_some((live_now.fair_ex, live_now.quick_sell_ex, live_now.patient_ex));
+        let live_tuple = live_now.is_live_market_price().then_some((
+            live_now.fair_ex,
+            live_now.quick_sell_ex,
+            live_now.patient_ex,
+        ));
 
         let mut rep = recommend_profit_moves_with_live_price(
             raw,
@@ -1083,12 +1078,24 @@ fn phoenix_grasp_ilvl11_ood_gate_and_trade2_floor_disproof() {
             live_weight: 0.85,
         },
     );
-    let ex_mv = rep.moves.iter().find(|m| m.action_label == "Exalted Orb").unwrap();
+    let ex_mv = rep
+        .moves
+        .iter()
+        .find(|m| m.action_label == "Exalted Orb")
+        .unwrap();
     assert_eq!(ex_mv.verification, ProfitVerificationState::TradeDisproved);
     assert_eq!(ex_mv.verdict, ProfitCraftVerdict::NegativeEv);
     assert_eq!(ex_mv.profit_prob, 0.0);
     assert!(ex_mv.net_profit_ex < 0.0);
-    let rib_mv = rep.moves.iter().find(|m| m.action_label == "Preserved Rib").unwrap();
-    assert!(rib_mv.summary.contains("Dampened"), "damped move must refresh summary: {}", rib_mv.summary);
+    let rib_mv = rep
+        .moves
+        .iter()
+        .find(|m| m.action_label == "Preserved Rib")
+        .unwrap();
+    assert!(
+        rib_mv.summary.contains("Dampened"),
+        "damped move must refresh summary: {}",
+        rib_mv.summary
+    );
     assert!(summary_profit_signal_from_report(&rep, 3.0, 342.0, true).is_none());
 }

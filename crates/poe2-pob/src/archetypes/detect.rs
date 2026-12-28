@@ -43,7 +43,8 @@ impl BuildArchetypeAtlas {
         let defense_layers = infer_defense_layers(&input.base_stats, &keystones);
 
         // Optional secondary meta label from fixed static atlas (requires >=1 matched skill or unique)
-        let (atlas_candidates, _top_idx) = self.match_static_atlas_candidates(input, &defense_layers);
+        let (atlas_candidates, _top_idx) =
+            self.match_static_atlas_candidates(input, &defense_layers);
         let meta_primary = atlas_candidates.first().cloned();
 
         let live = &input.live_skills;

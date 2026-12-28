@@ -133,8 +133,7 @@ pub(super) fn filter_market_listings<'a>(
     let mut scratch = EstScratch::with_capacity(entries.len(), target.is_unique);
     let pre = precompute_hedonic(target, &entries, rates, params);
 
-    let filtered_fixers =
-        run_stage2_fixer_killer(target, &mut entries, &pre, params, &mut scratch);
+    let filtered_fixers = run_stage2_fixer_killer(target, &mut entries, &pre, params, &mut scratch);
     let use_domain_q = check_regime_elasticity(&entries, &pre, &mut scratch);
     let ts_shrink_model = pre.model_opt.map_or(0.30, |m| m.ts_shrink);
     let (filtered_low_outliers, filtered_high_outliers) = run_stage3_asymmetric_mad(
@@ -295,11 +294,7 @@ fn precompute_hedonic(
         .map(|e| e.listing.features.quality_score())
         .collect();
 
-    let v3_target_opt = if use_rare_prior {
-        target.v3_pred
-    } else {
-        None
-    };
+    let v3_target_opt = if use_rare_prior { target.v3_pred } else { None };
     let (h_prior_target, h_target, entry_hs, entry_d2_mahal, prior_sigma, use_v3_hedonic) =
         if let Some(v3_t) = v3_target_opt {
             let live_div = if rates.divine_ex.is_finite() && rates.divine_ex > 1.0 {
@@ -470,9 +465,7 @@ fn run_stage2_fixer_killer(
                 );
                 // Require sl_qb to genuinely beat sl_hb so narrow live Trade2 queries stay
                 // on Learned-Huber-Metric-kNN instead of falling back blindly.
-                bq_b > 0.20
-                    && sl_qb < 0.72 * sl_hb
-                    && sl_qb < (0.45 * pre.prior_sigma).min(0.88)
+                bq_b > 0.20 && sl_qb < 0.72 * sl_hb && sl_qb < (0.45 * pre.prior_sigma).min(0.88)
             } else {
                 pre.model_opt.is_none()
             };
@@ -764,14 +757,8 @@ fn run_stage3_asymmetric_mad(
             &mut scratch.sort_buf,
             &mut scratch.dev_buf,
         );
-        let sig_hi = sig_all
-            .min(1.05 * sig_left)
-            .min(prior_cap)
-            .max(mad_floor);
-        let sig_lo = sig_all
-            .min(1.05 * sig_right)
-            .min(prior_cap)
-            .max(mad_floor);
+        let sig_hi = sig_all.min(1.05 * sig_left).min(prior_cap).max(mad_floor);
+        let sig_lo = sig_all.min(1.05 * sig_right).min(prior_cap).max(mad_floor);
 
         let z_low = z_lo_base + if pass_no == 1 { 0.15 } else { 0.0 };
         let z_high = z_hi_base + if pass_no == 1 { 0.15 } else { 0.0 };
@@ -800,14 +787,10 @@ fn run_stage3_asymmetric_mad(
         for (&idx, &r) in scratch.idx_a.iter().zip(scratch.res.iter()) {
             let low_raw_ok = !is_flat_s3 || pre.all_logs[idx] < raw_med_s3 - 0.25;
             let high_raw_ok = !is_flat_s3 || pre.all_logs[idx] > raw_med_s3 + 0.25;
-            let is_low = r < med_r
-                && low_raw_ok
-                && !upper_attack_skew
-                && (r - med_r) / sig_lo < -z_low;
-            let is_high = r >= med_r
-                && high_raw_ok
-                && !lower_attack_skew
-                && (r - med_r) / sig_hi > z_high;
+            let is_low =
+                r < med_r && low_raw_ok && !upper_attack_skew && (r - med_r) / sig_lo < -z_low;
+            let is_high =
+                r >= med_r && high_raw_ok && !lower_attack_skew && (r - med_r) / sig_hi > z_high;
             if !is_low && !is_high {
                 remaining += 1;
             }

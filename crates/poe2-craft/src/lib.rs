@@ -342,9 +342,7 @@ pub fn analyze_item_with_pool_arc_and_live_price(
             item.open_prefixes, item.max_prefixes, item.open_suffixes, item.max_suffixes
         )
     } else {
-        item.lock_reason()
-            .unwrap_or("Not craftable")
-            .to_string()
+        item.lock_reason().unwrap_or("Not craftable").to_string()
     };
 
     let whittling = item.whittling_target();
@@ -390,14 +388,10 @@ pub fn analyze_item_with_pool_arc_and_live_price(
         } else {
             &[ModPoolKind::Item, ModPoolKind::Veiled]
         };
-        let main_100 =
-            p.eligible_mods_for_item(&tag_refs, 100, main_pools, None, !is_non_equip);
+        let main_100 = p.eligible_mods_for_item(&tag_refs, 100, main_pools, None, !is_non_equip);
 
-        let base_hint = base_eval::evaluate_base_craft_hint_with_eligible(
-            &item,
-            Some(p),
-            Some(&main_100),
-        );
+        let base_hint =
+            base_eval::evaluate_base_craft_hint_with_eligible(&item, Some(p), Some(&main_100));
 
         let main_at_ilvl: Vec<EligibleMod<'_>> = main_100
             .into_iter()
@@ -535,8 +529,12 @@ fn build_prefix_suffix_pool_views_from_slice(
     let mut suffixes = Vec::new();
     for em in eligible {
         match pool.mod_slot(em.mod_entry) {
-            AffixSlot::Prefix => prefixes.push(pool_entry_from_eligible(pool, em, &existing_groups)),
-            AffixSlot::Suffix => suffixes.push(pool_entry_from_eligible(pool, em, &existing_groups)),
+            AffixSlot::Prefix => {
+                prefixes.push(pool_entry_from_eligible(pool, em, &existing_groups))
+            }
+            AffixSlot::Suffix => {
+                suffixes.push(pool_entry_from_eligible(pool, em, &existing_groups))
+            }
             _ => {}
         }
     }
@@ -917,7 +915,12 @@ mod tests {
                 name: "Vile Robe".into(),
                 item_type: "Body Armour".into(),
                 sub_type: "Energy Shield".into(),
-                tags: vec!["armour".into(), "body_armour".into(), "int_armour".into(), "default".into()],
+                tags: vec![
+                    "armour".into(),
+                    "body_armour".into(),
+                    "int_armour".into(),
+                    "default".into(),
+                ],
                 energy_shield: 190.0,
                 max_prefixes: 3,
                 max_suffixes: 3,
@@ -928,7 +931,12 @@ mod tests {
                 name: "Adorned Coat".into(),
                 item_type: "Body Armour".into(),
                 sub_type: "Armour".into(),
-                tags: vec!["armour".into(), "body_armour".into(), "str_armour".into(), "default".into()],
+                tags: vec![
+                    "armour".into(),
+                    "body_armour".into(),
+                    "str_armour".into(),
+                    "default".into(),
+                ],
                 armour: 420.0,
                 max_prefixes: 3,
                 max_suffixes: 3,
@@ -938,7 +946,12 @@ mod tests {
                 id: "FourBootsDexInt10".into(),
                 name: "Satin Slippers".into(),
                 item_type: "Boots".into(),
-                tags: vec!["armour".into(), "boots".into(), "dex_int_armour".into(), "default".into()],
+                tags: vec![
+                    "armour".into(),
+                    "boots".into(),
+                    "dex_int_armour".into(),
+                    "default".into(),
+                ],
                 evasion: 95.0,
                 energy_shield: 45.0,
                 max_prefixes: 3,
@@ -949,7 +962,12 @@ mod tests {
                 id: "FourMace2H".into(),
                 name: "Cultist Greathammer".into(),
                 item_type: "Two Hand Mace".into(),
-                tags: vec!["mace".into(), "weapon".into(), "two_hand_weapon".into(), "default".into()],
+                tags: vec![
+                    "mace".into(),
+                    "weapon".into(),
+                    "two_hand_weapon".into(),
+                    "default".into(),
+                ],
                 phys_min: 70.0,
                 phys_max: 110.0,
                 aps: 1.05,
@@ -971,42 +989,364 @@ mod tests {
 
         export.mods = vec![
             // Life tiers
-            mk_mod("IncreasedLife1", ModPoolKind::Item, "Prefix", "Hale", "IncreasedLife", 1, &["+(10-19) to maximum Life"], &["body_armour", "boots", "ring", "amulet", "default"], &[1, 1, 1, 1, 0], &[]),
-            mk_mod("IncreasedLife4", ModPoolKind::Item, "Prefix", "Stalwart", "IncreasedLife", 24, &["+(40-59) to maximum Life"], &["body_armour", "boots", "ring", "amulet", "default"], &[1, 1, 1, 1, 0], &[]),
-            mk_mod("IncreasedLife7", ModPoolKind::Item, "Prefix", "Rotund", "IncreasedLife", 46, &["+(100-119) to maximum Life"], &["body_armour", "boots", "ring", "amulet", "default"], &[1, 1, 1, 1, 0], &[]),
-            mk_mod("IncreasedLife8", ModPoolKind::Item, "Prefix", "Virile", "IncreasedLife", 54, &["+(120-139) to maximum Life"], &["body_armour", "boots", "ring", "amulet", "default"], &[1, 1, 1, 1, 0], &[]),
-            mk_mod("IncreasedLife13", ModPoolKind::Item, "Prefix", "Prime", "IncreasedLife", 80, &["+(225-250) to maximum Life"], &["body_armour", "default"], &[1, 0], &[]),
+            mk_mod(
+                "IncreasedLife1",
+                ModPoolKind::Item,
+                "Prefix",
+                "Hale",
+                "IncreasedLife",
+                1,
+                &["+(10-19) to maximum Life"],
+                &["body_armour", "boots", "ring", "amulet", "default"],
+                &[1, 1, 1, 1, 0],
+                &[],
+            ),
+            mk_mod(
+                "IncreasedLife4",
+                ModPoolKind::Item,
+                "Prefix",
+                "Stalwart",
+                "IncreasedLife",
+                24,
+                &["+(40-59) to maximum Life"],
+                &["body_armour", "boots", "ring", "amulet", "default"],
+                &[1, 1, 1, 1, 0],
+                &[],
+            ),
+            mk_mod(
+                "IncreasedLife7",
+                ModPoolKind::Item,
+                "Prefix",
+                "Rotund",
+                "IncreasedLife",
+                46,
+                &["+(100-119) to maximum Life"],
+                &["body_armour", "boots", "ring", "amulet", "default"],
+                &[1, 1, 1, 1, 0],
+                &[],
+            ),
+            mk_mod(
+                "IncreasedLife8",
+                ModPoolKind::Item,
+                "Prefix",
+                "Virile",
+                "IncreasedLife",
+                54,
+                &["+(120-139) to maximum Life"],
+                &["body_armour", "boots", "ring", "amulet", "default"],
+                &[1, 1, 1, 1, 0],
+                &[],
+            ),
+            mk_mod(
+                "IncreasedLife13",
+                ModPoolKind::Item,
+                "Prefix",
+                "Prime",
+                "IncreasedLife",
+                80,
+                &["+(225-250) to maximum Life"],
+                &["body_armour", "default"],
+                &[1, 0],
+                &[],
+            ),
             // Low max-tier group for Max-Tier Retention testing (highest tier is iLv 25 < floor 35/50/40!)
-            mk_mod("LowCapMod1", ModPoolKind::Item, "Prefix", "Minor", "LowCapGroup", 10, &["+(5-8) to Light Radius"], &["ring", "body_armour", "default"], &[1, 1, 0], &[]),
-            mk_mod("LowCapMod2", ModPoolKind::Item, "Prefix", "Bright", "LowCapGroup", 25, &["+(9-12) to Light Radius"], &["ring", "body_armour", "default"], &[1, 1, 0], &[]),
+            mk_mod(
+                "LowCapMod1",
+                ModPoolKind::Item,
+                "Prefix",
+                "Minor",
+                "LowCapGroup",
+                10,
+                &["+(5-8) to Light Radius"],
+                &["ring", "body_armour", "default"],
+                &[1, 1, 0],
+                &[],
+            ),
+            mk_mod(
+                "LowCapMod2",
+                ModPoolKind::Item,
+                "Prefix",
+                "Bright",
+                "LowCapGroup",
+                25,
+                &["+(9-12) to Light Radius"],
+                &["ring", "body_armour", "default"],
+                &[1, 1, 0],
+                &[],
+            ),
             // Mana tiers
-            mk_mod("IncreasedMana2", ModPoolKind::Item, "Prefix", "Cobalt", "IncreasedMana", 6, &["+(15-24) to maximum Mana"], &["ring", "amulet", "wand", "default"], &[1, 1, 1, 0], &[]),
-            mk_mod("IncreasedMana10", ModPoolKind::Item, "Prefix", "Mazarine", "IncreasedMana", 65, &["+(125-149) to maximum Mana"], &["ring", "amulet", "wand", "default"], &[1, 1, 1, 0], &[]),
+            mk_mod(
+                "IncreasedMana2",
+                ModPoolKind::Item,
+                "Prefix",
+                "Cobalt",
+                "IncreasedMana",
+                6,
+                &["+(15-24) to maximum Mana"],
+                &["ring", "amulet", "wand", "default"],
+                &[1, 1, 1, 0],
+                &[],
+            ),
+            mk_mod(
+                "IncreasedMana10",
+                ModPoolKind::Item,
+                "Prefix",
+                "Mazarine",
+                "IncreasedMana",
+                65,
+                &["+(125-149) to maximum Mana"],
+                &["ring", "amulet", "wand", "default"],
+                &[1, 1, 1, 0],
+                &[],
+            ),
             // Fire / Cold / Lightning / Chaos Res
-            mk_mod("FireResist1", ModPoolKind::Item, "Suffix", "of the Whelpling", "FireResistance", 1, &["+(6-10)% to Fire Resistance"], &["armour", "ring", "amulet", "default"], &[1, 1, 1, 0], &[]),
-            mk_mod("FireResist6", ModPoolKind::Item, "Suffix", "of the Volcano", "FireResistance", 60, &["+(31-35)% to Fire Resistance"], &["armour", "ring", "amulet", "default"], &[1, 1, 1, 0], &[]),
-            mk_mod("FireResist8", ModPoolKind::Item, "Suffix", "of Tzteosh", "FireResistance", 82, &["+(41-45)% to Fire Resistance"], &["armour", "ring", "amulet", "default"], &[1, 1, 1, 0], &[]),
-            mk_mod("ColdResist4", ModPoolKind::Item, "Suffix", "of the Yeti", "ColdResistance", 38, &["+(21-25)% to Cold Resistance"], &["armour", "ring", "amulet", "default"], &[1, 1, 1, 0], &[]),
-            mk_mod("ColdResist8", ModPoolKind::Item, "Suffix", "of Haast", "ColdResistance", 82, &["+(41-45)% to Cold Resistance"], &["armour", "ring", "amulet", "default"], &[1, 1, 1, 0], &[]),
-            mk_mod("LightningResist8", ModPoolKind::Item, "Suffix", "of Ephij", "LightningResistance", 82, &["+(41-45)% to Lightning Resistance"], &["armour", "ring", "amulet", "default"], &[1, 1, 1, 0], &[]),
-            mk_mod("ChaosResist6", ModPoolKind::Item, "Suffix", "of Bameth", "ChaosResistance", 81, &["+(24-27)% to Chaos Resistance"], &["armour", "ring", "amulet", "default"], &[1, 1, 1, 0], &[]),
+            mk_mod(
+                "FireResist1",
+                ModPoolKind::Item,
+                "Suffix",
+                "of the Whelpling",
+                "FireResistance",
+                1,
+                &["+(6-10)% to Fire Resistance"],
+                &["armour", "ring", "amulet", "default"],
+                &[1, 1, 1, 0],
+                &[],
+            ),
+            mk_mod(
+                "FireResist6",
+                ModPoolKind::Item,
+                "Suffix",
+                "of the Volcano",
+                "FireResistance",
+                60,
+                &["+(31-35)% to Fire Resistance"],
+                &["armour", "ring", "amulet", "default"],
+                &[1, 1, 1, 0],
+                &[],
+            ),
+            mk_mod(
+                "FireResist8",
+                ModPoolKind::Item,
+                "Suffix",
+                "of Tzteosh",
+                "FireResistance",
+                82,
+                &["+(41-45)% to Fire Resistance"],
+                &["armour", "ring", "amulet", "default"],
+                &[1, 1, 1, 0],
+                &[],
+            ),
+            mk_mod(
+                "ColdResist4",
+                ModPoolKind::Item,
+                "Suffix",
+                "of the Yeti",
+                "ColdResistance",
+                38,
+                &["+(21-25)% to Cold Resistance"],
+                &["armour", "ring", "amulet", "default"],
+                &[1, 1, 1, 0],
+                &[],
+            ),
+            mk_mod(
+                "ColdResist8",
+                ModPoolKind::Item,
+                "Suffix",
+                "of Haast",
+                "ColdResistance",
+                82,
+                &["+(41-45)% to Cold Resistance"],
+                &["armour", "ring", "amulet", "default"],
+                &[1, 1, 1, 0],
+                &[],
+            ),
+            mk_mod(
+                "LightningResist8",
+                ModPoolKind::Item,
+                "Suffix",
+                "of Ephij",
+                "LightningResistance",
+                82,
+                &["+(41-45)% to Lightning Resistance"],
+                &["armour", "ring", "amulet", "default"],
+                &[1, 1, 1, 0],
+                &[],
+            ),
+            mk_mod(
+                "ChaosResist6",
+                ModPoolKind::Item,
+                "Suffix",
+                "of Bameth",
+                "ChaosResistance",
+                81,
+                &["+(24-27)% to Chaos Resistance"],
+                &["armour", "ring", "amulet", "default"],
+                &[1, 1, 1, 0],
+                &[],
+            ),
             // Attributes
-            mk_mod("Strength2", ModPoolKind::Item, "Suffix", "of the Wrestler", "Strength", 11, &["+(9-12) to Strength"], &["ring", "amulet", "str_armour", "mace", "default"], &[1, 1, 1, 1, 0], &[]),
-            mk_mod("Strength6", ModPoolKind::Item, "Suffix", "of the Goliath", "Strength", 55, &["+(25-27) to Strength"], &["ring", "amulet", "str_armour", "mace", "default"], &[1, 1, 1, 1, 0], &[]),
-            mk_mod("Dexterity6", ModPoolKind::Item, "Suffix", "of the Leopard", "Dexterity", 55, &["+(25-27) to Dexterity"], &["ring", "amulet", "dex_int_armour", "default"], &[1, 1, 1, 0], &[]),
-            mk_mod("Intelligence6", ModPoolKind::Item, "Suffix", "of the Sage", "Intelligence", 55, &["+(25-27) to Intelligence"], &["ring", "amulet", "int_armour", "wand", "default"], &[1, 1, 1, 1, 0], &[]),
-            mk_mod("EssencePercentStrength1", ModPoolKind::Item, "Suffix", "of the Essence", "PercentageStrength", 72, &["(7-10)% increased Strength"], &["default"], &[0], &[]),
-            mk_mod("EssencePercentDexterity1", ModPoolKind::Item, "Suffix", "of the Essence", "PercentageDexterity", 72, &["(7-10)% increased Dexterity"], &["default"], &[0], &[]),
-            mk_mod("EssencePercentIntelligence1", ModPoolKind::Item, "Suffix", "of the Essence", "PercentageIntelligence", 72, &["(7-10)% increased Intelligence"], &["default"], &[0], &[]),
+            mk_mod(
+                "Strength2",
+                ModPoolKind::Item,
+                "Suffix",
+                "of the Wrestler",
+                "Strength",
+                11,
+                &["+(9-12) to Strength"],
+                &["ring", "amulet", "str_armour", "mace", "default"],
+                &[1, 1, 1, 1, 0],
+                &[],
+            ),
+            mk_mod(
+                "Strength6",
+                ModPoolKind::Item,
+                "Suffix",
+                "of the Goliath",
+                "Strength",
+                55,
+                &["+(25-27) to Strength"],
+                &["ring", "amulet", "str_armour", "mace", "default"],
+                &[1, 1, 1, 1, 0],
+                &[],
+            ),
+            mk_mod(
+                "Dexterity6",
+                ModPoolKind::Item,
+                "Suffix",
+                "of the Leopard",
+                "Dexterity",
+                55,
+                &["+(25-27) to Dexterity"],
+                &["ring", "amulet", "dex_int_armour", "default"],
+                &[1, 1, 1, 0],
+                &[],
+            ),
+            mk_mod(
+                "Intelligence6",
+                ModPoolKind::Item,
+                "Suffix",
+                "of the Sage",
+                "Intelligence",
+                55,
+                &["+(25-27) to Intelligence"],
+                &["ring", "amulet", "int_armour", "wand", "default"],
+                &[1, 1, 1, 1, 0],
+                &[],
+            ),
+            mk_mod(
+                "EssencePercentStrength1",
+                ModPoolKind::Item,
+                "Suffix",
+                "of the Essence",
+                "PercentageStrength",
+                72,
+                &["(7-10)% increased Strength"],
+                &["default"],
+                &[0],
+                &[],
+            ),
+            mk_mod(
+                "EssencePercentDexterity1",
+                ModPoolKind::Item,
+                "Suffix",
+                "of the Essence",
+                "PercentageDexterity",
+                72,
+                &["(7-10)% increased Dexterity"],
+                &["default"],
+                &[0],
+                &[],
+            ),
+            mk_mod(
+                "EssencePercentIntelligence1",
+                ModPoolKind::Item,
+                "Suffix",
+                "of the Essence",
+                "PercentageIntelligence",
+                72,
+                &["(7-10)% increased Intelligence"],
+                &["default"],
+                &[0],
+                &[],
+            ),
             // Defences (for EssenceDisplayDefences)
-            mk_mod("LocalIncreasedEnergyShieldPercent5", ModPoolKind::Item, "Prefix", "Dauntless", "LocalEnergyShieldPercent", 54, &["(68-79)% increased Energy Shield"], &["int_armour", "default"], &[1, 0], &[]),
-            mk_mod("LocalIncreasedEvasionAndEnergyShield5_", ModPoolKind::Item, "Prefix", "Evanescent", "LocalEvasionAndEnergyShield", 54, &["(68-79)% increased Evasion and Energy Shield"], &["dex_int_armour", "default"], &[1, 0], &[]),
-            mk_mod("LocalIncreasedPhysicalDamageReductionRatingPercent5", ModPoolKind::Item, "Prefix", "Thickened", "LocalPhysicalDamageReductionRatingPercent", 54, &["(68-79)% increased Armour"], &["str_armour", "default"], &[1, 0], &[]),
+            mk_mod(
+                "LocalIncreasedEnergyShieldPercent5",
+                ModPoolKind::Item,
+                "Prefix",
+                "Dauntless",
+                "LocalEnergyShieldPercent",
+                54,
+                &["(68-79)% increased Energy Shield"],
+                &["int_armour", "default"],
+                &[1, 0],
+                &[],
+            ),
+            mk_mod(
+                "LocalIncreasedEvasionAndEnergyShield5_",
+                ModPoolKind::Item,
+                "Prefix",
+                "Evanescent",
+                "LocalEvasionAndEnergyShield",
+                54,
+                &["(68-79)% increased Evasion and Energy Shield"],
+                &["dex_int_armour", "default"],
+                &[1, 0],
+                &[],
+            ),
+            mk_mod(
+                "LocalIncreasedPhysicalDamageReductionRatingPercent5",
+                ModPoolKind::Item,
+                "Prefix",
+                "Thickened",
+                "LocalPhysicalDamageReductionRatingPercent",
+                54,
+                &["(68-79)% increased Armour"],
+                &["str_armour", "default"],
+                &[1, 0],
+                &[],
+            ),
             // Boots movement speed
-            mk_mod("MovementVelocity6", ModPoolKind::Item, "Prefix", "Hellion's", "MovementVelocity", 82, &["35% increased Movement Speed"], &["boots", "default"], &[1, 0], &[]),
+            mk_mod(
+                "MovementVelocity6",
+                ModPoolKind::Item,
+                "Prefix",
+                "Hellion's",
+                "MovementVelocity",
+                82,
+                &["35% increased Movement Speed"],
+                &["boots", "default"],
+                &[1, 0],
+                &[],
+            ),
             // Weapon phys + hybrid phys/acc
-            mk_mod("LocalIncreasedPhysicalDamagePercent8", ModPoolKind::Item, "Prefix", "Merciless", "LocalPhysicalDamagePercent", 82, &["(170-179)% increased Physical Damage"], &["weapon", "default"], &[1, 0], &[]),
-            mk_mod("LocalIncreasedPhysicalDamagePercentAndAccuracyRating3", ModPoolKind::Item, "Prefix", "Squire's", "LocalPhysicalDamagePercentAndAccuracyRating", 23, &["(30-39)% increased Physical Damage", "+(41-60) to Accuracy Rating"], &["weapon", "default"], &[1, 0], &[]),
+            mk_mod(
+                "LocalIncreasedPhysicalDamagePercent8",
+                ModPoolKind::Item,
+                "Prefix",
+                "Merciless",
+                "LocalPhysicalDamagePercent",
+                82,
+                &["(170-179)% increased Physical Damage"],
+                &["weapon", "default"],
+                &[1, 0],
+                &[],
+            ),
+            mk_mod(
+                "LocalIncreasedPhysicalDamagePercentAndAccuracyRating3",
+                ModPoolKind::Item,
+                "Prefix",
+                "Squire's",
+                "LocalPhysicalDamagePercentAndAccuracyRating",
+                23,
+                &[
+                    "(30-39)% increased Physical Damage",
+                    "+(41-60) to Accuracy Rating",
+                ],
+                &["weapon", "default"],
+                &[1, 0],
+                &[],
+            ),
             // Wand element-locked spell mods (dynamic negative blockers!)
             mk_mod(
                 "GlobalFireSpellGemsLevelWeaponPrefix4",
@@ -1018,7 +1358,12 @@ mod tests {
                 &["+4 to Level of all Fire Spell Skills"],
                 &["no_fire_spell_mods", "wand", "default"],
                 &[0, 1, 0],
-                &["no_cold_spell_mods", "no_lightning_spell_mods", "no_chaos_spell_mods", "no_physical_spell_mods"],
+                &[
+                    "no_cold_spell_mods",
+                    "no_lightning_spell_mods",
+                    "no_chaos_spell_mods",
+                    "no_physical_spell_mods",
+                ],
             ),
             mk_mod(
                 "GlobalColdSpellGemsLevelWeaponPrefix4",
@@ -1030,7 +1375,12 @@ mod tests {
                 &["+4 to Level of all Cold Spell Skills"],
                 &["no_cold_spell_mods", "wand", "default"],
                 &[0, 1, 0],
-                &["no_fire_spell_mods", "no_lightning_spell_mods", "no_chaos_spell_mods", "no_physical_spell_mods"],
+                &[
+                    "no_fire_spell_mods",
+                    "no_lightning_spell_mods",
+                    "no_chaos_spell_mods",
+                    "no_physical_spell_mods",
+                ],
             ),
             mk_mod(
                 "GlobalChaosSpellGemsLevelWeaponPrefix4",
@@ -1042,17 +1392,99 @@ mod tests {
                 &["+4 to Level of all Chaos Spell Skills"],
                 &["no_chaos_spell_mods", "wand", "default"],
                 &[0, 1, 0],
-                &["no_fire_spell_mods", "no_cold_spell_mods", "no_lightning_spell_mods", "no_physical_spell_mods"],
+                &[
+                    "no_fire_spell_mods",
+                    "no_cold_spell_mods",
+                    "no_lightning_spell_mods",
+                    "no_physical_spell_mods",
+                ],
             ),
             // Veiled mods (equipment vs non-equipment)
-            mk_mod("AbyssModRingUlamanPrefixLife", ModPoolKind::Veiled, "Prefix", "Ulaman's", "AbyssRingLife", 65, &["+(60-80) to maximum Life"], &["ring", "default", "ulaman_mod"], &[1, 0, 1], &[]),
-            mk_mod("HistoricAbyssJewelAttributesGrantExtraStrength", ModPoolKind::Veiled, "", "", "HistoricStr", 1, &["Conquered Attribute Passive Skills also grant +(4-8) to Strength"], &["historic_abyss_jewel_1", "default"], &[1, 0], &[]),
-            mk_mod("UniqueHeartPrefixDamageGainedAsFire", ModPoolKind::Veiled, "", "", "HeartFire", 1, &["Gain (9-15)% of Damage as Extra Fire Damage"], &["heart_unique_jewel_prefix", "default"], &[1, 0], &[]),
-            mk_mod("GenesisTreeBeltArchonEffect", ModPoolKind::Veiled, "Prefix", "Unshackling", "ArchonEffect", 1, &["(20-39)% increased effect of Archon Buffs on you"], &["amulet", "ring", "breach_desecration", "default"], &[0, 0, 1, 0], &[]),
+            mk_mod(
+                "AbyssModRingUlamanPrefixLife",
+                ModPoolKind::Veiled,
+                "Prefix",
+                "Ulaman's",
+                "AbyssRingLife",
+                65,
+                &["+(60-80) to maximum Life"],
+                &["ring", "default", "ulaman_mod"],
+                &[1, 0, 1],
+                &[],
+            ),
+            mk_mod(
+                "HistoricAbyssJewelAttributesGrantExtraStrength",
+                ModPoolKind::Veiled,
+                "",
+                "",
+                "HistoricStr",
+                1,
+                &["Conquered Attribute Passive Skills also grant +(4-8) to Strength"],
+                &["historic_abyss_jewel_1", "default"],
+                &[1, 0],
+                &[],
+            ),
+            mk_mod(
+                "UniqueHeartPrefixDamageGainedAsFire",
+                ModPoolKind::Veiled,
+                "",
+                "",
+                "HeartFire",
+                1,
+                &["Gain (9-15)% of Damage as Extra Fire Damage"],
+                &["heart_unique_jewel_prefix", "default"],
+                &[1, 0],
+                &[],
+            ),
+            mk_mod(
+                "GenesisTreeBeltArchonEffect",
+                ModPoolKind::Veiled,
+                "Prefix",
+                "Unshackling",
+                "ArchonEffect",
+                1,
+                &["(20-39)% increased effect of Archon Buffs on you"],
+                &["amulet", "ring", "breach_desecration", "default"],
+                &[0, 0, 1, 0],
+                &[],
+            ),
             // Bloodmarked mods (including skill-granting!)
-            mk_mod("ConquerorsAmuletUnleash1", ModPoolKind::Bloodmarked, "Suffix", "of Blood", "ConquerorsUnleash", 65, &["Grants Skill: Unleash"], &["amulet", "default"], &[1, 0], &[]),
-            mk_mod("ConquerorsBodyArmourWitheringPresence1", ModPoolKind::Bloodmarked, "Suffix", "of Blood", "ConquerorsWitheringPresence", 65, &["Grants Skill: Withering Presence"], &["body_armour", "default"], &[1, 0], &[]),
-            mk_mod("ConquerorsMarakethRingReservationEfficiency1", ModPoolKind::Bloodmarked, "Suffix", "of Blood", "ReservationEfficiency", 65, &["(5-10)% increased Reservation Efficiency of Skills"], &["ring", "default"], &[1, 0], &[]),
+            mk_mod(
+                "ConquerorsAmuletUnleash1",
+                ModPoolKind::Bloodmarked,
+                "Suffix",
+                "of Blood",
+                "ConquerorsUnleash",
+                65,
+                &["Grants Skill: Unleash"],
+                &["amulet", "default"],
+                &[1, 0],
+                &[],
+            ),
+            mk_mod(
+                "ConquerorsBodyArmourWitheringPresence1",
+                ModPoolKind::Bloodmarked,
+                "Suffix",
+                "of Blood",
+                "ConquerorsWitheringPresence",
+                65,
+                &["Grants Skill: Withering Presence"],
+                &["body_armour", "default"],
+                &[1, 0],
+                &[],
+            ),
+            mk_mod(
+                "ConquerorsMarakethRingReservationEfficiency1",
+                ModPoolKind::Bloodmarked,
+                "Suffix",
+                "of Blood",
+                "ReservationEfficiency",
+                65,
+                &["(5-10)% increased Reservation Efficiency of Skills"],
+                &["ring", "default"],
+                &[1, 0],
+                &[],
+            ),
         ];
 
         export.essences = vec![
@@ -1110,7 +1542,14 @@ mod tests {
             "Item Class: Rings\nRarity: Rare\nDoom Band\nRuby Ring\n--------\nItem Level: 82\n--------\n+45 to maximum Life\n",
             Some(&pool),
         );
-        assert!(validate_action(&state, &CraftAction::RestartFreshBase, RulesConfig::default()).legal);
+        assert!(
+            validate_action(
+                &state,
+                &CraftAction::RestartFreshBase,
+                RulesConfig::default()
+            )
+            .legal
+        );
         // Verify CurrencyOrb JSON deserialization rejects any nonexistent "Scouring" variant.
         assert!(serde_json::from_str::<CurrencyOrb>("\"Scouring\"").is_err());
     }
@@ -1120,9 +1559,15 @@ mod tests {
         let pool = build_test_pool();
         let base = pool.find_base("Withered Wand").unwrap();
         let tags: HashSet<&str> = pool.base_tags_iter(base).collect();
-        let fire = pool.find_mod("GlobalFireSpellGemsLevelWeaponPrefix4").unwrap();
-        let cold = pool.find_mod("GlobalColdSpellGemsLevelWeaponPrefix4").unwrap();
-        let chaos = pool.find_mod("GlobalChaosSpellGemsLevelWeaponPrefix4").unwrap();
+        let fire = pool
+            .find_mod("GlobalFireSpellGemsLevelWeaponPrefix4")
+            .unwrap();
+        let cold = pool
+            .find_mod("GlobalColdSpellGemsLevelWeaponPrefix4")
+            .unwrap();
+        let chaos = pool
+            .find_mod("GlobalChaosSpellGemsLevelWeaponPrefix4")
+            .unwrap();
         assert!(!pool.is_mod_eligible(fire, &tags));
         assert!(!pool.is_mod_eligible(cold, &tags));
         assert!(pool.is_mod_eligible(chaos, &tags));
@@ -1136,8 +1581,12 @@ mod tests {
         let tags = state.effective_tag_refs();
         assert!(tags.contains("no_cold_spell_mods"));
         assert!(tags.contains("no_chaos_spell_mods"));
-        let cold = pool.find_mod("GlobalColdSpellGemsLevelWeaponPrefix4").unwrap();
-        let chaos = pool.find_mod("GlobalChaosSpellGemsLevelWeaponPrefix4").unwrap();
+        let cold = pool
+            .find_mod("GlobalColdSpellGemsLevelWeaponPrefix4")
+            .unwrap();
+        let chaos = pool
+            .find_mod("GlobalChaosSpellGemsLevelWeaponPrefix4")
+            .unwrap();
         assert!(!pool.is_mod_eligible(cold, &tags));
         assert!(!pool.is_mod_eligible(chaos, &tags));
     }
@@ -1162,14 +1611,23 @@ mod tests {
     #[test]
     fn g06_penumbra_5p_1s_and_tenebrous_1p_5s() {
         let pool = build_test_pool();
-        assert_eq!(pool.max_affix_caps("Penumbra Ring", "Ring", "Rare", &[]), (5, 1));
-        assert_eq!(pool.max_affix_caps("Tenebrous Ring", "Ring", "Rare", &[]), (1, 5));
+        assert_eq!(
+            pool.max_affix_caps("Penumbra Ring", "Ring", "Rare", &[]),
+            (5, 1)
+        );
+        assert_eq!(
+            pool.max_affix_caps("Tenebrous Ring", "Ring", "Rare", &[]),
+            (1, 5)
+        );
     }
 
     #[test]
     fn g07_absent_amulet_2p_2s_and_jewel_2p_2s() {
         let pool = build_test_pool();
-        assert_eq!(pool.max_affix_caps("Absent Amulet", "Amulet", "Rare", &[]), (2, 2));
+        assert_eq!(
+            pool.max_affix_caps("Absent Amulet", "Amulet", "Rare", &[]),
+            (2, 2)
+        );
         assert_eq!(pool.max_affix_caps("Ruby", "Jewel", "Rare", &[]), (2, 2));
     }
 
@@ -1198,9 +1656,18 @@ mod tests {
         assert_eq!(orb_level_floor(CurrencyOrb::Chaos), None);
         assert_eq!(orb_level_floor(CurrencyOrb::GreaterChaos), Some(35));
         assert_eq!(orb_level_floor(CurrencyOrb::PerfectChaos), Some(50));
-        assert_eq!(orb_level_floor(CurrencyOrb::AbyssalBone(AbyssalBoneTier::Gnawed)), None);
-        assert_eq!(orb_level_floor(CurrencyOrb::AbyssalBone(AbyssalBoneTier::Preserved)), None);
-        assert_eq!(orb_level_floor(CurrencyOrb::AbyssalBone(AbyssalBoneTier::Ancient)), Some(40));
+        assert_eq!(
+            orb_level_floor(CurrencyOrb::AbyssalBone(AbyssalBoneTier::Gnawed)),
+            None
+        );
+        assert_eq!(
+            orb_level_floor(CurrencyOrb::AbyssalBone(AbyssalBoneTier::Preserved)),
+            None
+        );
+        assert_eq!(
+            orb_level_floor(CurrencyOrb::AbyssalBone(AbyssalBoneTier::Ancient)),
+            Some(40)
+        );
     }
 
     #[test]
@@ -1219,7 +1686,7 @@ mod tests {
         let life_mods = pool.mods_in_group("IncreasedLife");
         let filtered = filter_mods_with_floor_and_retention(&life_mods, 82, Some(50));
         assert!(!filtered.iter().any(|m| m.id == "IncreasedLife7")); // lvl 46 stripped
-        assert!(filtered.iter().any(|m| m.id == "IncreasedLife8"));  // lvl 54 kept
+        assert!(filtered.iter().any(|m| m.id == "IncreasedLife8")); // lvl 54 kept
     }
 
     #[test]
@@ -1318,14 +1785,20 @@ mod tests {
         // Whittling alone targets iLv 1 Suffix (index 2).
         let w_only = chaos_removal_distribution(
             &state,
-            ChaosOmens { whittling: true, erasure: None },
+            ChaosOmens {
+                whittling: true,
+                erasure: None,
+            },
         );
         assert_eq!(w_only, vec![(2, 1.0)]);
 
         // Whittling + Sinistral Erasure targets iLv 24 Prefix (index 0), ignoring iLv 1 Suffix!
         let w_sin = chaos_removal_distribution(
             &state,
-            ChaosOmens { whittling: true, erasure: Some(SideOmen::Sinistral) },
+            ChaosOmens {
+                whittling: true,
+                erasure: Some(SideOmen::Sinistral),
+            },
         );
         assert_eq!(w_sin, vec![(0, 1.0)]);
     }
@@ -1349,7 +1822,13 @@ mod tests {
         assert!(w.is_tie);
         assert_eq!(w.target_indices, vec![0, 1]);
         assert_eq!(w.target_ilvl, Some(82));
-        let dist = chaos_removal_distribution(&state, ChaosOmens { whittling: true, erasure: None });
+        let dist = chaos_removal_distribution(
+            &state,
+            ChaosOmens {
+                whittling: true,
+                erasure: None,
+            },
+        );
         assert_eq!(dist, vec![(0, 0.5), (1, 0.5)]);
     }
 
@@ -1362,7 +1841,12 @@ mod tests {
         assert!(w.blocked_by_unrevealed_desecrated);
         assert!(w.warning.is_some());
         let warnings = state.safety_warnings();
-        assert!(warnings.iter().any(|sw| sw.code == "UNREVEALED_DESECRATED_WHITTLE" && sw.severity == SafetySeverity::Critical));
+        assert!(
+            warnings
+                .iter()
+                .any(|sw| sw.code == "UNREVEALED_DESECRATED_WHITTLE"
+                    && sw.severity == SafetySeverity::Critical)
+        );
     }
 
     #[test]
@@ -1462,7 +1946,11 @@ mod tests {
             "Item Class: Rings\nRarity: Rare\nTest Band\nRuby Ring\n--------\nItem Level: 82\n--------\n+44% to Fire Resistance\n",
             Some(&pool),
         );
-        for tier in [EssenceTier::Lesser, EssenceTier::Normal, EssenceTier::Greater] {
+        for tier in [
+            EssenceTier::Lesser,
+            EssenceTier::Normal,
+            EssenceTier::Greater,
+        ] {
             let ok_act = CraftAction::Essence {
                 tier,
                 essence_name: "Greater Essence of the Body".into(),
@@ -1476,7 +1964,9 @@ mod tests {
                 tier,
                 essence_name: "Greater Essence of the Body".into(),
                 target_slot: AffixSlot::Prefix,
-                omens: EssenceOmens { crystallisation: Some(SideOmen::Sinistral) },
+                omens: EssenceOmens {
+                    crystallisation: Some(SideOmen::Sinistral),
+                },
             };
             assert!(!validate_action(&magic, &bad_cryst, RulesConfig::default()).legal);
         }
@@ -1498,7 +1988,9 @@ mod tests {
                 tier,
                 essence_name: "Perfect Essence of the Infinite".into(),
                 target_slot: AffixSlot::Suffix,
-                omens: EssenceOmens { crystallisation: Some(SideOmen::Sinistral) },
+                omens: EssenceOmens {
+                    crystallisation: Some(SideOmen::Sinistral),
+                },
             };
             assert!(!validate_action(&magic, &act, RulesConfig::default()).legal);
             assert!(validate_action(&rare, &act, RulesConfig::default()).legal);
@@ -1517,7 +2009,9 @@ mod tests {
             tier: EssenceTier::Perfect,
             essence_name: "Perfect Essence of the Infinite".into(),
             target_slot: AffixSlot::Suffix,
-            omens: EssenceOmens { crystallisation: Some(SideOmen::Sinistral) },
+            omens: EssenceOmens {
+                crystallisation: Some(SideOmen::Sinistral),
+            },
         };
         assert!(!validate_action(&full_suffixes, &bad, RulesConfig::default()).legal);
 
@@ -1526,7 +2020,9 @@ mod tests {
             tier: EssenceTier::Perfect,
             essence_name: "Perfect Essence of the Infinite".into(),
             target_slot: AffixSlot::Suffix,
-            omens: EssenceOmens { crystallisation: Some(SideOmen::Dextral) },
+            omens: EssenceOmens {
+                crystallisation: Some(SideOmen::Dextral),
+            },
         };
         assert!(validate_action(&full_suffixes, &good, RulesConfig::default()).legal);
     }
@@ -1544,18 +2040,25 @@ mod tests {
         );
         let homog_ex = CraftAction::Exalt {
             orb: CurrencyOrb::Exalted,
-            omens: ExaltOmens { legacy_homogenising: true, ..Default::default() },
+            omens: ExaltOmens {
+                legacy_homogenising: true,
+                ..Default::default()
+            },
         };
         let homog_regal = CraftAction::Regal {
             orb: CurrencyOrb::Regal,
-            omens: RegalOmens { legacy_homogenising_coronation: true },
+            omens: RegalOmens {
+                legacy_homogenising_coronation: true,
+            },
         };
         let default_cfg = RulesConfig::default();
         assert!(!default_cfg.allow_legacy_standard_omens);
         assert!(!validate_action(&rare, &homog_ex, default_cfg).legal);
         assert!(!validate_action(&magic, &homog_regal, default_cfg).legal);
 
-        let std_cfg = RulesConfig { allow_legacy_standard_omens: true };
+        let std_cfg = RulesConfig {
+            allow_legacy_standard_omens: true,
+        };
         assert!(validate_action(&rare, &homog_ex, std_cfg).legal);
         assert!(validate_action(&magic, &homog_regal, std_cfg).legal);
     }
@@ -1609,7 +2112,10 @@ mod tests {
         );
         let cat_ex = CraftAction::Exalt {
             orb: CurrencyOrb::Exalted,
-            omens: ExaltOmens { catalysing: true, ..Default::default() },
+            omens: ExaltOmens {
+                catalysing: true,
+                ..Default::default()
+            },
         };
         assert!(!validate_action(&body, &cat_ex, RulesConfig::default()).legal);
         assert!(!validate_action(&q0_ring, &cat_ex, RulesConfig::default()).legal);
@@ -1620,7 +2126,16 @@ mod tests {
         let pool = build_test_pool();
         let raw = "Item Class: Rings\nRarity: Rare\nTest Band\nRuby Ring\n--------\nItem Level: 82\n--------\n+110 to maximum Life\n+70 to maximum Life (desecrated)\n+44% to Fire Resistance\n";
         let state = CraftItemState::parse(raw, Some(&pool));
-        assert!(validate_action(&state, &CraftAction::Annul { omen: Some(AnnulOmen::Light) }, RulesConfig::default()).legal);
+        assert!(
+            validate_action(
+                &state,
+                &CraftAction::Annul {
+                    omen: Some(AnnulOmen::Light)
+                },
+                RulesConfig::default()
+            )
+            .legal
+        );
         let dist = annul_removal_distribution(&state, Some(AnnulOmen::Light));
         assert_eq!(dist, vec![(1, 1.0)]);
     }
@@ -1630,9 +2145,30 @@ mod tests {
         let pool = build_test_pool();
         let raw = "Item Class: Rings\nRarity: Rare\nTest Band\nRuby Ring\n--------\nItem Level: 82\n--------\n{ Fractured Prefix Modifier \"Rotund\" (Tier: 3) }\n+110(100-119) to maximum Life (fractured)\n{ Suffix Modifier \"of Tzteosh\" (Tier: 1) }\n+44(41-45)% to Fire Resistance\n";
         let state = CraftItemState::parse(raw, Some(&pool));
-        assert!(!validate_action(&state, &CraftAction::Annul { omen: Some(AnnulOmen::SinistralAnnulment) }, RulesConfig::default()).legal);
-        assert!(validate_action(&state, &CraftAction::Annul { omen: Some(AnnulOmen::DextralAnnulment) }, RulesConfig::default()).legal);
-        assert_eq!(annul_removal_distribution(&state, Some(AnnulOmen::DextralAnnulment)), vec![(1, 1.0)]);
+        assert!(
+            !validate_action(
+                &state,
+                &CraftAction::Annul {
+                    omen: Some(AnnulOmen::SinistralAnnulment)
+                },
+                RulesConfig::default()
+            )
+            .legal
+        );
+        assert!(
+            validate_action(
+                &state,
+                &CraftAction::Annul {
+                    omen: Some(AnnulOmen::DextralAnnulment)
+                },
+                RulesConfig::default()
+            )
+            .legal
+        );
+        assert_eq!(
+            annul_removal_distribution(&state, Some(AnnulOmen::DextralAnnulment)),
+            vec![(1, 1.0)]
+        );
     }
 
     #[test]
@@ -1656,7 +2192,12 @@ mod tests {
         let raw = "Item Class: Rings\nRarity: Rare\nCrimson Band\nRuby Ring\n--------\nItem Level: 82\n--------\n{ Suffix Modifier \"of Blood\" (Tier: 1) }\n8(5-10)% increased Reservation Efficiency of Skills\n";
         let state = CraftItemState::parse(raw, Some(&pool));
         assert!(!state.has_bloodmarked_skill());
-        assert!(!state.safety_warnings().iter().any(|w| w.code == "BLOODMARK_RUNEFORGE_HAZARD"));
+        assert!(
+            !state
+                .safety_warnings()
+                .iter()
+                .any(|w| w.code == "BLOODMARK_RUNEFORGE_HAZARD")
+        );
     }
 
     #[test]
@@ -1708,7 +2249,9 @@ mod tests {
         assert!(st_plain.hybrid_ambiguous);
         assert_eq!(
             st_plain.hybrid_warning.as_deref(),
-            Some("Press Alt+Ctrl+C so Whittling checks the exact mod level instead of guessing merged hybrid lines.")
+            Some(
+                "Press Alt+Ctrl+C so Whittling checks the exact mod level instead of guessing merged hybrid lines."
+            )
         );
 
         let advanced = "Item Class: Two Hand Maces\nRarity: Rare\nCrush Maul\nCultist Greathammer\n--------\nItem Level: 82\n--------\n{ Prefix Modifier \"Merciless\" (Tier: 1) }\n175(170-179)% increased Physical Damage\n{ Prefix Modifier \"Squire's\" (Tier: 6) }\n35(30-39)% increased Physical Damage\n+52(41-60) to Accuracy Rating\n";
@@ -1732,7 +2275,10 @@ mod tests {
             assert!(
                 !validate_action(
                     &st,
-                    &CraftAction::Exalt { orb: CurrencyOrb::Exalted, omens: ExaltOmens::default() },
+                    &CraftAction::Exalt {
+                        orb: CurrencyOrb::Exalted,
+                        omens: ExaltOmens::default()
+                    },
                     RulesConfig::default()
                 )
                 .legal
@@ -1761,7 +2307,10 @@ mod tests {
             .find(|e| e.essence_name == "Greater Essence of Enhancement")
             .expect("should resolve Defence essence for Vile Robe");
         assert!(enh.applies_to_current_rarity);
-        assert_eq!(enh.mod_ids, vec!["LocalIncreasedEnergyShieldPercent5".to_string()]);
+        assert_eq!(
+            enh.mod_ids,
+            vec!["LocalIncreasedEnergyShieldPercent5".to_string()]
+        );
         // Existing `IncreasedLife` group on `magic_robe` must exclude `Greater Essence of the Body`!
         assert!(
             !report
@@ -1781,14 +2330,26 @@ mod tests {
         );
         assert!(w80.worth_crafting);
         assert_eq!(w80.badge, "CRAFT BASE!");
-        assert!(w80.unlocked_highlights.iter().any(|h| h.contains("T1 Spell")));
-        assert!(w80.unlocked_highlights.iter().any(|h| h.contains("+4 Ele Spell")));
+        assert!(
+            w80.unlocked_highlights
+                .iter()
+                .any(|h| h.contains("T1 Spell"))
+        );
+        assert!(
+            w80.unlocked_highlights
+                .iter()
+                .any(|h| h.contains("+4 Ele Spell"))
+        );
 
         let w79 = evaluate_base_craft_hint_raw(
             "Item Class: Wands\nRarity: Normal\nBone Wand\n--------\nItem Level: 79\n",
             Some(&pool),
         );
-        assert!(w79.missed_breakpoints.iter().any(|m| m.contains("iLv 79: 1 short of T1 Spell")));
+        assert!(
+            w79.missed_breakpoints
+                .iter()
+                .any(|m| m.contains("iLv 79: 1 short of T1 Spell"))
+        );
     }
 
     #[test]
@@ -1800,7 +2361,12 @@ mod tests {
         );
         assert!(boots82.worth_crafting);
         assert_eq!(boots82.badge, "CRAFT BASE!");
-        assert!(boots82.unlocked_highlights.iter().any(|h| h.contains("35% Move Speed")));
+        assert!(
+            boots82
+                .unlocked_highlights
+                .iter()
+                .any(|h| h.contains("35% Move Speed"))
+        );
 
         let magic_boots = evaluate_base_craft_hint_raw(
             "Item Class: Boots\nRarity: Magic\nHellion's Satin Slippers\n--------\nItem Level: 82\n--------\n35% increased Movement Speed\n",
@@ -1842,10 +2408,26 @@ mod tests {
         let rep = svc.analyze_item(
             "Item Class: Rings\nRarity: Rare\nTest Band\nRuby Ring\n--------\nItem Level: 82\n--------\n+110 to maximum Life\n",
         );
-        assert!(rep.prefix_pool.iter().any(|e| e.mod_id == "AbyssModRingUlamanPrefixLife"));
-        assert!(!rep.prefix_pool.iter().any(|e| e.mod_id.starts_with("HistoricAbyssJewel")));
-        assert!(!rep.prefix_pool.iter().any(|e| e.mod_id.starts_with("UniqueHeart")));
-        assert!(!rep.prefix_pool.iter().any(|e| e.mod_id.starts_with("GenesisTree")));
+        assert!(
+            rep.prefix_pool
+                .iter()
+                .any(|e| e.mod_id == "AbyssModRingUlamanPrefixLife")
+        );
+        assert!(
+            !rep.prefix_pool
+                .iter()
+                .any(|e| e.mod_id.starts_with("HistoricAbyssJewel"))
+        );
+        assert!(
+            !rep.prefix_pool
+                .iter()
+                .any(|e| e.mod_id.starts_with("UniqueHeart"))
+        );
+        assert!(
+            !rep.prefix_pool
+                .iter()
+                .any(|e| e.mod_id.starts_with("GenesisTree"))
+        );
     }
 
     #[test]
@@ -1856,7 +2438,11 @@ mod tests {
             "Item Class: Body Armours\nRarity: Rare\nOld Name\nArmoured Vest\n--------\nItem Level: 82\n--------\n+110 to maximum Life\n",
         );
         assert_eq!(rep.item.base_name, "Adorned Coat");
-        assert!(rep.bloodmarked_pool.iter().any(|m| m.mod_id == "ConquerorsBodyArmourWitheringPresence1"));
+        assert!(
+            rep.bloodmarked_pool
+                .iter()
+                .any(|m| m.mod_id == "ConquerorsBodyArmourWitheringPresence1")
+        );
     }
 
     #[test]
@@ -1875,12 +2461,50 @@ mod tests {
             Some(&pool),
         );
         let cfg = RulesConfig::default();
-        assert!(validate_action(&normal, &CraftAction::Transmute(CurrencyOrb::PerfectTransmutation), cfg).legal);
+        assert!(
+            validate_action(
+                &normal,
+                &CraftAction::Transmute(CurrencyOrb::PerfectTransmutation),
+                cfg
+            )
+            .legal
+        );
         assert!(validate_action(&normal, &CraftAction::Alchemy, cfg).legal);
-        assert!(!validate_action(&normal, &CraftAction::Augment(CurrencyOrb::Augmentation), cfg).legal);
-        assert!(validate_action(&magic_1, &CraftAction::Augment(CurrencyOrb::PerfectAugmentation), cfg).legal);
-        assert!(!validate_action(&magic_2, &CraftAction::Augment(CurrencyOrb::Augmentation), cfg).legal);
-        assert!(validate_action(&magic_2, &CraftAction::Regal { orb: CurrencyOrb::GreaterRegal, omens: RegalOmens::default() }, cfg).legal);
+        assert!(
+            !validate_action(
+                &normal,
+                &CraftAction::Augment(CurrencyOrb::Augmentation),
+                cfg
+            )
+            .legal
+        );
+        assert!(
+            validate_action(
+                &magic_1,
+                &CraftAction::Augment(CurrencyOrb::PerfectAugmentation),
+                cfg
+            )
+            .legal
+        );
+        assert!(
+            !validate_action(
+                &magic_2,
+                &CraftAction::Augment(CurrencyOrb::Augmentation),
+                cfg
+            )
+            .legal
+        );
+        assert!(
+            validate_action(
+                &magic_2,
+                &CraftAction::Regal {
+                    orb: CurrencyOrb::GreaterRegal,
+                    omens: RegalOmens::default()
+                },
+                cfg
+            )
+            .legal
+        );
     }
 
     #[test]
@@ -1927,7 +2551,12 @@ mod tests {
             "Item Class: Boots\nRarity: Normal\nSatin Slippers\n--------\nItem Level: 81\n",
             Some(&pool),
         );
-        assert!(boots81.missed_breakpoints.iter().any(|m| m.contains("35% Move Speed")));
+        assert!(
+            boots81
+                .missed_breakpoints
+                .iter()
+                .any(|m| m.contains("35% Move Speed"))
+        );
     }
 
     // =======================================================================
@@ -2010,8 +2639,16 @@ mod tests {
             "Item Class: Wands\nRarity: Normal\nWithered Wand\n--------\nItem Level: 81\n--------\nGrants Skill: Level 18 Chaos Bolt\n",
         );
         assert!(f.item.effective_tags.contains("no_fire_spell_mods"));
-        assert!(!f.prefix_pool.iter().any(|m| m.mod_id == "GlobalFireSpellGemsLevelWeaponPrefix4"));
-        assert!(f.prefix_pool.iter().any(|m| m.mod_id == "GlobalChaosSpellGemsLevelWeaponPrefix4"));
+        assert!(
+            !f.prefix_pool
+                .iter()
+                .any(|m| m.mod_id == "GlobalFireSpellGemsLevelWeaponPrefix4")
+        );
+        assert!(
+            f.prefix_pool
+                .iter()
+                .any(|m| m.mod_id == "GlobalChaosSpellGemsLevelWeaponPrefix4")
+        );
     }
 
     #[test]
@@ -2019,7 +2656,11 @@ mod tests {
         let f = test_service().analyze_item(
             "Item Class: Wands\nRarity: Rare\nEmber Spire\nAttuned Wand\n--------\nItem Level: 81\n--------\n{ Prefix Modifier \"Immolating\" (Tier: 1) }\n+4 to Level of all Fire Spell Skills\n",
         );
-        assert!(!f.prefix_pool.iter().any(|m| m.mod_id == "GlobalColdSpellGemsLevelWeaponPrefix4"));
+        assert!(
+            !f.prefix_pool
+                .iter()
+                .any(|m| m.mod_id == "GlobalColdSpellGemsLevelWeaponPrefix4")
+        );
     }
 
     #[test]
@@ -2049,7 +2690,10 @@ mod tests {
         );
         assert!(f.item.has_desecrated());
         assert!(!f.item.has_unrevealed_desecrated());
-        assert_eq!(annul_removal_distribution(&f.item, Some(AnnulOmen::Light)), vec![(1, 1.0)]);
+        assert_eq!(
+            annul_removal_distribution(&f.item, Some(AnnulOmen::Light)),
+            vec![(1, 1.0)]
+        );
     }
 
     #[test]
@@ -2058,7 +2702,11 @@ mod tests {
             "Item Class: Amulets\nRarity: Rare\nBlood Talisman\nSolar Amulet\n--------\nItem Level: 82\n--------\n{ Suffix Modifier \"of Blood\" (Tier: 1) }\nGrants Skill: Unleash\n{ Prefix Modifier \"Rotund\" (Tier: 3) }\n+112(100-119) to maximum Life\n",
         );
         assert!(f.item.has_bloodmarked_skill());
-        assert!(f.safety_warnings.iter().any(|w| w.code == "BLOODMARK_RUNEFORGE_HAZARD"));
+        assert!(
+            f.safety_warnings
+                .iter()
+                .any(|w| w.code == "BLOODMARK_RUNEFORGE_HAZARD")
+        );
     }
 
     #[test]
@@ -2075,7 +2723,11 @@ mod tests {
             "Item Class: Two Hand Maces\nRarity: Rare\nSkull Crusher\nCultist Greathammer\n--------\nItem Level: 82\n--------\n208% increased Physical Damage\n+55 to Accuracy Rating\n+26 to Strength\n",
         );
         assert!(f.item.hybrid_ambiguous);
-        assert!(f.safety_warnings.iter().any(|w| w.code == "HYBRID_AMBIGUITY"));
+        assert!(
+            f.safety_warnings
+                .iter()
+                .any(|w| w.code == "HYBRID_AMBIGUITY")
+        );
     }
 
     #[test]
@@ -2123,7 +2775,13 @@ mod tests {
         );
         assert!(f.item.unidentified);
         assert_eq!(f.item.drop_tier, Some(5));
-        assert!(f.base_hint.drop_tier_note.as_deref().unwrap().contains("Tier 5"));
+        assert!(
+            f.base_hint
+                .drop_tier_note
+                .as_deref()
+                .unwrap()
+                .contains("Tier 5")
+        );
     }
 
     #[test]
@@ -2186,16 +2844,39 @@ mod tests {
 
         assert!(pool.bases.len() >= 1500, "bases={}", pool.bases.len());
         assert!(pool.mods.len() >= 3500, "mods={}", pool.mods.len());
-        assert!(pool.essences.len() >= 80, "essences={}", pool.essences.len());
-        assert!(pool.liquid_emotions.len() >= 500, "liquid_emotions={}", pool.liquid_emotions.len());
+        assert!(
+            pool.essences.len() >= 80,
+            "essences={}",
+            pool.essences.len()
+        );
+        assert!(
+            pool.liquid_emotions.len() >= 500,
+            "liquid_emotions={}",
+            pool.liquid_emotions.len()
+        );
         assert!(pool.runes.len() >= 200, "runes={}", pool.runes.len());
 
         // Verify true non-3/3 caps on live PoB 2 0.27.0 bases
-        assert_eq!(pool.max_affix_caps("Dusk Ring", "Ring", "Rare", &[]), (4, 2));
-        assert_eq!(pool.max_affix_caps("Gloam Ring", "Ring", "Rare", &[]), (2, 4));
-        assert_eq!(pool.max_affix_caps("Penumbra Ring", "Ring", "Rare", &[]), (5, 1));
-        assert_eq!(pool.max_affix_caps("Tenebrous Ring", "Ring", "Rare", &[]), (1, 5));
-        assert_eq!(pool.max_affix_caps("Absent Amulet", "Amulet", "Rare", &[]), (2, 2));
+        assert_eq!(
+            pool.max_affix_caps("Dusk Ring", "Ring", "Rare", &[]),
+            (4, 2)
+        );
+        assert_eq!(
+            pool.max_affix_caps("Gloam Ring", "Ring", "Rare", &[]),
+            (2, 4)
+        );
+        assert_eq!(
+            pool.max_affix_caps("Penumbra Ring", "Ring", "Rare", &[]),
+            (5, 1)
+        );
+        assert_eq!(
+            pool.max_affix_caps("Tenebrous Ring", "Ring", "Rare", &[]),
+            (1, 5)
+        );
+        assert_eq!(
+            pool.max_affix_caps("Absent Amulet", "Amulet", "Rare", &[]),
+            (2, 2)
+        );
         assert_eq!(pool.normalize_base_name("Armoured Vest"), "Adorned Coat");
 
         // Verify Withered Wand ordered weightKey against live ModItem.lua
@@ -2203,18 +2884,37 @@ mod tests {
             "Item Class: Wands\nRarity: Normal\nWithered Wand\n--------\nItem Level: 81\n",
         );
         assert!(withered.item.effective_tags.contains("no_fire_spell_mods"));
-        assert!(!withered.prefix_pool.iter().any(|m| m.mod_id.contains("FireSpell")));
-        assert!(withered.prefix_pool.iter().any(|m| m.mod_id.contains("ChaosSpell")));
+        assert!(
+            !withered
+                .prefix_pool
+                .iter()
+                .any(|m| m.mod_id.contains("FireSpell"))
+        );
+        assert!(
+            withered
+                .prefix_pool
+                .iter()
+                .any(|m| m.mod_id.contains("ChaosSpell"))
+        );
 
         // Verify EVERY EssenceResolver Defence/Attribute/Ring-Body resolved mod ID exists in live ModItem.lua!
-        for base_name in ["Vile Robe", "Satin Slippers", "Ruby Ring", "Solar Amulet", "Adorned Coat"] {
+        for base_name in [
+            "Vile Robe",
+            "Satin Slippers",
+            "Ruby Ring",
+            "Solar Amulet",
+            "Adorned Coat",
+        ] {
             if let Some(base) = pool.find_base(base_name) {
                 for ess in &pool.essences {
                     if let Some(outcome) = EssenceResolver::resolve_with_pool(ess, base, pool) {
                         match outcome {
                             ResolvedEssenceOutcome::GuaranteedMod(mid) => {
                                 // Skip PoB display-only exclusive mods not in ModItem.lua
-                                if !mid.starts_with("EssenceGranted") && !mid.starts_with("EssenceBreach") && !mid.starts_with("EssenceCorrupt") {
+                                if !mid.starts_with("EssenceGranted")
+                                    && !mid.starts_with("EssenceBreach")
+                                    && !mid.starts_with("EssenceCorrupt")
+                                {
                                     assert!(
                                         pool.find_mod(&mid).is_some(),
                                         "Essence '{}' on '{}' resolved to missing mod_id '{}'",
@@ -2261,9 +2961,16 @@ Grants Skill: Level 18 Chaos Bolt
 24% increased Cast Speed
 ";
         let wand = CraftItemState::parse(wand_raw, None);
-        assert_eq!(wand.explicit_mods.len(), 3, "Grants Skill: Level 18 must NOT leak into explicit_mods");
+        assert_eq!(
+            wand.explicit_mods.len(),
+            3,
+            "Grants Skill: Level 18 must NOT leak into explicit_mods"
+        );
         assert!(wand.implicit_lines.iter().any(|l| l.contains("Chaos Bolt")));
-        assert!(!evaluate_fracturing_orb(&wand).eligible, "3-mod wand must NOT falsely pass >=4 Fracture gate");
+        assert!(
+            !evaluate_fracturing_orb(&wand).eligible,
+            "3-mod wand must NOT falsely pass >=4 Fracture gate"
+        );
 
         // 2. Twice Corrupted must mark corrupted=true and not craftable
         let dbl_raw = "\

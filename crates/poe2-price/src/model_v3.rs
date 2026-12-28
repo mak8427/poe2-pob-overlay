@@ -228,7 +228,14 @@ const JEWEL_CLUSTER_KWDS: [&[&str]; 10] = [
         "ailment",
         "chaos damage",
     ],
-    &["rage", "warcry", "totem", "slam", "area of effect", "aftershock"],
+    &[
+        "rage",
+        "warcry",
+        "totem",
+        "slam",
+        "area of effect",
+        "aftershock",
+    ],
     &[
         "movement speed",
         "skill speed",

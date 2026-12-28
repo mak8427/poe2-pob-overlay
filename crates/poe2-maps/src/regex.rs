@@ -127,8 +127,7 @@ impl DefenseProfile {
             has_stats: true,
             armour: armour > 0.0 && (armour >= 1500.0 || pdr >= 15.0 || armour / pool >= 0.45),
             evasion: evasion > 0.0 && (evasion >= 1500.0 || evasion / pool >= 0.60),
-            energy_shield: chaos_inoculation
-                || (es > 0.0 && (es >= 1500.0 || es / pool >= 0.25)),
+            energy_shield: chaos_inoculation || (es > 0.0 && (es >= 1500.0 || es / pool >= 0.25)),
             chaos_inoculation,
             life_regen: life_regen >= 50.0 || es_regen >= 50.0,
             mana_regen: mana_regen >= 35.0,
@@ -1236,7 +1235,20 @@ pub fn sanitize_literal_fragment(raw: &str) -> Option<String> {
         let lc = ch.to_ascii_lowercase();
         if matches!(
             lc,
-            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '!'
+            '\\' | '.'
+                | '+'
+                | '*'
+                | '?'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '^'
+                | '$'
+                | '|'
+                | '!'
         ) {
             cleaned.push('\\');
         }
@@ -1265,11 +1277,7 @@ fn needs_quotes(pat: &str) -> bool {
     pat.bytes().any(|b| b == b' ' || b == b'|' || b == b'\t')
 }
 
-fn format_poe2_query(
-    excl_pats: &[&str],
-    pos_pats: &[&str],
-    positive_match_all: bool,
-) -> String {
+fn format_poe2_query(excl_pats: &[&str], pos_pats: &[&str], positive_match_all: bool) -> String {
     let total_cap = query_byte_len(excl_pats, pos_pats, positive_match_all);
     let mut out = String::with_capacity(total_cap);
 
@@ -1750,9 +1758,7 @@ fn tokenize_poe2_query(query: &str) -> Vec<(bool, &str)> {
             if i < len && bytes[i] == b'"' {
                 i += 1;
             }
-            if !negated
-                && let Some(stripped) = inner.strip_prefix('!')
-            {
+            if !negated && let Some(stripped) = inner.strip_prefix('!') {
                 negated = true;
                 inner = stripped;
             }
@@ -1780,7 +1786,10 @@ enum CharMatcher {
     Digit,
     Word,
     Space,
-    Class { negated: bool, ranges: Vec<(char, char)> },
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
 }
 
 impl CharMatcher {
@@ -2291,7 +2300,10 @@ mod tests {
                 compiled.regex
             );
             assert_eq!(compiled.byte_len, compiled.regex.len());
-            assert_eq!(compiled.remaining_chars, MAX_POE2_REGEX_LEN - compiled.byte_len);
+            assert_eq!(
+                compiled.remaining_chars,
+                MAX_POE2_REGEX_LEN - compiled.byte_len
+            );
             assert!(!compiled.included_ids.is_empty());
             assert!(!compiled.plain_summary.is_empty());
         }
@@ -2335,11 +2347,31 @@ mod tests {
 
         let armour_ctx = BuildRegexContext::from_build_state(&armour_stats, 90, None, &[]);
         let armour_req = default_selection_for_build(RegexMode::Waystones, &armour_ctx);
-        assert!(armour_req.selected_ids.iter().any(|id| id == "ws_less_armour"));
-        assert!(armour_req.selected_ids.iter().any(|id| id == "ws_less_block"));
+        assert!(
+            armour_req
+                .selected_ids
+                .iter()
+                .any(|id| id == "ws_less_armour")
+        );
+        assert!(
+            armour_req
+                .selected_ids
+                .iter()
+                .any(|id| id == "ws_less_block")
+        );
         assert!(armour_req.selected_ids.iter().any(|id| id == "ws_no_regen"));
-        assert!(armour_req.selected_ids.iter().any(|id| id == "ws_extra_chaos"));
-        assert!(!armour_req.selected_ids.iter().any(|id| id == "ws_less_evasion"));
+        assert!(
+            armour_req
+                .selected_ids
+                .iter()
+                .any(|id| id == "ws_extra_chaos")
+        );
+        assert!(
+            !armour_req
+                .selected_ids
+                .iter()
+                .any(|id| id == "ws_less_evasion")
+        );
         assert!(!armour_req.selected_ids.iter().any(|id| id == "ws_less_es"));
 
         let mut ci_stats = HashMap::new();
@@ -2354,7 +2386,12 @@ mod tests {
         assert!(ci_ctx.defense.chaos_inoculation);
         let ci_req = default_selection_for_build(RegexMode::Waystones, &ci_ctx);
         assert!(ci_req.selected_ids.iter().any(|id| id == "ws_less_es"));
-        assert!(ci_req.selected_ids.iter().any(|id| id == "ws_burning_ground"));
+        assert!(
+            ci_req
+                .selected_ids
+                .iter()
+                .any(|id| id == "ws_burning_ground")
+        );
         assert!(!ci_req.selected_ids.iter().any(|id| id == "ws_less_armour"));
         assert!(!ci_req.selected_ids.iter().any(|id| id == "ws_less_evasion"));
         assert!(!ci_req.selected_ids.iter().any(|id| id == "ws_extra_chaos"));
@@ -2367,7 +2404,12 @@ mod tests {
 
         let eva_ctx = BuildRegexContext::from_build_state(&eva_stats, 88, None, &[]);
         let eva_req = default_selection_for_build(RegexMode::Waystones, &eva_ctx);
-        assert!(eva_req.selected_ids.iter().any(|id| id == "ws_less_evasion"));
+        assert!(
+            eva_req
+                .selected_ids
+                .iter()
+                .any(|id| id == "ws_less_evasion")
+        );
         assert!(eva_req.selected_ids.iter().any(|id| id == "ws_no_leech"));
         assert!(!eva_req.selected_ids.iter().any(|id| id == "ws_less_armour"));
         assert!(!eva_req.selected_ids.iter().any(|id| id == "ws_less_es"));
@@ -2440,7 +2482,10 @@ Monster Pack Size: +20% (augmented)
 --------
 -12% maximum Player Resistances
 30% increased Rare Monsters";
-        assert!(!matches_poe2_search_query(&compiled.regex, brick_max_res_ws));
+        assert!(!matches_poe2_search_query(
+            &compiled.regex,
+            brick_max_res_ws
+        ));
 
         let brick_crit_ws = "\
 Item Class: Waystones
@@ -2512,7 +2557,10 @@ Maps in Range have patches of Burning Ground";
             !matches_poe2_search_query(&tab_compiled.regex, junk_magic_tablet),
             "Rarity: Magic header must not false-match tab_rarity"
         );
-        assert!(!matches_poe2_search_query(&tab_compiled.regex, burning_tablet));
+        assert!(!matches_poe2_search_query(
+            &tab_compiled.regex,
+            burning_tablet
+        ));
 
         // 2. Sekhema Relic regex
         let rel_compiled = compile_regex(&RegexCompileRequest {
@@ -2572,7 +2620,10 @@ Iron Greathelm
 --------
 Armour: 42";
         assert!(matches_poe2_search_query(&ven_compiled.regex, vendor_boots));
-        assert!(!matches_poe2_search_query(&ven_compiled.regex, vendor_trash));
+        assert!(!matches_poe2_search_query(
+            &ven_compiled.regex,
+            vendor_trash
+        ));
     }
 
     #[test]
@@ -2643,8 +2694,14 @@ Armour: 42";
             selected_ids: vec!["ws_juice_revives".into()],
             ..Default::default()
         });
-        assert!(matches_poe2_search_query(&rev_q.regex, "Revives Available: 2"));
-        assert!(!matches_poe2_search_query(&rev_q.regex, "Revives Available: 0"));
+        assert!(matches_poe2_search_query(
+            &rev_q.regex,
+            "Revives Available: 2"
+        ));
+        assert!(!matches_poe2_search_query(
+            &rev_q.regex,
+            "Revives Available: 0"
+        ));
 
         // 4. ws_burning_ground & tab_no_burning block Burning/Ignited Ground without false-matching
         //    unrelated "Ignited" rare names/mods or Chilled/Shocked Ground
@@ -2653,10 +2710,22 @@ Armour: 42";
             selected_ids: vec!["ws_burning_ground".into()],
             ..Default::default()
         });
-        assert!(!matches_poe2_search_query(&burn_q.regex, "Area has patches of Burning Ground"));
-        assert!(!matches_poe2_search_query(&burn_q.regex, "Area has patches of Ignited Ground"));
-        assert!(matches_poe2_search_query(&burn_q.regex, "Area has patches of Chilled Ground"));
-        assert!(matches_poe2_search_query(&burn_q.regex, "Area has patches of Shocked Ground"));
+        assert!(!matches_poe2_search_query(
+            &burn_q.regex,
+            "Area has patches of Burning Ground"
+        ));
+        assert!(!matches_poe2_search_query(
+            &burn_q.regex,
+            "Area has patches of Ignited Ground"
+        ));
+        assert!(matches_poe2_search_query(
+            &burn_q.regex,
+            "Area has patches of Chilled Ground"
+        ));
+        assert!(matches_poe2_search_query(
+            &burn_q.regex,
+            "Area has patches of Shocked Ground"
+        ));
         assert!(
             matches_poe2_search_query(&burn_q.regex, "Ignited Path\nWaystone (Tier 15)"),
             "ws_burning_ground must not false-match 'Ignited' without 'Ground'"
@@ -2757,7 +2826,12 @@ Armour: 42";
         assert!(tab_req.selected_ids.iter().any(|id| id == "tab_no_burning"));
 
         let rel_req = default_selection_for_build(RegexMode::SekhemaRelics, &ctx);
-        assert!(rel_req.selected_ids.iter().any(|id| id == "rel_relic_quant"));
+        assert!(
+            rel_req
+                .selected_ids
+                .iter()
+                .any(|id| id == "rel_relic_quant")
+        );
 
         let ven_req = default_selection_for_build(RegexMode::VendorGear, &ctx);
         assert!(ven_req.selected_ids.iter().any(|id| id == "ven_es"));
@@ -2766,7 +2840,8 @@ Armour: 42";
     }
 
     #[test]
-    fn thompson_nfa_catches_bottom_brick_on_long_alt_ctrl_c_waystone_and_resists_dos_and_deep_nesting() {
+    fn thompson_nfa_catches_bottom_brick_on_long_alt_ctrl_c_waystone_and_resists_dos_and_deep_nesting()
+     {
         // 1. Realistic long Alt+Ctrl+C 8-mod Waystone (>1,800 chars) with brick at the very bottom:
         //    previously exhausted the 50,000-tick backtracking budget and failed open (`true`)!
         let all_excl: Vec<String> = rules_for_mode(RegexMode::Waystones)
@@ -2825,8 +2900,10 @@ Monsters take 35(30-40)% reduced Extra Damage from Critical Hits
         );
 
         // Removing the brick line must pass cleanly
-        let safe_long = long_alt_ctrl_c_waystone
-            .replace("-12(-15--10)% maximum Player Resistances", "20% increased Pack Size");
+        let safe_long = long_alt_ctrl_c_waystone.replace(
+            "-12(-15--10)% maximum Player Resistances",
+            "20% increased Pack Size",
+        );
         assert!(matches_poe2_search_query(&compiled.regex, &safe_long));
 
         // 2. Quadratic `.*` DoS immunity: 50 KB haystack completes in linear time (~milliseconds)

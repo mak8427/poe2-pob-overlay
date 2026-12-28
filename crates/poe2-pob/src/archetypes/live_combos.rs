@@ -155,7 +155,8 @@ pub(super) fn discover_live_combos(
         .collect();
     if !wall_or_crystal.is_empty() {
         let setup_names = dedup_names(wall_or_crystal.iter().map(|s| s.name.clone()));
-        let wall_set: HashSet<String> = setup_names.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let wall_set: HashSet<String> =
+            setup_names.iter().map(|s| s.to_ascii_lowercase()).collect();
 
         let warcry_shatterers = dedup_names(
             real_skills
@@ -717,7 +718,11 @@ pub(super) fn discover_live_combos(
             sink.push_gap(
                 role,
                 "high",
-                format!("{} has no {} inflictor", join_short(&cons_names, 2), ail.label),
+                format!(
+                    "{} has no {} inflictor",
+                    join_short(&cons_names, 2),
+                    ail.label
+                ),
                 mech,
             );
         }

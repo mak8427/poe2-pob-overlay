@@ -271,9 +271,7 @@ impl ShutdownSignal {
             self.inner.cv.notify_all();
         }
         #[cfg(unix)]
-        if !already
-            && let Some((_, ref write_end)) = self.inner.wake_pair
-        {
+        if !already && let Some((_, ref write_end)) = self.inner.wake_pair {
             let mut writer = write_end;
             let _ = writer.write(&[1u8]);
         }
@@ -568,7 +566,11 @@ impl LiveSyncBus {
     }
 
     pub(crate) fn snapshot(&self) -> LiveSyncSettings {
-        self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -599,11 +601,7 @@ impl GuideFetchLease {
 
 impl Drop for GuideFetchLease {
     fn drop(&mut self) {
-        let mut st = self
-            .coord
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut st = self.coord.state.lock().unwrap_or_else(|e| e.into_inner());
         if st
             .in_flight
             .as_ref()
@@ -759,11 +757,7 @@ pub(crate) struct DaemonRuntime {
 }
 
 impl DaemonRuntime {
-    pub(crate) fn new(
-        shutdown: ShutdownSignal,
-        gens: DaemonGenerations,
-        ui: UiDispatcher,
-    ) -> Self {
+    pub(crate) fn new(shutdown: ShutdownSignal, gens: DaemonGenerations, ui: UiDispatcher) -> Self {
         let guide_fetch = GuideFetchCoordinator::new(gens.guide_fetch.clone());
         Self {
             shutdown,
@@ -785,25 +779,15 @@ impl DaemonRuntime {
         }
     }
 
-    pub(crate) fn register_engine(
-        &self,
-        engine: Arc<Mutex<PobEngine>>,
-        killer: BridgeKiller,
-    ) {
-        *self
-            .bridge_killer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(killer);
+    pub(crate) fn register_engine(&self, engine: Arc<Mutex<PobEngine>>, killer: BridgeKiller) {
+        *self.bridge_killer.lock().unwrap_or_else(|e| e.into_inner()) = Some(killer);
         *self.engine.lock().unwrap_or_else(|e| e.into_inner()) = Some(engine);
     }
 
     /// Registers `guard` unless shutdown was already requested (in which case `guard` is dropped
     /// immediately after releasing the lock so the newly bound socket is unlinked cleanly).
     pub(crate) fn register_socket_guard_unless_shutdown(&self, guard: SocketGuard) -> bool {
-        let mut slot = self
-            .socket_guard
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.socket_guard.lock().unwrap_or_else(|e| e.into_inner());
         if self.shutdown.is_requested() {
             drop(slot);
             drop(guard);
@@ -1019,7 +1003,9 @@ mod tests {
         // Verify distinct phantom-tagged types and monotonic initial increments (>= 1)
         let p1: Generation<PriceTag> = gens.price.next();
         let p2: Generation<PriceTag> = gens.price.next();
-        assert!(p1.get() >= 1 && p2 > p1 && gens.price.is_current(p2) && !gens.price.is_current(p1));
+        assert!(
+            p1.get() >= 1 && p2 > p1 && gens.price.is_current(p2) && !gens.price.is_current(p1)
+        );
 
         let c1: Generation<CraftTag> = gens.craft.next();
         let c2: Generation<CraftTag> = gens.craft.invalidate();

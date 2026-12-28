@@ -14,7 +14,10 @@ use crate::types::{
 };
 use crate::ui::format::{fmt_inf, fmt_num, fmt_pct, res_cap};
 
-pub(crate) fn explain_verdict(res: &ComparisonResult, eval: Option<&SlotEvaluation>) -> RichTooltip {
+pub(crate) fn explain_verdict(
+    res: &ComparisonResult,
+    eval: Option<&SlotEvaluation>,
+) -> RichTooltip {
     if let Some(ws) = &res.waystone {
         let bricks = ws
             .mods
@@ -534,7 +537,11 @@ pub(crate) fn explain_hero_kpi(kpi_label: &str, eval: &SlotEvaluation) -> RichTo
 }
 
 /// Explains any stat label appearing in `KEY CHANGES`, `Breakdown`, or `Full PoB`.
-pub(crate) fn explain_stat_metric(name: &str, now_s: Option<&str>, new_s: Option<&str>) -> RichTooltip {
+pub(crate) fn explain_stat_metric(
+    name: &str,
+    now_s: Option<&str>,
+    new_s: Option<&str>,
+) -> RichTooltip {
     let clean = name.trim().trim_start_matches(['★', '↳', ' ']).trim();
     // Stack-buffered ASCII lowercase (covers 100% of PoB stat names with zero heap allocation).
     let mut stack_buf = [0u8; 64];
@@ -631,7 +638,9 @@ pub(crate) fn explain_stat_metric(name: &str, now_s: Option<&str>, new_s: Option
         RichTooltip::new(
             clean,
             "stat",
-            format!("Path of Building 2 value for **{clean}** before and after equipping this item."),
+            format!(
+                "Path of Building 2 value for **{clean}** before and after equipping this item."
+            ),
         )
         .keywords(&["dps", "ehp"])
     });
@@ -721,16 +730,17 @@ pub(crate) fn explain_axis_chip(
         "Boss" => ("bossing_axis", "Bossing Axis (Single-Target & Slams)"),
         _ => ("tankiness_axis", "Tankiness Axis (Survival & Caps)"),
     };
-    let base_desc = glossary_tooltip(key)
-        .map(|g| g.summary)
-        .unwrap_or_default();
+    let base_desc = glossary_tooltip(key).map(|g| g.summary).unwrap_or_default();
     RichTooltip::new(title, "build", base_desc)
         .badge(format!("{grade} ({score:+.1})"))
         .section("For This Item", summary)
         .keywords(&[key, "verdict_tiers", "weakest_vector"])
 }
 
-pub(crate) fn explain_meta_demand(demand: &ItemDemandReport, cross_build_callout: bool) -> RichTooltip {
+pub(crate) fn explain_meta_demand(
+    demand: &ItemDemandReport,
+    cross_build_callout: bool,
+) -> RichTooltip {
     let pct = if demand.features.meta_demand_share.is_finite() {
         (demand.features.meta_demand_share * 100.0).max(0.0)
     } else {
@@ -788,7 +798,10 @@ pub(crate) fn explain_meta_demand(demand: &ItemDemandReport, cross_build_callout
     )
     .badge(format!(
         "{} Builds",
-        demand.features.matching_build_count.max(demand.matches.len())
+        demand
+            .features
+            .matching_build_count
+            .max(demand.matches.len())
     ))
     .section("Top Buyer Builds", buyer_lines.join("\n"))
     .keywords(&["meta_demand", "combo_enabler", "sell_callout", "fair_value"]);
@@ -871,7 +884,10 @@ pub(crate) fn explain_combo_card(combo: &ComboStatus) -> RichTooltip {
             missing.extend(combo.missing_payoff.iter().map(String::as_str));
         }
         if !missing.is_empty() {
-            tip = tip.note(format!("⚔ Socket **{}** to turn this combo on.", missing.join(" + ")));
+            tip = tip.note(format!(
+                "⚔ Socket **{}** to turn this combo on.",
+                missing.join(" + ")
+            ));
         }
     }
     tip
@@ -959,7 +975,10 @@ pub(crate) fn explain_guide_skill_group(grp: &GuideSkillGroupCheck) -> RichToolt
     .badge(status)
     .keywords(&["build_guide", "skill_combo"]);
     if !missing.is_empty() {
-        tip = tip.note(format!("⚠ Missing Support Gems: **{}**.", missing.join(", ")));
+        tip = tip.note(format!(
+            "⚠ Missing Support Gems: **{}**.",
+            missing.join(", ")
+        ));
     }
     tip
 }
@@ -1463,7 +1482,12 @@ pub(crate) fn explain_upgrade_roi(u: &crate::types::UpgradeRoiItem) -> RichToolt
         ),
         RoiCategory::Gem => (
             "Skill Gem",
-            vec!["skill_level", "combo_dps", "mana_cost", "weighted_sum_trade"],
+            vec![
+                "skill_level",
+                "combo_dps",
+                "mana_cost",
+                "weighted_sum_trade",
+            ],
         ),
         RoiCategory::Rune => (
             "Rune / Socket",
@@ -1518,11 +1542,7 @@ pub(crate) fn explain_upgrade_roi(u: &crate::types::UpgradeRoiItem) -> RichToolt
         lines.push(format!("• {}", u.detail.trim()));
     }
 
-    let note = if u
-        .trade_url
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-    {
+    let note = if u.trade_url.as_deref().is_some_and(|s| !s.trim().is_empty()) {
         "◈ Click Trade on this row for a pre-built [[weighted_sum_trade|Weighted Sum Trade2 Search]] tuned to your PoB 2 build."
     } else {
         "✓ Apply this upgrade in game and sync your character to verify the exact PoB 2 gain."
@@ -1589,7 +1609,10 @@ pub(crate) fn explain_anoint_option(a: &crate::types::AnointOption) -> RichToolt
     if !recipe_parts.is_empty() {
         tip = tip.section(
             "Liquid Emotion Recipe",
-            format!("⚒ {}\n◈ Total cost: **{cost_str}**", recipe_parts.join(" + ")),
+            format!(
+                "⚒ {}\n◈ Total cost: **{cost_str}**",
+                recipe_parts.join(" + ")
+            ),
         );
     }
 
@@ -1653,7 +1676,10 @@ pub(crate) fn explain_weighted_trade_link(link: &crate::types::SlotTradeLink) ->
 
     let mut details = Vec::new();
     if !link.top_weights_summary.trim().is_empty() {
-        details.push(format!("★ Top stat weights: {}", link.top_weights_summary.trim()));
+        details.push(format!(
+            "★ Top stat weights: {}",
+            link.top_weights_summary.trim()
+        ));
     }
     if budget > 0.0 {
         details.push(format!("◈ Max buyout filter: **{}**", fmt_ex_plain(budget)));
@@ -1666,4 +1692,3 @@ pub(crate) fn explain_weighted_trade_link(link: &crate::types::SlotTradeLink) ->
         "✓ Press Ctrl+C on top Trade listings to check exact PoB 2 deltas and [[build_breakage|build breakage]] before buying.",
     )
 }
-

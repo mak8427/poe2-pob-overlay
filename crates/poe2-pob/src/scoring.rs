@@ -542,7 +542,12 @@ pub(crate) fn evaluate_slot_with_rotation(
     for (ov, nv, old_cap, new_cap) in [
         (d.old_fire_res, d.new_fire_res, fire_cap_old, fire_cap_new),
         (d.old_cold_res, d.new_cold_res, cold_cap_old, cold_cap_new),
-        (d.old_light_res, d.new_light_res, light_cap_old, light_cap_new),
+        (
+            d.old_light_res,
+            d.new_light_res,
+            light_cap_old,
+            light_cap_new,
+        ),
     ] {
         if ov >= old_cap && nv < ov && nv < new_cap {
             res_cap_pen += weights.resist_cap_penalty;
@@ -756,7 +761,9 @@ fn classify_decision(
         (SlotDecision::Unusable, "✕ CAN'T EQUIP".to_string())
     } else {
         match verdict {
-            SlotVerdict::Upgrade if soft.is_empty() => (SlotDecision::Good, "▲ UPGRADE".to_string()),
+            SlotVerdict::Upgrade if soft.is_empty() => {
+                (SlotDecision::Good, "▲ UPGRADE".to_string())
+            }
             SlotVerdict::Upgrade => (SlotDecision::Analyze, "◆ UPGRADE · CHECK".to_string()),
             SlotVerdict::MixedUp => (SlotDecision::Analyze, "◆ TRADE-OFF".to_string()),
             SlotVerdict::Sidegrade => (SlotDecision::Analyze, "◆ SIDEGRADE".to_string()),
@@ -916,8 +923,7 @@ fn build_advice(
         match verdict {
             SlotVerdict::Upgrade => {
                 let mut reasons = Vec::new();
-                if d.rotation_dps_pct >= 2.0
-                    && skills.iter().filter(|s| s.in_rotation).count() > 1
+                if d.rotation_dps_pct >= 2.0 && skills.iter().filter(|s| s.in_rotation).count() > 1
                 {
                     reasons.push(format!("+{:.1}% combo DPS", d.rotation_dps_pct));
                 } else if d.dps_pct >= 2.0 {
@@ -1015,7 +1021,11 @@ fn build_advice(
             let es = item_meta.props.empty_sockets;
             craft_parts.push(format!(
                 "{es} empty {}",
-                if es == 1 { "rune socket" } else { "rune sockets" }
+                if es == 1 {
+                    "rune socket"
+                } else {
+                    "rune sockets"
+                }
             ));
         }
         if !craft_parts.is_empty() {
@@ -1174,7 +1184,11 @@ pub fn render_markdown(res: &ComparisonResult) -> String {
     for tip in &best.advice {
         let _ = writeln!(md, "- {tip}");
     }
-    let _ = write!(md, "\n## Copied Item\n```\n{}\n```\n", res.candidate_raw.trim());
+    let _ = write!(
+        md,
+        "\n## Copied Item\n```\n{}\n```\n",
+        res.candidate_raw.trim()
+    );
     md
 }
 
@@ -1249,10 +1263,11 @@ mod tests {
         assert_eq!(eval.deltas.cold_res_max_old, 76.0);
         assert_eq!(eval.deltas.light_res_max_old, 75.0);
         assert_eq!(eval.deltas.chaos_res_max_old, 75.0);
-        assert!(eval
-            .blockers
-            .iter()
-            .any(|b| b.contains("Uncaps resist") && b.contains("Fire 77%/80%")));
+        assert!(
+            eval.blockers
+                .iter()
+                .any(|b| b.contains("Uncaps resist") && b.contains("Fire 77%/80%"))
+        );
     }
 
     #[test]
@@ -1391,14 +1406,8 @@ mod tests {
             "flammability".into(),
             vec!["Spell".into(), "Hex".into(), "AppliesCurse".into()],
         );
-        skill_types_by_name.insert(
-            "archmage".into(),
-            vec!["Aura".into(), "Persistent".into()],
-        );
-        skill_types_by_name.insert(
-            "war banner".into(),
-            vec!["Banner".into(), "Area".into()],
-        );
+        skill_types_by_name.insert("archmage".into(), vec!["Aura".into(), "Persistent".into()]);
+        skill_types_by_name.insert("war banner".into(), vec!["Banner".into(), "Area".into()]);
         skill_types_by_name.insert(
             "infernal cry".into(),
             vec!["Warcry".into(), "EmpowersOtherSkill".into()],
@@ -1431,17 +1440,44 @@ mod tests {
         };
 
         // 1. Tag-based exclusions work on arbitrary skill names (not just 5 hardcoded names!)
-        assert!(!is_dps_rotation_skill_with_context(&make_sk("Frost Blink", false, false, 500.0), Some(&ctx)));
-        assert!(!is_dps_rotation_skill_with_context(&make_sk("Custom Dash", false, false, 500.0), Some(&ctx)));
-        assert!(!is_dps_rotation_skill_with_context(&make_sk("Flammability", false, false, 500.0), Some(&ctx)));
-        assert!(!is_dps_rotation_skill_with_context(&make_sk("Archmage", false, false, 500.0), Some(&ctx)));
-        assert!(!is_dps_rotation_skill_with_context(&make_sk("War Banner", false, false, 500.0), Some(&ctx)));
-        assert!(!is_dps_rotation_skill_with_context(&make_sk("Infernal Cry", false, false, 500.0), Some(&ctx)));
+        assert!(!is_dps_rotation_skill_with_context(
+            &make_sk("Frost Blink", false, false, 500.0),
+            Some(&ctx)
+        ));
+        assert!(!is_dps_rotation_skill_with_context(
+            &make_sk("Custom Dash", false, false, 500.0),
+            Some(&ctx)
+        ));
+        assert!(!is_dps_rotation_skill_with_context(
+            &make_sk("Flammability", false, false, 500.0),
+            Some(&ctx)
+        ));
+        assert!(!is_dps_rotation_skill_with_context(
+            &make_sk("Archmage", false, false, 500.0),
+            Some(&ctx)
+        ));
+        assert!(!is_dps_rotation_skill_with_context(
+            &make_sk("War Banner", false, false, 500.0),
+            Some(&ctx)
+        ));
+        assert!(!is_dps_rotation_skill_with_context(
+            &make_sk("Infernal Cry", false, false, 500.0),
+            Some(&ctx)
+        ));
 
         // 2. Genuine DPS skills AND FullDPS-ticked warcries ARE included
-        assert!(is_dps_rotation_skill_with_context(&make_sk("Shield Wall", true, false, 5000.0), Some(&ctx)));
-        assert!(is_dps_rotation_skill_with_context(&make_sk("Sunder", false, false, 3000.0), Some(&ctx)));
-        assert!(is_dps_rotation_skill_with_context(&make_sk("Fortifying Cry", false, true, 4000.0), Some(&ctx)));
+        assert!(is_dps_rotation_skill_with_context(
+            &make_sk("Shield Wall", true, false, 5000.0),
+            Some(&ctx)
+        ));
+        assert!(is_dps_rotation_skill_with_context(
+            &make_sk("Sunder", false, false, 3000.0),
+            Some(&ctx)
+        ));
+        assert!(is_dps_rotation_skill_with_context(
+            &make_sk("Fortifying Cry", false, true, 4000.0),
+            Some(&ctx)
+        ));
 
         // 3. Explicit user overrides take top precedence (pinned include & pinned exclude!)
         user_overrides.insert("infernal cry".into(), true);
@@ -1450,8 +1486,14 @@ mod tests {
             skill_types_by_name: &skill_types_by_name,
             user_overrides: &user_overrides,
         };
-        assert!(is_dps_rotation_skill_with_context(&make_sk("Infernal Cry", false, false, 500.0), Some(&ctx)));
-        assert!(!is_dps_rotation_skill_with_context(&make_sk("Sunder", false, true, 3000.0), Some(&ctx)));
+        assert!(is_dps_rotation_skill_with_context(
+            &make_sk("Infernal Cry", false, false, 500.0),
+            Some(&ctx)
+        ));
+        assert!(!is_dps_rotation_skill_with_context(
+            &make_sk("Sunder", false, true, 3000.0),
+            Some(&ctx)
+        ));
 
         // 4. Verify evaluate_slot_with_rotation sums ONLY the allowed rotation skills
         let mut old = HashMap::new();
@@ -1461,10 +1503,10 @@ mod tests {
         new.insert("CombinedDPS".into(), 5500.0);
         let skills = vec![
             make_sk("Shield Wall", true, false, 5000.0),
-            make_sk("Sunder", false, false, 3000.0),       // excluded by user override
+            make_sk("Sunder", false, false, 3000.0), // excluded by user override
             make_sk("Infernal Cry", false, false, 1000.0), // included by user override
             make_sk("Flammability", false, false, 9999.0), // excluded by Hex tag
-            make_sk("Custom Dash", false, false, 8888.0),  // excluded by DodgeReplacement tag
+            make_sk("Custom Dash", false, false, 8888.0), // excluded by DodgeReplacement tag
         ];
         let eval = evaluate_slot_with_rotation(
             &CharacterInfo::default(),
@@ -1511,7 +1553,10 @@ mod tests {
             ..Default::default()
         }];
         let eval = evaluate_slot(
-            &CharacterInfo { level: 80, ..Default::default() },
+            &CharacterInfo {
+                level: 80,
+                ..Default::default()
+            },
             &meta,
             &poe2_core::config::ScoringWeights::default(),
             None,
@@ -1538,8 +1583,22 @@ mod tests {
         new.insert("CombinedDPS".into(), 12_000.0);
         new.insert("FireMaximumHitTaken".into(), 1e15);
         let skills = vec![
-            SkillDelta { name: "Main".into(), is_main: true, base_dps: 10_000.0, new_dps: 12_000.0, base_speed: 2.0, ..Default::default() },
-            SkillDelta { name: "Blink".into(), is_main: false, base_dps: 100.0, new_dps: 100.0, base_speed: 1.0, ..Default::default() },
+            SkillDelta {
+                name: "Main".into(),
+                is_main: true,
+                base_dps: 10_000.0,
+                new_dps: 12_000.0,
+                base_speed: 2.0,
+                ..Default::default()
+            },
+            SkillDelta {
+                name: "Blink".into(),
+                is_main: false,
+                base_dps: 100.0,
+                new_dps: 100.0,
+                base_speed: 1.0,
+                ..Default::default()
+            },
         ];
         let eval = evaluate_slot(
             &CharacterInfo::default(),
@@ -1554,7 +1613,10 @@ mod tests {
             new,
             skills,
         );
-        assert_eq!(eval.deltas.old_fire_max, 0.0, "INF_SENTINEL fire max hit must sanitize to 0.0");
+        assert_eq!(
+            eval.deltas.old_fire_max, 0.0,
+            "INF_SENTINEL fire max hit must sanitize to 0.0"
+        );
         assert_eq!(eval.deltas.new_fire_max, 0.0);
         assert!(
             eval.advice[0].contains("+20.0% DPS") && !eval.advice[0].contains("combo DPS"),

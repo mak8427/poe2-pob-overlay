@@ -135,11 +135,8 @@ pub(super) fn pick_best_mod_candidate_detailed<'a>(
             };
             (all, any, mids.len() == lids.len())
         } else {
-            let mod_skels: Vec<String> = m
-                .stats
-                .iter()
-                .map(|s| normalize_stat_skeleton(s))
-                .collect();
+            let mod_skels: Vec<String> =
+                m.stats.iter().map(|s| normalize_stat_skeleton(s)).collect();
             let all = !line_skels.is_empty()
                 && line_skels
                     .iter()
@@ -178,8 +175,7 @@ pub(super) fn pick_best_mod_candidate_detailed<'a>(
         if !adv_bounds.is_empty() && mod_stat_ranges_exact_match(pool, m, adv_bounds, catalyst) {
             score += 80;
         }
-        if !rolled_nums.is_empty()
-            && mod_stat_ranges_contain_scaled(pool, m, rolled_nums, catalyst)
+        if !rolled_nums.is_empty() && mod_stat_ranges_contain_scaled(pool, m, rolled_nums, catalyst)
         {
             score += 50;
         }
@@ -249,9 +245,8 @@ pub(super) fn mod_stat_ranges_exact_match(
     adv_bounds: &[(f64, f64)],
     catalyst: Option<(u8, &str)>,
 ) -> bool {
-    let cat_q = catalyst.and_then(|(q, kind)| {
-        (q > 0 && mod_matches_catalyst(pool, m, kind)).then_some(q)
-    });
+    let cat_q =
+        catalyst.and_then(|(q, kind)| (q > 0 && mod_matches_catalyst(pool, m, kind)).then_some(q));
     let check_exact = |(l1, h1): (f64, f64), (l2, h2): (f64, f64)| -> bool {
         let (a1, b1) = if let Some(q) = cat_q {
             scale_range_for_catalyst((l1, h1), q)
@@ -505,9 +500,8 @@ pub(super) fn mod_stat_ranges_contain_scaled(
     rolled_nums: &[f64],
     catalyst: Option<(u8, &str)>,
 ) -> bool {
-    let cat_q = catalyst.and_then(|(q, kind)| {
-        (q > 0 && mod_matches_catalyst(pool, m, kind)).then_some(q)
-    });
+    let cat_q =
+        catalyst.and_then(|(q, kind)| (q > 0 && mod_matches_catalyst(pool, m, kind)).then_some(q));
     let check_pair = |(lo, hi): (f64, f64), val: f64| -> bool {
         let (a, b) = if let Some(q) = cat_q {
             scale_range_for_catalyst((lo, hi), q)

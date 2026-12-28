@@ -247,11 +247,7 @@ thread_local! {
     static UI_SHELL: RefCell<Option<UiShell>> = const { RefCell::new(None) };
 }
 
-fn handle_ui_event_on_gtk_thread(
-    ev: UiEvent,
-    shutdown: &ShutdownSignal,
-    gens: &DaemonGenerations,
-) {
+fn handle_ui_event_on_gtk_thread(ev: UiEvent, shutdown: &ShutdownSignal, gens: &DaemonGenerations) {
     if let UiEvent::Shutdown(reason) = ev {
         eprintln!("Shutting down cleanly: {reason}");
         shutdown.request();
@@ -283,13 +279,7 @@ fn handle_ui_event_on_gtk_thread(
             item_raw,
             slot,
             archetype_report,
-        } => ui.notify_equip_done(
-            ok,
-            &message,
-            &item_raw,
-            &slot,
-            archetype_report.map(|b| *b),
-        ),
+        } => ui.notify_equip_done(ok, &message, &item_raw, &slot, archetype_report.map(|b| *b)),
         UiEvent::GuideUpdate {
             guide_progress,
             slot_matches,
@@ -416,9 +406,7 @@ fn handle_ui_event_on_gtk_thread(
         UiEvent::TabletRelicScanned { raw_text, report } => {
             ui.show_tablet_relic_scanned(raw_text, *report)
         }
-        UiEvent::SetDrawer { drawer, sub_tab } => {
-            ui.apply_set_drawer(&drawer, sub_tab.as_deref())
-        }
+        UiEvent::SetDrawer { drawer, sub_tab } => ui.apply_set_drawer(&drawer, sub_tab.as_deref()),
         UiEvent::StatusToast { message, is_err } => ui.show_status_toast(&message, is_err),
         UiEvent::ReloadUiConfig(cfg) => ui.reload_ui_config(&cfg),
         UiEvent::FocusChanged(snap) => ui.handle_focus_change(snap),
@@ -546,10 +534,7 @@ fn main() {
     if let Some(code) = handle_cli(&args) {
         std::process::exit(code);
     }
-    let launch_opts = parse_daemon_args(&args)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let launch_opts = parse_daemon_args(&args).ok().flatten().unwrap_or_default();
 
     // Configure glibc malloc arenas & GSK renderer BEFORE GTK4 initializes or any
     // threads spawn (strictly single-threaded here -> sound to call `mallopt` / `env::set_var`).
@@ -634,7 +619,8 @@ fn main() {
         }
 
         let exit_when_game_closes = !launch_opts.always_on && boot_cfg.sync.exit_when_game_closes;
-        let follow_game = !launch_opts.always_on && launch_opts.follow_game && exit_when_game_closes;
+        let follow_game =
+            !launch_opts.always_on && launch_opts.follow_game && exit_when_game_closes;
         {
             let game_ui = rt_activate.ui.clone();
             game_watch::spawn_game_watcher(
@@ -691,7 +677,8 @@ fn main() {
                 ) = {
                     let mut eng = lock_engine(&engine);
                     price_svc.update_config(&eng.config.price);
-                    let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt_init);
+                    let league =
+                        resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt_init);
                     let prof = eng.active_profile();
                     (
                         eng.config.ui.clone(),
@@ -795,11 +782,8 @@ fn main() {
 
                 let craft_svc = Arc::new(Mutex::new(crate::craft::CraftService::new()));
                 let wallet = Arc::new(Mutex::new(DaemonWallet::default()));
-                let profit_verify_tx = spawn_profit_verify_worker(
-                    engine.clone(),
-                    price_svc.clone(),
-                    rt_init.clone(),
-                );
+                let profit_verify_tx =
+                    spawn_profit_verify_worker(engine.clone(), price_svc.clone(), rt_init.clone());
                 let craft_tx = spawn_craft_worker(
                     engine.clone(),
                     price_svc.clone(),
@@ -857,7 +841,10 @@ fn main() {
         }
     });
 
-    let prog = args.first().map(String::as_str).unwrap_or("poe2-pob-overlay");
+    let prog = args
+        .first()
+        .map(String::as_str)
+        .unwrap_or("poe2-pob-overlay");
     app.run_with_args(&[prog]);
     UI_SHELL.with(|cell| {
         *cell.borrow_mut() = None;

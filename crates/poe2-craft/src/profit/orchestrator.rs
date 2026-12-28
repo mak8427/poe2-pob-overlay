@@ -111,8 +111,8 @@ pub fn recommend_profit_moves_with_live_price(
     if category.is_empty() {
         return ProfitCraftReport {
             verdict: ProfitCraftVerdict::Unavailable,
-            verdict_summary:
-                "Offline market pricing is not available for this item class.".to_string(),
+            verdict_summary: "Offline market pricing is not available for this item class."
+                .to_string(),
             ..Default::default()
         };
     }
@@ -284,7 +284,6 @@ pub fn recommend_profit_moves_with_live_price(
     report
 }
 
-
 fn eval_magic_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRecommendation>) {
     let RarityEvalCtx {
         pool,
@@ -372,8 +371,16 @@ fn eval_magic_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRe
         );
         for (orb, orb_name, label) in [
             (CurrencyOrb::Regal, "Regal Orb", "Regal Orb"),
-            (CurrencyOrb::GreaterRegal, "Greater Regal Orb", "Greater Regal"),
-            (CurrencyOrb::PerfectRegal, "Perfect Regal Orb", "Perfect Regal"),
+            (
+                CurrencyOrb::GreaterRegal,
+                "Greater Regal Orb",
+                "Greater Regal",
+            ),
+            (
+                CurrencyOrb::PerfectRegal,
+                "Perfect Regal Orb",
+                "Perfect Regal",
+            ),
         ] {
             let action = CraftAction::Regal {
                 orb,
@@ -621,15 +628,12 @@ fn eval_rare_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRec
                     },
                 };
                 let want_tags = catalyst_matching_tags(cat_kind);
-                if !want_tags.is_empty()
-                    && validate_action(item, &cat_action, *rules_cfg).legal
-                {
+                if !want_tags.is_empty() && validate_action(item, &cat_action, *rules_cfg).legal {
                     let cat_mods: Vec<MarketMod<'_>> = item_pool_mods
                         .iter()
                         .filter(|mm| {
-                            pool.mod_tags_iter(mm.em.mod_entry).any(|mt| {
-                                want_tags.iter().any(|w| mt.eq_ignore_ascii_case(w))
-                            })
+                            pool.mod_tags_iter(mm.em.mod_entry)
+                                .any(|mt| want_tags.iter().any(|w| mt.eq_ignore_ascii_case(w)))
                         })
                         .cloned()
                         .collect();
@@ -647,7 +651,10 @@ fn eval_rare_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRec
                             wallet,
                             economy,
                             live_div,
-                            &format!("Consumes {}% {cat_kind} Catalyst quality to target matching mods", item.quality),
+                            &format!(
+                                "Consumes {}% {cat_kind} Catalyst quality to target matching mods",
+                                item.quality
+                            ),
                         ) {
                             moves.push(rec);
                         }
@@ -667,16 +674,12 @@ fn eval_rare_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRec
                         legacy_homogenising: true,
                     },
                 };
-                if !homog_tags.is_empty()
-                    && validate_action(item, &homog_action, *rules_cfg).legal
+                if !homog_tags.is_empty() && validate_action(item, &homog_action, *rules_cfg).legal
                 {
                     let raw_cands: Vec<&CraftMod> =
                         item_pool_mods.iter().map(|m| m.em.mod_entry).collect();
-                    let kept = filter_homogenising_pool_with_pool(
-                        &raw_cands,
-                        &homog_tags,
-                        Some(pool),
-                    );
+                    let kept =
+                        filter_homogenising_pool_with_pool(&raw_cands, &homog_tags, Some(pool));
                     if !kept.is_empty() && kept.len() < raw_cands.len() {
                         let kept_ids: HashSet<&str> =
                             kept.into_iter().map(|m| m.id.as_str()).collect();
@@ -711,8 +714,7 @@ fn eval_rare_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRec
     // 2. Abyssal Bones (Preserved / Ancient × Necromancy × Abyssal Lord Omens on open OR full 6-mod Rares)
     //    OR Well of Souls Unveil (+ Omen of Abyssal Echoes optimal stopping!) when unrevealed Desecrated exists.
     if !item.item_type.eq_ignore_ascii_case("Jewel") {
-        let mut bone_pool: Vec<MarketMod<'_>> =
-            Vec::with_capacity(item_pool_mods.len() + 32);
+        let mut bone_pool: Vec<MarketMod<'_>> = Vec::with_capacity(item_pool_mods.len() + 32);
         bone_pool.extend_from_slice(item_pool_mods);
         for em in precomputed_eligible {
             if em.mod_entry.pool == ModPoolKind::Veiled
@@ -736,8 +738,7 @@ fn eval_rare_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRec
                 AffixSlot::Suffix => vec![AffixSlot::Suffix],
                 _ => vec![AffixSlot::Prefix, AffixSlot::Suffix],
             };
-            let unveil_only_side =
-                (unveil_slots.len() == 1).then_some(unveil_slots[0]);
+            let unveil_only_side = (unveil_slots.len() == 1).then_some(unveil_slots[0]);
             let unveil_strata = build_side_strata(
                 item,
                 base_ext,
@@ -805,12 +806,10 @@ fn eval_rare_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRec
                 moves.push(rec);
             }
         } else if !item.has_desecrated() {
-            let (pres_name, anc_name) =
-                abyssal_bone_names_for_category(category, &item.item_type);
+            let (pres_name, anc_name) = abyssal_bone_names_for_category(category, &item.item_type);
             let is_full = open_rare.is_empty();
             if !is_full {
-                let bone_only_side =
-                    (open_rare.len() == 1).then_some(open_rare[0]);
+                let bone_only_side = (open_rare.len() == 1).then_some(open_rare[0]);
                 let bone_strata = build_side_strata(
                     item,
                     base_ext,
@@ -836,11 +835,7 @@ fn eval_rare_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRec
                 ] {
                     if bone_pool.iter().any(|m| {
                         m.em.mod_entry.pool == ModPoolKind::Veiled
-                            && mod_matches_abyssal_lord_with_pool(
-                                m.em.mod_entry,
-                                l,
-                                Some(pool),
-                            )
+                            && mod_matches_abyssal_lord_with_pool(m.em.mod_entry, l, Some(pool))
                     }) {
                         lord_opts.push(Some(l));
                     }
@@ -870,14 +865,12 @@ fn eval_rare_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRec
                             let mut lbl = bone_name.to_string();
                             if let Some(s) = necro {
                                 let (m_name, s_lbl) = match s {
-                                    SideOmen::Sinistral => (
-                                        "Omen of Sinistral Necromancy",
-                                        "Sinistral Necromancy",
-                                    ),
-                                    SideOmen::Dextral => (
-                                        "Omen of Dextral Necromancy",
-                                        "Dextral Necromancy",
-                                    ),
+                                    SideOmen::Sinistral => {
+                                        ("Omen of Sinistral Necromancy", "Sinistral Necromancy")
+                                    }
+                                    SideOmen::Dextral => {
+                                        ("Omen of Dextral Necromancy", "Dextral Necromancy")
+                                    }
                                 };
                                 mats.push((m_name, 1));
                                 lbl.push_str(" + ");
@@ -889,9 +882,7 @@ fn eval_rare_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRec
                                 let l_name = match l {
                                     AbyssalLordOmen::Liege => "Omen of the Liege",
                                     AbyssalLordOmen::Sovereign => "Omen of the Sovereign",
-                                    AbyssalLordOmen::Blackblooded => {
-                                        "Omen of the Blackblooded"
-                                    }
+                                    AbyssalLordOmen::Blackblooded => "Omen of the Blackblooded",
                                 };
                                 mats.push((l_name, 1));
                                 lbl.push_str(" + ");
@@ -910,8 +901,7 @@ fn eval_rare_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRec
                                 if lord_pool_owned.is_empty() {
                                     continue;
                                 }
-                                lord_max_owned =
-                                    compute_group_max_levels(&lord_pool_owned);
+                                lord_max_owned = compute_group_max_levels(&lord_pool_owned);
                                 (lord_pool_owned.as_slice(), &lord_max_owned)
                             } else {
                                 (bone_pool.as_slice(), &bone_max_lvl)
@@ -1050,9 +1040,8 @@ fn eval_normal_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveR
     // Normal items: Transmute / Greater / Perfect Transmute (Normal -> Magic) using true
     // Magic affix caps (skipping `(0, 0)` Absent Amulets & respecting asymmetric bases)
     // and Orb of Alchemy (Normal -> Rare across `alchemy_affix_splits`).
-    let mut extra_cap_lines: Vec<String> = Vec::with_capacity(
-        item.runes.len() + item.enchant_lines.len() + item.explicit_mods.len(),
-    );
+    let mut extra_cap_lines: Vec<String> =
+        Vec::with_capacity(item.runes.len() + item.enchant_lines.len() + item.explicit_mods.len());
     extra_cap_lines.extend(item.runes.iter().cloned());
     extra_cap_lines.extend(item.enchant_lines.iter().cloned());
     extra_cap_lines.extend(item.explicit_mods.iter().map(|m| m.line.clone()));
@@ -1211,7 +1200,6 @@ pub(super) fn resolve_mats_cost(
     Some((market_cost_ex, cost_label, owned_all, missing_mats))
 }
 
-
 fn open_magic_slots(item: &CraftItemState) -> Vec<AffixSlot> {
     let mut out = Vec::with_capacity(2);
     if item.open_prefixes > 0 {
@@ -1247,8 +1235,10 @@ fn open_rare_slots(item: &CraftItemState) -> Vec<AffixSlot> {
     open_magic_slots(item)
 }
 
-
-pub(super) fn abyssal_bone_names_for_category(category: &str, item_type: &str) -> (&'static str, &'static str) {
+pub(super) fn abyssal_bone_names_for_category(
+    category: &str,
+    item_type: &str,
+) -> (&'static str, &'static str) {
     if category.starts_with("accessory.") {
         ("Preserved Collarbone", "Ancient Collarbone")
     } else if category == "armour.quiver" || item_type.eq_ignore_ascii_case("Quiver") {
@@ -1260,7 +1250,6 @@ pub(super) fn abyssal_bone_names_for_category(category: &str, item_type: &str) -
     }
 }
 
-
 pub(super) fn short_mod_snippet(s: &str) -> String {
     let first = s.split(" / ").next().unwrap_or(s).trim();
     if first.chars().count() <= 34 {
@@ -1271,4 +1260,3 @@ pub(super) fn short_mod_snippet(s: &str) -> String {
         out
     }
 }
-

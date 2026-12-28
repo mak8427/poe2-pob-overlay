@@ -116,7 +116,10 @@ fn sha256_matches_fips_test_vector() {
 #[test]
 fn iso8601_utc_parsing_is_exact() {
     assert_eq!(parse_iso8601_utc_epoch("1970-01-01T00:00:00Z"), Some(0));
-    assert_eq!(parse_iso8601_utc_epoch("1970-01-02T01:02:03Z"), Some(90_123));
+    assert_eq!(
+        parse_iso8601_utc_epoch("1970-01-02T01:02:03Z"),
+        Some(90_123)
+    );
     assert_eq!(
         parse_iso8601_utc_epoch("2026-12-22T12:00:00.500Z"),
         parse_iso8601_utc_epoch("2026-12-22T12:00:00Z")
@@ -191,7 +194,10 @@ Item Level: 82
     let q0 = build_trade_query(&hdr, &feat, &filters, &opts, 0);
     let q0_str = q0.to_string();
 
-    assert!(!q0_str.contains("\"weight\""), "must NEVER emit weight group");
+    assert!(
+        !q0_str.contains("\"weight\""),
+        "must NEVER emit weight group"
+    );
     assert_eq!(q0["query"]["status"]["option"], "available");
     assert_eq!(
         q0["query"]["filters"]["trade_filters"]["filters"]["collapse"]["option"],
@@ -223,8 +229,14 @@ fn rate_limiter_enforces_spare_buffer_and_429_cooldown() {
         "search",
         200,
         &[
-            ("X-Rate-Limit-Ip".to_string(), "5:10:60,15:60:120".to_string()),
-            ("X-Rate-Limit-Ip-State".to_string(), "3:10:0,3:60:0".to_string()),
+            (
+                "X-Rate-Limit-Ip".to_string(),
+                "5:10:60,15:60:120".to_string(),
+            ),
+            (
+                "X-Rate-Limit-Ip-State".to_string(),
+                "3:10:0,3:60:0".to_string(),
+            ),
         ],
         t0,
     );
@@ -242,7 +254,10 @@ fn rate_limiter_enforces_spare_buffer_and_429_cooldown() {
     let err_429 = lim.check_allowed_at("fetch", t0).unwrap_err();
     assert!(matches!(err_429, TradeApiError::RateLimited { .. }));
     assert!(err_429.to_string().contains("retry in"));
-    assert!(lim.check_allowed_at("fetch", t0 + Duration::from_secs(14)).is_ok());
+    assert!(
+        lim.check_allowed_at("fetch", t0 + Duration::from_secs(14))
+            .is_ok()
+    );
 }
 
 #[test]
@@ -251,10 +266,11 @@ fn parses_curl_headers_across_100_continue_and_listing_json() {
     let resp = parse_curl_http_response(raw).expect("parse http response");
     assert_eq!(resp.status, 200);
     assert_eq!(resp.body, "{\"ok\":true}");
-    assert!(resp
-        .headers
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("x-rate-limit-ip") && v == "5:10:60"));
+    assert!(
+        resp.headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-rate-limit-ip") && v == "5:10:60")
+    );
 
     let entry = json!({
         "listing": {
@@ -302,8 +318,14 @@ fn parses_curl_headers_across_100_continue_and_listing_json() {
             "explicitMods": ["+12% to Cold Resistance"]
         }
     });
-    let parsed_t = parse_trade_listing(&transmute_entry, "armour.shield", &empty_rates, 100.0, now_ep)
-        .expect("transmute listing must parse even without poe.ninja rates");
+    let parsed_t = parse_trade_listing(
+        &transmute_entry,
+        "armour.shield",
+        &empty_rates,
+        100.0,
+        now_ep,
+    )
+    .expect("transmute listing must parse even without poe.ninja rates");
     assert!(parsed_t.price_ex > 0.0 && parsed_t.price_ex.is_finite());
     assert_eq!(parsed_t.price_display, "1 Transmute");
     assert!(parsed_t.is_instant);
@@ -332,7 +354,10 @@ fn rate_limiter_inspects_account_headers_syncs_hits_and_caps_overflow() {
         t0,
     );
     assert!(lim.check_allowed_at("search", t0).is_err());
-    assert!(lim.check_allowed_at("search", t0 + Duration::from_secs(3605)).is_ok());
+    assert!(
+        lim.check_allowed_at("search", t0 + Duration::from_secs(3605))
+            .is_ok()
+    );
 
     // Account rate limit header is enforced even when IP header is well below limit
     let mut lim2 = TradeRateLimiter::default();
@@ -343,12 +368,18 @@ fn rate_limiter_inspects_account_headers_syncs_hits_and_caps_overflow() {
             ("X-Rate-Limit-Ip".to_string(), "10:5:60".to_string()),
             ("X-Rate-Limit-Ip-State".to_string(), "1:5:0".to_string()),
             ("X-Rate-Limit-Account".to_string(), "15:60:120".to_string()),
-            ("X-Rate-Limit-Account-State".to_string(), "14:60:0".to_string()),
+            (
+                "X-Rate-Limit-Account-State".to_string(),
+                "14:60:0".to_string(),
+            ),
         ],
         t0,
     );
     // Long 60s window saturated -> cooldown > 15s (30s) and local hits synced up to 14
-    assert!(lim2.check_allowed_at("fetch", t0 + Duration::from_secs(20)).is_err());
+    assert!(
+        lim2.check_allowed_at("fetch", t0 + Duration::from_secs(20))
+            .is_err()
+    );
 }
 
 #[test]
@@ -366,8 +397,14 @@ fn rate_limiter_isolates_per_window_hits_for_batch_fetch_and_enforces_saturated_
         "fetch",
         200,
         &[
-            ("X-Rate-Limit-Ip".to_string(), "10:5:60,30:60:120".to_string()),
-            ("X-Rate-Limit-Ip-State".to_string(), "1:5:0,10:60:0".to_string()),
+            (
+                "X-Rate-Limit-Ip".to_string(),
+                "10:5:60,30:60:120".to_string(),
+            ),
+            (
+                "X-Rate-Limit-Ip-State".to_string(),
+                "1:5:0,10:60:0".to_string(),
+            ),
         ],
         t0,
     );
@@ -388,8 +425,14 @@ fn rate_limiter_isolates_per_window_hits_for_batch_fetch_and_enforces_saturated_
         "fetch",
         200,
         &[
-            ("X-Rate-Limit-Ip".to_string(), "10:5:60,30:60:120".to_string()),
-            ("X-Rate-Limit-Ip-State".to_string(), "2:5:0,12:60:0".to_string()),
+            (
+                "X-Rate-Limit-Ip".to_string(),
+                "10:5:60,30:60:120".to_string(),
+            ),
+            (
+                "X-Rate-Limit-Ip-State".to_string(),
+                "2:5:0,12:60:0".to_string(),
+            ),
         ],
         t_batch2,
     );
@@ -404,8 +447,14 @@ fn rate_limiter_isolates_per_window_hits_for_batch_fetch_and_enforces_saturated_
         "fetch",
         200,
         &[
-            ("X-Rate-Limit-Ip".to_string(), "10:5:60,30:60:120".to_string()),
-            ("X-Rate-Limit-Ip-State".to_string(), "2:5:0,12:60:0".to_string()),
+            (
+                "X-Rate-Limit-Ip".to_string(),
+                "10:5:60,30:60:120".to_string(),
+            ),
+            (
+                "X-Rate-Limit-Ip-State".to_string(),
+                "2:5:0,12:60:0".to_string(),
+            ),
         ],
         t_trim,
     );
@@ -421,14 +470,29 @@ fn rate_limiter_isolates_per_window_hits_for_batch_fetch_and_enforces_saturated_
         "fetch",
         200,
         &[
-            ("X-Rate-Limit-Ip".to_string(), "10:5:60,30:60:120".to_string()),
-            ("X-Rate-Limit-Ip-State".to_string(), "1:5:0,28:60:0".to_string()),
+            (
+                "X-Rate-Limit-Ip".to_string(),
+                "10:5:60,30:60:120".to_string(),
+            ),
+            (
+                "X-Rate-Limit-Ip-State".to_string(),
+                "1:5:0,28:60:0".to_string(),
+            ),
         ],
         t_sat,
     );
-    assert!(lim.check_allowed_at("fetch", t_sat + Duration::from_millis(10)).is_err());
-    assert!(lim.check_allowed_at("fetch", t_sat + Duration::from_secs(20)).is_err());
-    assert!(lim.check_allowed_at("fetch", t_sat + Duration::from_secs(61)).is_ok());
+    assert!(
+        lim.check_allowed_at("fetch", t_sat + Duration::from_millis(10))
+            .is_err()
+    );
+    assert!(
+        lim.check_allowed_at("fetch", t_sat + Duration::from_secs(20))
+            .is_err()
+    );
+    assert!(
+        lim.check_allowed_at("fetch", t_sat + Duration::from_secs(61))
+            .is_ok()
+    );
 }
 
 #[test]
@@ -439,7 +503,10 @@ fn unidentified_unique_uses_type_and_spirit_anchor_matches_chest_vs_sceptre() {
     let q = build_trade_query(&hdr, &feat, &[], &PriceQueryOptions::default(), 0);
     assert!(q["query"].get("name").is_none());
     assert_eq!(q["query"]["type"], "Heavy Belt");
-    assert_eq!(q["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"], "unique");
+    assert_eq!(
+        q["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"],
+        "unique"
+    );
 
     // Spirit Body Armour has NO innate equipment Spirit property in PoE 2:
     // must emit a `query.stats` filter and NEVER `equipment_filters.filters.spirit`.
@@ -473,7 +540,13 @@ Bonded: +40 to maximum Life
             .any(|f| f.id == "explicit.stat_3981240776" && f.is_anchor),
         "Spirit Body Armour must anchor via explicit Spirit stat filter"
     );
-    let c_query = build_trade_query(&c_hdr, &c_feat, &c_filters, &PriceQueryOptions::default(), 0);
+    let c_query = build_trade_query(
+        &c_hdr,
+        &c_feat,
+        &c_filters,
+        &PriceQueryOptions::default(),
+        0,
+    );
     assert!(
         c_query["query"]["filters"]
             .get("equipment_filters")
@@ -496,7 +569,11 @@ Bonded: +40 to maximum Life
 
     // Rune / Bonded mods excluded from explicit stat filters
     let mod_lines = extract_clipboard_mod_lines(chest, &c_hdr);
-    assert!(!mod_lines.iter().any(|m| m.contains("Bonded") || m.contains("Fire Resistance")));
+    assert!(
+        !mod_lines
+            .iter()
+            .any(|m| m.contains("Bonded") || m.contains("Fire Resistance"))
+    );
 
     // Spirit Sceptre DOES have an innate Spirit equipment property -> emits `equipment_filters.filters.spirit`
     let sceptre = "\
@@ -514,10 +591,25 @@ Item Level: 81
 ";
     let s_hdr = parse_item_header(sceptre);
     let s_feat = ItemFeatures::from_clipboard(sceptre);
-    let s_filters =
-        build_default_filters(sceptre, &s_hdr, &s_feat, &idx, &PriceQueryOptions::default());
-    assert!(s_filters.iter().any(|f| f.id == "equip.spirit" && f.is_anchor));
-    let s_query = build_trade_query(&s_hdr, &s_feat, &s_filters, &PriceQueryOptions::default(), 0);
+    let s_filters = build_default_filters(
+        sceptre,
+        &s_hdr,
+        &s_feat,
+        &idx,
+        &PriceQueryOptions::default(),
+    );
+    assert!(
+        s_filters
+            .iter()
+            .any(|f| f.id == "equip.spirit" && f.is_anchor)
+    );
+    let s_query = build_trade_query(
+        &s_hdr,
+        &s_feat,
+        &s_filters,
+        &PriceQueryOptions::default(),
+        0,
+    );
     assert!(
         s_query["query"]["filters"]["equipment_filters"]["filters"]["spirit"]["min"]
             .as_f64()
@@ -646,7 +738,10 @@ Item Level: 32
         (1..=3).contains(&enabled_count),
         "expected 1..=3 concise default enabled filters, got {enabled_count}"
     );
-    let first_disabled = filters.iter().position(|f| !f.enabled).expect("unchecked extras");
+    let first_disabled = filters
+        .iter()
+        .position(|f| !f.enabled)
+        .expect("unchecked extras");
     assert!(
         filters[..first_disabled].iter().all(|f| f.enabled),
         "all enabled filters must precede unchecked filters"
@@ -778,8 +873,7 @@ Item Level: 82
 
     let (eb_step2, eb_note) = build_step2_filters(&eb_filters, &eb_feat);
     assert!(eb_note.contains("core item stats"), "eb_note={eb_note}");
-    let eb_s2_enabled: Vec<&PriceFilterSpec> =
-        eb_step2.iter().filter(|f| f.enabled).collect();
+    let eb_s2_enabled: Vec<&PriceFilterSpec> = eb_step2.iter().filter(|f| f.enabled).collect();
     assert_eq!(
         eb_s2_enabled.len(),
         1,
@@ -1031,7 +1125,9 @@ Item Level: 80
     let rob_feat = ItemFeatures::from_clipboard(rune_only_boots);
     let rob_filters = build_default_filters(rune_only_boots, &rob_hdr, &rob_feat, &idx, &opts);
     assert!(
-        !rob_filters.iter().any(|f| f.id == "explicit.stat_2250533757"),
+        !rob_filters
+            .iter()
+            .any(|f| f.id == "explicit.stat_2250533757"),
         "Boots with 0 explicit MS must NEVER emit explicit MS filter"
     );
 }
@@ -1064,7 +1160,8 @@ fn stats_index_skips_option_stats_and_preserves_first_canonical_explicit_id() {
     assert!(idx.lookup_mod("Allocates 1").is_none());
     // Null option is normal numeric stat -> allowed
     assert_eq!(
-        idx.lookup_mod("20% increased Thorns Damage").map(|(id, _)| id),
+        idx.lookup_mod("20% increased Thorns Damage")
+            .map(|(id, _)| id),
         Some("explicit.stat_null_opt".to_string())
     );
     // First explicit ID overwrote implicit AND was NOT clobbered by second duplicate-text explicit ID!
@@ -1074,7 +1171,8 @@ fn stats_index_skips_option_stats_and_preserves_first_canonical_explicit_id() {
     );
     // Implicit lookup still preserves the implicit stat ID separately!
     assert_eq!(
-        idx.lookup_implicit_mod("+15 to Spirit (implicit)").map(|(id, _)| id),
+        idx.lookup_implicit_mod("+15 to Spirit (implicit)")
+            .map(|(id, _)| id),
         Some("implicit.stat_3981240776".to_string())
     );
 }
@@ -1125,7 +1223,10 @@ fn rate_limiter_strict_period_matching_unclamped_keys_lifted_cap_and_recent_hit_
         "search",
         200,
         &[
-            ("X-Rate-Limit-Ip".to_string(), "5:10:60,15:60:120".to_string()),
+            (
+                "X-Rate-Limit-Ip".to_string(),
+                "5:10:60,15:60:120".to_string(),
+            ),
             ("X-Rate-Limit-Ip-State".to_string(), "12:60:0".to_string()),
         ],
         t0,
@@ -1163,7 +1264,11 @@ fn rate_limiter_strict_period_matching_unclamped_keys_lifted_cap_and_recent_hit_
         assert_eq!(st.windows[&(RateScope::Ip, 7200)].hits.len(), 600);
     }
     // Cooldown wait duration is safely clamped <= 3600s
-    assert!(lim_long.check_allowed_at("search", t0 + Duration::from_secs(10)).is_err());
+    assert!(
+        lim_long
+            .check_allowed_at("search", t0 + Duration::from_secs(10))
+            .is_err()
+    );
 
     // 4. Huge max_hits caps safely at 4096
     let mut lim_huge = TradeRateLimiter::default();
@@ -1172,12 +1277,17 @@ fn rate_limiter_strict_period_matching_unclamped_keys_lifted_cap_and_recent_hit_
         200,
         &[
             ("X-Rate-Limit-Ip".to_string(), "10000:7200:600".to_string()),
-            ("X-Rate-Limit-Ip-State".to_string(), "9000:7200:0".to_string()),
+            (
+                "X-Rate-Limit-Ip-State".to_string(),
+                "9000:7200:0".to_string(),
+            ),
         ],
         t0,
     );
     assert_eq!(
-        lim_huge.buckets["search"].windows[&(RateScope::Ip, 7200)].hits.len(),
+        lim_huge.buckets["search"].windows[&(RateScope::Ip, 7200)]
+            .hits
+            .len(),
         4096
     );
 
@@ -1199,7 +1309,9 @@ fn rate_limiter_strict_period_matching_unclamped_keys_lifted_cap_and_recent_hit_
     );
     // Old t0 hit (3s old >= 2s) IS popped, while the two recent (<2s) hits are preserved!
     assert_eq!(
-        lim_conc.buckets["search"].windows[&(RateScope::Ip, 10)].hits.len(),
+        lim_conc.buckets["search"].windows[&(RateScope::Ip, 10)]
+            .hits
+            .len(),
         2
     );
 }
@@ -1210,11 +1322,26 @@ fn builtin_explicit_stats_fix_all_six_ids_and_disambiguate_local_vs_global() {
 
     // 1. All 6 fixed builtin IDs resolve accurately
     for (line, expected) in [
-        ("+3 to Level of all Projectile Skills", "explicit.stat_1202301673"),
-        ("+4 to Level of all Minion Skills", "explicit.stat_2162097452"),
-        ("+5 to Level of all Lightning Spell Skills", "explicit.stat_1545858329"),
-        ("+5 to Level of all Chaos Spell Skills", "explicit.stat_4226189338"),
-        ("+5 to Level of all Physical Spell Skills", "explicit.stat_1600707273"),
+        (
+            "+3 to Level of all Projectile Skills",
+            "explicit.stat_1202301673",
+        ),
+        (
+            "+4 to Level of all Minion Skills",
+            "explicit.stat_2162097452",
+        ),
+        (
+            "+5 to Level of all Lightning Spell Skills",
+            "explicit.stat_1545858329",
+        ),
+        (
+            "+5 to Level of all Chaos Spell Skills",
+            "explicit.stat_4226189338",
+        ),
+        (
+            "+5 to Level of all Physical Spell Skills",
+            "explicit.stat_1600707273",
+        ),
         ("15% increased Attack Speed", "explicit.stat_681332047"),
     ] {
         assert_eq!(
@@ -1255,73 +1382,94 @@ fn builtin_explicit_stats_fix_all_six_ids_and_disambiguate_local_vs_global() {
     for idx in [&builtin, &api_idx] {
         // Armour piece (shield/chest): Armour/Evasion/ES/Block -> (Local)
         assert_eq!(
-            idx.lookup_mod_for_category("+78 to Armour", "armour.shield").map(|(id, _)| id),
+            idx.lookup_mod_for_category("+78 to Armour", "armour.shield")
+                .map(|(id, _)| id),
             Some("explicit.stat_3484657501".to_string())
         );
         assert_eq!(
-            idx.lookup_mod_for_category("30% increased Armour", "armour.chest").map(|(id, _)| id),
+            idx.lookup_mod_for_category("30% increased Armour", "armour.chest")
+                .map(|(id, _)| id),
             Some("explicit.stat_1062208444".to_string())
         );
         assert_eq!(
-            idx.lookup_mod_for_category("+120 to Evasion Rating", "armour.boots").map(|(id, _)| id),
+            idx.lookup_mod_for_category("+120 to Evasion Rating", "armour.boots")
+                .map(|(id, _)| id),
             Some("explicit.stat_53045048".to_string())
         );
         assert_eq!(
-            idx.lookup_mod_for_category("45% increased Evasion Rating", "armour.helmet").map(|(id, _)| id),
+            idx.lookup_mod_for_category("45% increased Evasion Rating", "armour.helmet")
+                .map(|(id, _)| id),
             Some("explicit.stat_124859000".to_string())
         );
         assert_eq!(
-            idx.lookup_mod_for_category("+45 to maximum Energy Shield", "armour.focus").map(|(id, _)| id),
+            idx.lookup_mod_for_category("+45 to maximum Energy Shield", "armour.focus")
+                .map(|(id, _)| id),
             Some("explicit.stat_4052037485".to_string())
         );
         assert_eq!(
-            idx.lookup_mod_for_category("22% increased Block chance", "armour.shield").map(|(id, _)| id),
+            idx.lookup_mod_for_category("22% increased Block chance", "armour.shield")
+                .map(|(id, _)| id),
             Some("explicit.stat_2481353198".to_string())
         );
         // Gloves Attack Speed / Accuracy MUST stay GLOBAL (not weapon-local!)
         assert_eq!(
-            idx.lookup_mod_for_category("14% increased Attack Speed", "armour.gloves").map(|(id, _)| id),
+            idx.lookup_mod_for_category("14% increased Attack Speed", "armour.gloves")
+                .map(|(id, _)| id),
             Some("explicit.stat_681332047".to_string())
         );
         assert_eq!(
-            idx.lookup_mod_for_category("+150 to Accuracy Rating", "armour.gloves").map(|(id, _)| id),
+            idx.lookup_mod_for_category("+150 to Accuracy Rating", "armour.gloves")
+                .map(|(id, _)| id),
             Some("explicit.stat_803737631".to_string())
         );
 
         // Weapon: Attack Speed / Accuracy -> (Local)
         assert_eq!(
-            idx.lookup_mod_for_category("18% increased Attack Speed", "weapon.bow").map(|(id, _)| id),
+            idx.lookup_mod_for_category("18% increased Attack Speed", "weapon.bow")
+                .map(|(id, _)| id),
             Some("explicit.stat_210067635".to_string())
         );
         assert_eq!(
-            idx.lookup_mod_for_category("+250 to Accuracy Rating", "weapon.onemace").map(|(id, _)| id),
+            idx.lookup_mod_for_category("+250 to Accuracy Rating", "weapon.onemace")
+                .map(|(id, _)| id),
             Some("explicit.stat_691932474".to_string())
         );
 
         // Accessories / Jewels / Quivers: ALL stay GLOBAL!
-        for cat in ["accessory.ring", "accessory.amulet", "accessory.belt", "jewel", "armour.quiver"] {
+        for cat in [
+            "accessory.ring",
+            "accessory.amulet",
+            "accessory.belt",
+            "jewel",
+            "armour.quiver",
+        ] {
             assert_eq!(
-                idx.lookup_mod_for_category("+78 to Armour", cat).map(|(id, _)| id),
+                idx.lookup_mod_for_category("+78 to Armour", cat)
+                    .map(|(id, _)| id),
                 Some("explicit.stat_809229260".to_string()),
                 "cat={cat}"
             );
             assert_eq!(
-                idx.lookup_mod_for_category("15% increased Attack Speed", cat).map(|(id, _)| id),
+                idx.lookup_mod_for_category("15% increased Attack Speed", cat)
+                    .map(|(id, _)| id),
                 Some("explicit.stat_681332047".to_string()),
                 "cat={cat}"
             );
             assert_eq!(
-                idx.lookup_mod_for_category("+200 to Accuracy Rating", cat).map(|(id, _)| id),
+                idx.lookup_mod_for_category("+200 to Accuracy Rating", cat)
+                    .map(|(id, _)| id),
                 Some("explicit.stat_803737631".to_string()),
                 "cat={cat}"
             );
             assert_eq!(
-                idx.lookup_mod_for_category("+45 to maximum Energy Shield", cat).map(|(id, _)| id),
+                idx.lookup_mod_for_category("+45 to maximum Energy Shield", cat)
+                    .map(|(id, _)| id),
                 Some("explicit.stat_3489782002".to_string()),
                 "cat={cat}"
             );
             assert_eq!(
-                idx.lookup_mod_for_category("20% increased Block chance", cat).map(|(id, _)| id),
+                idx.lookup_mod_for_category("20% increased Block chance", cat)
+                    .map(|(id, _)| id),
                 Some("explicit.stat_4147897060".to_string()),
                 "cat={cat}"
             );
@@ -1345,8 +1493,13 @@ Item Level: 81
 ";
     let m_hdr = parse_item_header(mace);
     let m_feat = ItemFeatures::from_clipboard(mace);
-    let m_filters =
-        build_default_filters(mace, &m_hdr, &m_feat, &api_idx, &PriceQueryOptions::default());
+    let m_filters = build_default_filters(
+        mace,
+        &m_hdr,
+        &m_feat,
+        &api_idx,
+        &PriceQueryOptions::default(),
+    );
     assert!(
         m_filters.iter().any(|f| f.id == "explicit.stat_210067635"),
         "weapon Attack Speed filter must use local explicit.stat_210067635: {m_filters:?}"
@@ -1378,7 +1531,9 @@ Item Level: 81
         &PriceQueryOptions::default(),
     );
     assert!(
-        q_filters.iter().any(|f| f.id == "explicit.stat_1202301673" && f.is_anchor),
+        q_filters
+            .iter()
+            .any(|f| f.id == "explicit.stat_1202301673" && f.is_anchor),
         "quiver +Projectile Skills must use fixed explicit.stat_1202301673: {q_filters:?}"
     );
     assert!(
@@ -1437,8 +1592,7 @@ fn insert_explicit_canonical_overrides_signed_and_unsigned_stale_non_explicit_en
 }
 
 #[test]
-fn query_builder_type_ilvl_custom_strict_and_step2_monotonicity_magic_same_base_and_online_false()
-{
+fn query_builder_type_ilvl_custom_strict_and_step2_monotonicity_magic_same_base_and_online_false() {
     let idx = TradeStatsIndex::builtin_fallback();
 
     // 1. Custom filters -> STRICT `AND` (NEVER COUNT(n-1) OR-queries!)
@@ -1479,7 +1633,9 @@ Item Level: 82
     let q_auto_s2 = build_trade_query(&r_hdr, &r_feat, &auto_filters, &auto_opts, 2);
     let s2_groups = q_auto_s2["query"]["stats"].as_array().expect("s2 stats");
     assert!(
-        s2_groups.iter().any(|g| g["type"] == "count" && g["value"]["min"] == json!(2)),
+        s2_groups
+            .iter()
+            .any(|g| g["type"] == "count" && g["value"]["min"] == json!(2)),
         "Step 2 relaxation should emit COUNT(min: 2 of 3) for flex mods: {s2_groups:?}"
     );
 
@@ -1540,7 +1696,13 @@ Item Level: 82
     // 2. Step-2 monotonicity when `enabled_anchors.is_empty()` and 3 stat flex mods
     //    (Step 1 is already `COUNT(min: 1)` of 3 flex mods -> Step 2 MUST fall through to
     //    category + `type.ilvl`, NEVER narrow to 1 mandatory mod!)
-    assert!(auto_filters.iter().filter(|f| f.enabled && f.is_anchor).count() == 0);
+    assert!(
+        auto_filters
+            .iter()
+            .filter(|f| f.enabled && f.is_anchor)
+            .count()
+            == 0
+    );
     assert_eq!(auto_filters.iter().filter(|f| f.enabled).count(), 3);
     let (r_step2, r_note) = build_step2_filters(&auto_filters, &r_feat);
     assert!(r_note.contains("category + iLvl"), "r_note={r_note}");
@@ -1601,7 +1763,8 @@ Item Level: 82
         json!("normal")
     );
 
-    let unid_rare = "Item Class: Boots\nRarity: Rare\nExpert Silk Slippers\n--------\nUnidentified\n";
+    let unid_rare =
+        "Item Class: Boots\nRarity: Rare\nExpert Silk Slippers\n--------\nUnidentified\n";
     let ur_hdr = parse_item_header(unid_rare);
     let ur_feat = ItemFeatures::from_clipboard(unid_rare);
     let q_unid_rare = build_trade_query(&ur_hdr, &ur_feat, &[], &same_base_opts, 0);
@@ -1667,7 +1830,10 @@ fn strip_local_suffix_and_lookup_handle_multibyte_utf8() {
         ]
     });
     let idx = TradeStatsIndex::from_stats_json(&stats_json).expect("utf8 stats parse");
-    assert!(idx.lookup_mod_for_category("Erhöhte Rüstung", "armour.chest").is_none());
+    assert!(
+        idx.lookup_mod_for_category("Erhöhte Rüstung", "armour.chest")
+            .is_none()
+    );
     assert_eq!(
         idx.lookup_mod_for_category("Übungss", "armour.chest")
             .map(|(id, _)| id),
@@ -1880,7 +2046,12 @@ fn rate_limiter_slow_rtt_in_flight_does_not_erase_concurrent_hits() {
     lim.begin_in_flight_at("search", t0 + Duration::from_millis(200));
     lim.begin_in_flight_at("search", t0 + Duration::from_millis(400));
     assert_eq!(lim.buckets["search"].in_flight, 3);
-    assert_eq!(lim.buckets["search"].windows[&(RateScope::Ip, 10)].hits.len(), 3);
+    assert_eq!(
+        lim.buckets["search"].windows[&(RateScope::Ip, 10)]
+            .hits
+            .len(),
+        3
+    );
 
     // At t=2.5s (> 2s RTT!), Thread A returns server state `1:10:0` (captured before B & C).
     lim.finish_in_flight("search");
@@ -1898,12 +2069,15 @@ fn rate_limiter_slow_rtt_in_flight_does_not_erase_concurrent_hits() {
 
     // Active hits from A, B, C MUST all be preserved (len == 3) so Thread D at t=2.6s is blocked!
     assert_eq!(
-        lim.buckets["search"].windows[&(RateScope::Ip, 10)].hits.len(),
+        lim.buckets["search"].windows[&(RateScope::Ip, 10)]
+            .hits
+            .len(),
         3,
         "slow >2s RTT response must not erase concurrent active hits"
     );
     assert!(
-        lim.check_allowed_at("search", t0 + Duration::from_millis(2600)).is_err(),
+        lim.check_allowed_at("search", t0 + Duration::from_millis(2600))
+            .is_err(),
         "4th request inside 10s safe_limit=3 window must be blocked"
     );
 
@@ -1923,7 +2097,9 @@ fn rate_limiter_slow_rtt_in_flight_does_not_erase_concurrent_hits() {
         t0 + Duration::from_millis(3000),
     );
     assert_eq!(
-        lim.buckets["search"].windows[&(RateScope::Ip, 10)].hits.len(),
+        lim.buckets["search"].windows[&(RateScope::Ip, 10)]
+            .hits
+            .len(),
         3
     );
 
@@ -1975,9 +2151,7 @@ fn r06_03_04_05_07_to_14_and_typed_fetch_dto_parity() {
     });
     let idx = TradeStatsIndex::from_stats_str(&serde_json::to_string(&stats_payload).unwrap())
         .expect("stats parse");
-    let id_of = |line: &str, cat: &str| {
-        idx.lookup_mod_for_category(line, cat).map(|(id, _)| id)
-    };
+    let id_of = |line: &str, cat: &str| idx.lookup_mod_for_category(line, cat).map(|(id, _)| id);
     assert_eq!(
         id_of("25% increased Critical Hit Chance", "weapon.bow").as_deref(),
         Some("explicit.stat_2375316951")
@@ -2013,7 +2187,11 @@ fn r06_03_04_05_07_to_14_and_typed_fetch_dto_parity() {
 
     // R06-04: (forgemarked) stripped cleanly; R06-07: interior `+#`, `(Global)`, `Charm Slots` plural
     assert_eq!(
-        id_of("+25% increased Critical Hit Chance (forgemarked)", "weapon.bow").as_deref(),
+        id_of(
+            "+25% increased Critical Hit Chance (forgemarked)",
+            "weapon.bow"
+        )
+        .as_deref(),
         Some("explicit.stat_2375316951")
     );
     assert_eq!(
@@ -2021,7 +2199,11 @@ fn r06_03_04_05_07_to_14_and_typed_fetch_dto_parity() {
         Some("explicit.stat_2582079000")
     );
     assert_eq!(
-        id_of("Skills which Reserve Life have 15% Efficiency", "accessory.ring").as_deref(),
+        id_of(
+            "Skills which Reserve Life have 15% Efficiency",
+            "accessory.ring"
+        )
+        .as_deref(),
         Some("explicit.stat_interior_plus")
     );
 
@@ -2082,7 +2264,11 @@ Item Level: 82
         .iter()
         .filter(|f| f.id == "explicit.stat_3981240776")
         .collect();
-    assert_eq!(spirit_filters.len(), 1, "duplicate Alt+Ctrl+C stat_ids must aggregate");
+    assert_eq!(
+        spirit_filters.len(),
+        1,
+        "duplicate Alt+Ctrl+C stat_ids must aggregate"
+    );
     assert!(
         (spirit_filters[0].item_value - 40.0).abs() < 1e-6,
         "aggregated +15 and +25 Spirit must equal 40.0, got {}",
@@ -2129,14 +2315,33 @@ Item Level: 82
     let via_val = parse_trade_listing(&entry_val, "armour.boots", &rates_map, 300.0, now_s)
         .expect("parse_trade_listing");
     let mut via_dto = Vec::new();
-    parse_trade_fetch_body_into(&fetch_body, "armour.boots", &rates_map, 300.0, now_s, &mut via_dto);
+    parse_trade_fetch_body_into(
+        &fetch_body,
+        "armour.boots",
+        &rates_map,
+        300.0,
+        now_s,
+        &mut via_dto,
+    );
     assert_eq!(via_dto.len(), 1);
     assert!((via_dto[0].price_ex - via_val.price_ex).abs() < 1e-9);
     assert_eq!(via_dto[0].is_instant, via_val.is_instant);
     assert_eq!(via_dto[0].seller_hash, via_val.seller_hash);
     assert_eq!(
-        via_dto[0].features.v3_pred.as_ref().unwrap().nat_q50_ln.to_bits(),
-        via_val.features.v3_pred.as_ref().unwrap().nat_q50_ln.to_bits()
+        via_dto[0]
+            .features
+            .v3_pred
+            .as_ref()
+            .unwrap()
+            .nat_q50_ln
+            .to_bits(),
+        via_val
+            .features
+            .v3_pred
+            .as_ref()
+            .unwrap()
+            .nat_q50_ln
+            .to_bits()
     );
 }
 
@@ -2311,7 +2516,9 @@ fn trade_query_and_listing_urls_encode_exact_search_and_seller() {
     });
     let q_url = build_trade_query_web_url("Conquerors of Wraeclast", &payload, Some("H4sIabc="));
     assert!(
-        q_url.starts_with("https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast?q=%7B"),
+        q_url.starts_with(
+            "https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast?q=%7B"
+        ),
         "expected ?q= JSON URL, got {q_url}"
     );
     assert!(poe2_core::url::is_safe_open_url(&q_url));
@@ -2348,11 +2555,26 @@ fn trade_query_and_listing_urls_encode_exact_search_and_seller() {
     assert_eq!(parsed["query"]["status"]["option"], "any");
     assert_eq!(parsed["query"]["type"], "Waxed Jacket");
     assert!(parsed["query"].get("name").is_none());
-    assert_eq!(parsed["query"]["filters"]["trade_filters"]["filters"]["account"]["input"], "ExileSeller#1234");
-    assert_eq!(parsed["query"]["filters"]["trade_filters"]["filters"]["price"]["option"], "divine");
-    assert_eq!(parsed["query"]["filters"]["trade_filters"]["filters"]["price"]["min"], 1);
-    assert_eq!(parsed["query"]["filters"]["type_filters"]["filters"]["ilvl"]["min"], 32);
-    assert_eq!(parsed["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"], "true");
+    assert_eq!(
+        parsed["query"]["filters"]["trade_filters"]["filters"]["account"]["input"],
+        "ExileSeller#1234"
+    );
+    assert_eq!(
+        parsed["query"]["filters"]["trade_filters"]["filters"]["price"]["option"],
+        "divine"
+    );
+    assert_eq!(
+        parsed["query"]["filters"]["trade_filters"]["filters"]["price"]["min"],
+        1
+    );
+    assert_eq!(
+        parsed["query"]["filters"]["type_filters"]["filters"]["ilvl"]["min"],
+        32
+    );
+    assert_eq!(
+        parsed["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"],
+        "true"
+    );
 
     // Unique listing URL preserves Unique `name` + `type`
     let uniq_url = build_trade_listing_web_url(

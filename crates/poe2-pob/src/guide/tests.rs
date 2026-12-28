@@ -239,7 +239,10 @@ fn local_guide_loader_rejects_special_files() {
 #[test]
 fn stage_level_range_ignores_patches_acts_and_map_tiers() {
     assert_eq!(infer_stage_level_range("0.2 Endgame", 1, 2), (65, 100));
-    assert_eq!(infer_stage_level_range("0.3.1 Pinnacle Boss", 1, 2), (91, 100));
+    assert_eq!(
+        infer_stage_level_range("0.3.1 Pinnacle Boss", 1, 2),
+        (91, 100)
+    );
     assert_eq!(infer_stage_level_range("Act 1", 0, 6), (1, 15));
     assert_eq!(infer_stage_level_range("Act 2", 1, 6), (16, 28));
     assert_eq!(infer_stage_level_range("PoE 2 Act 3", 2, 6), (29, 42));
@@ -297,15 +300,30 @@ Item Level: 75
     assert_eq!(g.stages[0].name, "Act 1-3 & Bosses");
     assert_eq!(g.stages[0].skill_groups.len(), 1);
     assert_eq!(g.stages[0].skill_groups[0].active_id, "Atziri's Nova");
-    assert_eq!(g.stages[0].skill_groups[0].support_ids, vec!["Arcane & Surge"]);
+    assert_eq!(
+        g.stages[0].skill_groups[0].support_ids,
+        vec!["Arcane & Surge"]
+    );
 
     let boots = g.stages[0].slot_affixes.get("Boots").unwrap();
-    assert!(boots.contains(&"Armour".to_string()), "positive base defense property 'Armour: 120' should become an Armour target");
+    assert!(
+        boots.contains(&"Armour".to_string()),
+        "positive base defense property 'Armour: 120' should become an Armour target"
+    );
     assert!(boots.contains(&"Maximum Life".to_string()));
     assert!(boots.contains(&"Cold Resistance".to_string()));
-    assert!(!boots.contains(&"Spirit".to_string()), "item name 'Spirit Crest' must not become an affix");
-    assert!(!boots.contains(&"Fire Resistance".to_string()), "downside '-15% Fire Res' must be skipped");
-    assert!(!boots.contains(&"Movement Speed".to_string()), "downside '10% reduced MS' must be skipped");
+    assert!(
+        !boots.contains(&"Spirit".to_string()),
+        "item name 'Spirit Crest' must not become an affix"
+    );
+    assert!(
+        !boots.contains(&"Fire Resistance".to_string()),
+        "downside '-15% Fire Res' must be skipped"
+    );
+    assert!(
+        !boots.contains(&"Movement Speed".to_string()),
+        "downside '10% reduced MS' must be skipped"
+    );
 }
 
 #[test]
@@ -510,7 +528,11 @@ fn http_redirect_validation_blocks_ssrf_ips_downgrades_and_disallowed_hosts() {
     let mut requested = Vec::new();
     let err = http_get_with(base, &[], |u, _| {
         requested.push(u.to_string());
-        Ok((302, Some("https://127.0.0.1/steal".to_string()), String::new()))
+        Ok((
+            302,
+            Some("https://127.0.0.1/steal".to_string()),
+            String::new(),
+        ))
     })
     .unwrap_err();
     assert!(err.to_string().contains("blocked redirect"));
@@ -524,7 +546,11 @@ fn http_redirect_validation_blocks_ssrf_ips_downgrades_and_disallowed_hosts() {
         |u, hdrs| {
             hops.push((u.to_string(), hdrs.len()));
             if hops.len() == 1 {
-                Ok((301, Some("/poe2/planner/abc12345".to_string()), String::new()))
+                Ok((
+                    301,
+                    Some("/poe2/planner/abc12345".to_string()),
+                    String::new(),
+                ))
             } else if hops.len() == 2 {
                 Ok((
                     302,
@@ -629,7 +655,11 @@ fn dual_resist_and_false_positive_hardening() {
     assert!(item_has_affix(fch, &meta, "Elemental Resistances"));
 
     // item_has_affix: reject enemy/penetration/break/recovery and Crit Damage -> Crit Chance.
-    assert!(!item_has_affix("25% increased Armour Break", &meta, "Armour"));
+    assert!(!item_has_affix(
+        "25% increased Armour Break",
+        &meta,
+        "Armour"
+    ));
     assert!(!item_has_affix(
         "20% increased Stun and Block Recovery",
         &meta,
@@ -743,9 +773,10 @@ Crossbow
     assert!(!w2.contains(&"Attack Speed".to_string()));
 
     // Explicit <ItemSet useSecondWeaponSet="false"> overrides <Items useSecondWeaponSet="true">.
-    let aff_override = extract_pob_xml_slot_affixes(
-        &mk_xml(r#" useSecondWeaponSet="true""#, r#" useSecondWeaponSet="false""#),
-    );
+    let aff_override = extract_pob_xml_slot_affixes(&mk_xml(
+        r#" useSecondWeaponSet="true""#,
+        r#" useSecondWeaponSet="false""#,
+    ));
     let w_ov = aff_override.get("Weapon 1").unwrap();
     assert!(w_ov.contains(&"Physical Damage".to_string()));
     assert!(!w_ov.contains(&"Cast Speed".to_string()));
@@ -794,11 +825,8 @@ fn url_validation_and_redirect_handle_multibyte_utf8_without_panicking() {
     assert_eq!(parsed.host, "maxroll.gg");
     assert_eq!(parsed.path, "/poe2/planner/abc123");
     assert_eq!(
-        resolve_and_validate_redirect(
-            "HTTPS://pobb.in/abc123",
-            "HTTPS://pobb.in/abc123/raw"
-        )
-        .expect("valid redirect"),
+        resolve_and_validate_redirect("HTTPS://pobb.in/abc123", "HTTPS://pobb.in/abc123/raw")
+            .expect("valid redirect"),
         "HTTPS://pobb.in/abc123/raw"
     );
 }
@@ -806,9 +834,15 @@ fn url_validation_and_redirect_handle_multibyte_utf8_without_panicking() {
 #[test]
 fn poe2_build_dir_string_ids_affixes_and_roman_gem_tiers() {
     // Roman numeral gem tiers
-    assert_eq!(humanize_gem_id("SupportGemMagnifiedAreaTwo"), "Magnified Area II");
+    assert_eq!(
+        humanize_gem_id("SupportGemMagnifiedAreaTwo"),
+        "Magnified Area II"
+    );
     assert_eq!(humanize_gem_id("SupportGemBrutalityThree"), "Brutality III");
-    assert_eq!(humanize_gem_id("SupportGemRapidAttacksFour"), "Rapid Attacks IV");
+    assert_eq!(
+        humanize_gem_id("SupportGemRapidAttacksFour"),
+        "Rapid Attacks IV"
+    );
     assert_eq!(humanize_gem_id("SupportGemHeavySwingFive"), "Heavy Swing V");
 
     // Slot normalization including Ritualist Ring 3
@@ -817,10 +851,8 @@ fn poe2_build_dir_string_ids_affixes_and_roman_gem_tiers() {
     assert_eq!(normalize_poe2_build_slot("Helm"), Some("Helmet"));
 
     // TreeData stringId loading picks newest version dir via typed DTO
-    let tmp_root = std::env::temp_dir().join(format!(
-        "poe2_guide_build_dir_test_{}",
-        std::process::id()
-    ));
+    let tmp_root =
+        std::env::temp_dir().join(format!("poe2_guide_build_dir_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_root);
     let tree_old = tmp_root.join("TreeData/0_5");
     let tree_new = tmp_root.join("TreeData/1_0");
@@ -880,12 +912,9 @@ fn poe2_build_dir_string_ids_affixes_and_roman_gem_tiers() {
         parsed.stages[1].skill_groups[0].support_ids,
         vec!["SupportGemMagnifiedAreaTwo".to_string()]
     );
-    assert!(
-        parsed.stages[1]
-            .slot_affixes
-            .get("Boots")
-            .is_some_and(|v| v.iter().any(|s| s == "Movement Speed") && v.iter().any(|s| s == "Maximum Life"))
-    );
+    assert!(parsed.stages[1].slot_affixes.get("Boots").is_some_and(|v| {
+        v.iter().any(|s| s == "Movement Speed") && v.iter().any(|s| s == "Maximum Life")
+    }));
     assert!(
         parsed.stages[1]
             .slot_affixes
@@ -916,27 +945,66 @@ fn maxroll_nodes_plus_history_ordering_stat_precedence_skills_and_ring_cap() {
         humanize_maxroll_stat_key("damage_+%_against_enemies_with_fully_broken_armour"),
         None
     );
-    assert_eq!(humanize_maxroll_stat_key("melee_skill_gem_level_+"), Some("+Melee Skill Levels"));
-    assert_eq!(humanize_maxroll_stat_key("spell_skill_gem_level_+"), Some("+Spell Skill Levels"));
-    assert_eq!(humanize_maxroll_stat_key("minion_skill_gem_level_+"), Some("+Minion Skill Levels"));
+    assert_eq!(
+        humanize_maxroll_stat_key("melee_skill_gem_level_+"),
+        Some("+Melee Skill Levels")
+    );
+    assert_eq!(
+        humanize_maxroll_stat_key("spell_skill_gem_level_+"),
+        Some("+Spell Skill Levels")
+    );
+    assert_eq!(
+        humanize_maxroll_stat_key("minion_skill_gem_level_+"),
+        Some("+Minion Skill Levels")
+    );
     assert_eq!(
         humanize_maxroll_stat_key("projectile_skill_gem_level_+"),
         Some("+Projectile Skill Levels")
     );
-    assert_eq!(humanize_maxroll_stat_key("base_spell_damage_+%"), Some("Spell Damage"));
-    assert_eq!(humanize_maxroll_stat_key("minion_damage_+%"), Some("Minion Damage"));
-    assert_eq!(humanize_maxroll_stat_key("bleed_damage_+%"), Some("Damage over Time"));
-    assert_eq!(humanize_maxroll_stat_key("base_maximum_mana"), Some("Maximum Mana"));
+    assert_eq!(
+        humanize_maxroll_stat_key("base_spell_damage_+%"),
+        Some("Spell Damage")
+    );
+    assert_eq!(
+        humanize_maxroll_stat_key("minion_damage_+%"),
+        Some("Minion Damage")
+    );
+    assert_eq!(
+        humanize_maxroll_stat_key("bleed_damage_+%"),
+        Some("Damage over Time")
+    );
+    assert_eq!(
+        humanize_maxroll_stat_key("base_maximum_mana"),
+        Some("Maximum Mana")
+    );
     assert_eq!(
         humanize_maxroll_stat_key("base_mana_leech_from_physical_attack_damage_permyriad"),
         Some("Mana Leech")
     );
-    assert_eq!(humanize_maxroll_stat_key("damage_taken_recouped_as_life_%"), Some("Recoup"));
-    assert_eq!(humanize_maxroll_stat_key("base_deflection_rating"), Some("Deflection"));
-    assert_eq!(humanize_maxroll_stat_key("base_spirit_from_equipment"), Some("Spirit"));
-    assert_eq!(humanize_maxroll_stat_key("local_charm_slots"), Some("Charm Slots"));
-    assert_eq!(humanize_maxroll_stat_key("cooldown_recovery_rate_+%"), Some("Cooldown Recovery"));
-    assert_eq!(humanize_maxroll_stat_key("projectile_speed_+%"), Some("Projectile Speed"));
+    assert_eq!(
+        humanize_maxroll_stat_key("damage_taken_recouped_as_life_%"),
+        Some("Recoup")
+    );
+    assert_eq!(
+        humanize_maxroll_stat_key("base_deflection_rating"),
+        Some("Deflection")
+    );
+    assert_eq!(
+        humanize_maxroll_stat_key("base_spirit_from_equipment"),
+        Some("Spirit")
+    );
+    assert_eq!(
+        humanize_maxroll_stat_key("local_charm_slots"),
+        Some("Charm Slots")
+    );
+    assert_eq!(
+        humanize_maxroll_stat_key("cooldown_recovery_rate_+%"),
+        Some("Cooldown Recovery")
+    );
+    assert_eq!(
+        humanize_maxroll_stat_key("projectile_speed_+%"),
+        Some("Projectile Speed")
+    );
 
     // 2. Maxroll planner with `nodes` array (full allocated tree) + shorter `history` + stray removed node in history
     let outer = serde_json::json!({
@@ -1023,7 +1091,10 @@ fn maxroll_nodes_plus_history_ordering_stat_precedence_skills_and_ring_cap() {
     assert_eq!(st.passive_order, vec![30, 10, 50, 20, 40]);
     // Drops SkillGemPlayerDefault*, SkillGemShieldBlock, and duplicate SkillGemShieldWall!
     assert_eq!(st.skill_groups.len(), 1);
-    assert_eq!(st.skill_groups[0].active_id, "Metadata/Items/Gem/SkillGemShieldWall");
+    assert_eq!(
+        st.skill_groups[0].active_id,
+        "Metadata/Items/Gem/SkillGemShieldWall"
+    );
     // Case-insensitive UNIQUE + Spirit property extracted on Amulet!
     let amu = st.slot_affixes.get("Amulet").unwrap();
     assert!(amu.contains(&"Unique: Astramentis".to_string()));
@@ -1034,7 +1105,10 @@ fn maxroll_nodes_plus_history_ordering_stat_precedence_skills_and_ring_cap() {
     assert!(gloves.contains(&"Energy Shield".to_string()));
     // Rings capped cleanly to <= 6, prioritizing shared affixes (Maximum Life, Fire Resistance)
     let ring = st.slot_affixes.get("Ring").unwrap();
-    assert!(ring.len() <= 6, "ring affixes should be capped <= 6, got {ring:?}");
+    assert!(
+        ring.len() <= 6,
+        "ring affixes should be capped <= 6, got {ring:?}"
+    );
     assert!(ring.contains(&"Maximum Life".to_string()));
     assert!(ring.contains(&"Fire Resistance".to_string()));
 
@@ -1044,7 +1118,11 @@ fn maxroll_nodes_plus_history_ordering_stat_precedence_skills_and_ring_cap() {
     armour_only.insert("Helmet".to_string(), vec!["Armour".to_string()]);
     let merged = merge_ring_affixes(
         &[
-            vec!["Maximum Life".into(), "Evasion".into(), "Fire Resistance".into()],
+            vec![
+                "Maximum Life".into(),
+                "Evasion".into(),
+                "Fire Resistance".into(),
+            ],
             vec!["Maximum Life".into(), "Chaos Resistance".into()],
         ],
         &armour_only,
@@ -1059,7 +1137,10 @@ fn maxroll_nodes_plus_history_ordering_stat_precedence_skills_and_ring_cap() {
         "nodes": { "100": true, "200": 1, "300": false, "400": {} },
         "history": [400, {"add": [100, 300]}, {"remove": [300]}]
     });
-    assert_eq!(extract_maxroll_variant_passives(&map_var), (vec![400, 100, 200], true));
+    assert_eq!(
+        extract_maxroll_variant_passives(&map_var),
+        (vec![400, 100, 200], true)
+    );
 
     // Maxroll HTML extraction skips `community-builds` nav link and finds the real planner ID.
     let html_nav = r#"<a href="/poe2/planner/community-builds">Community</a><a href="https://maxroll.gg/poe2/planner/m0ghn10i">Plan</a>"#;
@@ -1177,7 +1258,10 @@ Chance to Block: 26%
     // <Notes> parsed with PoB color codes stripped and divider lines skipped
     assert_eq!(g.stages[0].notes.len(), 3);
     assert_eq!(g.stages[0].notes[0], "=== Campaign Tips ===");
-    assert_eq!(g.stages[0].notes[1], "Cap Fire Resistance before Act 2 boss!");
+    assert_eq!(
+        g.stages[0].notes[1],
+        "Cap Fire Resistance before Act 2 boss!"
+    );
     assert_eq!(g.stages[0].notes[2], "Swap to Minion Sceptre at Lv 30.");
 }
 
@@ -1275,11 +1359,8 @@ fn pob_xml_slot_extraction_ignores_midline_rarity_substring_when_no_rarity_heade
         Cow::Borrowed("1"),
         "Item Rarity: +40%\n+85 to maximum Life\n+35% to Fire Resistance\n",
     );
-    let map = extract_pob_xml_slot_scope_affixes(
-        r#"<Slot name="Ring 1" itemId="1"/>"#,
-        &items_by_id,
-        1,
-    );
+    let map =
+        extract_pob_xml_slot_scope_affixes(r#"<Slot name="Ring 1" itemId="1"/>"#, &items_by_id, 1);
     let ring = map
         .get("Ring")
         .expect("Ring affixes must not be drained by mid-line Rarity:");
@@ -1341,22 +1422,40 @@ fn guide_p1_fixes_gem_names_stage_specificity_cruel_variants_slots_urls_hybrids_
     assert_eq!(infer_stage_level_range("Act 1 Cruel", 0, 3), (43, 52));
     assert_eq!(infer_stage_level_range("Act 2 Cruel", 1, 3), (53, 58));
     assert_eq!(infer_stage_level_range("Act 3 Cruel", 2, 3), (59, 64));
-    assert_eq!(infer_stage_level_range("Mid Budget (10-20 Div)", 1, 2), (83, 90));
-    assert_eq!(infer_stage_level_range("10-20 Div Endgame", 1, 2), (65, 100));
-    assert_eq!(infer_stage_level_range("50-100 Exalt Endgame", 1, 2), (65, 100));
+    assert_eq!(
+        infer_stage_level_range("Mid Budget (10-20 Div)", 1, 2),
+        (83, 90)
+    );
+    assert_eq!(
+        infer_stage_level_range("10-20 Div Endgame", 1, 2),
+        (65, 100)
+    );
+    assert_eq!(
+        infer_stage_level_range("50-100 Exalt Endgame", 1, 2),
+        (65, 100)
+    );
 
     // 4. pobb.in/u/ and poe2db.tw/<lang>/pob/ URL resolution
     assert_eq!(
         resolve_pob_site_raw_url("https://pobb.in/u/Fubgun/abc123XYZ"),
-        Some(("pobb.in".into(), "https://pobb.in/u/Fubgun/abc123XYZ/raw".into()))
+        Some((
+            "pobb.in".into(),
+            "https://pobb.in/u/Fubgun/abc123XYZ/raw".into()
+        ))
     );
     assert_eq!(
         resolve_pob_site_raw_url("https://poe2db.tw/us/pob/deadbeef"),
-        Some(("poe2db.tw".into(), "https://poe2db.tw/pob/deadbeef/raw".into()))
+        Some((
+            "poe2db.tw".into(),
+            "https://poe2db.tw/pob/deadbeef/raw".into()
+        ))
     );
     assert_eq!(
         resolve_pob_site_raw_url("https://poe2db.tw/tw/pob/deadbeef"),
-        Some(("poe2db.tw".into(), "https://poe2db.tw/pob/deadbeef/raw".into()))
+        Some((
+            "poe2db.tw".into(),
+            "https://poe2db.tw/pob/deadbeef/raw".into()
+        ))
     );
 
     // 5. Slot normalization for Weapon2 / Offhand2 / Jewel*
@@ -1370,16 +1469,31 @@ fn guide_p1_fixes_gem_names_stage_specificity_cruel_variants_slots_urls_hybrids_
     assert_eq!(normalize_poe2_build_slot("Jewel1"), Some("Jewel"));
 
     // 6. strip_numbered_prefix preserves negative mod minus sign
-    assert_eq!(strip_numbered_prefix("-15% to Fire Resistance"), "-15% to Fire Resistance");
-    assert_eq!(strip_numbered_prefix("- +40% to Fire Resistance"), "+40% to Fire Resistance");
+    assert_eq!(
+        strip_numbered_prefix("-15% to Fire Resistance"),
+        "-15% to Fire Resistance"
+    );
+    assert_eq!(
+        strip_numbered_prefix("- +40% to Fire Resistance"),
+        "+40% to Fire Resistance"
+    );
 
     // 7. Hybrid mod lines collect ALL tags without false positives
     let hyb1 = humanize_pob_mod_lines("60% increased Armour and Energy Shield");
-    assert!(hyb1.contains(&"Armour") && hyb1.contains(&"Energy Shield"), "got {hyb1:?}");
+    assert!(
+        hyb1.contains(&"Armour") && hyb1.contains(&"Energy Shield"),
+        "got {hyb1:?}"
+    );
     let hyb2 = humanize_pob_mod_lines("+25 to Strength and Dexterity");
-    assert!(hyb2.contains(&"Strength") && hyb2.contains(&"Dexterity"), "got {hyb2:?}");
+    assert!(
+        hyb2.contains(&"Strength") && hyb2.contains(&"Dexterity"),
+        "got {hyb2:?}"
+    );
     let hyb3 = humanize_pob_mod_lines("12% increased Attack and Cast Speed");
-    assert!(hyb3.contains(&"Attack Speed") && hyb3.contains(&"Cast Speed"), "got {hyb3:?}");
+    assert!(
+        hyb3.contains(&"Attack Speed") && hyb3.contains(&"Cast Speed"),
+        "got {hyb3:?}"
+    );
     let hyb4 = humanize_pob_mod_lines("50% of Armour applies to Elemental Damage");
     assert_eq!(hyb4, vec!["Armour applies to Ele"]);
 
@@ -1387,7 +1501,10 @@ fn guide_p1_fixes_gem_names_stage_specificity_cruel_variants_slots_urls_hybrids_
     let (dual, dlen) = humanize_maxroll_stat_keys("fire_and_cold_damage_resistance_%");
     assert_eq!(&dual[..dlen], &["Fire Resistance", "Cold Resistance"]);
     assert_eq!(humanize_maxroll_stat_key("minion_maximum_life_+%"), None);
-    assert_eq!(humanize_maxroll_stat_key("minion_fire_damage_resistance_%"), None);
+    assert_eq!(
+        humanize_maxroll_stat_key("minion_fire_damage_resistance_%"),
+        None
+    );
     assert!(maxroll_stat_value_non_positive(&serde_json::json!(-15)));
     assert!(maxroll_stat_value_non_positive(&serde_json::json!(0)));
     assert!(!maxroll_stat_value_non_positive(&serde_json::json!(25)));
@@ -1423,9 +1540,15 @@ Rattling Sceptre
     let ring = aff.get("Ring").unwrap();
     assert!(ring.contains(&"Unique: Ventor's Gamble".to_string()));
     assert!(ring.contains(&"Fire Resistance".to_string()));
-    assert!(!ring.contains(&"Maximum Life".to_string()), "unselected variant:1 must be filtered out: {ring:?}");
+    assert!(
+        !ring.contains(&"Maximum Life".to_string()),
+        "unselected variant:1 must be filtered out: {ring:?}"
+    );
     let w1 = aff.get("Weapon 1").unwrap();
-    assert!(w1.contains(&"Spirit".to_string()), "Sceptre base must grant Spirit target: {w1:?}");
+    assert!(
+        w1.contains(&"Spirit".to_string()),
+        "Sceptre base must grant Spirit target: {w1:?}"
+    );
 
     // Sceptre base item matches "Spirit" target even with no explicit Spirit mod
     let sceptre_meta = ItemMeta {
@@ -1434,20 +1557,34 @@ Rattling Sceptre
         item_type: "Sceptres".into(),
         ..Default::default()
     };
-    assert!(item_has_affix("+2 to Level of Minion Skills", &sceptre_meta, "Spirit"));
+    assert!(item_has_affix(
+        "+2 to Level of Minion Skills",
+        &sceptre_meta,
+        "Spirit"
+    ));
 
     // 10. 3-part TreeData version sort
-    let tmp_root = std::env::temp_dir().join(format!(
-        "poe2_guide_tree3_test_{}",
-        std::process::id()
-    ));
+    let tmp_root =
+        std::env::temp_dir().join(format!("poe2_guide_tree3_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_root);
     fs::create_dir_all(tmp_root.join("0_4_0")).unwrap();
     fs::create_dir_all(tmp_root.join("0_4_2")).unwrap();
     fs::create_dir_all(tmp_root.join("0_4_1")).unwrap();
-    fs::write(tmp_root.join("0_4_0/tree.json"), r#"{"nodes":{"1":{"skill":1,"stringId":"TestNode"}}}"#).unwrap();
-    fs::write(tmp_root.join("0_4_2/tree.json"), r#"{"nodes":{"3":{"skill":3,"stringId":"TestNode"}}}"#).unwrap();
-    fs::write(tmp_root.join("0_4_1/tree.json"), r#"{"nodes":{"2":{"skill":2,"stringId":"TestNode"}}}"#).unwrap();
+    fs::write(
+        tmp_root.join("0_4_0/tree.json"),
+        r#"{"nodes":{"1":{"skill":1,"stringId":"TestNode"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp_root.join("0_4_2/tree.json"),
+        r#"{"nodes":{"3":{"skill":3,"stringId":"TestNode"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp_root.join("0_4_1/tree.json"),
+        r#"{"nodes":{"2":{"skill":2,"stringId":"TestNode"}}}"#,
+    )
+    .unwrap();
     let ids = load_pob_tree_string_ids_from_dir(&tmp_root);
     let _ = fs::remove_dir_all(&tmp_root);
     assert_eq!(ids.get("testnode"), Some(&3));

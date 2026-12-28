@@ -237,7 +237,11 @@ pub(super) fn stratum_distribution_for_roll(
         };
         if let Some(min_lvl) = floor {
             let gmax = group_max_lvl
-                .get(&(mm.em.mod_entry.pool, mm.em.mod_entry.group.as_str(), mm.slot))
+                .get(&(
+                    mm.em.mod_entry.pool,
+                    mm.em.mod_entry.group.as_str(),
+                    mm.slot,
+                ))
                 .copied()
                 .unwrap_or(mm.em.mod_entry.level);
             if mm.em.mod_entry.level < min_lvl && !(gmax < min_lvl && mm.em.mod_entry.level == gmax)
@@ -526,7 +530,11 @@ pub(super) fn evaluate_stratified_double_roll(
         (w_ss + w_ps > 0.0).then_some(samp_s).flatten(),
     ) {
         (Some(sp), Some(ss)) => {
-            if max_p >= max_s { Some(sp) } else { Some(ss) }
+            if max_p >= max_s {
+                Some(sp)
+            } else {
+                Some(ss)
+            }
         }
         (a, b) => a.or(b),
     };
@@ -535,7 +543,11 @@ pub(super) fn evaluate_stratified_double_roll(
         (w_ss + w_ps > 0.0).then_some(probe_s).flatten(),
     ) {
         (Some(pp), Some(ps)) => {
-            if max_p >= max_s { Some(pp) } else { Some(ps) }
+            if max_p >= max_s {
+                Some(pp)
+            } else {
+                Some(ps)
+            }
         }
         (a, b) => a.or(b),
     };
@@ -555,7 +567,12 @@ pub(super) fn evaluate_stratified_double_roll(
     let verdict = classify_profit_verdict(net_profit, profit_prob, current_price_ex, cost_ex);
 
     let upside_hint = top_sample
-        .map(|s| format!(" · strong hit {s} (~{})", format_ex_compact(upside, live_div)))
+        .map(|s| {
+            format!(
+                " · strong hit {s} (~{})",
+                format_ex_compact(upside, live_div)
+            )
+        })
         .unwrap_or_default();
     let summary = format!(
         "Now {} · After {} ({} val, -{} cost, {} net, {}% win{})",
@@ -628,8 +645,10 @@ pub(super) fn evaluate_alchemy_profit(
         return None;
     }
 
-    let rp = stratum_distribution_for_roll(mods, group_max_lvl, rare_strata, &[AffixSlot::Prefix], None);
-    let rs = stratum_distribution_for_roll(mods, group_max_lvl, rare_strata, &[AffixSlot::Suffix], None);
+    let rp =
+        stratum_distribution_for_roll(mods, group_max_lvl, rare_strata, &[AffixSlot::Prefix], None);
+    let rs =
+        stratum_distribution_for_roll(mods, group_max_lvl, rare_strata, &[AffixSlot::Suffix], None);
     if rp.dist.is_empty() && rs.dist.is_empty() {
         return None;
     }
@@ -709,11 +728,7 @@ pub(super) fn evaluate_alchemy_profit(
         for (prob, mut ds, len) in states {
             let slice = &mut ds[..len];
             slice.sort_by(|a, b| b.total_cmp(a));
-            let sum_d: f64 = slice
-                .iter()
-                .enumerate()
-                .map(|(i, &d)| DAMP[i] * d)
-                .sum();
+            let sum_d: f64 = slice.iter().enumerate().map(|(i, &d)| DAMP[i] * d).sum();
             let px = (rare_base_price * sum_d.clamp(-6.0, 6.0).exp()).clamp(0.01, price_cap);
             dist_all.push((prob, px));
         }
@@ -732,13 +747,21 @@ pub(super) fn evaluate_alchemy_profit(
     let max_s = rs.dist.iter().map(|(_, x)| *x).fold(0.0, f64::max);
     let top_sample = match (rp.top_sample, rs.top_sample) {
         (Some(sp), Some(ss)) => {
-            if max_p >= max_s { Some(sp) } else { Some(ss) }
+            if max_p >= max_s {
+                Some(sp)
+            } else {
+                Some(ss)
+            }
         }
         (a, b) => a.or(b),
     };
     let top_probe = match (rp.top_probe, rs.top_probe) {
         (Some(pp), Some(ps)) => {
-            if max_p >= max_s { Some(pp) } else { Some(ps) }
+            if max_p >= max_s {
+                Some(pp)
+            } else {
+                Some(ps)
+            }
         }
         (a, b) => a.or(b),
     };
@@ -757,7 +780,12 @@ pub(super) fn evaluate_alchemy_profit(
     let total_mods = 4u8.min(rare_p.saturating_add(rare_s));
 
     let upside_hint = top_sample
-        .map(|s| format!(" · strong hit {s} (~{})", format_ex_compact(upside, live_div)))
+        .map(|s| {
+            format!(
+                " · strong hit {s} (~{})",
+                format_ex_compact(upside, live_div)
+            )
+        })
         .unwrap_or_default();
     let summary = format!(
         "Now {} · After {} ({} val, -{} cost, {} net, {}% win{})",
@@ -797,7 +825,6 @@ pub(super) fn evaluate_alchemy_profit(
     })
 }
 
-
 pub(super) fn weighted_quantile_price(dist: &[(f64, f64)], q: f64) -> f64 {
     if dist.is_empty() {
         return 0.0;
@@ -818,4 +845,3 @@ pub(super) fn weighted_quantile_price(dist: &[(f64, f64)], q: f64) -> f64 {
     }
     sorted.last().map_or(0.0, |(_, px)| *px)
 }
-

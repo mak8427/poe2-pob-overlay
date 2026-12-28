@@ -91,7 +91,11 @@ impl SlotFlags {
         let is_offensive_slot = is_martial_weapon
             || matches!(
                 cat,
-                "weapon.wand" | "weapon.staff" | "weapon.sceptre" | "armour.quiver" | "armour.focus"
+                "weapon.wand"
+                    | "weapon.staff"
+                    | "weapon.sceptre"
+                    | "armour.quiver"
+                    | "armour.focus"
             )
             || is_jewel;
         Self {
@@ -656,7 +660,13 @@ fn append_flex_filters(
     // mods, allow high-value Life / Ele Res / Chaos Res / Attrs pseudos to fill remaining slots.
     if slots.is_offensive_slot && *enabled_count < MAX_AUTO_ENABLED {
         for (val, thresh, floor_min, id_opt, label) in [
-            (features.life, 30.0, 15.0, &stats_idx.pseudo_life, "Total Maximum Life"),
+            (
+                features.life,
+                30.0,
+                15.0,
+                &stats_idx.pseudo_life,
+                "Total Maximum Life",
+            ),
             (
                 features.total_ele_res,
                 25.0,

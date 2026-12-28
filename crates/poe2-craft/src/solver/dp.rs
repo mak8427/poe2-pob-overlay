@@ -255,10 +255,7 @@ impl SolvedCraftPolicy {
         } else {
             0
         };
-        self.budget_start_curve
-            .get(b_idx)
-            .copied()
-            .unwrap_or(0.0) as f64
+        self.budget_start_curve.get(b_idx).copied().unwrap_or(0.0) as f64
     }
 
     /// Returns the entire monotonic DP survival curve `(budget_ex, survival_prob)` for state 0.
@@ -393,7 +390,8 @@ pub(super) fn build_action_catalog(
     }
 
     // RestartFreshBase (in SSF, strictly requires base_stock_ssf > 0!)
-    let ssf_mode = config.mode == SolveMode::SsfOwnedOnly || wallet.mode == BudgetMode::SsfOwnedOnly;
+    let ssf_mode =
+        config.mode == SolveMode::SsfOwnedOnly || wallet.mode == BudgetMode::SsfOwnedOnly;
     if !ssf_mode || config.base_stock_ssf > 0 {
         actions.push(CraftPlanAction::RestartFreshBase);
     }
@@ -448,14 +446,27 @@ pub(super) fn is_dominated_abstract_action(
         CraftPlanAction::FractureOrb => st.target_mask == 0 || st.rarity != 2 || st.has_fractured(),
         CraftPlanAction::DesecrateStageUnrevealed { necro, .. } => {
             let tot = st.total_mods(&model.target_slots);
-            if st.rarity != 2 || st.has_fractured() || st.target_mask == 0 || tot != 3 || st.has_desecrated() {
+            if st.rarity != 2
+                || st.has_fractured()
+                || st.target_mask == 0
+                || tot != 3
+                || st.has_desecrated()
+            {
                 return true;
             }
             if !ssf_mode {
                 let is_full = open_p == 0 && open_s == 0;
                 match necro {
-                    Some(AffixSlot::Prefix) if (!is_full && open_s == 0) || (is_full && non_frac_s == 0) => return true,
-                    Some(AffixSlot::Suffix) if (!is_full && open_p == 0) || (is_full && non_frac_p == 0) => return true,
+                    Some(AffixSlot::Prefix)
+                        if (!is_full && open_s == 0) || (is_full && non_frac_s == 0) =>
+                    {
+                        return true;
+                    }
+                    Some(AffixSlot::Suffix)
+                        if (!is_full && open_p == 0) || (is_full && non_frac_p == 0) =>
+                    {
+                        return true;
+                    }
                     _ => {}
                 }
             }
@@ -466,22 +477,38 @@ pub(super) fn is_dominated_abstract_action(
                 return true;
             }
             if *echoes {
-                let side_has_unhit = if st.desec_state == 2 { has_unhit_s } else { has_unhit_p };
+                let side_has_unhit = if st.desec_state == 2 {
+                    has_unhit_s
+                } else {
+                    has_unhit_p
+                };
                 if !side_has_unhit {
                     return true;
                 }
             }
             false
         }
-        CraftPlanAction::DesecrateBone { bone_tier, necro, echoes } => {
+        CraftPlanAction::DesecrateBone {
+            bone_tier,
+            necro,
+            echoes,
+        } => {
             if st.rarity != 2 || st.has_desecrated() {
                 return true;
             }
             let is_full = open_p == 0 && open_s == 0;
             if !ssf_mode {
                 match necro {
-                    Some(AffixSlot::Prefix) if (!is_full && open_s == 0) || (is_full && non_frac_s == 0) => return true,
-                    Some(AffixSlot::Suffix) if (!is_full && open_p == 0) || (is_full && non_frac_p == 0) => return true,
+                    Some(AffixSlot::Prefix)
+                        if (!is_full && open_s == 0) || (is_full && non_frac_s == 0) =>
+                    {
+                        return true;
+                    }
+                    Some(AffixSlot::Suffix)
+                        if (!is_full && open_p == 0) || (is_full && non_frac_p == 0) =>
+                    {
+                        return true;
+                    }
                     _ => {}
                 }
             }
@@ -524,8 +551,12 @@ pub(super) fn is_dominated_abstract_action(
             if st.rarity != 1 {
                 return true;
             }
-            let rp = model.max_prefixes.saturating_sub(st.prefix_count(&model.target_slots));
-            let rs = model.max_suffixes.saturating_sub(st.suffix_count(&model.target_slots));
+            let rp = model
+                .max_prefixes
+                .saturating_sub(st.prefix_count(&model.target_slots));
+            let rs = model
+                .max_suffixes
+                .saturating_sub(st.suffix_count(&model.target_slots));
             let can_hit = (rp > 0 && has_unhit_p) || (rs > 0 && has_unhit_s);
             !ssf_mode && !can_hit
         }
@@ -620,8 +651,12 @@ pub(super) fn is_dominated_abstract_action(
             }
             if !ssf_mode {
                 match crystallisation {
-                    Some(AffixSlot::Prefix) if st.target_mask == 0 || non_frac_s == 0 => return true,
-                    Some(AffixSlot::Suffix) if st.target_mask == 0 || non_frac_p == 0 => return true,
+                    Some(AffixSlot::Prefix) if st.target_mask == 0 || non_frac_s == 0 => {
+                        return true;
+                    }
+                    Some(AffixSlot::Suffix) if st.target_mask == 0 || non_frac_p == 0 => {
+                        return true;
+                    }
                     _ => {}
                 }
             }
@@ -2012,16 +2047,14 @@ pub(crate) fn solve_budget_survival_graph(
     };
 
     let avail_par = std::thread::available_parallelism().map_or(1, |p| p.get());
-    let num_threads = if num_buckets >= 4
-        && active_states.len() >= 8_192
-        && graph.edge_to.len() >= 800_000
-    {
-        avail_par.min(4)
-    } else if num_buckets >= 16 && active_states.len() >= 2_048 {
-        avail_par.min(2)
-    } else {
-        1
-    };
+    let num_threads =
+        if num_buckets >= 4 && active_states.len() >= 8_192 && graph.edge_to.len() >= 800_000 {
+            avail_par.min(4)
+        } else if num_buckets >= 16 && active_states.len() >= 2_048 {
+            avail_par.min(2)
+        } else {
+            1
+        };
 
     let pol_stride = num_buckets + 1;
     let mut pol: Vec<u8> = if need_policy {
@@ -2035,13 +2068,10 @@ pub(crate) fn solve_budget_survival_graph(
         // Safe lock-free parallel sweep over rolling ring buffer `dp_atomic` (`ring_rows * n`)
         // and disjoint state-major `&mut [u8]` slices of `pol` (ZERO duplicate 3.78 MB copy,
         // ZERO `unsafe`, MSRV 1.93 compliant, and adjacent `(s, b-1)/(s, b)` cache lines!).
-        let dp_atomic: Vec<AtomicU32> = (0..(ring_rows * n))
-            .map(|_| AtomicU32::new(0))
-            .collect();
+        let dp_atomic: Vec<AtomicU32> = (0..(ring_rows * n)).map(|_| AtomicU32::new(0)).collect();
         let dp_ref: &[AtomicU32] = &dp_atomic;
-        let start_curve_atomic: Vec<AtomicU32> = (0..=num_buckets)
-            .map(|_| AtomicU32::new(0))
-            .collect();
+        let start_curve_atomic: Vec<AtomicU32> =
+            (0..=num_buckets).map(|_| AtomicU32::new(0)).collect();
         let start_curve_ref: &[AtomicU32] = &start_curve_atomic;
 
         // Base case b = 0 on main thread
@@ -2240,8 +2270,8 @@ pub(crate) fn solve_budget_survival_graph(
                                         break;
                                     }
                                     let p_acc = if act.frac == 0.0 {
-                                        let rem_slice = &dp_ref
-                                            [((b - (act.cb_lo as usize)) % ring_rows) * n..];
+                                        let rem_slice =
+                                            &dp_ref[((b - (act.cb_lo as usize)) % ring_rows) * n..];
                                         let mut acc = 0.0f32;
                                         for (&to_u16, &ep) in edge_to
                                             [(act.e0 as usize)..(act.e1 as usize)]
@@ -2256,10 +2286,10 @@ pub(crate) fn solve_budget_survival_graph(
                                         }
                                         acc
                                     } else {
-                                        let lo_slice = &dp_ref
-                                            [((b - (act.cb_lo as usize)) % ring_rows) * n..];
-                                        let hi_slice = &dp_ref
-                                            [((b - (act.cb_hi as usize)) % ring_rows) * n..];
+                                        let lo_slice =
+                                            &dp_ref[((b - (act.cb_lo as usize)) % ring_rows) * n..];
+                                        let hi_slice =
+                                            &dp_ref[((b - (act.cb_hi as usize)) % ring_rows) * n..];
                                         let w_lo = 1.0 - act.frac;
                                         let w_hi = act.frac;
                                         let mut acc = 0.0f32;
@@ -2312,8 +2342,8 @@ pub(crate) fn solve_budget_survival_graph(
                                         break;
                                     }
                                     let p_acc = if act.frac == 0.0 {
-                                        let rem_slice = &dp_ref
-                                            [((b - (act.cb_lo as usize)) % ring_rows) * n..];
+                                        let rem_slice =
+                                            &dp_ref[((b - (act.cb_lo as usize)) % ring_rows) * n..];
                                         let mut acc = 0.0f32;
                                         for (&to_u16, &ep) in edge_to
                                             [(act.e0 as usize)..(act.e1 as usize)]
@@ -2328,10 +2358,10 @@ pub(crate) fn solve_budget_survival_graph(
                                         }
                                         acc
                                     } else {
-                                        let lo_slice = &dp_ref
-                                            [((b - (act.cb_lo as usize)) % ring_rows) * n..];
-                                        let hi_slice = &dp_ref
-                                            [((b - (act.cb_hi as usize)) % ring_rows) * n..];
+                                        let lo_slice =
+                                            &dp_ref[((b - (act.cb_lo as usize)) % ring_rows) * n..];
+                                        let hi_slice =
+                                            &dp_ref[((b - (act.cb_hi as usize)) % ring_rows) * n..];
                                         let w_lo = 1.0 - act.frac;
                                         let w_hi = act.frac;
                                         let mut acc = 0.0f32;
@@ -2372,61 +2402,61 @@ pub(crate) fn solve_budget_survival_graph(
                             barrier_ref.wait();
                         }
 
-                        let run_unrev = |pol_slice: &mut [u8], u_lo_i: usize, u_hi_i: usize| -> bool {
-                            let mut changed = false;
-                            for ui in u_lo_i..u_hi_i {
-                                let s = unrev_ref[ui];
-                                if b < (min_lucky_ref[s] as usize)
-                                    || b > (max_useful_ref[s] as usize)
-                                {
-                                    continue;
-                                }
-                                let old_p =
-                                    f32::from_bits(dp_ref[row + s].load(Ordering::Relaxed));
-                                if old_p >= 1.0 - 1e-6 {
-                                    continue;
-                                }
-                                let p_idx = (s - s_lo) * pol_stride + b;
-                                let mut best_p = old_p;
-                                let mut best_act = if need_policy {
-                                    pol_slice[p_idx]
-                                } else {
-                                    u8::MAX
-                                };
-                                let u0 = unrev_off_ref[ui] as usize;
-                                let u1 = unrev_off_ref[ui + 1] as usize;
-                                for act in &unrev_acts_ref[u0..u1] {
-                                    let mut p_acc = 0.0f32;
-                                    for (&to_u16, &ep) in edge_to
-                                        [(act.e0 as usize)..(act.e1 as usize)]
-                                        .iter()
-                                        .zip(&edge_prob[(act.e0 as usize)..(act.e1 as usize)])
+                        let run_unrev =
+                            |pol_slice: &mut [u8], u_lo_i: usize, u_hi_i: usize| -> bool {
+                                let mut changed = false;
+                                for ui in u_lo_i..u_hi_i {
+                                    let s = unrev_ref[ui];
+                                    if b < (min_lucky_ref[s] as usize)
+                                        || b > (max_useful_ref[s] as usize)
                                     {
-                                        p_acc += ep
-                                            * f32::from_bits(
-                                                dp_ref[row + (to_u16 as usize)]
-                                                    .load(Ordering::Relaxed),
-                                            );
+                                        continue;
                                     }
-                                    if is_strictly_better_prob(p_acc, best_p) {
-                                        best_p = p_acc;
-                                        best_act = act.aid;
+                                    let old_p =
+                                        f32::from_bits(dp_ref[row + s].load(Ordering::Relaxed));
+                                    if old_p >= 1.0 - 1e-6 {
+                                        continue;
+                                    }
+                                    let p_idx = (s - s_lo) * pol_stride + b;
+                                    let mut best_p = old_p;
+                                    let mut best_act = if need_policy {
+                                        pol_slice[p_idx]
+                                    } else {
+                                        u8::MAX
+                                    };
+                                    let u0 = unrev_off_ref[ui] as usize;
+                                    let u1 = unrev_off_ref[ui + 1] as usize;
+                                    for act in &unrev_acts_ref[u0..u1] {
+                                        let mut p_acc = 0.0f32;
+                                        for (&to_u16, &ep) in edge_to
+                                            [(act.e0 as usize)..(act.e1 as usize)]
+                                            .iter()
+                                            .zip(&edge_prob[(act.e0 as usize)..(act.e1 as usize)])
+                                        {
+                                            p_acc += ep
+                                                * f32::from_bits(
+                                                    dp_ref[row + (to_u16 as usize)]
+                                                        .load(Ordering::Relaxed),
+                                                );
+                                        }
+                                        if is_strictly_better_prob(p_acc, best_p) {
+                                            best_p = p_acc;
+                                            best_act = act.aid;
+                                        }
+                                    }
+                                    let clamped = best_p.clamp(0.0, 1.0);
+                                    if clamped > old_p {
+                                        if clamped - old_p > 1e-5 || old_p == 0.0 {
+                                            changed = true;
+                                        }
+                                        dp_ref[row + s].store(clamped.to_bits(), Ordering::Relaxed);
+                                        if need_policy {
+                                            pol_slice[p_idx] = best_act;
+                                        }
                                     }
                                 }
-                                let clamped = best_p.clamp(0.0, 1.0);
-                                if clamped > old_p {
-                                    if clamped - old_p > 1e-5 || old_p == 0.0 {
-                                        changed = true;
-                                    }
-                                    dp_ref[row + s]
-                                        .store(clamped.to_bits(), Ordering::Relaxed);
-                                    if need_policy {
-                                        pol_slice[p_idx] = best_act;
-                                    }
-                                }
-                            }
-                            changed
-                        };
+                                changed
+                            };
 
                         if has_unrev {
                             let _ = run_unrev(my_pol, u_lo, u_hi);
@@ -2461,11 +2491,8 @@ pub(crate) fn solve_budget_survival_graph(
                                     }
                                     let p_idx = (s - s_lo) * pol_stride + b;
                                     let mut best_p = old_p;
-                                    let mut best_act = if need_policy {
-                                        my_pol[p_idx]
-                                    } else {
-                                        u8::MAX
-                                    };
+                                    let mut best_act =
+                                        if need_policy { my_pol[p_idx] } else { u8::MAX };
                                     let i0 = sub_off_ref[s] as usize;
                                     let i1 = sub_off_ref[s + 1] as usize;
                                     for act in &sub_ref[i0..i1] {
@@ -2545,15 +2572,13 @@ pub(crate) fn solve_budget_survival_graph(
                             let mut best_act = if need_policy { my_pol[b] } else { u8::MAX };
                             for act in step0_ref {
                                 let mut p_acc = 0.0f32;
-                                for (&to_u16, &ep) in edge_to
-                                    [(act.e0 as usize)..(act.e1 as usize)]
+                                for (&to_u16, &ep) in edge_to[(act.e0 as usize)..(act.e1 as usize)]
                                     .iter()
                                     .zip(&edge_prob[(act.e0 as usize)..(act.e1 as usize)])
                                 {
                                     p_acc += ep
                                         * f32::from_bits(
-                                            dp_ref[row + (to_u16 as usize)]
-                                                .load(Ordering::Relaxed),
+                                            dp_ref[row + (to_u16 as usize)].load(Ordering::Relaxed),
                                         );
                                 }
                                 if is_strictly_better_prob(p_acc, best_p) {
@@ -2561,8 +2586,7 @@ pub(crate) fn solve_budget_survival_graph(
                                     best_act = act.aid;
                                 }
                             }
-                            dp_ref[row]
-                                .store(best_p.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+                            dp_ref[row].store(best_p.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
                             if need_policy {
                                 my_pol[b] = best_act;
                             }
@@ -2621,8 +2645,7 @@ pub(crate) fn solve_budget_survival_graph(
                                 break;
                             }
                             let p_acc = if act.frac == 0.0 {
-                                let rem_slice =
-                                    &dp[((b - (act.cb_lo as usize)) % ring_rows) * n..];
+                                let rem_slice = &dp[((b - (act.cb_lo as usize)) % ring_rows) * n..];
                                 let mut acc = 0.0f32;
                                 for (&to_u16, &ep) in edge_to[(act.e0 as usize)..(act.e1 as usize)]
                                     .iter()
@@ -2632,10 +2655,8 @@ pub(crate) fn solve_budget_survival_graph(
                                 }
                                 acc
                             } else {
-                                let lo_slice =
-                                    &dp[((b - (act.cb_lo as usize)) % ring_rows) * n..];
-                                let hi_slice =
-                                    &dp[((b - (act.cb_hi as usize)) % ring_rows) * n..];
+                                let lo_slice = &dp[((b - (act.cb_lo as usize)) % ring_rows) * n..];
+                                let hi_slice = &dp[((b - (act.cb_hi as usize)) % ring_rows) * n..];
                                 let w_lo = 1.0 - act.frac;
                                 let w_hi = act.frac;
                                 let mut acc = 0.0f32;
@@ -2677,8 +2698,7 @@ pub(crate) fn solve_budget_survival_graph(
                                 break;
                             }
                             let p_acc = if act.frac == 0.0 {
-                                let rem_slice =
-                                    &dp[((b - (act.cb_lo as usize)) % ring_rows) * n..];
+                                let rem_slice = &dp[((b - (act.cb_lo as usize)) % ring_rows) * n..];
                                 let mut acc = 0.0f32;
                                 for (&to_u16, &ep) in edge_to[(act.e0 as usize)..(act.e1 as usize)]
                                     .iter()
@@ -2688,10 +2708,8 @@ pub(crate) fn solve_budget_survival_graph(
                                 }
                                 acc
                             } else {
-                                let lo_slice =
-                                    &dp[((b - (act.cb_lo as usize)) % ring_rows) * n..];
-                                let hi_slice =
-                                    &dp[((b - (act.cb_hi as usize)) % ring_rows) * n..];
+                                let lo_slice = &dp[((b - (act.cb_lo as usize)) % ring_rows) * n..];
+                                let hi_slice = &dp[((b - (act.cb_hi as usize)) % ring_rows) * n..];
                                 let w_lo = 1.0 - act.frac;
                                 let w_hi = act.frac;
                                 let mut acc = 0.0f32;
@@ -3288,13 +3306,8 @@ pub(super) fn solve_ssf_lagrangian_graph(
         })
         .collect();
     if !best_values.is_empty() && best_values[0].is_finite() {
-        best_values = evaluate_policy_ev_exact(
-            graph,
-            &best_policy_sa,
-            &market_costs,
-            2_000,
-            config.vi_eps,
-        );
+        best_values =
+            evaluate_policy_ev_exact(graph, &best_policy_sa, &market_costs, 2_000, config.vi_eps);
     }
 
     let shadow_prices: BTreeMap<String, f64> = mat_names

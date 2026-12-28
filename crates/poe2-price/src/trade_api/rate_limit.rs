@@ -198,12 +198,7 @@ impl TradeRateLimiter {
 
     /// Updates bucket rules, observed usage, and cooldown state from HTTP response headers.
     #[allow(dead_code)]
-    pub fn update_from_headers(
-        &mut self,
-        bucket: &str,
-        status: u16,
-        headers: &[(String, String)],
-    ) {
+    pub fn update_from_headers(&mut self, bucket: &str, status: u16, headers: &[(String, String)]) {
         self.update_from_headers_at(bucket, status, headers, Instant::now());
     }
 
@@ -340,8 +335,7 @@ impl TradeRateLimiter {
                             // at `period_secs` all at once.
                             let span_ms = (period_secs.saturating_mul(500)).max(1);
                             for idx_m in 0..missing {
-                                let back_ms = span_ms
-                                    .saturating_mul((missing - idx_m) as u64)
+                                let back_ms = span_ms.saturating_mul((missing - idx_m) as u64)
                                     / (missing as u64 + 1);
                                 let ts = now
                                     .checked_sub(Duration::from_millis(back_ms))
@@ -358,8 +352,7 @@ impl TradeRateLimiter {
                         let recent_guard = Duration::from_secs(2);
                         while win.hits.len() > min_floor {
                             if win.hits.front().is_some_and(|t| {
-                                *t >= started_at
-                                    || now.saturating_duration_since(*t) < recent_guard
+                                *t >= started_at || now.saturating_duration_since(*t) < recent_guard
                             }) {
                                 break;
                             }

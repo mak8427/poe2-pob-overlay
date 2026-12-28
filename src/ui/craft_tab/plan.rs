@@ -10,9 +10,7 @@ use super::pool_index::{
     pool_entry_to_target_spec, short_target_label, suggest_extra_targets_from_index,
 };
 use super::risk_format::{item_can_be_locked, slot_short_code};
-use super::state::{
-    CraftEvalContext, CraftPoolFilter, CraftSubTab, CraftUiState, PinnedCraftPlan,
-};
+use super::state::{CraftEvalContext, CraftPoolFilter, CraftSubTab, CraftUiState, PinnedCraftPlan};
 use super::{
     craft_section_header, provenance_tip_summary, provenance_ui_meta, wrap_craft_scroll_scaled,
 };
@@ -47,15 +45,7 @@ fn populate_plan_left_column(
 ) {
     clear_box(left);
 
-    let (
-        selected_targets,
-        solve_mode,
-        move_goal,
-        plan_loading,
-        plan_report,
-        plan_error,
-        is_pinned,
-    ) = {
+    let (selected_targets, solve_mode, move_goal, plan_loading, plan_report, plan_error, is_pinned) = {
         let st = craft_state.borrow();
         let cur_plan = st.plan_report_for(candidate_raw);
         let pinned_same = st
@@ -227,7 +217,9 @@ fn populate_plan_left_column(
             let mt = spec.min_tier;
             let mi = spec.min_ilvl;
             tips.attach_dynamic(&chip_box, move || {
-                Some(explain_craft_target_chip(&lbl_owned, slot_code, mt, mi, true))
+                Some(explain_craft_target_chip(
+                    &lbl_owned, slot_code, mt, mi, true,
+                ))
             });
             tgt_grid.attach(&chip_box, (idx % 2) as i32, (idx / 2) as i32, 1, 1);
         }
@@ -293,10 +285,8 @@ fn populate_plan_left_column(
         mode_row.append(&btn);
         mode_btns.push((mode_id, btn));
     }
-    let weak_mode_btns: Vec<(SolveMode, glib::WeakRef<Button>)> = mode_btns
-        .iter()
-        .map(|(m, b)| (*m, b.downgrade()))
-        .collect();
+    let weak_mode_btns: Vec<(SolveMode, glib::WeakRef<Button>)> =
+        mode_btns.iter().map(|(m, b)| (*m, b.downgrade())).collect();
     for (mode_id, btn) in mode_btns {
         let st_c = Rc::clone(&craft_state);
         let btns_w = weak_mode_btns.clone();
@@ -548,16 +538,7 @@ fn populate_plan_left_column(
     } else {
         // Before solving: Dual-goal Top 5 Next Moves (`My Build` vs `Profit`) + quiet solver hint
         build_next_moves_section(
-            left,
-            &report,
-            move_goal,
-            eval_ctx,
-            div_rate,
-            5,
-            true,
-            false,
-            ui,
-            tips,
+            left, &report, move_goal, eval_ctx, div_rate, 5, true, false, ui, tips,
         );
         let hint_l = Label::new(Some(
             "Adjust target mods above and click Solve Plan for 10,000-trial cost odds and branching recipe.",

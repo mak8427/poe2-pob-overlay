@@ -10,7 +10,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Cuts incoming Physical hit damage, working best against small and medium hits.",
         in_practice: "🛡 Strong vs rapid trash hits and arrows; effectiveness drops sharply against giant boss slams.\n✕ Does not block [[dot|Damage over Time]] ([[bleed]], Ignite) or elemental hits without [[armour_vs_ele]].",
-        note: Some("Pair with [[life]], [[block]], or flat [[pdr|PDR]] so boss slams cannot one-shot you."),
+        note: Some(
+            "Pair with [[life]], [[block]], or flat [[pdr|PDR]] so boss slams cannot one-shot you.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Armour"),
     },
     GlossaryEntry {
@@ -19,7 +21,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Estimated share of a standard Physical hit absorbed by your [[armour]] and flat physical reduction.",
         in_practice: "🛡 Armour weakens against bigger hits, so this % estimates a typical boss hit rather than a flat cap.\n✓ Flat 'Additional Physical Damage Reduction' (from shields or passives) applies at **full strength** even on massive slams.",
-        note: Some("Check [[phys_max_hit]] alongside PDR to see the biggest Physical hit you can survive."),
+        note: Some(
+            "Check [[phys_max_hit]] alongside PDR to see the biggest Physical hit you can survive.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Armour"),
     },
     GlossaryEntry {
@@ -28,7 +32,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Lets a portion of your [[armour]] also mitigate Fire, Cold, and Lightning hits.",
         in_practice: "🛡 Applies **after** [[resistances]] shrink the hit, so your Armour mitigates a much smaller number.\n✦ Example: **75%** Fire Resist turns a 4,000 hit into 1,000, letting Armour block a far larger share.\n✕ Only mitigates elemental **hits**, never elemental [[dot|Damage over Time]] like burning ground.",
-        note: Some("Top-tier survival roll for Armour builds pushing [[ele_max_hit]] past the **75%** [[resistance_cap|resist cap]]."),
+        note: Some(
+            "Top-tier survival roll for Armour builds pushing [[ele_max_hit]] past the **75%** [[resistance_cap|resist cap]].",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Armour"),
     },
     GlossaryEntry {
@@ -37,7 +43,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Gives up to **95%** chance to dodge enemy hits completely, taking zero damage and zero ailments.",
         in_practice: "🛡 Uses an entropy counter instead of pure RNG, preventing bad streaks while ensuring you cannot dodge forever.\n✓ In PoE 2, Evasion dodges both **attacks and spells**, except red-flash unblockable boss slams.\n⚠ Raises [[ehp]] heavily, but adds **zero** [[max_hit]] against the hit that finally connects.",
-        note: Some("Pair high Evasion with enough [[life]] or [[energy_shield]] to survive the hit that slips through."),
+        note: Some(
+            "Pair high Evasion with enough [[life]] or [[energy_shield]] to survive the hit that slips through.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Evasion"),
     },
     GlossaryEntry {
@@ -46,7 +54,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "An extra health pool protecting your [[life]] that absorbs incoming hit damage first.",
         in_practice: "⚠ In PoE 2, Chaos damage does not bypass ES: it deals **2× damage** to ES unless you take [[chaos_inoculation]].\n🛡 Avoid taking damage briefly and [[es_recharge]] refills the pool rapidly.\n✓ Adds directly to your health pool, raising [[max_hit]] against one-shots.",
-        note: Some("Pure ES and CI builds have low max Life and need extra [[stun_threshold]] and [[ailment_threshold]]."),
+        note: Some(
+            "Pure ES and CI builds have low max Life and need extra [[stun_threshold]] and [[ailment_threshold]].",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Energy_Shield"),
     },
     GlossaryEntry {
@@ -55,7 +65,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Fast automatic refill of your [[energy_shield]] after avoiding damage for a short delay.",
         in_practice: "🛡 Starts once you avoid all hits and [[dot|Damage over Time]] for the full recharge delay.\n✦ 'Faster start of Energy Shield Recharge' cuts that wait, making recovery snappy between boss attacks.\n⚠ Taking any hit or ground DoT interrupts recharge immediately.",
-        note: Some("Pairs best with [[evasion]] or [[block]] so avoided hits give recharge time to trigger."),
+        note: Some(
+            "Pairs best with [[evasion]] or [[block]] so avoided hits give recharge time to trigger.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Energy_Shield"),
     },
     GlossaryEntry {
@@ -64,7 +76,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Chance for your shield to negate an incoming hit completely, taking zero damage.",
         in_practice: "🛡 In PoE 2, passive Block stops both **attacks and spells**, except red-flash unblockable boss slams.\n⚠ Blocking big hits still fills your [[heavy_stun]] meter, so low [[stun_threshold]] leaves you staggered.\n✓ Boosts [[ehp]] strongly, though [[max_hit]] still sets your survival limit on unblocked hits.",
-        note: Some("Default cap is **50%** (raised by '+% Maximum Block'); each point gains more value near cap."),
+        note: Some(
+            "Default cap is **50%** (raised by '+% Maximum Block'); each point gains more value near cap.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Block"),
     },
     GlossaryEntry {
@@ -73,7 +87,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Gives a chance to cut incoming hit damage by a fixed percentage when struck.",
         in_practice: "🛡 Compares your Deflection Rating against enemy [[accuracy|Accuracy Rating]], similar to [[evasion]].\n✦ Usually scales from Evasion or specialized passives to smooth out big spike hits.",
-        note: Some("Treat as a secondary mitigation layer; still build [[life]] or [[energy_shield]] to protect [[max_hit]]."),
+        note: Some(
+            "Treat as a secondary mitigation layer; still build [[life]] or [[energy_shield]] to protect [[max_hit]].",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Deflection"),
     },
     GlossaryEntry {
@@ -82,7 +98,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Average raw enemy damage you can soak across repeated hits before dying.",
         in_practice: "🛡 Combines your Life and [[energy_shield]] pools with [[resistances]], [[armour]], [[evasion]], and [[block]].\n✦ Best measure of how tanky your build feels against packs of monsters while mapping.",
-        note: Some("High Evasion or Block pads EHP without stopping one-shots; always check [[max_hit]] too."),
+        note: Some(
+            "High Evasion or Block pads EHP without stopping one-shots; always check [[max_hit]] too.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Defence"),
     },
     GlossaryEntry {
@@ -91,7 +109,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Largest single hit you can survive if [[evasion]] and [[block]] both fail to trigger.",
         in_practice: "🛡 Reports the lowest of your [[phys_max_hit]], [[ele_max_hit]], and [[chaos_max_hit]].\n⚠ Shows your true one-shot floor against boss slams and deadly corpse explosions.",
-        note: Some("Never trade away Worst Max Hit for [[ehp]] alone, or random spikes will one-shot you."),
+        note: Some(
+            "Never trade away Worst Max Hit for [[ehp]] alone, or random spikes will one-shot you.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Defence"),
     },
     GlossaryEntry {
@@ -100,7 +120,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Largest single Physical hit you can survive without dodging or blocking.",
         in_practice: "🛡 Scales with [[life]], [[energy_shield]], [[armour]], flat [[pdr|Physical Damage Reduction]], and 'Physical taken as Elemental'.\n⚠ Giant boss slams punch through low Armour, so raw pool size and flat PDR matter most.",
-        note: Some("Raise raw pool or flat **PDR** whenever Physical slams are your [[weakest_vector|weakest defense]]."),
+        note: Some(
+            "Raise raw pool or flat **PDR** whenever Physical slams are your [[weakest_vector|weakest defense]].",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Armour"),
     },
     GlossaryEntry {
@@ -109,7 +131,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Largest single Fire, Cold, or Lightning hit you can survive, set by your lowest resist.",
         in_practice: "🛡 First step is reaching the **75%** [[resistance_cap|Resistance Cap]] across all three elements.\n✦ Push higher with '+% Maximum Resistance', larger [[life]]/[[energy_shield]] pools, and [[armour_vs_ele]].",
-        note: Some("One uncapped element drags this entire stat down; keep **15–20%** [[overcap]] for maps."),
+        note: Some(
+            "One uncapped element drags this entire stat down; keep **15–20%** [[overcap]] for maps.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Resistance"),
     },
     GlossaryEntry {
@@ -118,7 +142,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Largest single Chaos hit you can survive, often the hidden weak spot in early maps.",
         in_practice: "🛡 Scales with [[chaos_resistance]] and [[life]], or becomes unlimited (**∞**) with [[chaos_inoculation]].\n⚠ Chaos hits deal **2× damage** to [[energy_shield]] in PoE 2 unless you allocate Chaos Inoculation.",
-        note: Some("Patch low Chaos Resist early before purple ground pools and volatile rares start one-shotting you."),
+        note: Some(
+            "Patch low Chaos Resist early before purple ground pools and volatile rares start one-shotting you.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Resistance"),
     },
     GlossaryEntry {
@@ -127,7 +153,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Cuts incoming Fire, Cold, and Lightning hits and [[dot|Damage over Time]] by that exact percentage.",
         in_practice: "🛡 Damage taken equals (**100% minus Resist**), so every point closer to [[resistance_cap]] boosts [[ele_max_hit]] harder.\n✦ Raising a resist from **65%** to **75%** cuts elemental damage taken by **29%**.",
-        note: Some("Capping Fire, Cold, and Lightning at **75%** is your #1 defensive priority in PoE 2."),
+        note: Some(
+            "Capping Fire, Cold, and Lightning at **75%** is your #1 defensive priority in PoE 2.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Resistance"),
     },
     GlossaryEntry {
@@ -136,7 +164,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Default **75%** ceiling on [[resistances|Elemental]] and [[chaos_resistance|Chaos]] resists, expandable up to **90%**.",
         in_practice: "⚠ Dropping from **75%** to **65%** is not 10% more damage: taking 35% instead of 25% means **40% more damage taken**.\n✦ Raise the cap with '+% to Maximum Resistance' on shields, jewels, and passives.\n🛡 The HUD warns **UNCAP** whenever a gear swap drops you below cap.",
-        note: Some("Keep **15–20%** [[overcap]] in endgame maps to stay capped through curses and [[exposure]]."),
+        note: Some(
+            "Keep **15–20%** [[overcap]] in endgame maps to stay capped through curses and [[exposure]].",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Resistance"),
     },
     GlossaryEntry {
@@ -145,7 +175,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Extra resistance above your **75%** [[resistance_cap|Resistance Cap]], displayed as **75% (+18)**.",
         in_practice: "🛡 Does nothing while uncursed, but absorbs enemy Elemental Weakness curses and [[exposure]] debuffs.\n✓ Keeps your effective [[resistances]] pinned at **75%** instead of silently dropping mid-fight.",
-        note: Some("Aim for **+15–20%** overcap on elemental resists before running juiced T15+ [[waystone|Waystones]]."),
+        note: Some(
+            "Aim for **+15–20%** overcap on elemental resists before running juiced T15+ [[waystone|Waystones]].",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Resistance"),
     },
     GlossaryEntry {
@@ -154,7 +186,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Cuts incoming Chaos hits and [[poison]] damage; rolls much rarer on gear than elemental resists.",
         in_practice: "🛡 Purple ground pools, volatile plants, and poison rares punish **0%** Chaos Resist hard in maps.\n✦ Going from **0%** to **50%** Chaos Resist literally **doubles** your [[chaos_max_hit]].\n⚠ Caps at **75%** by default, or skip it entirely with [[chaos_inoculation]].",
-        note: Some("Aim for **30%+** in early maps and **60–75%** for T15+ [[waystone|Waystones]] and pinnacle bosses."),
+        note: Some(
+            "Aim for **30%+** in early maps and **60–75%** for T15+ [[waystone|Waystones]] and pinnacle bosses.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Resistance"),
     },
     GlossaryEntry {
@@ -163,7 +197,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "[[keystone|Keystone]] setting Maximum Life to **1** while granting full immunity to Chaos damage and [[bleed|Bleeding]].",
         in_practice: "🛡 Turns [[energy_shield]] into your only health pool and makes [[chaos_max_hit]] unlimited (**∞**).\n✓ Frees every [[chaos_resistance]] affix on gear and removes Chaos's 2× damage penalty vs ES.\n⚠ A 1-Life base invites stun/freeze lockouts until solved via [[ci_stun_freeze|CI Stun/Freeze]].",
-        note: Some("Wait to allocate CI until your **Energy Shield** pool can solo-tank boss slams safely."),
+        note: Some(
+            "Wait to allocate CI until your **Energy Shield** pool can solo-tank boss slams safely.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Chaos_Inoculation"),
     },
     GlossaryEntry {
@@ -172,7 +208,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Your primary health pool, protecting against every damage type and setting base [[stun_threshold]].",
         in_practice: "🛡 Mitigates Physical, Elemental, Chaos, and [[dot|Damage over Time]] equally, directly raising [[max_hit]].\n✦ Flat '+to maximum Life' multiplies with '% increased maximum Life'; each [[strength]] adds **+2 Life**.",
-        note: Some("Prioritize strong flat Life rolls on Armour, Rings, Amulet, Belt, and Boots on non-[[chaos_inoculation|CI]] builds."),
+        note: Some(
+            "Prioritize strong flat Life rolls on Armour, Rings, Amulet, Belt, and Boots on non-[[chaos_inoculation|CI]] builds.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Life"),
     },
     GlossaryEntry {
@@ -181,7 +219,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Controls how big a hit it takes to Light-Stun (interrupt) or [[heavy_stun]] you.",
         in_practice: "🛡 Base threshold equals your [[life]]; hits matching it stun **100%**, scaling linearly down (hits **≤15%** never stun).\n⚠ [[energy_shield]] builds have low Life and get stunned constantly without flat threshold or 'ES added to Stun Threshold'.",
-        note: Some("High priority for melee, channeling, and [[block|Shield]] builds; [[chaos_inoculation|CI]] must scale ES-to-Stun."),
+        note: Some(
+            "High priority for melee, channeling, and [[block|Shield]] builds; [[chaos_inoculation|CI]] must scale ES-to-Stun.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Stun"),
     },
     GlossaryEntry {
@@ -190,7 +230,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Controls how easily enemies build up [[freeze]], [[shock]], [[ignite]], and [[electrocute]] on you.",
         in_practice: "🛡 Higher threshold shrinks how much Freeze or Shock bar each Cold or Lightning hit fills.\n⚠ Prevents fatal freeze-locks and **+20%** Shock damage spikes, especially on low max-Life [[energy_shield]] builds.",
-        note: Some("Stack Ailment Threshold or matching [[charm_slots|Charms]] if bosses keep freezing or shocking you."),
+        note: Some(
+            "Stack Ailment Threshold or matching [[charm_slots|Charms]] if bosses keep freezing or shocking you.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Ailment"),
     },
     GlossaryEntry {
@@ -199,7 +241,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Passive [[life]] restored every second, even while running, dodging, or between fights.",
         in_practice: "🛡 Offsets burning ground, [[bleed]], [[poison]], and chip damage when you cannot hit enemies to [[leech|leech]].\n✦ Scales from flat 'Life per second' and '% of Maximum Life per second' on gear and passives.",
-        note: Some("Reliable comfort sustain for melee, minion, and DoT builds without strong hit-based Leech."),
+        note: Some(
+            "Reliable comfort sustain for melee, minion, and DoT builds without strong hit-based Leech.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Life"),
     },
     GlossaryEntry {
@@ -208,7 +252,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Restores [[life]], [[mana]], or Energy Shield over time from a share of hit damage dealt.",
         in_practice: "⚠ Check damage-type wording: 'Physical Attack Damage Leeched as Mana' gives **zero** leech on Spells or **100%** elemental-converted attacks.\n🛡 Leech ends the moment your pool fills completely.",
-        note: Some("Verify active Leech in the Breakdown tab so your [[mana_loop|Mana Loop]] and health sustain trigger."),
+        note: Some(
+            "Verify active Leech in the Breakdown tab so your [[mana_loop|Mana Loop]] and health sustain trigger.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Leech"),
     },
     GlossaryEntry {
@@ -217,7 +263,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Restores a share of hit damage taken back as [[life]], [[mana]], or ES over **8 seconds**.",
         in_practice: "🛡 Each hit starts a separate **8-second** recovery tick (including prevented damage) that keeps ticking at full Life.\n✓ Excels against rapid map packs and steady boss damage.\n✕ Triggers only from **hits**, never from [[dot|Damage over Time]].",
-        note: Some("Great sustained recovery layer; pair with high [[max_hit]] since Recoup cannot stop instant one-shots."),
+        note: Some(
+            "Great sustained recovery layer; pair with high [[max_hit]] since Recoup cannot stop instant one-shots.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Recoup"),
     },
     GlossaryEntry {
@@ -226,10 +274,11 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Instantly restores flat [[life]] when your hit connects or kills an enemy, with zero delay.",
         in_practice: "🛡 Scales fast with high [[attack_cast_speed|Attack Speed]], multi-projectile skills, and wide [[aoe|AoE]] coverage.\n⚠ 'On Hit' works reliably on single-target bosses; 'On Kill' only helps while clearing packs.",
-        note: Some("Fast-hitting builds get near-instant recovery from Life on Hit without waiting on [[leech|Leech]] or [[life_regen|regen]]."),
+        note: Some(
+            "Fast-hitting builds get near-instant recovery from Life on Hit without waiting on [[leech|Leech]] or [[life_regen|regen]].",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Life"),
     },
-
     // ── Offense & Combat Mechanics ──
     GlossaryEntry {
         key: "combo_dps",
@@ -246,7 +295,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "offense",
         summary: "Simulated damage per second of your main Path of Building 2 skill against an endgame boss.",
         in_practice: "⚔ Far more reliable than the in-game tooltip, which ignores boss resists, [[penetration]], and [[exposure]].\n✓ Includes [[hit_chance]], conditional supports, and active buffs configured in PoB.",
-        note: Some("Check [[combo_dps]] instead when your build depends on multi-skill setups or triggered payoffs."),
+        note: Some(
+            "Check [[combo_dps]] instead when your build depends on multi-skill setups or triggered payoffs.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Damage"),
     },
     GlossaryEntry {
@@ -255,7 +306,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "offense",
         summary: "Mean damage of a single hit (including crits), ignoring attack or cast speed.",
         in_practice: "⚔ Governs [[ignite]], [[bleed]], [[freeze]], and [[heavy_stun]] buildup, which all scale from single-hit size.\n✦ Key metric for slow slams, snipes, and ailment builds where one big hit beats fast spam.",
-        note: Some("Prioritize Average Hit over raw [[dps]] when one-shotting packs or scaling single-hit ailments."),
+        note: Some(
+            "Prioritize Average Hit over raw [[dps]] when one-shotting packs or scaling single-hit ailments.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Damage"),
     },
     GlossaryEntry {
@@ -264,7 +317,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "offense",
         summary: "Damage per second from [[ignite]], [[bleed]], [[poison]], or persistent ground DoT skills.",
         in_practice: "⚔ Keeps dealing damage while you dodge boss slams, giving higher real uptime than pure hit skills.\n✦ In PoE 2, ailment DoTs scale from the **pre-mitigation** [[average_hit|hit size]] that applied them.\n✕ Enemy [[armour]] does not reduce DoTs, though resistances still cut Elemental and Chaos DoTs.",
-        note: Some("Scale single-hit magnitude and **Ailment Magnitude** rather than speed for Ignite or Bleed."),
+        note: Some(
+            "Scale single-hit magnitude and **Ailment Magnitude** rather than speed for Ignite or Bleed.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Ailment"),
     },
     GlossaryEntry {
@@ -273,7 +328,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "offense",
         summary: "How many times per second you use your skill, boosting [[dps]] and animation snappiness.",
         in_practice: "⚔ Shorter animations lock you in place less, making it easier to dodge telegraphed boss slams.\n✦ On weapons, [[local_vs_global|local Attack Speed]] multiplies base weapon speed first, beating global speed by far.",
-        note: Some("Watch your [[mana_loop]] after stacking speed; faster casting spends mana proportionally faster."),
+        note: Some(
+            "Watch your [[mana_loop]] after stacking speed; faster casting spends mana proportionally faster.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Attack_speed"),
     },
     GlossaryEntry {
@@ -282,7 +339,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "offense",
         summary: "Probability that your Attack connects instead of missing enemy [[evasion]].",
         in_practice: "✓ Spells always have **100%** Hit Chance and never roll [[accuracy]].\n⚔ Attacks test Accuracy vs enemy Evasion; ranged attacks lose Accuracy past **2m** in PoE 2.\n⚠ [[crit_chance|Critical hits]] check Accuracy a **second time** to confirm.",
-        note: Some("Below **95%** Hit Chance on an attack build, adding Accuracy is an immediate major DPS gain."),
+        note: Some(
+            "Below **95%** Hit Chance on an attack build, adding Accuracy is an immediate major DPS gain.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Accuracy"),
     },
     GlossaryEntry {
@@ -291,7 +350,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "offense",
         summary: "Raises Attack [[hit_chance]] and helps confirm [[crit_chance|Critical Hits]] (which roll Accuracy twice).",
         in_practice: "⚔ Every point of [[dexterity]] grants **+6 Accuracy Rating** automatically.\n✦ Flat Accuracy on Gloves, Rings, Helmet, or Weapon fixes sub-**95%** Hit Chance fast.\n⚠ Ranged attacks lose Accuracy past **2m**, requiring extra rating for long-range consistency.",
-        note: Some("Skip Accuracy on Spells and Resolute Technique builds; both already hit **100%** of the time."),
+        note: Some(
+            "Skip Accuracy on Spells and Resolute Technique builds; both already hit **100%** of the time.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Accuracy"),
     },
     GlossaryEntry {
@@ -300,7 +361,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "offense",
         summary: "Chance for a hit to land a Critical Hit, multiplying damage by your [[crit_damage]].",
         in_practice: "⚔ Base crit comes from your weapon or spell gem (typically **5–15%**).\n✦ [[local_vs_global|Local]] weapon crit or flat '+% Critical Hit Chance' multiplies far harder than global '% increased Crit'.\n⚠ Attacks must pass [[hit_chance]] twice to confirm a critical hit.",
-        note: Some("Scale base crit first; global % crit scales weakly off a low **5%** weapon base."),
+        note: Some(
+            "Scale base crit first; global % crit scales weakly off a low **5%** weapon base.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Critical_hit"),
     },
     GlossaryEntry {
@@ -309,7 +372,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "offense",
         summary: "Extra damage added on Critical Hits (base **+100%** bonus equals **2×** hit damage in PoE 2).",
         in_practice: "⚔ Multiplies your final hit on crits, acting as a strong late-game [[increased_vs_more|scaling multiplier]].\n✕ Dead stat on non-crit or Resolute Technique builds.",
-        note: Some("Invest heavily once [[crit_chance]] reaches **35%+**; prioritize base Crit Chance before Crit Damage."),
+        note: Some(
+            "Invest heavily once [[crit_chance]] reaches **35%+**; prioritize base Crit Chance before Crit Damage.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Critical_hit"),
     },
     GlossaryEntry {
@@ -318,7 +383,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "offense",
         summary: "Expands area skills to hit more monsters per cast and overlap ground explosions.",
         in_practice: "⚔ Strong boost to [[mapping_axis|Mapping]] clear speed and pack coverage.\n✦ Because area grows with radius squared, noticeable % AoE is needed to widen the blast visibly.",
-        note: Some("High value on slam, nova, and detonation skills where overlapping blasts multiply boss [[dps]]."),
+        note: Some(
+            "High value on slam, nova, and detonation skills where overlapping blasts multiply boss [[dps]].",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Area_of_effect"),
     },
     GlossaryEntry {
@@ -327,7 +394,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "offense",
         summary: "Makes hits ignore a flat % of enemy Elemental Resistance, floored at **0%** in PoE 2.",
         in_practice: "⚠ Unlike PoE 1, Penetration **cannot** push resists negative; it only cuts positive resists (**50–75%** on bosses).\n⚔ Use [[exposure]] or Curses to push enemy resistance below **0%**.\n✕ Applies only to **hits**, never to elemental [[dot|Damage over Time]].",
-        note: Some("Major boost against high-resist bosses; adds **zero** damage against 0%-resist mobs."),
+        note: Some(
+            "Major boost against high-resist bosses; adds **zero** damage against 0%-resist mobs.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Resistance"),
     },
     GlossaryEntry {
@@ -336,7 +405,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "offense",
         summary: "Debuff lowering enemy Elemental Resistances that, unlike [[penetration]], can push them below **0%**.",
         in_practice: "⚔ Lowers the enemy's actual resistance stat, boosting both hits and elemental [[dot|Ailment DoTs]].\n✓ Stacks with Curses and applies before Penetration cuts any remaining positive resistance.",
-        note: Some("Slot an Exposure applicator for a reliable damage multiplier during [[bossing_axis|boss fights]]."),
+        note: Some(
+            "Slot an Exposure applicator for a reliable damage multiplier during [[bossing_axis|boss fights]].",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Exposure"),
     },
     GlossaryEntry {
@@ -345,7 +416,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "offense",
         summary: "Strips enemy [[armour]]; at **0 Armour**, Fully Broken targets take **20%** increased Physical damage.",
         in_practice: "⚔ Core PoE 2 melee and crossbow loop: setup hits break Armour, then payoff skills consume it for burst.\n✓ Removes enemy Physical mitigation until the debuff expires or gets consumed.",
-        note: Some("Check [[skill_combo|Skill Combos]] to pair an Armour-breaker with a high-damage payoff skill."),
+        note: Some(
+            "Check [[skill_combo|Skill Combos]] to pair an Armour-breaker with a high-damage payoff skill.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Armour_Break"),
     },
     GlossaryEntry {
@@ -354,7 +427,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "offense",
         summary: "Adds bonus Elemental or Chaos damage equal to a % of your base hit.",
         in_practice: "⚔ Acts as a pure multiplicative [[increased_vs_more|More boost]] instead of diluting '% increased damage'.\n✦ Lets Physical hits deal elemental damage to apply [[shock]], [[freeze]], or [[ignite]].",
-        note: Some("One of the strongest offensive rolls on PoE 2 weapons, rings, quivers, and focuses."),
+        note: Some(
+            "One of the strongest offensive rolls on PoE 2 weapons, rings, quivers, and focuses.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Damage_conversion"),
     },
     GlossaryEntry {
@@ -363,7 +438,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Core PoE math rule: **Increased** mods add together, while **More** mods multiply everything.",
         in_practice: "⚔ At +300% increased (4.0×), adding +40% increased reaches 4.4× (only **+10%** real DPS).\n✦ A **40% More** multiplier reaches 4.0 × 1.4 = 5.6× (a true **+40%** DPS gain).",
-        note: Some("Late game, [[extra_damage|Extra Damage]], [[skill_level|+Skill Levels]], [[crit_damage|Crit Damage]], and [[local_vs_global|local weapon %]] beat '% increased'."),
+        note: Some(
+            "Late game, [[extra_damage|Extra Damage]], [[skill_level|+Skill Levels]], [[crit_damage|Crit Damage]], and [[local_vs_global|local weapon %]] beat '% increased'.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
     },
     GlossaryEntry {
@@ -372,7 +449,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "**Local** mods scale this item's own base stats first; **Global** mods add to your character pool.",
         in_practice: "⚔ On weapons and armour, '% Physical Damage', flat damage, Attack Speed, Crit Chance, and '% Armour/EV/ES' are **local**.\n✦ Local rolls boost top base numbers **before** your passive tree multiplies them, acting like [[increased_vs_more|More]].\n• On Rings, Amulets, Belts, and Jewels, almost every stat is **global**.",
-        note: Some("Judge weapons and armour by top base totals; local rolls and [[quality|Quality]] set the ceiling."),
+        note: Some(
+            "Judge weapons and armour by top base totals; local rolls and [[quality|Quality]] set the ceiling.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
     },
     GlossaryEntry {
@@ -381,7 +460,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "offense",
         summary: "Pushes matching Skill Gems past normal caps, typically worth **+10–15%** [[increased_vs_more|More]] DPS per level.",
         in_practice: "★ Often the single highest-value damage roll on Weapons, Amulets, Helmets, Focuses, and Gloves.\n✦ Scales Spells, Minions, and Melee skills multiplicatively by raising base gem damage directly.\n⚠ Extra levels spike [[mana_cost]] rapidly and can break your [[mana_loop]].",
-        note: Some("Verify Breakdown Mana sustain before equipping **+3 to +5** skill-level upgrades."),
+        note: Some(
+            "Verify Breakdown Mana sustain before equipping **+3 to +5** skill-level upgrades.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Skill_gem"),
     },
     GlossaryEntry {
@@ -390,7 +471,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "offense",
         summary: "Fire [[dot|Damage over Time]] ailment triggered by Fire hits based on hit size vs [[ailment_threshold]].",
         in_practice: "⚔ Burn damage scales from the triggering Fire hit's pre-mitigation [[average_hit|hit size]].\n⚠ Only the **single strongest** active Ignite deals damage at once; rapid weak hits do not stack.",
-        note: Some("Scale big Fire hits, **Ignite Magnitude**, and [[exposure]] instead of rapid Attack/Cast Speed."),
+        note: Some(
+            "Scale big Fire hits, **Ignite Magnitude**, and [[exposure]] instead of rapid Attack/Cast Speed.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Ignite"),
     },
     GlossaryEntry {
@@ -399,7 +482,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "offense",
         summary: "Physical [[dot|Damage over Time]] ailment that ignores [[armour]] and deals bonus damage to moving enemies.",
         in_practice: "⚠ Physical hits do **not** bleed automatically; you need explicit Bleed chance from gems, gear, or passives.\n⚔ Scales from single-hit Physical [[average_hit]], not speed; **Aggravated** Bleed deals moving damage to stationary bosses.",
-        note: Some("Pair heavy Physical hits with Aggravate triggers; [[chaos_inoculation|CI]] grants players Bleed immunity."),
+        note: Some(
+            "Pair heavy Physical hits with Aggravate triggers; [[chaos_inoculation|CI]] grants players Bleed immunity.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Bleeding"),
     },
     GlossaryEntry {
@@ -408,7 +493,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "offense",
         summary: "Chaos [[dot|Damage over Time]] ailment from Physical and Chaos hits (base cap **1** stack, expandable).",
         in_practice: "⚔ Unlike [[ignite]] or [[bleed]], Poison scales with both big hits and fast [[attack_cast_speed]] once max stacks grow.\n✦ Scales from the combined pre-mitigation Physical and Chaos damage of the triggering hit.",
-        note: Some("Raise max Poison stacks first, then scale hit size, speed, and enemy [[chaos_resistance]] reduction."),
+        note: Some(
+            "Raise max Poison stacks first, then scale hit size, speed, and enemy [[chaos_resistance]] reduction.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Poison"),
     },
     GlossaryEntry {
@@ -417,7 +504,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "offense",
         summary: "Lightning ailment making affected enemies take **+20% increased damage** from all sources.",
         in_practice: "⚔ Scales further with **Shock Magnitude** and amplifies both hits and [[dot|DoTs]] of every damage type.\n✦ Application chance depends on Lightning hit damage versus enemy [[ailment_threshold]].",
-        note: Some("Even non-Lightning builds often sneak in a Shock source as a free [[bossing_axis|boss]] multiplier."),
+        note: Some(
+            "Even non-Lightning builds often sneak in a Shock source as a free [[bossing_axis|boss]] multiplier.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Shock"),
     },
     GlossaryEntry {
@@ -426,7 +515,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "offense",
         summary: "Cold buildup slows enemies (Chill) and locks them immobile (Freeze) once the bar fills.",
         in_practice: "⚔ Buildup scales from single-hit Cold [[average_hit]] versus target [[ailment_threshold]].\n🛡 Halts bosses and lethal rares mid-swing while priming Freeze-consumption [[skill_combo|payoff skills]].",
-        note: Some("Top crowd-control defense in PoE 2; boost **Freeze Buildup** to lock pinnacle bosses cleanly."),
+        note: Some(
+            "Top crowd-control defense in PoE 2; boost **Freeze Buildup** to lock pinnacle bosses cleanly.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Freeze"),
     },
     GlossaryEntry {
@@ -444,7 +535,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "PoE 2's stagger meter: filling a boss or monster's bar knocks them down for several seconds.",
         in_practice: "⚔ Physical and Melee hits build bonus Heavy Stun, scaling from single-hit [[average_hit|damage]].\n⚠ Enemies can Heavy-Stun **you** too if you [[block|block]] too many massive slams or have low [[stun_threshold]].",
-        note: Some("Stack Stun Buildup on melee hitters, and watch your own stagger bar when shield-blocking."),
+        note: Some(
+            "Stack Stun Buildup on melee hitters, and watch your own stagger bar when shield-blocking.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Stun"),
     },
     GlossaryEntry {
@@ -453,7 +546,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "offense",
         summary: "Deals retaliatory damage back to enemies whenever they hit you with a melee attack.",
         in_practice: "✕ Ignores normal Attack and Spell damage modifiers, making it dead weight on standard builds.\n⚔ Only viable on dedicated Thorns archetypes (Warbringer or Smith Thorns) with specialized [[keystone|Keystones]] and Thorns scaling.",
-        note: Some("Treat Thorns as a dead mod unless your build explicitly scales retaliatory damage."),
+        note: Some(
+            "Treat Thorns as a dead mod unless your build explicitly scales retaliatory damage.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Thorns"),
     },
     GlossaryEntry {
@@ -462,7 +557,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "offense",
         summary: "Minions ignore your Attack and Spell mods; only lines naming **Minions** or **Allies** apply.",
         in_practice: "⚔ Chase [[skill_level|+Level of Minion Skills]], [[spirit]] (for extra summons), Minion Damage, and Minion Speed.\n✦ Mainly rolls on Sceptres, Helmets, and Amulets; check [[presence]] so Sceptre auras reach your army.",
-        note: Some("Skip generic Spell Damage for minions; prioritize **+Minion Levels** and **Spirit** first."),
+        note: Some(
+            "Skip generic Spell Damage for minions; prioritize **+Minion Levels** and **Spirit** first.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Minion"),
     },
     GlossaryEntry {
@@ -471,7 +568,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "[[mana|Mana]] spent across your skill animation (consumed progressively in PoE 2 rather than upfront).",
         in_practice: "⚠ Rises steeply with [[skill_level|+Level of Skills]] and extra Support Gems.\n✕ If **Cost × Speed** exceeds Mana Regen plus [[leech|Mana Leech]], you go dry mid-boss.",
-        note: Some("Check [[mana_loop]] before equipping +Skill Level upgrades, or slot Inspiration / Cost Efficiency."),
+        note: Some(
+            "Check [[mana_loop]] before equipping +Skill Level upgrades, or slot Inspiration / Cost Efficiency.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Mana"),
     },
     GlossaryEntry {
@@ -480,10 +579,11 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Checks whether Mana Regen plus [[leech|Mana Leech]] covers [[mana_cost]] × [[attack_cast_speed]].",
         in_practice: "⚠ A Mana deficit warning means sustained boss fights will drain your [[mana]] pool dry.\n✓ Fix deficits with Mana Regen, matching Mana Leech, Cost Efficiency, or Inspiration support.",
-        note: Some("Re-check this loop every time you add +Skill Levels or stack Attack/Cast Speed."),
+        note: Some(
+            "Re-check this loop every time you add +Skill Levels or stack Attack/Cast Speed.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Mana"),
     },
-
     // ── Resources & Attributes ──
     GlossaryEntry {
         key: "spirit",
@@ -491,7 +591,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Resource reserved to keep persistent Auras, Heralds, Meta gems, and permanent Minions active.",
         in_practice: "✦ Characters start at **0 Spirit** and earn **100** permanently from campaign quests; all extra Spirit comes from gear.\n⚔ Main sources: Sceptres, Body Armours, Amulets, and select Uniques.\n⚠ Dropping below your reserved total turns off active buffs or minions ([[build_breakage]]).",
-        note: Some("High **Spirit** rolls on Body Armour, Amulet, or Sceptre always carry strong [[meta_demand|trade demand]]."),
+        note: Some(
+            "High **Spirit** rolls on Body Armour, Amulet, or Sceptre always carry strong [[meta_demand|trade demand]].",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Spirit"),
     },
     GlossaryEntry {
@@ -500,7 +602,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "stat",
         summary: "Resource spent to cast skills; in PoE 2, larger Max Mana also raises base Mana Regeneration.",
         in_practice: "✦ Every point of [[intelligence]] grants **+2 Maximum Mana** automatically.\n⚔ Fuels high-[[mana_cost|cost]] skills, Archmage damage scaling, and Mind over Matter defense pools.",
-        note: Some("Raising Max Mana helps fix [[mana_loop]] deficits even without extra '% Mana Regen' rolls."),
+        note: Some(
+            "Raising Max Mana helps fix [[mana_loop]] deficits even without extra '% Mana Regen' rolls.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Mana"),
     },
     GlossaryEntry {
@@ -509,7 +613,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "stat",
         summary: "Red attribute granting **+2 Maximum Life** per point and unlocking Armour, melee weapons, and red gems.",
         in_practice: "🛡 Directly raises your [[life]] pool and base [[stun_threshold]].\n⚠ Dropping Strength below **(Req)** disables equipped gear or gems immediately ([[build_breakage]]).",
-        note: Some("Always check your **(Req)** buffer in the HUD before swapping off a +Strength item."),
+        note: Some(
+            "Always check your **(Req)** buffer in the HUD before swapping off a +Strength item.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Strength"),
     },
     GlossaryEntry {
@@ -518,7 +624,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "stat",
         summary: "Green attribute granting **+6 Accuracy Rating** per point and unlocking Evasion gear, bows/spears, and green gems.",
         in_practice: "⚔ Scales [[accuracy]] to keep Attack [[hit_chance]] high and confirm critical hits.\n⚠ Dropping below **(Req)** disables Evasion gear and high-level green gems ([[build_breakage]]).",
-        note: Some("Check your **(Req)** cushion before removing +Dexterity gear on bow or quarterstaff builds."),
+        note: Some(
+            "Check your **(Req)** cushion before removing +Dexterity gear on bow or quarterstaff builds.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Dexterity"),
     },
     GlossaryEntry {
@@ -527,7 +635,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "stat",
         summary: "Blue attribute granting **+2 Maximum Mana** per point and unlocking Energy Shield gear, wands/staves, and blue gems.",
         in_practice: "✦ Expands your [[mana]] pool, raising base Mana Regen and powering Archmage or Mind over Matter builds.\n⚠ Dropping below **(Req)** disables [[energy_shield]] gear, wands, and high-level spell/Meta gems ([[build_breakage]]).",
-        note: Some("High-level blue gems and Meta skills demand steep Intelligence; keep a safe **(Req)** buffer."),
+        note: Some(
+            "High-level blue gems and Meta skills demand steep Intelligence; keep a safe **(Req)** buffer.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Intelligence"),
     },
     GlossaryEntry {
@@ -536,7 +646,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "stat",
         summary: "Core stats ([[strength|STR]], [[dexterity|DEX]], [[intelligence|INT]]) required to keep gear and skill gems active.",
         in_practice: "✓ '+to all Attributes' solves tight gem requirements on hybrid builds in one [[suffix|Suffix]] slot.\n⚔ Also scales attribute-stacking Uniques and passives for strong late-game power.",
-        note: Some("Watch the HUD for [[build_breakage]] alerts whenever a gear swap drops any attribute below Req."),
+        note: Some(
+            "Watch the HUD for [[build_breakage]] alerts whenever a gear swap drops any attribute below Req.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Attribute"),
     },
     GlossaryEntry {
@@ -554,7 +666,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Circle around your character (default **4m**) where 'in your Presence' auras and debuffs apply.",
         in_practice: "⚔ Wider Presence lets Sceptre auras reach distant minions ([[minion_damage]]) during fast clears.\n🛡 Lets close-range enemy debuffs apply from safer distance outside melee swing range.",
-        note: Some("Most valuable on Minion and aura-support builds using Sceptres or Presence-triggered [[unique_item|Uniques]]."),
+        note: Some(
+            "Most valuable on Minion and aura-support builds using Sceptres or Presence-triggered [[unique_item|Uniques]].",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Distance"),
     },
     GlossaryEntry {
@@ -563,7 +677,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "stat",
         summary: "Controls how far visibility spreads around your character in dark zones.",
         in_practice: "• Pure visual comfort for almost every build, adding zero direct [[dps]] or survival.\n⚠ Wastes an affix slot unless a specific [[unique_item|Unique]] or passive explicitly scales off Light Radius.",
-        note: Some("Treat standalone Light Radius as a dead mod when pricing or crafting rare gear."),
+        note: Some(
+            "Treat standalone Light Radius as a dead mod when pricing or crafting rare gear.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Light_Radius"),
     },
     GlossaryEntry {
@@ -581,7 +697,9 @@ pub(super) const GLOSSARY_CORE: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Number of reactive Charms ([[freeze|Freeze]], Stun, [[bleed|Bleed]], Rarity) your Belt can hold at once.",
         in_practice: "✦ Most belts roll only **1 Charm Slot**; **2** or **3 Charm Slots** roll rarely on high-[[item_level|iLv]] belts.\n◈ Extra slots add automatic protection against lethal ailments without spending passive points.",
-        note: Some("Belts with **2–3 Charm Slots** plus [[life]] and resists carry a steep [[fair_value|Trade]] premium."),
+        note: Some(
+            "Belts with **2–3 Charm Slots** plus [[life]] and resists carry a steep [[fair_value|Trade]] premium.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Charm"),
     },
 ];

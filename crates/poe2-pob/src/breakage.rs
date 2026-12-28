@@ -135,15 +135,25 @@ pub(crate) fn price_resist_socketable(
     ];
     const COLD_RUNES: &[(&str, &str, i64, f64, bool)] = &[
         ("Glacial Rune", "glacial rune", 14, 1.0, false),
-        ("Greater Glacial Rune", "greater glacial rune", 18, 1.5, true),
+        (
+            "Greater Glacial Rune",
+            "greater glacial rune",
+            18,
+            1.5,
+            true,
+        ),
     ];
     const LIGHT_RUNES: &[(&str, &str, i64, f64, bool)] = &[
         ("Storm Rune", "storm rune", 14, 1.0, false),
         ("Greater Storm Rune", "greater storm rune", 18, 1.5, true),
     ];
-    const CHAOS_CORES: &[(&str, &str, i64, f64, bool)] = &[
-        ("Soul Core of Tacati", "soul core of tacati", 13, 85.0, false),
-    ];
+    const CHAOS_CORES: &[(&str, &str, i64, f64, bool)] = &[(
+        "Soul Core of Tacati",
+        "soul core of tacati",
+        13,
+        85.0,
+        false,
+    )];
 
     let cands = match elem {
         "Fire" => FIRE_RUNES,
@@ -159,9 +169,13 @@ fn price_all_ele_socketable(
     needed: i64,
     economy: Option<&EconomySnapshot>,
 ) -> (&'static str, i64, i64, f64) {
-    const ALL_ELE_CORES: &[(&str, &str, i64, f64, bool)] = &[
-        ("Soul Core of Citaqualotl", "soul core of citaqualotl", 6, 45.0, false),
-    ];
+    const ALL_ELE_CORES: &[(&str, &str, i64, f64, bool)] = &[(
+        "Soul Core of Citaqualotl",
+        "soul core of citaqualotl",
+        6,
+        45.0,
+        false,
+    )];
     let (q, cnt, total) = pick_cheapest_socketable(needed, ALL_ELE_CORES, economy);
     (q.name, cnt, cnt * q.grant, total)
 }
@@ -181,7 +195,13 @@ fn price_attr_socketable(
     ];
     const INT_RUNES: &[(&str, &str, i64, f64, bool)] = &[
         ("Resolve Rune", "resolve rune", 9, 1.5, false),
-        ("Greater Resolve Rune", "greater resolve rune", 12, 2.0, true),
+        (
+            "Greater Resolve Rune",
+            "greater resolve rune",
+            12,
+            2.0,
+            true,
+        ),
     ];
     let cands = match attr {
         "Str" => STR_RUNES,
@@ -204,10 +224,7 @@ fn fmt_ex(v: f64) -> String {
 }
 
 #[inline]
-fn ignores_attr_reqs(
-    base_stats: &HashMap<String, f64>,
-    new_stats: &HashMap<String, f64>,
-) -> bool {
+fn ignores_attr_reqs(base_stats: &HashMap<String, f64>, new_stats: &HashMap<String, f64>) -> bool {
     if !new_stats.is_empty() {
         finite_stat(new_stats, "IgnoreAttributeRequirements").is_some_and(|v| v > 0.5)
     } else {
@@ -280,7 +297,11 @@ fn analyze_slot_breakage_inner(
                 d.new_int,
             ),
         ] {
-            let item_req = if item_req_i64 > 0 { item_req_i64 as f64 } else { 0.0 };
+            let item_req = if item_req_i64 > 0 {
+                item_req_i64 as f64
+            } else {
+                0.0
+            };
             let build_new_req = pos_stat(&eval.new_stats, req_key)
                 .or_else(|| (d_req > 0.0).then_some(d_req))
                 .unwrap_or(0.0);
@@ -425,8 +446,7 @@ fn analyze_slot_breakage_inner(
         let drop = old_res - new_res;
         let uncapped_from_cap =
             old_res >= old_cap - 0.5 && new_res < new_cap - 0.5 && new_res < old_res - 0.5;
-        let large_uncapped_drop =
-            old_res >= 50.0 && drop >= 20.0 && new_res < new_cap - 0.5;
+        let large_uncapped_drop = old_res >= 50.0 && drop >= 20.0 && new_res < new_cap - 0.5;
         if uncapped_from_cap || large_uncapped_drop {
             let missing = if uncapped_from_cap {
                 (new_cap - new_res).ceil() as i64
@@ -558,11 +578,7 @@ fn solve_cheapest_fixes(
 
     let cita_alt = if ele_count >= 2 {
         let (cname, cnt, grant, cost) = price_all_ele_socketable(ele_max_need, economy);
-        Some((
-            format!("{cnt}× {cname} (+{grant}% All Ele Res)"),
-            cnt,
-            cost,
-        ))
+        Some((format!("{cnt}× {cname} (+{grant}% All Ele Res)"), cnt, cost))
     } else {
         None
     };
@@ -662,7 +678,11 @@ fn solve_cheapest_fixes(
                 if has_res {
                     format!(
                         " + {res_sockets} resist {}",
-                        if res_sockets == 1 { "socket" } else { "sockets" }
+                        if res_sockets == 1 {
+                            "socket"
+                        } else {
+                            "sockets"
+                        }
                     )
                 } else {
                     String::new()
@@ -782,15 +802,24 @@ fn solve_cheapest_fixes(
         let skill_list = disabled_skills.join(", ");
         let (label, detail) = if is_weapon_slot {
             let detail = if has_attr || has_spirit_break {
-                format!("Fixing the Spirit or attribute shortage may re-enable {skill_list}; otherwise this weapon/offhand class cannot use it")
+                format!(
+                    "Fixing the Spirit or attribute shortage may re-enable {skill_list}; otherwise this weapon/offhand class cannot use it"
+                )
             } else {
-                format!("This weapon or offhand type cannot use {skill_list}: equip a compatible base or swap skills")
+                format!(
+                    "This weapon or offhand type cannot use {skill_list}: equip a compatible base or swap skills"
+                )
             };
-            (format!("Check weapon compatibility for {skill_list}"), detail)
+            (
+                format!("Check weapon compatibility for {skill_list}"),
+                detail,
+            )
         } else {
             (
                 format!("Check skill grant/source for {skill_list}"),
-                format!("Replacing this item removes {skill_list}: check item-granted skills or gem requirements"),
+                format!(
+                    "Replacing this item removes {skill_list}: check item-granted skills or gem requirements"
+                ),
             )
         };
         fixes.push(AutoFixOption {
@@ -826,7 +855,11 @@ fn build_summary_line(issues: &[BreakageIssue], fixes: &[AutoFixOption]) -> Stri
         }
     }
     let issue_str = labels.join(", ");
-    let Some(best_fix) = fixes.iter().find(|f| f.solves_all).or_else(|| fixes.first()) else {
+    let Some(best_fix) = fixes
+        .iter()
+        .find(|f| f.solves_all)
+        .or_else(|| fixes.first())
+    else {
         return issue_str;
     };
 
@@ -838,7 +871,10 @@ fn build_summary_line(issues: &[BreakageIssue], fixes: &[AutoFixOption]) -> Stri
         best_fix.label.clone()
     };
     if best_fix.estimated_ex > 0.05 {
-        format!("{issue_str} · Fix: {short_fix} ({})", fmt_ex(best_fix.estimated_ex))
+        format!(
+            "{issue_str} · Fix: {short_fix} ({})",
+            fmt_ex(best_fix.estimated_ex)
+        )
     } else {
         format!("{issue_str} · Fix: {short_fix}")
     }
@@ -903,8 +939,12 @@ mod tests {
         let rep = analyze_slot_breakage(&eval, &base, None).expect("must detect breakage");
         assert!(rep.has_hard_break);
         assert_eq!(rep.issues.len(), 2);
-        assert!(rep.issues.iter().any(|i| i.kind == BreakageKind::Attr && i.severity == BreakageSeverity::Hard && i.label == "-24 Int"));
-        assert!(rep.issues.iter().any(|i| i.kind == BreakageKind::Resist && i.severity == BreakageSeverity::Soft && i.label == "-18% Cold Res"));
+        assert!(rep.issues.iter().any(|i| i.kind == BreakageKind::Attr
+            && i.severity == BreakageSeverity::Hard
+            && i.label == "-24 Int"));
+        assert!(rep.issues.iter().any(|i| i.kind == BreakageKind::Resist
+            && i.severity == BreakageSeverity::Soft
+            && i.label == "-18% Cold Res"));
         assert!(!rep.fixes.is_empty() && rep.fixes.len() <= 3);
         // Cheapest option uses gold-only travel nodes + 2× Glacial Rune (~2 Ex)
         assert_eq!(rep.fixes[0].estimated_ex, 2.0);
@@ -963,8 +1003,16 @@ mod tests {
 
         let rep = analyze_slot_breakage(&eval, &base, None).expect("must detect spirit + skill");
         assert!(rep.has_hard_break);
-        assert!(rep.issues.iter().any(|i| i.kind == BreakageKind::Spirit && i.label == "-25 Spirit"));
-        assert!(rep.issues.iter().any(|i| i.kind == BreakageKind::Skill && i.label == "Disables Herald of Ash"));
+        assert!(
+            rep.issues
+                .iter()
+                .any(|i| i.kind == BreakageKind::Spirit && i.label == "-25 Spirit")
+        );
+        assert!(
+            rep.issues
+                .iter()
+                .any(|i| i.kind == BreakageKind::Skill && i.label == "Disables Herald of Ash")
+        );
         assert!(rep.fixes.iter().any(|f| f.label.contains("Spirit")));
     }
 
@@ -973,7 +1021,12 @@ mod tests {
         let (mut eval, mut base) = mk_clean_eval();
         eval.new_stats.insert("ChaosResist".into(), 20.0); // 45% -> 20% (-25%)
         let life_rep = analyze_slot_breakage(&eval, &base, None).expect("life build chaos drop");
-        assert!(life_rep.issues.iter().any(|i| i.kind == BreakageKind::Resist && i.label == "-25% Chaos Res"));
+        assert!(
+            life_rep
+                .issues
+                .iter()
+                .any(|i| i.kind == BreakageKind::Resist && i.label == "-25% Chaos Res")
+        );
 
         // CI build ignores Chaos Resistance changes cleanly
         base.insert("Life".into(), 1.0);
@@ -991,7 +1044,10 @@ mod tests {
         eval.new_stats.insert("Str".into(), 90.0); // ReqStr = 100 -> -10 Str
         let rep_str = analyze_slot_breakage(&eval, &base, None).expect("-10 Str breakage");
         assert!(
-            rep_str.fixes.iter().any(|f| f.label.contains("2× Robust Rune")),
+            rep_str
+                .fixes
+                .iter()
+                .any(|f| f.label.contains("2× Robust Rune")),
             "10 Str shortfall with +9 Str Robust Rune must require 2× runes, got {:?}",
             rep_str.fixes
         );
@@ -1000,7 +1056,10 @@ mod tests {
         eval2.new_stats.insert("ColdResist".into(), 61.0); // -14% Cold Res
         let rep_cold = analyze_slot_breakage(&eval2, &base2, None).expect("-14% Cold breakage");
         assert!(
-            rep_cold.fixes.iter().any(|f| f.label.contains("1× Glacial Rune")),
+            rep_cold
+                .fixes
+                .iter()
+                .any(|f| f.label.contains("1× Glacial Rune")),
             "14% Cold shortfall with +14% Glacial Rune must only require 1× rune, got {:?}",
             rep_cold.fixes
         );
@@ -1030,7 +1089,11 @@ mod tests {
         let rep = analyze_slot_breakage(&eval, &base, None)
             .expect("zero-baseline ReqStr=0.0 must flag caused shortfall");
         assert!(rep.has_hard_break);
-        assert!(rep.issues.iter().any(|i| i.kind == BreakageKind::Attr && i.label == "-98 Str"));
+        assert!(
+            rep.issues
+                .iter()
+                .any(|i| i.kind == BreakageKind::Attr && i.label == "-98 Str")
+        );
 
         // 2. analyze_slot_breakage_with_meta flags direct item_meta.req_str > new_have
         //    even if Lua's build ReqStr wasn't bumped
@@ -1043,10 +1106,16 @@ mod tests {
         let rep2 = analyze_slot_breakage_with_meta(&eval2, &meta, &base2, None)
             .expect("direct item_meta req_str must flag hard breakage");
         assert!(rep2.has_hard_break);
-        assert!(rep2.issues.iter().any(|i| i.kind == BreakageKind::Attr && i.label == "-45 Str"));
+        assert!(
+            rep2.issues
+                .iter()
+                .any(|i| i.kind == BreakageKind::Attr && i.label == "-45 Str")
+        );
 
         // 3. IgnoreAttributeRequirements cleanly suppresses attr breakage
-        eval2.new_stats.insert("IgnoreAttributeRequirements".into(), 1.0);
+        eval2
+            .new_stats
+            .insert("IgnoreAttributeRequirements".into(), 1.0);
         assert!(
             analyze_slot_breakage_with_meta(&eval2, &meta, &base2, None).is_none(),
             "IgnoreAttributeRequirements must suppress attribute breakage"
@@ -1061,13 +1130,22 @@ mod tests {
         eval.new_stats.insert("Int".into(), 85.0);
         eval.new_stats.insert("FireResist".into(), 60.0);
         let rep = analyze_slot_breakage(&eval, &base, None).expect("combined breakage");
-        assert!(rep.fixes[0].solves_all, "combined fix must solve all issues: {:?}", rep.fixes);
-        assert!(rep.fixes[0].label.contains("Fire Res") && rep.fixes[0].label.contains("Spirit") && rep.fixes[0].label.contains("Int"));
+        assert!(
+            rep.fixes[0].solves_all,
+            "combined fix must solve all issues: {:?}",
+            rep.fixes
+        );
+        assert!(
+            rep.fixes[0].label.contains("Fire Res")
+                && rep.fixes[0].label.contains("Spirit")
+                && rep.fixes[0].label.contains("Int")
+        );
 
         // 2. Socket-only option exceeding 6 total armour sockets must set solves_all = false
         let (mut eval_big, base_big) = mk_clean_eval();
         eval_big.new_stats.insert("Str".into(), 20.0); // -80 Str -> 9× Robust Rune (>6 sockets!)
-        let rep_big = analyze_slot_breakage(&eval_big, &base_big, None).expect("huge str shortfall");
+        let rep_big =
+            analyze_slot_breakage(&eval_big, &base_big, None).expect("huge str shortfall");
         let rune_only = rep_big
             .fixes
             .iter()
@@ -1094,7 +1172,12 @@ mod tests {
         eval_u.new_stats.insert("FireResist".into(), 42.0); // -26% drop!
         let rep_u = analyze_slot_breakage(&eval_u, &base_u, None)
             .expect("large uncapped ele res drop must be flagged");
-        assert!(rep_u.issues.iter().any(|i| i.kind == BreakageKind::Resist && i.label == "-26% Fire Res"));
+        assert!(
+            rep_u
+                .issues
+                .iter()
+                .any(|i| i.kind == BreakageKind::Resist && i.label == "-26% Fire Res")
+        );
     }
 
     #[test]
@@ -1105,7 +1188,12 @@ mod tests {
         eval.new_stats.insert("Int".into(), 60.0); // ReqInt = 100 -> -40 Int!
         let rep_rm = analyze_slot_breakage(&eval, &base, None)
             .expect("removing IgnoreAttributeRequirements item must flag attribute shortage");
-        assert!(rep_rm.issues.iter().any(|i| i.kind == BreakageKind::Attr && i.label == "-40 Int"));
+        assert!(
+            rep_rm
+                .issues
+                .iter()
+                .any(|i| i.kind == BreakageKind::Attr && i.label == "-40 Int")
+        );
 
         // Fallback to base_stats still applies ONLY when new_stats is empty
         let mut eval_empty = eval.clone();
@@ -1127,7 +1215,12 @@ mod tests {
         eval_abs.new_stats.insert("ReqStr".into(), 120.0); // newly introduced req!
         let rep_abs = analyze_slot_breakage(&eval_abs, &base_abs, None)
             .expect("absent ReqStr on populated base_stats must catch newly introduced -98 Str");
-        assert!(rep_abs.issues.iter().any(|i| i.kind == BreakageKind::Attr && i.label == "-98 Str"));
+        assert!(
+            rep_abs
+                .issues
+                .iter()
+                .any(|i| i.kind == BreakageKind::Attr && i.label == "-98 Str")
+        );
 
         // R08-08 (P2): Non-weapon Spirit deficit disabling Herald must NOT emit "Check weapon compatibility"
         let (mut eval_sp, base_sp) = mk_clean_eval();
@@ -1141,7 +1234,10 @@ mod tests {
         });
         let rep_sp = analyze_slot_breakage(&eval_sp, &base_sp, None).expect("spirit breakage");
         assert!(
-            !rep_sp.fixes.iter().any(|f| f.label.contains("weapon compatibility")),
+            !rep_sp
+                .fixes
+                .iter()
+                .any(|f| f.label.contains("weapon compatibility")),
             "non-weapon Spirit deficit must not suggest weapon compatibility: {:?}",
             rep_sp.fixes
         );

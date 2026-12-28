@@ -337,280 +337,282 @@ pub(super) fn evaluate_abyssal_bones(
                     continue;
                 }
 
-                let (p3_est, echoes_est, avg_hit_val, gain_note, risk_penalty, risk_note) = if is_full
-                {
-                    // Full-item Abyssal Bone: average unveil over EACH removable mod index with
-                    // THAT removed mod's group and `added_tags` removed!
-                    let mut rem_indices: [usize; 8] = [0; 8];
-                    let mut rem_len = 0usize;
-                    for m in &item.explicit_mods {
-                        if !m.is_fractured
-                            && necro.map(|s| m.slot == s.target_slot()).unwrap_or(true)
-                            && rem_len < rem_indices.len()
-                        {
-                            rem_indices[rem_len] = m.index;
-                            rem_len += 1;
-                        }
-                    }
-                    if rem_len == 0 {
-                        continue;
-                    }
-                    let p_rem = 1.0 / (rem_len as f64);
-                    let mut p3_mid = 0.0f64;
-                    let mut p3_lo = 0.0f64;
-                    let mut p3_hi = 0.0f64;
-                    let mut ec_mid = 0.0f64;
-                    let mut ec_lo = 0.0f64;
-                    let mut ec_hi = 0.0f64;
-                    let mut hit_val_weighted = 0.0f64;
-                    let mut hit_prob_sum = 0.0f64;
-                    let mut prov = WeightProvenance::Deterministic;
-                    let mut sample_note = String::new();
-                    let mut rem_val_sum = 0.0f64;
-
-                    for (step_idx, &rem_idx) in rem_indices[..rem_len].iter().enumerate() {
-                        let rem_mod = &item.explicit_mods[rem_idx];
-                        rem_val_sum += existing_values.get(rem_idx).copied().unwrap_or(0.0);
-                        let mut pg_len = 0usize;
-                        for (i, m) in item.explicit_mods.iter().enumerate() {
-                            if i != rem_idx
-                                && !m.group.is_empty()
-                                && pg_len < post_groups_stack.len()
+                let (p3_est, echoes_est, avg_hit_val, gain_note, risk_penalty, risk_note) =
+                    if is_full {
+                        // Full-item Abyssal Bone: average unveil over EACH removable mod index with
+                        // THAT removed mod's group and `added_tags` removed!
+                        let mut rem_indices: [usize; 8] = [0; 8];
+                        let mut rem_len = 0usize;
+                        for m in &item.explicit_mods {
+                            if !m.is_fractured
+                                && necro.map(|s| m.slot == s.target_slot()).unwrap_or(true)
+                                && rem_len < rem_indices.len()
                             {
-                                post_groups_stack[pg_len] = m.group.as_str();
-                                pg_len += 1;
+                                rem_indices[rem_len] = m.index;
+                                rem_len += 1;
                             }
                         }
-                        let post_groups = &post_groups_stack[..pg_len];
-                        let unveil_slots = match rem_mod.slot {
-                            AffixSlot::Prefix => [AffixSlot::Prefix],
-                            AffixSlot::Suffix => [AffixSlot::Suffix],
-                            _ => [AffixSlot::Prefix],
-                        };
+                        if rem_len == 0 {
+                            continue;
+                        }
+                        let p_rem = 1.0 / (rem_len as f64);
+                        let mut p3_mid = 0.0f64;
+                        let mut p3_lo = 0.0f64;
+                        let mut p3_hi = 0.0f64;
+                        let mut ec_mid = 0.0f64;
+                        let mut ec_lo = 0.0f64;
+                        let mut ec_hi = 0.0f64;
+                        let mut hit_val_weighted = 0.0f64;
+                        let mut hit_prob_sum = 0.0f64;
+                        let mut prov = WeightProvenance::Deterministic;
+                        let mut sample_note = String::new();
+                        let mut rem_val_sum = 0.0f64;
 
-                        let (p_i, val_i, note_i) = if rem_mod.added_tags.is_empty() {
-                            filter_prepared_excluding_into(
-                                active_bone_pool.iter().copied(),
-                                post_groups,
-                                &unveil_slots,
-                                floor,
-                                true,
-                                &mut filt_buf,
-                            );
-                            let (pi, vi) = bone_unveil_prob_and_hit_val_prepared_scratch(
-                                &filt_buf,
-                                &mut bone_scratch,
-                            );
-                            let n = if step_idx == 0 {
-                                Some(format_targets_note_prepared(&filt_buf))
-                            } else {
-                                None
-                            };
-                            (pi, vi, n)
-                        } else {
-                            let prep = post_removal_bone_mods[rem_idx].as_deref().unwrap_or(&[]);
-                            if let Some(l) = lord {
-                                lord_post_refs.clear();
-                                for pm in prep.iter() {
-                                    if mod_matches_abyssal_lord_with_pool(
-                                        pm.em.mod_entry,
-                                        l,
-                                        Some(pool),
-                                    ) {
-                                        lord_post_refs.push(pm);
-                                    }
+                        for (step_idx, &rem_idx) in rem_indices[..rem_len].iter().enumerate() {
+                            let rem_mod = &item.explicit_mods[rem_idx];
+                            rem_val_sum += existing_values.get(rem_idx).copied().unwrap_or(0.0);
+                            let mut pg_len = 0usize;
+                            for (i, m) in item.explicit_mods.iter().enumerate() {
+                                if i != rem_idx
+                                    && !m.group.is_empty()
+                                    && pg_len < post_groups_stack.len()
+                                {
+                                    post_groups_stack[pg_len] = m.group.as_str();
+                                    pg_len += 1;
                                 }
-                                filter_prepared_excluding_into(
-                                    lord_post_refs.iter().copied(),
-                                    post_groups,
-                                    &unveil_slots,
-                                    floor,
-                                    true,
-                                    &mut filt_buf,
-                                );
-                            } else {
-                                filter_prepared_excluding_into(
-                                    prep,
-                                    post_groups,
-                                    &unveil_slots,
-                                    floor,
-                                    true,
-                                    &mut filt_buf,
-                                );
                             }
-                            let (pi, vi) = bone_unveil_prob_and_hit_val_prepared_scratch(
-                                &filt_buf,
-                                &mut bone_scratch,
-                            );
-                            let n = if step_idx == 0 {
-                                Some(format_targets_note_prepared(&filt_buf))
-                            } else {
-                                None
+                            let post_groups = &post_groups_stack[..pg_len];
+                            let unveil_slots = match rem_mod.slot {
+                                AffixSlot::Prefix => [AffixSlot::Prefix],
+                                AffixSlot::Suffix => [AffixSlot::Suffix],
+                                _ => [AffixSlot::Prefix],
                             };
-                            (pi, vi, n)
-                        };
 
-                        p3_mid += p_rem * p_i.mid;
-                        p3_lo += p_rem * p_i.low;
-                        p3_hi += p_rem * p_i.high;
-                        ec_mid += p_rem * abyssal_echoes_single_target_prob(p_i.mid);
-                        ec_lo += p_rem * abyssal_echoes_single_target_prob(p_i.low);
-                        ec_hi += p_rem * abyssal_echoes_single_target_prob(p_i.high);
-                        hit_val_weighted += p_rem * p_i.mid * val_i;
-                        hit_prob_sum += p_rem * p_i.mid;
-                        prov = prov.combine(p_i.provenance);
-                        if let Some(n) = note_i {
-                            sample_note = n;
+                            let (p_i, val_i, note_i) = if rem_mod.added_tags.is_empty() {
+                                filter_prepared_excluding_into(
+                                    active_bone_pool.iter().copied(),
+                                    post_groups,
+                                    &unveil_slots,
+                                    floor,
+                                    true,
+                                    &mut filt_buf,
+                                );
+                                let (pi, vi) = bone_unveil_prob_and_hit_val_prepared_scratch(
+                                    &filt_buf,
+                                    &mut bone_scratch,
+                                );
+                                let n = if step_idx == 0 {
+                                    Some(format_targets_note_prepared(&filt_buf))
+                                } else {
+                                    None
+                                };
+                                (pi, vi, n)
+                            } else {
+                                let prep =
+                                    post_removal_bone_mods[rem_idx].as_deref().unwrap_or(&[]);
+                                if let Some(l) = lord {
+                                    lord_post_refs.clear();
+                                    for pm in prep.iter() {
+                                        if mod_matches_abyssal_lord_with_pool(
+                                            pm.em.mod_entry,
+                                            l,
+                                            Some(pool),
+                                        ) {
+                                            lord_post_refs.push(pm);
+                                        }
+                                    }
+                                    filter_prepared_excluding_into(
+                                        lord_post_refs.iter().copied(),
+                                        post_groups,
+                                        &unveil_slots,
+                                        floor,
+                                        true,
+                                        &mut filt_buf,
+                                    );
+                                } else {
+                                    filter_prepared_excluding_into(
+                                        prep,
+                                        post_groups,
+                                        &unveil_slots,
+                                        floor,
+                                        true,
+                                        &mut filt_buf,
+                                    );
+                                }
+                                let (pi, vi) = bone_unveil_prob_and_hit_val_prepared_scratch(
+                                    &filt_buf,
+                                    &mut bone_scratch,
+                                );
+                                let n = if step_idx == 0 {
+                                    Some(format_targets_note_prepared(&filt_buf))
+                                } else {
+                                    None
+                                };
+                                (pi, vi, n)
+                            };
+
+                            p3_mid += p_rem * p_i.mid;
+                            p3_lo += p_rem * p_i.low;
+                            p3_hi += p_rem * p_i.high;
+                            ec_mid += p_rem * abyssal_echoes_single_target_prob(p_i.mid);
+                            ec_lo += p_rem * abyssal_echoes_single_target_prob(p_i.low);
+                            ec_hi += p_rem * abyssal_echoes_single_target_prob(p_i.high);
+                            hit_val_weighted += p_rem * p_i.mid * val_i;
+                            hit_prob_sum += p_rem * p_i.mid;
+                            prov = prov.combine(p_i.provenance);
+                            if let Some(n) = note_i {
+                                sample_note = n;
+                            }
                         }
-                    }
 
-                    let p3_m = clamp_prob(p3_mid);
-                    let ec_m = clamp_prob(ec_mid);
-                    let avg_rem_v = rem_val_sum / (rem_len as f64);
-                    let avg_hit = if hit_prob_sum > 0.0 {
-                        hit_val_weighted / hit_prob_sum
-                    } else {
-                        0.0
-                    };
-                    (
-                        ProbabilityEstimate {
-                            mid: p3_m,
-                            low: clamp_prob(p3_lo).min(p3_m),
-                            high: clamp_prob(p3_hi).max(p3_m),
-                            provenance: prov,
-                        },
-                        ProbabilityEstimate {
-                            mid: ec_m,
-                            low: clamp_prob(ec_lo).min(ec_m),
-                            high: clamp_prob(ec_hi).max(ec_m),
-                            provenance: prov,
-                        },
-                        avg_hit,
-                        sample_note,
-                        avg_rem_v * 0.75,
-                        format!(
-                            "⚠ Full item: removes 1 random {}",
-                            necro.map_or("mod", |s| s.target_slot().short_label())
-                        ),
-                    )
-                } else {
-                    let allowed_slots = match necro {
-                        Some(SideOmen::Sinistral) => vec![AffixSlot::Prefix],
-                        Some(SideOmen::Dextral) => vec![AffixSlot::Suffix],
-                        None => open_affix_slots(item),
-                    };
-                    if allowed_slots.is_empty() {
-                        continue;
-                    }
-
-                    let (p3_e, ec_e, avg_v, note) = if allowed_slots.len() == 2 {
-                        let filt_p = filter_prepared_refs_for_roll(
-                            &active_bone_pool,
-                            existing_groups,
-                            &[AffixSlot::Prefix],
-                            floor,
-                            true,
-                        );
-                        let filt_s = filter_prepared_refs_for_roll(
-                            &active_bone_pool,
-                            existing_groups,
-                            &[AffixSlot::Suffix],
-                            floor,
-                            true,
-                        );
-                        let (p_p, val_p) = bone_unveil_prob_and_hit_val_prepared_scratch(
-                            &filt_p,
-                            &mut bone_scratch,
-                        );
-                        let (p_s, val_s) = bone_unveil_prob_and_hit_val_prepared_scratch(
-                            &filt_s,
-                            &mut bone_scratch,
-                        );
-                        let (w_p, w_s) = match (filt_p.is_empty(), filt_s.is_empty()) {
-                            (false, false) => (0.5, 0.5),
-                            (false, true) => (1.0, 0.0),
-                            (true, false) => (0.0, 1.0),
-                            (true, true) => continue,
-                        };
-                        let prov = p_p.provenance.combine(p_s.provenance);
-                        let p3_m = clamp_prob(w_p * p_p.mid + w_s * p_s.mid);
-                        let p3_mix = ProbabilityEstimate {
-                            mid: p3_m,
-                            low: clamp_prob(w_p * p_p.low + w_s * p_s.low).min(p3_m),
-                            high: clamp_prob(w_p * p_p.high + w_s * p_s.high).max(p3_m),
-                            provenance: prov,
-                        };
-                        let ec_m = clamp_prob(
-                            w_p * abyssal_echoes_single_target_prob(p_p.mid)
-                                + w_s * abyssal_echoes_single_target_prob(p_s.mid),
-                        );
-                        let echoes_mix = ProbabilityEstimate {
-                            mid: ec_m,
-                            low: clamp_prob(
-                                w_p * abyssal_echoes_single_target_prob(p_p.low)
-                                    + w_s * abyssal_echoes_single_target_prob(p_s.low),
-                            )
-                            .min(ec_m),
-                            high: clamp_prob(
-                                w_p * abyssal_echoes_single_target_prob(p_p.high)
-                                    + w_s * abyssal_echoes_single_target_prob(p_s.high),
-                            )
-                            .max(ec_m),
-                            provenance: prov,
-                        };
-                        let hit_w_p = w_p * p_p.mid;
-                        let hit_w_s = w_s * p_s.mid;
-                        let hit_w_tot = hit_w_p + hit_w_s;
-                        let avg_val = if hit_w_tot > 0.0 {
-                            (hit_w_p * val_p + hit_w_s * val_s) / hit_w_tot
+                        let p3_m = clamp_prob(p3_mid);
+                        let ec_m = clamp_prob(ec_mid);
+                        let avg_rem_v = rem_val_sum / (rem_len as f64);
+                        let avg_hit = if hit_prob_sum > 0.0 {
+                            hit_val_weighted / hit_prob_sum
                         } else {
                             0.0
                         };
-                        let mut combined_for_note = filt_p;
-                        combined_for_note.extend(filt_s);
                         (
-                            p3_mix,
-                            echoes_mix,
-                            avg_val,
-                            format_targets_note_prepared(&combined_for_note),
+                            ProbabilityEstimate {
+                                mid: p3_m,
+                                low: clamp_prob(p3_lo).min(p3_m),
+                                high: clamp_prob(p3_hi).max(p3_m),
+                                provenance: prov,
+                            },
+                            ProbabilityEstimate {
+                                mid: ec_m,
+                                low: clamp_prob(ec_lo).min(ec_m),
+                                high: clamp_prob(ec_hi).max(ec_m),
+                                provenance: prov,
+                            },
+                            avg_hit,
+                            sample_note,
+                            avg_rem_v * 0.75,
+                            format!(
+                                "⚠ Full item: removes 1 random {}",
+                                necro.map_or("mod", |s| s.target_slot().short_label())
+                            ),
                         )
                     } else {
-                        let filtered = filter_prepared_refs_for_roll(
-                            &active_bone_pool,
-                            existing_groups,
-                            &allowed_slots,
-                            floor,
-                            true,
-                        );
-                        let (p3_single, avg_val) = bone_unveil_prob_and_hit_val_prepared_scratch(
-                            &filtered,
-                            &mut bone_scratch,
-                        );
-                        let echoes_single = ProbabilityEstimate {
-                            mid: abyssal_echoes_single_target_prob(p3_single.mid),
-                            low: abyssal_echoes_single_target_prob(p3_single.low),
-                            high: abyssal_echoes_single_target_prob(p3_single.high),
-                            provenance: p3_single.provenance,
+                        let allowed_slots = match necro {
+                            Some(SideOmen::Sinistral) => vec![AffixSlot::Prefix],
+                            Some(SideOmen::Dextral) => vec![AffixSlot::Suffix],
+                            None => open_affix_slots(item),
+                        };
+                        if allowed_slots.is_empty() {
+                            continue;
+                        }
+
+                        let (p3_e, ec_e, avg_v, note) = if allowed_slots.len() == 2 {
+                            let filt_p = filter_prepared_refs_for_roll(
+                                &active_bone_pool,
+                                existing_groups,
+                                &[AffixSlot::Prefix],
+                                floor,
+                                true,
+                            );
+                            let filt_s = filter_prepared_refs_for_roll(
+                                &active_bone_pool,
+                                existing_groups,
+                                &[AffixSlot::Suffix],
+                                floor,
+                                true,
+                            );
+                            let (p_p, val_p) = bone_unveil_prob_and_hit_val_prepared_scratch(
+                                &filt_p,
+                                &mut bone_scratch,
+                            );
+                            let (p_s, val_s) = bone_unveil_prob_and_hit_val_prepared_scratch(
+                                &filt_s,
+                                &mut bone_scratch,
+                            );
+                            let (w_p, w_s) = match (filt_p.is_empty(), filt_s.is_empty()) {
+                                (false, false) => (0.5, 0.5),
+                                (false, true) => (1.0, 0.0),
+                                (true, false) => (0.0, 1.0),
+                                (true, true) => continue,
+                            };
+                            let prov = p_p.provenance.combine(p_s.provenance);
+                            let p3_m = clamp_prob(w_p * p_p.mid + w_s * p_s.mid);
+                            let p3_mix = ProbabilityEstimate {
+                                mid: p3_m,
+                                low: clamp_prob(w_p * p_p.low + w_s * p_s.low).min(p3_m),
+                                high: clamp_prob(w_p * p_p.high + w_s * p_s.high).max(p3_m),
+                                provenance: prov,
+                            };
+                            let ec_m = clamp_prob(
+                                w_p * abyssal_echoes_single_target_prob(p_p.mid)
+                                    + w_s * abyssal_echoes_single_target_prob(p_s.mid),
+                            );
+                            let echoes_mix = ProbabilityEstimate {
+                                mid: ec_m,
+                                low: clamp_prob(
+                                    w_p * abyssal_echoes_single_target_prob(p_p.low)
+                                        + w_s * abyssal_echoes_single_target_prob(p_s.low),
+                                )
+                                .min(ec_m),
+                                high: clamp_prob(
+                                    w_p * abyssal_echoes_single_target_prob(p_p.high)
+                                        + w_s * abyssal_echoes_single_target_prob(p_s.high),
+                                )
+                                .max(ec_m),
+                                provenance: prov,
+                            };
+                            let hit_w_p = w_p * p_p.mid;
+                            let hit_w_s = w_s * p_s.mid;
+                            let hit_w_tot = hit_w_p + hit_w_s;
+                            let avg_val = if hit_w_tot > 0.0 {
+                                (hit_w_p * val_p + hit_w_s * val_s) / hit_w_tot
+                            } else {
+                                0.0
+                            };
+                            let mut combined_for_note = filt_p;
+                            combined_for_note.extend(filt_s);
+                            (
+                                p3_mix,
+                                echoes_mix,
+                                avg_val,
+                                format_targets_note_prepared(&combined_for_note),
+                            )
+                        } else {
+                            let filtered = filter_prepared_refs_for_roll(
+                                &active_bone_pool,
+                                existing_groups,
+                                &allowed_slots,
+                                floor,
+                                true,
+                            );
+                            let (p3_single, avg_val) =
+                                bone_unveil_prob_and_hit_val_prepared_scratch(
+                                    &filtered,
+                                    &mut bone_scratch,
+                                );
+                            let echoes_single = ProbabilityEstimate {
+                                mid: abyssal_echoes_single_target_prob(p3_single.mid),
+                                low: abyssal_echoes_single_target_prob(p3_single.low),
+                                high: abyssal_echoes_single_target_prob(p3_single.high),
+                                provenance: p3_single.provenance,
+                            };
+                            (
+                                p3_single,
+                                echoes_single,
+                                avg_val,
+                                format_targets_note_prepared(&filtered),
+                            )
                         };
                         (
-                            p3_single,
-                            echoes_single,
-                            avg_val,
-                            format_targets_note_prepared(&filtered),
+                            p3_e,
+                            ec_e,
+                            avg_v,
+                            note,
+                            0.0,
+                            format!(
+                                "✓ Safe: unveils 3 choices on open {}",
+                                slot_list_label(&allowed_slots)
+                            ),
                         )
                     };
-                    (
-                        p3_e,
-                        ec_e,
-                        avg_v,
-                        note,
-                        0.0,
-                        format!(
-                            "✓ Safe: unveils 3 choices on open {}",
-                            slot_list_label(&allowed_slots)
-                        ),
-                    )
-                };
 
                 if p3_est.mid <= 0.0 {
                     continue;
@@ -678,8 +680,9 @@ pub(super) fn abyssal_bone_noun_for_type(item_type: &str) -> Option<&'static str
         "Ring" | "Amulet" | "Belt" => Some("Collarbone"),
         "Wand" | "Staff" | "Sceptre" | "Bow" | "Crossbow" | "Quiver" | "One Hand Sword"
         | "Two Hand Sword" | "One Hand Axe" | "Two Hand Axe" | "One Hand Mace"
-        | "Two Hand Mace" | "Quarterstaff" | "Spear" | "Dagger" | "Claw" | "Flail"
-        | "Talisman" => Some("Jawbone"),
+        | "Two Hand Mace" | "Quarterstaff" | "Spear" | "Dagger" | "Claw" | "Flail" | "Talisman" => {
+            Some("Jawbone")
+        }
         _ => None,
     }
 }

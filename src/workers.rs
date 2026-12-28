@@ -609,8 +609,7 @@ struct MapPollerStateKey {
 
 impl MapPollerStateKey {
     fn from_session(ms: &DaemonMapSession, now: u64) -> Self {
-        let (in_map, active_zone, maps_completed, deaths, drops_logged) =
-            ms.tracker.state_key(now);
+        let (in_map, active_zone, maps_completed, deaths, drops_logged) = ms.tracker.state_key(now);
         Self {
             in_map,
             active_zone: active_zone.to_string(),
@@ -624,8 +623,7 @@ impl MapPollerStateKey {
     }
 
     fn matches(&self, ms: &DaemonMapSession, now: u64) -> bool {
-        let (in_map, active_zone, maps_completed, deaths, drops_logged) =
-            ms.tracker.state_key(now);
+        let (in_map, active_zone, maps_completed, deaths, drops_logged) = ms.tracker.state_key(now);
         self.in_map == in_map
             && self.active_zone == active_zone
             && self.maps_completed == maps_completed
@@ -692,8 +690,7 @@ pub(crate) fn spawn_map_session_poller(
                 let cur_econ_key = price_svc
                     .cached_snapshot(&cur_eff)
                     .map(|s| (cur_eff, s.fetched_epoch));
-                let should_sync_econ =
-                    cur_econ_key.is_some() && cur_econ_key != synced_econ_key;
+                let should_sync_econ = cur_econ_key.is_some() && cur_econ_key != synced_econ_key;
                 // Always probe engine periodically (every 30s) so PoB build league switches are
                 // detected even without config.toml edits, and whenever economy refreshed or config changed.
                 let probed_engine = cfg_changed || should_sync_econ || periodic_probe;
@@ -760,8 +757,7 @@ pub(crate) fn spawn_map_session_poller(
                     let changed = last_state_key
                         .as_ref()
                         .is_none_or(|prev| !prev.matches(&ms, now));
-                    let periodic_in_map =
-                        in_map && now.saturating_sub(last_broadcast_epoch) >= 5;
+                    let periodic_in_map = in_map && now.saturating_sub(last_broadcast_epoch) >= 5;
                     if changed || periodic_in_map {
                         last_state_key = Some(MapPollerStateKey::from_session(&ms, now));
                         let snap = ms.tracker.snapshot(now);
@@ -955,7 +951,10 @@ pub(crate) fn spawn_craft_worker(
                         candidate_raw,
                         slot,
                     } => {
-                        if latest_report.as_ref().is_none_or(|(g, _, _)| generation >= *g) {
+                        if latest_report
+                            .as_ref()
+                            .is_none_or(|(g, _, _)| generation >= *g)
+                        {
                             latest_report = Some((generation, candidate_raw, slot));
                         }
                     }
@@ -965,7 +964,10 @@ pub(crate) fn spawn_craft_worker(
                         live_price,
                         sell_threshold_ex,
                     } => {
-                        if latest_screen.as_ref().is_none_or(|(g, ..)| generation >= *g) {
+                        if latest_screen
+                            .as_ref()
+                            .is_none_or(|(g, ..)| generation >= *g)
+                        {
                             latest_screen =
                                 Some((generation, candidate_raw, live_price, sell_threshold_ex));
                         }
@@ -988,7 +990,10 @@ pub(crate) fn spawn_craft_worker(
                         virtual_raw,
                         slot,
                     } => {
-                        if latest_bench.as_ref().is_none_or(|(g, _, _)| generation >= *g) {
+                        if latest_bench
+                            .as_ref()
+                            .is_none_or(|(g, _, _)| generation >= *g)
+                        {
                             latest_bench = Some((generation, virtual_raw, slot));
                         }
                     }
@@ -1020,12 +1025,13 @@ pub(crate) fn spawn_craft_worker(
                             let mut targets: Vec<String> = Vec::new();
                             if let Some(gp) = eng.current_guide_progress()
                                 && !slot.is_empty()
-                                && let Some(list) = gp.slot_target_affixes.get(&slot).or_else(|| {
-                                    gp.slot_target_affixes
-                                        .iter()
-                                        .find(|(k, _)| k.eq_ignore_ascii_case(&slot))
-                                        .map(|(_, v)| v)
-                                })
+                                && let Some(list) =
+                                    gp.slot_target_affixes.get(&slot).or_else(|| {
+                                        gp.slot_target_affixes
+                                            .iter()
+                                            .find(|(k, _)| k.eq_ignore_ascii_case(&slot))
+                                            .map(|(_, v)| v)
+                                    })
                             {
                                 targets.extend(list.iter().cloned());
                             }
@@ -1173,8 +1179,7 @@ pub(crate) fn spawn_craft_worker(
                         let Some(pool) = pool_opt else {
                             return;
                         };
-                        let item =
-                            crate::craft::CraftItemState::parse(&candidate_raw, Some(&pool));
+                        let item = crate::craft::CraftItemState::parse(&candidate_raw, Some(&pool));
                         if !item.is_craftable() || item.ilvl < 65 || item.unidentified {
                             return;
                         }
@@ -1225,8 +1230,10 @@ pub(crate) fn spawn_craft_worker(
                         // BEFORE flashing Summary!
                         let needs_trade_verify = profit_rep.moves.iter().take(2).any(|m| {
                             m.verify_probe.is_some()
-                                && (m.verification == crate::craft::ProfitVerificationState::SuspiciousOod
-                                    || (m.verification == crate::craft::ProfitVerificationState::MlEstimate
+                                && (m.verification
+                                    == crate::craft::ProfitVerificationState::SuspiciousOod
+                                    || (m.verification
+                                        == crate::craft::ProfitVerificationState::MlEstimate
                                         && m.net_profit_ex >= min_profit_ex
                                         && m.profit_prob >= 0.45))
                         });
@@ -1315,14 +1322,12 @@ pub(crate) fn spawn_craft_worker(
                             );
                             w.state.clone()
                         };
-                        wallet_snap.budget_ex =
-                            budget_ex.filter(|b| b.is_finite() && *b > 0.0);
+                        wallet_snap.budget_ex = budget_ex.filter(|b| b.is_finite() && *b > 0.0);
                         if mode == crate::craft::SolveMode::SsfOwnedOnly {
                             wallet_snap.mode = crate::craft::BudgetMode::SsfOwnedOnly;
                         }
 
-                        let item =
-                            crate::craft::CraftItemState::parse(&candidate_raw, Some(&pool));
+                        let item = crate::craft::CraftItemState::parse(&candidate_raw, Some(&pool));
                         // Estimate realistic starting-base replacement cost so the MDP never
                         // recommends throwing away an expensive or already-Fractured base for 5 Ex!
                         let cached_base_ex = price_svc
@@ -1402,12 +1407,11 @@ pub(crate) fn spawn_craft_worker(
                             .or_else(|| cmp.slots.first())
                         {
                             let d = &ev.deltas;
-                            let dps_pct =
-                                if ev.skills.len() > 1 && d.rotation_old_dps > 0.0 {
-                                    d.rotation_dps_pct
-                                } else {
-                                    d.dps_pct
-                                };
+                            let dps_pct = if ev.skills.len() > 1 && d.rotation_old_dps > 0.0 {
+                                d.rotation_dps_pct
+                            } else {
+                                d.dps_pct
+                            };
                             let ehp_pct = d.ehp_pct;
                             let max_hit_delta = d.new_worst_max_hit - d.old_worst_max_hit;
                             let summary = if !ev.blockers.is_empty() {
@@ -1428,15 +1432,17 @@ pub(crate) fn spawn_craft_worker(
                                 dps_pct: 0.0,
                                 ehp_pct: 0.0,
                                 max_hit_delta: 0.0,
-                                summary: cmp
-                                    .error
-                                    .unwrap_or_else(|| "Could not compare virtual item in PoB 2.".to_string()),
+                                summary: cmp.error.unwrap_or_else(|| {
+                                    "Could not compare virtual item in PoB 2.".to_string()
+                                }),
                             });
                         }
                     }));
                     if let Err(payload) = run {
                         let msg = panic_payload_message(payload.as_ref());
-                        eprintln!("Error: craft-worker panicked on bench PoB gen {bench_gen}: {msg}");
+                        eprintln!(
+                            "Error: craft-worker panicked on bench PoB gen {bench_gen}: {msg}"
+                        );
                         if rt.gens.bench_pob.is_current(bench_gen) {
                             rt.ui.send(UiEvent::BenchPobDeltaReady {
                                 generation: bench_gen,

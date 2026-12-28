@@ -35,9 +35,8 @@ use crate::ui::assets::{
 use crate::ui::build_drawer::BuildDoctorUiState;
 use crate::ui::craft_tab::CraftUiState;
 use crate::ui::format::{
-    diff_eval_vs_baseline, is_sell_callout_threshold, item_display_name, sell_decision_of,
-    VisualDecision,
-    slots_compatible,
+    VisualDecision, diff_eval_vs_baseline, is_sell_callout_threshold, item_display_name,
+    sell_decision_of, slots_compatible,
 };
 use crate::ui::maps_drawer::{MapsDrawerHandles, MapsDrawerUiState};
 use crate::ui::scaling::{
@@ -78,10 +77,16 @@ use window::{
 
 #[derive(Debug, Clone)]
 pub enum UiAction {
-    Equip { item_text: String, slot: String },
+    Equip {
+        item_text: String,
+        slot: String,
+    },
     SyncNow,
     SetAnchor(String),
-    SetPosition { x: i32, y: i32 },
+    SetPosition {
+        x: i32,
+        y: i32,
+    },
     SetScale(f64),
     SetGuideStage {
         index: Option<usize>,
@@ -367,11 +372,13 @@ impl UiState {
             .as_ref()
             .map(|p| p.divine_ex_rate)
             .filter(|r| r.is_finite() && *r > 1.0)
-            .unwrap_or(if self.last_divine_ex_rate.is_finite() && self.last_divine_ex_rate > 1.0 {
-                self.last_divine_ex_rate
-            } else {
-                100.0
-            })
+            .unwrap_or(
+                if self.last_divine_ex_rate.is_finite() && self.last_divine_ex_rate > 1.0 {
+                    self.last_divine_ex_rate
+                } else {
+                    100.0
+                },
+            )
     }
 
     fn active_slot_name(&self) -> String {
@@ -1161,12 +1168,13 @@ impl OverlayUi {
                 let state_rc = state_w.upgrade()?;
                 let st = state_rc.try_borrow().ok()?;
                 let res = st.current_result.as_ref()?;
-                let active_dec = if !res.price_only && res.waystone.is_none() && !res.slots.is_empty() {
-                    let idx = st.selected_slot.min(res.slots.len() - 1);
-                    sell_decision_of(&res.slots[idx])
-                } else {
-                    None
-                };
+                let active_dec =
+                    if !res.price_only && res.waystone.is_none() && !res.slots.is_empty() {
+                        let idx = st.selected_slot.min(res.slots.len() - 1);
+                        sell_decision_of(&res.slots[idx])
+                    } else {
+                        None
+                    };
                 let thresh = res.sell_threshold_ex.unwrap_or(30.0);
                 let is_sell = res.price.as_ref().is_some_and(|p| {
                     is_sell_callout_threshold(res.price_only, active_dec, p, thresh)
@@ -1313,8 +1321,14 @@ impl OverlayUi {
                             if wh > 0 { wh } else { 320 }
                         };
                         let (nx, ny) = scaling::compute_layer_drag_position(
-                            drag_model, origin_u.get(), (cur_x, cur_y), off_x, off_y,
-                            w, h, st.mon_metrics,
+                            drag_model,
+                            origin_u.get(),
+                            (cur_x, cur_y),
+                            off_x,
+                            off_y,
+                            w,
+                            h,
+                            st.mon_metrics,
                         );
                         let need_detach = !det_u.get();
                         if !need_detach && (nx, ny) == (cur_x, cur_y) {
@@ -1381,8 +1395,8 @@ impl OverlayUi {
                             && st.ui_cfg.pos_x.is_some()
                             && st.ui_cfg.pos_y.is_some();
                         let pos = valid_move.then(|| st.hud_origin.get());
-                        let tip_ctx = valid_move
-                            .then(|| (st.ui_cfg.clone(), st.eff_scale, st.mon_metrics));
+                        let tip_ctx =
+                            valid_move.then(|| (st.ui_cfg.clone(), st.eff_scale, st.mon_metrics));
                         (
                             st.tips.clone(),
                             st.drag_grip.clone(),

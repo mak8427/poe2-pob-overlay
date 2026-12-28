@@ -383,7 +383,9 @@ pub fn filter_homogenising_pool_with_pool<'a>(
         .filter(|m| {
             let mut has_match = |ts: &str| {
                 existing_mod_tags.contains(ts)
-                    || existing_mod_tags.iter().any(|et| et.eq_ignore_ascii_case(ts))
+                    || existing_mod_tags
+                        .iter()
+                        .any(|et| et.eq_ignore_ascii_case(ts))
             };
             match pool {
                 Some(p) => p.mod_tags_iter(m).any(&mut has_match),
@@ -599,14 +601,18 @@ pub fn validate_action(
                 return ActionLegality::illegal("Requires a Magic item");
             }
             if state.open_prefixes == 0 && state.open_suffixes == 0 {
-                return ActionLegality::illegal("Blocked: Magic item already has both Prefix and Suffix");
+                return ActionLegality::illegal(
+                    "Blocked: Magic item already has both Prefix and Suffix",
+                );
             }
             ActionLegality::ok()
         }
 
         CraftAction::Alchemy => {
             if is_flask_or_charm(state) {
-                return ActionLegality::illegal("Blocked: Alchemy cannot be used on Flasks or Charms");
+                return ActionLegality::illegal(
+                    "Blocked: Alchemy cannot be used on Flasks or Charms",
+                );
             }
             if state.rarity != ItemRarity::Normal {
                 return ActionLegality::illegal("Requires a Normal item");
@@ -619,7 +625,9 @@ pub fn validate_action(
 
         CraftAction::Regal { orb, omens } => {
             if is_flask_or_charm(state) {
-                return ActionLegality::illegal("Blocked: Regal cannot be used on Flasks or Charms");
+                return ActionLegality::illegal(
+                    "Blocked: Regal cannot be used on Flasks or Charms",
+                );
             }
             if !matches!(
                 orb,
@@ -631,9 +639,7 @@ pub fn validate_action(
                 return ActionLegality::illegal("Requires a Magic item");
             }
             if state.rare_open_prefixes() == 0 && state.rare_open_suffixes() == 0 {
-                return ActionLegality::illegal(
-                    "Blocked: no open Rare affix slots after upgrade",
-                );
+                return ActionLegality::illegal("Blocked: no open Rare affix slots after upgrade");
             }
             if omens.legacy_homogenising_coronation && !config.allow_legacy_standard_omens {
                 return ActionLegality::illegal(
@@ -665,8 +671,12 @@ pub fn validate_action(
             };
             if open_on_target == 0 {
                 return ActionLegality::illegal(match omens.side {
-                    Some(SideOmen::Sinistral) => "Blocked: no open Prefix slot for Sinistral Exaltation",
-                    Some(SideOmen::Dextral) => "Blocked: no open Suffix slot for Dextral Exaltation",
+                    Some(SideOmen::Sinistral) => {
+                        "Blocked: no open Prefix slot for Sinistral Exaltation"
+                    }
+                    Some(SideOmen::Dextral) => {
+                        "Blocked: no open Suffix slot for Dextral Exaltation"
+                    }
                     None => "Blocked: no open affix slots",
                 });
             }
@@ -674,7 +684,10 @@ pub fn validate_action(
                 let accepts_catalysts = state.item_type.eq_ignore_ascii_case("Ring")
                     || state.item_type.eq_ignore_ascii_case("Amulet")
                     || state.catalyst_kind.is_some()
-                    || state.base_name.to_ascii_lowercase().contains("grasping mail")
+                    || state
+                        .base_name
+                        .to_ascii_lowercase()
+                        .contains("grasping mail")
                     || state
                         .implicit_lines
                         .iter()
@@ -714,7 +727,9 @@ pub fn validate_action(
                 None => state.non_fractured_count(None),
             };
             if removable == 0 {
-                return ActionLegality::illegal("Blocked: no removable non-fractured mod on that side");
+                return ActionLegality::illegal(
+                    "Blocked: no removable non-fractured mod on that side",
+                );
             }
             if omens.whittling && state.has_unrevealed_desecrated() {
                 return ActionLegality::illegal(
@@ -984,10 +999,7 @@ pub fn validate_action(
 /// - `whittling = true` ALONE removes the **lowest-iLvl** non-fractured mod (uniform on ties).
 /// - `whittling = true` + `erasure = Some(Sinistral)` removes the **lowest-iLvl** non-fractured Prefix!
 /// - `whittling = true` + `erasure = Some(Dextral)` removes the **lowest-iLvl** non-fractured Suffix!
-pub fn chaos_removal_distribution(
-    state: &CraftItemState,
-    omens: ChaosOmens,
-) -> Vec<(usize, f64)> {
+pub fn chaos_removal_distribution(state: &CraftItemState, omens: ChaosOmens) -> Vec<(usize, f64)> {
     let side_filter = omens.erasure.map(SideOmen::target_slot);
     if omens.whittling {
         let assess = match side_filter {
@@ -1102,12 +1114,7 @@ pub fn evaluate_fracturing_orb(state: &CraftItemState) -> FractureOutcome {
     if !state.is_craftable() {
         return FractureOutcome {
             eligible: false,
-            ineligible_reason: Some(
-                state
-                    .lock_reason()
-                    .unwrap_or("Item is locked")
-                    .to_string(),
-            ),
+            ineligible_reason: Some(state.lock_reason().unwrap_or("Item is locked").to_string()),
             total_explicit_mods: total,
             fracturable_mod_indices: Vec::new(),
             per_mod_probability: 0.0,
@@ -1209,10 +1216,7 @@ pub fn evaluate_fracturing_orb(state: &CraftItemState) -> FractureOutcome {
 
 /// Exact sequential 3-draw without-replacement probability (Plackett-Luce) of seeing
 /// at least one group in `target_indices` among the 3 unveil options of an Abyssal Bone.
-pub fn unveil_3_without_replacement_prob(
-    group_weights: &[f64],
-    target_indices: &[usize],
-) -> f64 {
+pub fn unveil_3_without_replacement_prob(group_weights: &[f64], target_indices: &[usize]) -> f64 {
     let n = group_weights.len();
     if n == 0 || target_indices.is_empty() {
         return 0.0;
@@ -1334,9 +1338,7 @@ pub fn abyssal_echoes_optimal_stopping(
     let n = group_weights.len().min(group_utilities.len());
     let valid: Vec<(f64, f64)> = (0..n)
         .filter(|&i| {
-            group_weights[i].is_finite()
-                && group_weights[i] > 0.0
-                && group_utilities[i].is_finite()
+            group_weights[i].is_finite() && group_weights[i] > 0.0 && group_utilities[i].is_finite()
         })
         .map(|i| (group_weights[i], group_utilities[i]))
         .collect();
@@ -1397,9 +1399,17 @@ pub fn abyssal_echoes_optimal_stopping(
     }
 
     EchoesOptimalStopping {
-        ev_without_echoes: if ev_without.is_finite() { ev_without } else { 0.0 },
+        ev_without_echoes: if ev_without.is_finite() {
+            ev_without
+        } else {
+            0.0
+        },
         ev_with_echoes: if ev_with.is_finite() { ev_with } else { 0.0 },
-        keep_threshold: if keep_threshold.is_finite() { keep_threshold } else { 0.0 },
+        keep_threshold: if keep_threshold.is_finite() {
+            keep_threshold
+        } else {
+            0.0
+        },
         reroll_prob: clamp_prob(reroll_prob),
     }
 }
@@ -1492,7 +1502,12 @@ Item Level: 82
         assert!(st.hybrid_ambiguous);
         let frac = evaluate_fracturing_orb(&st);
         assert!(!frac.eligible);
-        assert!(frac.ineligible_reason.as_deref().unwrap().contains("Alt+Ctrl+C"));
+        assert!(
+            frac.ineligible_reason
+                .as_deref()
+                .unwrap()
+                .contains("Alt+Ctrl+C")
+        );
         assert!(!validate_action(&st, &CraftAction::Fracture, RulesConfig::default()).legal);
     }
 
@@ -1504,10 +1519,22 @@ Item Level: 82
         );
         let act = CraftAction::Chaos {
             orb: CurrencyOrb::Chaos,
-            omens: ChaosOmens { whittling: true, erasure: None },
+            omens: ChaosOmens {
+                whittling: true,
+                erasure: None,
+            },
         };
         assert!(!validate_action(&unrev, &act, RulesConfig::default()).legal);
-        assert!(chaos_removal_distribution(&unrev, ChaosOmens { whittling: true, erasure: None }).is_empty());
+        assert!(
+            chaos_removal_distribution(
+                &unrev,
+                ChaosOmens {
+                    whittling: true,
+                    erasure: None
+                }
+            )
+            .is_empty()
+        );
 
         // Partial-iLvl item (one mod known iLv 40, one mod unknown iLv None) MUST NOT claim p=1.0!
         let mut partial = CraftItemState::parse(
@@ -1519,7 +1546,16 @@ Item Level: 82
         let assess = partial.whittling_target();
         assert!(assess.is_ambiguous);
         assert!(assess.summary.contains("Ambiguous"));
-        assert!(chaos_removal_distribution(&partial, ChaosOmens { whittling: true, erasure: None }).is_empty());
+        assert!(
+            chaos_removal_distribution(
+                &partial,
+                ChaosOmens {
+                    whittling: true,
+                    erasure: None
+                }
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -1538,36 +1574,80 @@ Item Level: 82
         );
         let cfg = RulesConfig::default();
         assert!(!validate_action(&flask, &CraftAction::Alchemy, cfg).legal);
-        assert!(!validate_action(&magic_charm, &CraftAction::Regal { orb: CurrencyOrb::Regal, omens: RegalOmens::default() }, cfg).legal);
-        assert!(!validate_action(&magic_charm, &CraftAction::Essence {
-            tier: EssenceTier::Greater,
-            essence_name: "Greater Essence of the Body".into(),
-            target_slot: AffixSlot::Prefix,
-            omens: EssenceOmens::default(),
-        }, cfg).legal);
-        assert!(!validate_action(&rare_jewel, &CraftAction::DesecrateApply {
-            bone: AbyssalBoneTier::Preserved,
-            omens: DesecrateApplyOmens::default(),
-        }, cfg).legal);
+        assert!(
+            !validate_action(
+                &magic_charm,
+                &CraftAction::Regal {
+                    orb: CurrencyOrb::Regal,
+                    omens: RegalOmens::default()
+                },
+                cfg
+            )
+            .legal
+        );
+        assert!(
+            !validate_action(
+                &magic_charm,
+                &CraftAction::Essence {
+                    tier: EssenceTier::Greater,
+                    essence_name: "Greater Essence of the Body".into(),
+                    target_slot: AffixSlot::Prefix,
+                    omens: EssenceOmens::default(),
+                },
+                cfg
+            )
+            .legal
+        );
+        assert!(
+            !validate_action(
+                &rare_jewel,
+                &CraftAction::DesecrateApply {
+                    bone: AbyssalBoneTier::Preserved,
+                    omens: DesecrateApplyOmens::default(),
+                },
+                cfg
+            )
+            .legal
+        );
 
         // Magic Tenebrous Ring (rare_max = 1P/5S) with 1 Prefix -> Prefix Essence MUST be illegal, Suffix Essence legal!
         let magic_tenebrous = CraftItemState::parse(
             "Item Class: Rings\nRarity: Magic\nTenebrous Ring\n--------\nItem Level: 82\n--------\n-2 Prefix Modifiers allowed (implicit)\n+2 Suffix Modifiers allowed (implicit)\n--------\n+90 to maximum Life\n",
             None,
         );
-        assert_eq!((magic_tenebrous.rare_max_prefixes, magic_tenebrous.rare_max_suffixes), (1, 5));
-        assert!(!validate_action(&magic_tenebrous, &CraftAction::Essence {
-            tier: EssenceTier::Greater,
-            essence_name: "Greater Essence of the Body".into(),
-            target_slot: AffixSlot::Prefix,
-            omens: EssenceOmens::default(),
-        }, cfg).legal);
-        assert!(validate_action(&magic_tenebrous, &CraftAction::Essence {
-            tier: EssenceTier::Greater,
-            essence_name: "Greater Essence of the Infinite".into(),
-            target_slot: AffixSlot::Suffix,
-            omens: EssenceOmens::default(),
-        }, cfg).legal);
+        assert_eq!(
+            (
+                magic_tenebrous.rare_max_prefixes,
+                magic_tenebrous.rare_max_suffixes
+            ),
+            (1, 5)
+        );
+        assert!(
+            !validate_action(
+                &magic_tenebrous,
+                &CraftAction::Essence {
+                    tier: EssenceTier::Greater,
+                    essence_name: "Greater Essence of the Body".into(),
+                    target_slot: AffixSlot::Prefix,
+                    omens: EssenceOmens::default(),
+                },
+                cfg
+            )
+            .legal
+        );
+        assert!(
+            validate_action(
+                &magic_tenebrous,
+                &CraftAction::Essence {
+                    tier: EssenceTier::Greater,
+                    essence_name: "Greater Essence of the Infinite".into(),
+                    target_slot: AffixSlot::Suffix,
+                    omens: EssenceOmens::default(),
+                },
+                cfg
+            )
+            .legal
+        );
 
         // Group collision check via validate_essence_with_pool
         let mut export = CraftPoolExport::default();
@@ -1605,7 +1685,16 @@ Item Level: 82
             mods: HashMap::new(),
             ..Default::default()
         };
-        assert!(!validate_essence_with_pool(&magic_with_life, &ess, EssenceOmens::default(), &pool, cfg).legal);
+        assert!(
+            !validate_essence_with_pool(
+                &magic_with_life,
+                &ess,
+                EssenceOmens::default(),
+                &pool,
+                cfg
+            )
+            .legal
+        );
     }
 
     #[test]
@@ -1649,20 +1738,50 @@ Item Level: 82
         assert_eq!(filter_homogenising_pool(&cands, &chaos_tags).len(), 2);
 
         // AbyssalLordOmen checks mod_tags & id fallback (ignoring weightKey default=0 order!)
-        let v_tag = mk_veiled_mod("AbyssModX", &["unveiled_mod", "ulaman_mod"], &["default"], &[0]);
-        let v_id = mk_veiled_mod("AbyssMod1HSwordAmanamuPrefix", &["damage"], &["sword", "default", "amanamu_mod"], &[1, 0, 1]);
-        let v_override = mk_veiled_mod("AbyssModTalismanUlamanSuffix", &["unveiled_mod", "kurgal_mod"], &["talisman", "default", "amanamu_mod"], &[1, 0, 1]);
+        let v_tag = mk_veiled_mod(
+            "AbyssModX",
+            &["unveiled_mod", "ulaman_mod"],
+            &["default"],
+            &[0],
+        );
+        let v_id = mk_veiled_mod(
+            "AbyssMod1HSwordAmanamuPrefix",
+            &["damage"],
+            &["sword", "default", "amanamu_mod"],
+            &[1, 0, 1],
+        );
+        let v_override = mk_veiled_mod(
+            "AbyssModTalismanUlamanSuffix",
+            &["unveiled_mod", "kurgal_mod"],
+            &["talisman", "default", "amanamu_mod"],
+            &[1, 0, 1],
+        );
         assert!(mod_matches_abyssal_lord(&v_tag, AbyssalLordOmen::Sovereign));
         assert!(!mod_matches_abyssal_lord(&v_tag, AbyssalLordOmen::Liege));
         assert!(mod_matches_abyssal_lord(&v_id, AbyssalLordOmen::Liege));
-        assert!(mod_matches_abyssal_lord(&v_override, AbyssalLordOmen::Blackblooded));
-        assert!(!mod_matches_abyssal_lord(&v_override, AbyssalLordOmen::Sovereign));
+        assert!(mod_matches_abyssal_lord(
+            &v_override,
+            AbyssalLordOmen::Blackblooded
+        ));
+        assert!(!mod_matches_abyssal_lord(
+            &v_override,
+            AbyssalLordOmen::Sovereign
+        ));
 
         // NaN / Inf safety
-        assert_eq!(unveil_3_without_replacement_prob(&[f64::NAN, f64::INFINITY, 1.0], &[2]), 1.0);
-        assert_eq!(unveil_3_without_replacement_prob(&[f64::NAN, f64::INFINITY], &[0]), 0.0);
+        assert_eq!(
+            unveil_3_without_replacement_prob(&[f64::NAN, f64::INFINITY, 1.0], &[2]),
+            1.0
+        );
+        assert_eq!(
+            unveil_3_without_replacement_prob(&[f64::NAN, f64::INFINITY], &[0]),
+            0.0
+        );
         assert_eq!(abyssal_echoes_single_target_prob(f64::NAN), 0.0);
-        let opt = abyssal_echoes_optimal_stopping(&[f64::NAN, 1.0, f64::INFINITY], &[10.0, 5.0, f64::NAN]);
+        let opt = abyssal_echoes_optimal_stopping(
+            &[f64::NAN, 1.0, f64::INFINITY],
+            &[10.0, 5.0, f64::NAN],
+        );
         assert!((opt.ev_without_echoes - 5.0).abs() < 1e-9);
     }
 
@@ -1690,7 +1809,10 @@ Item Level: 82
         // Sanity: unfracturing the Desecrated mod makes Omen of Light legal again!
         st.explicit_mods[0].is_fractured = false;
         assert!(validate_action(&st, &action, RulesConfig::default()).legal);
-        assert_eq!(annul_removal_distribution(&st, Some(AnnulOmen::Light)), vec![(0, 1.0)]);
+        assert_eq!(
+            annul_removal_distribution(&st, Some(AnnulOmen::Light)),
+            vec![(0, 1.0)]
+        );
     }
 
     #[test]
@@ -1713,22 +1835,39 @@ Item Level: 82
             "Item Class: Jewels\nRarity: Magic\nRuby\n--------\nItem Level: 80\n--------\n10% increased Armour\n",
             None,
         );
-        assert!(!validate_action(&magic_jewel, &CraftAction::Essence {
-            tier: EssenceTier::Greater,
-            essence_name: "Greater Essence of the Body".into(),
-            target_slot: AffixSlot::Prefix,
-            omens: EssenceOmens::default(),
-        }, cfg).legal);
+        assert!(
+            !validate_action(
+                &magic_jewel,
+                &CraftAction::Essence {
+                    tier: EssenceTier::Greater,
+                    essence_name: "Greater Essence of the Body".into(),
+                    target_slot: AffixSlot::Prefix,
+                    omens: EssenceOmens::default(),
+                },
+                cfg
+            )
+            .legal
+        );
 
         // 3. Grasping Mail accepts Catalysing Exaltation when Quality > 0
         let grasping = CraftItemState::parse(
             "Item Class: Body Armours\nRarity: Rare\nBreach Coat\nGrasping Mail\n--------\nQuality (Life Modifiers): +20%\n--------\nItem Level: 82\n--------\nCan roll Ring Modifiers (implicit)\nCatalysts can be applied to this item (implicit)\n--------\n+90 to maximum Life\n",
             None,
         );
-        assert!(validate_action(&grasping, &CraftAction::Exalt {
-            orb: CurrencyOrb::Exalted,
-            omens: ExaltOmens { catalysing: true, ..Default::default() },
-        }, cfg).legal);
+        assert!(
+            validate_action(
+                &grasping,
+                &CraftAction::Exalt {
+                    orb: CurrencyOrb::Exalted,
+                    omens: ExaltOmens {
+                        catalysing: true,
+                        ..Default::default()
+                    },
+                },
+                cfg
+            )
+            .legal
+        );
 
         // 4. Essence of the Abyss (AbyssTargetMod collision) & Essence of Delirium (Suffix + Allocates collision)
         let mut export = CraftPoolExport::default();
@@ -1767,7 +1906,16 @@ Item Level: 82
             "Item Class: Body Armours\nRarity: Rare\nCoat\nAdorned Coat\n--------\nItem Level: 82\n--------\nBears the Mark of the Abyssal Lord\n+40% to Fire Resistance\n",
             Some(&pool),
         );
-        assert!(!validate_essence_with_pool(&marked_coat, &abyss_ess, EssenceOmens::default(), &pool, cfg).legal);
+        assert!(
+            !validate_essence_with_pool(
+                &marked_coat,
+                &abyss_ess,
+                EssenceOmens::default(),
+                &pool,
+                cfg
+            )
+            .legal
+        );
 
         let del_ess = CraftEssence {
             id: "Metadata/Items/Currency/CurrencyCorruptedEssenceDelirium".into(),
@@ -1781,27 +1929,40 @@ Item Level: 82
             Some(&pool),
         );
         // Sinistral Crystallisation removes Prefix while all 3 Suffixes are full -> Delirium (Suffix) MUST be illegal!
-        assert!(!validate_essence_with_pool(
-            &full_suf_coat,
-            &del_ess,
-            EssenceOmens { crystallisation: Some(SideOmen::Sinistral) },
-            &pool,
-            cfg
-        ).legal);
+        assert!(
+            !validate_essence_with_pool(
+                &full_suf_coat,
+                &del_ess,
+                EssenceOmens {
+                    crystallisation: Some(SideOmen::Sinistral)
+                },
+                &pool,
+                cfg
+            )
+            .legal
+        );
         // Dextral Crystallisation frees a Suffix -> legal!
-        assert!(validate_essence_with_pool(
-            &full_suf_coat,
-            &del_ess,
-            EssenceOmens { crystallisation: Some(SideOmen::Dextral) },
-            &pool,
-            cfg
-        ).legal);
+        assert!(
+            validate_essence_with_pool(
+                &full_suf_coat,
+                &del_ess,
+                EssenceOmens {
+                    crystallisation: Some(SideOmen::Dextral)
+                },
+                &pool,
+                cfg
+            )
+            .legal
+        );
         // Coat that already has explicit Allocates collides with Essence of Delirium!
         let alloc_coat = CraftItemState::parse(
             "Item Class: Body Armours\nRarity: Rare\nCoat\nAdorned Coat\n--------\nItem Level: 82\n--------\nAllocates Inspiring Ally\n+90 to maximum Life\n",
             Some(&pool),
         );
-        assert!(!validate_essence_with_pool(&alloc_coat, &del_ess, EssenceOmens::default(), &pool, cfg).legal);
+        assert!(
+            !validate_essence_with_pool(&alloc_coat, &del_ess, EssenceOmens::default(), &pool, cfg)
+                .legal
+        );
 
         // 5. filter_mods_with_floor_and_retention partitions by (pool, group, slot)
         let item_hi = CraftMod {
@@ -1833,6 +1994,10 @@ Item Level: 82
             trade_hashes: vec![],
         };
         let kept = filter_mods_with_floor_and_retention(&[&item_hi, &veiled_lo], 82, Some(50));
-        assert_eq!(kept.len(), 2, "Veiled group must retain its max tier independently of Item group");
+        assert_eq!(
+            kept.len(),
+            2,
+            "Veiled group must retain its max tier independently of Item group"
+        );
     }
 }

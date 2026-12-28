@@ -257,7 +257,9 @@ fn parse_be_layer_off(
     is_f16: bool,
 ) -> Option<BeLayerOff> {
     let w_off = *off;
-    let w_bytes = d_out.checked_mul(d_in)?.checked_mul(if is_f16 { 2 } else { 4 })?;
+    let w_bytes = d_out
+        .checked_mul(d_in)?
+        .checked_mul(if is_f16 { 2 } else { 4 })?;
     *off = align4_checked(off.checked_add(w_bytes)?)?;
     let r_off = *off;
     *off = off.checked_add(k_ens.checked_mul(d_in)?.checked_mul(4)?)?;
@@ -885,14 +887,8 @@ impl Poe2M3Model {
                                 return None;
                             }
                             validate_standard_trees(
-                                blob,
-                                n_trees,
-                                n_splits,
-                                n_leaves,
-                                n_bitmasks,
-                                meta_off,
-                                splits_off,
-                                N_GBDT_V4,
+                                blob, n_trees, n_splits, n_leaves, n_bitmasks, meta_off,
+                                splits_off, N_GBDT_V4,
                             )?;
                             subs.push(OrdLgbSub {
                                 init_score,
@@ -960,13 +956,7 @@ impl Poe2M3Model {
                             return None;
                         }
                         validate_standard_trees(
-                            blob,
-                            n_trees,
-                            n_splits,
-                            n_leaves,
-                            n_bitmasks,
-                            meta_off,
-                            splits_off,
+                            blob, n_trees, n_splits, n_leaves, n_bitmasks, meta_off, splits_off,
                             N_GBDT_V3,
                         )?;
                         boosters.push(BoosterKind::Standard {

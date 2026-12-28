@@ -24,7 +24,13 @@ pub(super) fn detect_hybrid_ambiguity(
     rare_max_prefixes: u8,
     rare_max_suffixes: u8,
     catalyst: Option<(u8, &str)>,
-) -> (bool, Option<String>, Option<u8>, Option<AffixSlot>, Vec<usize>) {
+) -> (
+    bool,
+    Option<String>,
+    Option<u8>,
+    Option<AffixSlot>,
+    Vec<usize>,
+) {
     let mut any_ambig = false;
     let mut min_possible_ilvl: Option<u8> = None;
     let mut any_unknown_min = false;
@@ -160,7 +166,13 @@ pub(super) fn detect_hybrid_ambiguity(
             (false, true) => Some(AffixSlot::Suffix),
             _ => None,
         };
-        return (true, Some(HYBRID_ALT_CTRL_C_MSG.to_string()), None, slot, Vec::new());
+        return (
+            true,
+            Some(HYBRID_ALT_CTRL_C_MSG.to_string()),
+            None,
+            slot,
+            Vec::new(),
+        );
     };
 
     let tag_refs: HashSet<&str> = effective_tags.iter().map(String::as_str).collect();
@@ -402,7 +414,10 @@ fn find_classic_hybrid_pairs(mods: &[ResolvedCraftMod]) -> Vec<HybridPairRef> {
                     }
                 }
                 3 | 4 => (low_b.contains("to maximum mana"), Some(AffixSlot::Prefix)),
-                5 | 6 => (low_b.contains("increased light radius"), Some(AffixSlot::Suffix)),
+                5 | 6 => (
+                    low_b.contains("increased light radius"),
+                    Some(AffixSlot::Suffix),
+                ),
                 _ => (false, None),
             };
             let key = (i.min(j), i.max(j));

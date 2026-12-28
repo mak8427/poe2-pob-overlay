@@ -138,9 +138,8 @@ impl PobEngine {
                     rehydrate_trimmed_new_stats_if_needed(slot);
                 }
                 if cached.item_demand.is_none() {
-                    cached.item_demand = Some(
-                        archetypes::BuildArchetypeAtlas::embedded().match_clipboard_item(raw),
-                    );
+                    cached.item_demand =
+                        Some(archetypes::BuildArchetypeAtlas::embedded().match_clipboard_item(raw));
                 }
                 results[idx] = Some(cached);
                 continue;
@@ -208,14 +207,21 @@ impl PobEngine {
                                 ) {
                                     Ok(res) => {
                                         if let Some(mt) = loaded_mtime {
-                                            self.cache_insert(&xml_path, mt, eval_text.clone(), &res);
+                                            self.cache_insert(
+                                                &xml_path,
+                                                mt,
+                                                eval_text.clone(),
+                                                &res,
+                                            );
                                         }
                                         results[*orig_idx] = Some(res);
                                     }
                                     Err(e) => {
-                                        results[*orig_idx] = Some(
-                                            self.make_error_result(&items[*orig_idx], e.to_string()),
-                                        );
+                                        results[*orig_idx] =
+                                            Some(self.make_error_result(
+                                                &items[*orig_idx],
+                                                e.to_string(),
+                                            ));
                                     }
                                 }
                             }
@@ -223,9 +229,8 @@ impl PobEngine {
                             let emsg =
                                 "compare_batch_raw returned unexpected result count".to_string();
                             for (orig_idx, _) in chunk {
-                                results[*orig_idx] = Some(
-                                    self.make_error_result(&items[*orig_idx], emsg.clone()),
-                                );
+                                results[*orig_idx] =
+                                    Some(self.make_error_result(&items[*orig_idx], emsg.clone()));
                             }
                         }
                     }
@@ -236,9 +241,8 @@ impl PobEngine {
                             fallback_sequential = true;
                         } else {
                             for (orig_idx, _) in chunk {
-                                results[*orig_idx] = Some(
-                                    self.make_error_result(&items[*orig_idx], emsg.clone()),
-                                );
+                                results[*orig_idx] =
+                                    Some(self.make_error_result(&items[*orig_idx], emsg.clone()));
                             }
                         }
                     }
@@ -377,9 +381,8 @@ impl PobEngine {
             .filter(|v| v.is_object())
             .map(f64_map)
             .filter(|m| !m.is_empty());
-        let base_stats: &HashMap<String, f64> = owned_base_stats
-            .as_ref()
-            .unwrap_or(&self.last_base_stats);
+        let base_stats: &HashMap<String, f64> =
+            owned_base_stats.as_ref().unwrap_or(&self.last_base_stats);
 
         let ip = raw.get("itemProps").unwrap_or(&Value::Null);
         let armour_new = ip.get("armour").and_then(|v| v.as_f64()).unwrap_or(0.0);

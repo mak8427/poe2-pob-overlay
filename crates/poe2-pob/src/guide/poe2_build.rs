@@ -239,7 +239,10 @@ fn humanize_shorthand_affix(clean_lower: &str, out: &mut Vec<&'static str>) {
     if has_word(clean_lower, "attr") || has_word(clean_lower, "attrs") {
         push_once(out, "All Attributes");
     }
-    if has_word(clean_lower, "mf") || has_word(clean_lower, "iir") || has_word(clean_lower, "rarity") {
+    if has_word(clean_lower, "mf")
+        || has_word(clean_lower, "iir")
+        || has_word(clean_lower, "rarity")
+    {
         push_once(out, "Item Rarity");
     }
     if clean_lower.contains("+skills")
@@ -412,7 +415,12 @@ pub(super) fn extract_poe2_build_slot_affixes(val: &Value) -> HashMap<String, Ve
         };
         let mut item_affixes: Vec<String> = Vec::new();
         if let Some(item_obj) = slot.get("item") {
-            extract_poe2_build_item_obj_affixes(item_obj, norm_slot, &mut low_buf, &mut item_affixes);
+            extract_poe2_build_item_obj_affixes(
+                item_obj,
+                norm_slot,
+                &mut low_buf,
+                &mut item_affixes,
+            );
         }
         extract_poe2_build_item_obj_affixes(slot, norm_slot, &mut low_buf, &mut item_affixes);
         if let Some(text) = slot.get("additional_text").and_then(|v| v.as_str()) {

@@ -113,8 +113,8 @@ pub(super) fn compute_sellability_metrics(
         } else {
             0.0
         };
-        let utility = (LOGIT_BETA * adv.clamp(-1.2, 2.0) - PRICE_LOGIT_ETA * price_term)
-            .clamp(-1.8, 3.0);
+        let utility =
+            (LOGIT_BETA * adv.clamp(-1.2, 2.0) - PRICE_LOGIT_ETA * price_term).clamp(-1.8, 3.0);
         exp_adv_sum += utility.exp();
     }
 
@@ -187,7 +187,10 @@ fn format_bucket_label(min_ex: f64, max_ex: f64, div_rate: f64) -> String {
     }
 }
 
-pub(super) fn build_price_histogram_inliers(inliers: &[WeightedInlier], div_rate: f64) -> Vec<PriceBucket> {
+pub(super) fn build_price_histogram_inliers(
+    inliers: &[WeightedInlier],
+    div_rate: f64,
+) -> Vec<PriceBucket> {
     if inliers.is_empty() {
         return Vec::new();
     }
@@ -605,9 +608,17 @@ pub(super) fn weighted_quantile(sorted: &[(f64, f64)], q: f64) -> f64 {
         return 0.0;
     }
     if sorted.len() == 1 {
-        return if sorted[0].0.is_finite() { sorted[0].0 } else { 0.0 };
+        return if sorted[0].0.is_finite() {
+            sorted[0].0
+        } else {
+            0.0
+        };
     }
-    let q = if q.is_finite() { q.clamp(0.0, 1.0) } else { 0.5 };
+    let q = if q.is_finite() {
+        q.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
     let total_w: f64 = sorted
         .iter()
         .map(|(_, w)| if w.is_finite() && *w > 0.0 { *w } else { 0.0 })

@@ -1,5 +1,5 @@
-use super::*;
 use super::transitions::{abstract_transitions, concrete_step0_transitions};
+use super::*;
 use crate::data::{CraftBase, CraftEssence, CraftMod, CraftPoolExport, ModPoolKind};
 use crate::rules::RulesConfig;
 use poe2_price::economy::ExchangeItemEntry;
@@ -132,71 +132,568 @@ pub(crate) fn build_m3_test_pool() -> CraftPool {
 
     export.mods = vec![
         // === Ring / Amulet / Body Prefixes ===
-        mk_mod("IncreasedLife1", ModPoolKind::Item, "Prefix", "Hale", "IncreasedLife", 1, &["+(10-19) to maximum Life"], &["ring", "amulet", "body_armour", "default"], &[1, 1, 1, 0], &[], &[3299347043]),
-        mk_mod("IncreasedLife5", ModPoolKind::Item, "Prefix", "Sanguine", "IncreasedLife", 36, &["+(60-79) to maximum Life"], &["ring", "amulet", "body_armour", "default"], &[1, 1, 1, 0], &[], &[3299347043]),
-        mk_mod("IncreasedLife7", ModPoolKind::Item, "Prefix", "Rotund", "IncreasedLife", 54, &["+(100-119) to maximum Life"], &["ring", "amulet", "body_armour", "default"], &[1, 1, 1, 0], &[], &[3299347043]),
-        mk_mod("IncreasedLife9", ModPoolKind::Item, "Prefix", "Vigorous", "IncreasedLife", 75, &["+(140-159) to maximum Life"], &["ring", "amulet", "body_armour", "default"], &[1, 1, 1, 0], &[], &[3299347043]),
-
-        mk_mod("IncreasedMana1", ModPoolKind::Item, "Prefix", "Beryl", "IncreasedMana", 1, &["+(10-19) to maximum Mana"], &["ring", "amulet", "wand", "default"], &[1, 1, 1, 0], &[], &[1050105434]),
-        mk_mod("IncreasedMana6", ModPoolKind::Item, "Prefix", "Azure", "IncreasedMana", 42, &["+(70-89) to maximum Mana"], &["ring", "amulet", "wand", "default"], &[1, 1, 1, 0], &[], &[1050105434]),
-        mk_mod("IncreasedMana10", ModPoolKind::Item, "Prefix", "Mazarine", "IncreasedMana", 81, &["+(125-149) to maximum Mana"], &["ring", "amulet", "wand", "default"], &[1, 1, 1, 0], &[], &[1050105434]),
-
-        mk_mod("FlatFireAttack1", ModPoolKind::Item, "Prefix", "Heated", "FireDamage", 4, &["Adds (2-4) to (5-8) Fire Damage to Attacks"], &["ring", "default"], &[1, 0], &[], &[1573130764]),
-        mk_mod("FlatFireAttack6", ModPoolKind::Item, "Prefix", "Cremating", "FireDamage", 76, &["Adds (25-34) to (46-58) Fire Damage to Attacks"], &["ring", "default"], &[1, 0], &[], &[1573130764]),
-
-        mk_mod("FlatColdAttack1", ModPoolKind::Item, "Prefix", "Frosted", "ColdDamage", 4, &["Adds (2-4) to (5-8) Cold Damage to Attacks"], &["ring", "default"], &[1, 0], &[], &[4067062424]),
-        mk_mod("FlatColdAttack6", ModPoolKind::Item, "Prefix", "Entombing", "ColdDamage", 76, &["Adds (25-34) to (46-58) Cold Damage to Attacks"], &["ring", "default"], &[1, 0], &[], &[4067062424]),
-
-        mk_mod("FlatLightAttack1", ModPoolKind::Item, "Prefix", "Humming", "LightningDamage", 4, &["Adds 1 to (10-15) Lightning Damage to Attacks"], &["ring", "default"], &[1, 0], &[], &[3336890334]),
-        mk_mod("FlatLightAttack6", ModPoolKind::Item, "Prefix", "Electrocuting", "LightningDamage", 76, &["Adds (6-10) to (68-82) Lightning Damage to Attacks"], &["ring", "default"], &[1, 0], &[], &[3336890334]),
-
-        mk_mod("AmuletSpirit1", ModPoolKind::Item, "Prefix", "Ethereal", "Spirit", 12, &["+(15-22) to Spirit"], &["amulet", "body_armour", "default"], &[1, 1, 0], &[], &[3981240776]),
-        mk_mod("AmuletSpirit5", ModPoolKind::Item, "Prefix", "Transcendent", "Spirit", 75, &["+(45-50) to Spirit"], &["amulet", "body_armour", "default"], &[1, 1, 0], &[], &[3981240776]),
-
-        mk_mod("AmuletSpellDmg1", ModPoolKind::Item, "Prefix", "Apprentice's", "SpellDamage", 6, &["(15-24)% increased Spell Damage"], &["amulet", "wand", "default"], &[1, 1, 0], &[], &[2974417149]),
-        mk_mod("AmuletSpellDmg6", ModPoolKind::Item, "Prefix", "Runic", "SpellDamage", 74, &["(60-69)% increased Spell Damage"], &["amulet", "wand", "default"], &[1, 1, 0], &[], &[2974417149]),
-
-        mk_mod("LocalIncreasedEnergyShieldPercent2", ModPoolKind::Item, "Prefix", "Protective", "LocalEnergyShieldPercent", 14, &["(25-34)% increased Energy Shield"], &["int_armour", "default"], &[1, 0], &[], &[4015621042]),
-        mk_mod("LocalIncreasedEnergyShieldPercent5", ModPoolKind::Item, "Prefix", "Dauntless", "LocalEnergyShieldPercent", 54, &["(68-79)% increased Energy Shield"], &["int_armour", "default"], &[1, 0], &[], &[4015621042]),
-        mk_mod("LocalIncreasedEnergyShieldPercent7", ModPoolKind::Item, "Prefix", "Unassailable", "LocalEnergyShieldPercent", 78, &["(100-110)% increased Energy Shield"], &["int_armour", "default"], &[1, 0], &[], &[4015621042]),
-
-        mk_mod("FlatES1", ModPoolKind::Item, "Prefix", "Shining", "LocalEnergyShield", 6, &["+(15-24) to maximum Energy Shield"], &["int_armour", "amulet", "default"], &[1, 1, 0], &[], &[3489782002]),
-        mk_mod("FlatES6", ModPoolKind::Item, "Prefix", "Resplendent", "LocalEnergyShield", 74, &["+(90-110) to maximum Energy Shield"], &["int_armour", "amulet", "default"], &[1, 1, 0], &[], &[3489782002]),
-
+        mk_mod(
+            "IncreasedLife1",
+            ModPoolKind::Item,
+            "Prefix",
+            "Hale",
+            "IncreasedLife",
+            1,
+            &["+(10-19) to maximum Life"],
+            &["ring", "amulet", "body_armour", "default"],
+            &[1, 1, 1, 0],
+            &[],
+            &[3299347043],
+        ),
+        mk_mod(
+            "IncreasedLife5",
+            ModPoolKind::Item,
+            "Prefix",
+            "Sanguine",
+            "IncreasedLife",
+            36,
+            &["+(60-79) to maximum Life"],
+            &["ring", "amulet", "body_armour", "default"],
+            &[1, 1, 1, 0],
+            &[],
+            &[3299347043],
+        ),
+        mk_mod(
+            "IncreasedLife7",
+            ModPoolKind::Item,
+            "Prefix",
+            "Rotund",
+            "IncreasedLife",
+            54,
+            &["+(100-119) to maximum Life"],
+            &["ring", "amulet", "body_armour", "default"],
+            &[1, 1, 1, 0],
+            &[],
+            &[3299347043],
+        ),
+        mk_mod(
+            "IncreasedLife9",
+            ModPoolKind::Item,
+            "Prefix",
+            "Vigorous",
+            "IncreasedLife",
+            75,
+            &["+(140-159) to maximum Life"],
+            &["ring", "amulet", "body_armour", "default"],
+            &[1, 1, 1, 0],
+            &[],
+            &[3299347043],
+        ),
+        mk_mod(
+            "IncreasedMana1",
+            ModPoolKind::Item,
+            "Prefix",
+            "Beryl",
+            "IncreasedMana",
+            1,
+            &["+(10-19) to maximum Mana"],
+            &["ring", "amulet", "wand", "default"],
+            &[1, 1, 1, 0],
+            &[],
+            &[1050105434],
+        ),
+        mk_mod(
+            "IncreasedMana6",
+            ModPoolKind::Item,
+            "Prefix",
+            "Azure",
+            "IncreasedMana",
+            42,
+            &["+(70-89) to maximum Mana"],
+            &["ring", "amulet", "wand", "default"],
+            &[1, 1, 1, 0],
+            &[],
+            &[1050105434],
+        ),
+        mk_mod(
+            "IncreasedMana10",
+            ModPoolKind::Item,
+            "Prefix",
+            "Mazarine",
+            "IncreasedMana",
+            81,
+            &["+(125-149) to maximum Mana"],
+            &["ring", "amulet", "wand", "default"],
+            &[1, 1, 1, 0],
+            &[],
+            &[1050105434],
+        ),
+        mk_mod(
+            "FlatFireAttack1",
+            ModPoolKind::Item,
+            "Prefix",
+            "Heated",
+            "FireDamage",
+            4,
+            &["Adds (2-4) to (5-8) Fire Damage to Attacks"],
+            &["ring", "default"],
+            &[1, 0],
+            &[],
+            &[1573130764],
+        ),
+        mk_mod(
+            "FlatFireAttack6",
+            ModPoolKind::Item,
+            "Prefix",
+            "Cremating",
+            "FireDamage",
+            76,
+            &["Adds (25-34) to (46-58) Fire Damage to Attacks"],
+            &["ring", "default"],
+            &[1, 0],
+            &[],
+            &[1573130764],
+        ),
+        mk_mod(
+            "FlatColdAttack1",
+            ModPoolKind::Item,
+            "Prefix",
+            "Frosted",
+            "ColdDamage",
+            4,
+            &["Adds (2-4) to (5-8) Cold Damage to Attacks"],
+            &["ring", "default"],
+            &[1, 0],
+            &[],
+            &[4067062424],
+        ),
+        mk_mod(
+            "FlatColdAttack6",
+            ModPoolKind::Item,
+            "Prefix",
+            "Entombing",
+            "ColdDamage",
+            76,
+            &["Adds (25-34) to (46-58) Cold Damage to Attacks"],
+            &["ring", "default"],
+            &[1, 0],
+            &[],
+            &[4067062424],
+        ),
+        mk_mod(
+            "FlatLightAttack1",
+            ModPoolKind::Item,
+            "Prefix",
+            "Humming",
+            "LightningDamage",
+            4,
+            &["Adds 1 to (10-15) Lightning Damage to Attacks"],
+            &["ring", "default"],
+            &[1, 0],
+            &[],
+            &[3336890334],
+        ),
+        mk_mod(
+            "FlatLightAttack6",
+            ModPoolKind::Item,
+            "Prefix",
+            "Electrocuting",
+            "LightningDamage",
+            76,
+            &["Adds (6-10) to (68-82) Lightning Damage to Attacks"],
+            &["ring", "default"],
+            &[1, 0],
+            &[],
+            &[3336890334],
+        ),
+        mk_mod(
+            "AmuletSpirit1",
+            ModPoolKind::Item,
+            "Prefix",
+            "Ethereal",
+            "Spirit",
+            12,
+            &["+(15-22) to Spirit"],
+            &["amulet", "body_armour", "default"],
+            &[1, 1, 0],
+            &[],
+            &[3981240776],
+        ),
+        mk_mod(
+            "AmuletSpirit5",
+            ModPoolKind::Item,
+            "Prefix",
+            "Transcendent",
+            "Spirit",
+            75,
+            &["+(45-50) to Spirit"],
+            &["amulet", "body_armour", "default"],
+            &[1, 1, 0],
+            &[],
+            &[3981240776],
+        ),
+        mk_mod(
+            "AmuletSpellDmg1",
+            ModPoolKind::Item,
+            "Prefix",
+            "Apprentice's",
+            "SpellDamage",
+            6,
+            &["(15-24)% increased Spell Damage"],
+            &["amulet", "wand", "default"],
+            &[1, 1, 0],
+            &[],
+            &[2974417149],
+        ),
+        mk_mod(
+            "AmuletSpellDmg6",
+            ModPoolKind::Item,
+            "Prefix",
+            "Runic",
+            "SpellDamage",
+            74,
+            &["(60-69)% increased Spell Damage"],
+            &["amulet", "wand", "default"],
+            &[1, 1, 0],
+            &[],
+            &[2974417149],
+        ),
+        mk_mod(
+            "LocalIncreasedEnergyShieldPercent2",
+            ModPoolKind::Item,
+            "Prefix",
+            "Protective",
+            "LocalEnergyShieldPercent",
+            14,
+            &["(25-34)% increased Energy Shield"],
+            &["int_armour", "default"],
+            &[1, 0],
+            &[],
+            &[4015621042],
+        ),
+        mk_mod(
+            "LocalIncreasedEnergyShieldPercent5",
+            ModPoolKind::Item,
+            "Prefix",
+            "Dauntless",
+            "LocalEnergyShieldPercent",
+            54,
+            &["(68-79)% increased Energy Shield"],
+            &["int_armour", "default"],
+            &[1, 0],
+            &[],
+            &[4015621042],
+        ),
+        mk_mod(
+            "LocalIncreasedEnergyShieldPercent7",
+            ModPoolKind::Item,
+            "Prefix",
+            "Unassailable",
+            "LocalEnergyShieldPercent",
+            78,
+            &["(100-110)% increased Energy Shield"],
+            &["int_armour", "default"],
+            &[1, 0],
+            &[],
+            &[4015621042],
+        ),
+        mk_mod(
+            "FlatES1",
+            ModPoolKind::Item,
+            "Prefix",
+            "Shining",
+            "LocalEnergyShield",
+            6,
+            &["+(15-24) to maximum Energy Shield"],
+            &["int_armour", "amulet", "default"],
+            &[1, 1, 0],
+            &[],
+            &[3489782002],
+        ),
+        mk_mod(
+            "FlatES6",
+            ModPoolKind::Item,
+            "Prefix",
+            "Resplendent",
+            "LocalEnergyShield",
+            74,
+            &["+(90-110) to maximum Energy Shield"],
+            &["int_armour", "amulet", "default"],
+            &[1, 1, 0],
+            &[],
+            &[3489782002],
+        ),
         // LowCapGroup for Max-Tier Retention (max tier is iLv 25 < floor 35/50!)
-        mk_mod("LowCapMod1", ModPoolKind::Item, "Prefix", "Minor", "LowCapGroup", 10, &["+(5-8) to Light Radius"], &["ring", "default"], &[1, 0], &[], &[999001]),
-        mk_mod("LowCapMod2", ModPoolKind::Item, "Prefix", "Bright", "LowCapGroup", 25, &["+(9-12) to Light Radius"], &["ring", "default"], &[1, 0], &[], &[999001]),
-
+        mk_mod(
+            "LowCapMod1",
+            ModPoolKind::Item,
+            "Prefix",
+            "Minor",
+            "LowCapGroup",
+            10,
+            &["+(5-8) to Light Radius"],
+            &["ring", "default"],
+            &[1, 0],
+            &[],
+            &[999001],
+        ),
+        mk_mod(
+            "LowCapMod2",
+            ModPoolKind::Item,
+            "Prefix",
+            "Bright",
+            "LowCapGroup",
+            25,
+            &["+(9-12) to Light Radius"],
+            &["ring", "default"],
+            &[1, 0],
+            &[],
+            &[999001],
+        ),
         // === Suffixes ===
-        mk_mod("FireResist1", ModPoolKind::Item, "Suffix", "of the Whelpling", "FireResistance", 1, &["+(6-10)% to Fire Resistance"], &["ring", "amulet", "armour", "default"], &[1, 1, 1, 0], &[], &[3372524247]),
-        mk_mod("FireResist5", ModPoolKind::Item, "Suffix", "of the Furnace", "FireResistance", 48, &["+(26-30)% to Fire Resistance"], &["ring", "amulet", "armour", "default"], &[1, 1, 1, 0], &[], &[3372524247]),
-        mk_mod("FireResist8", ModPoolKind::Item, "Suffix", "of Tzteosh", "FireResistance", 80, &["+(41-45)% to Fire Resistance"], &["ring", "amulet", "armour", "default"], &[1, 1, 1, 0], &[], &[3372524247]),
-
-        mk_mod("ColdResist1", ModPoolKind::Item, "Suffix", "of the Inuit", "ColdResistance", 1, &["+(6-10)% to Cold Resistance"], &["ring", "amulet", "armour", "default"], &[1, 1, 1, 0], &[], &[4220027924]),
-        mk_mod("ColdResist8", ModPoolKind::Item, "Suffix", "of Haast", "ColdResistance", 80, &["+(41-45)% to Cold Resistance"], &["ring", "amulet", "armour", "default"], &[1, 1, 1, 0], &[], &[4220027924]),
-
-        mk_mod("LightningResist1", ModPoolKind::Item, "Suffix", "of the Cloud", "LightningResistance", 1, &["+(6-10)% to Lightning Resistance"], &["ring", "amulet", "armour", "default"], &[1, 1, 1, 0], &[], &[1671376347]),
-        mk_mod("LightningResist8", ModPoolKind::Item, "Suffix", "of Ephij", "LightningResistance", 80, &["+(41-45)% to Lightning Resistance"], &["ring", "amulet", "armour", "default"], &[1, 1, 1, 0], &[], &[1671376347]),
-
-        mk_mod("ChaosResist1", ModPoolKind::Item, "Suffix", "of the Lost", "ChaosResistance", 16, &["+(7-11)% to Chaos Resistance"], &["ring", "amulet", "armour", "default"], &[1, 1, 1, 0], &[], &[2923486259]),
-        mk_mod("ChaosResist6", ModPoolKind::Item, "Suffix", "of Bameth", "ChaosResistance", 78, &["+(24-27)% to Chaos Resistance"], &["ring", "amulet", "armour", "default"], &[1, 1, 1, 0], &[], &[2923486259]),
-
-        mk_mod("Strength1", ModPoolKind::Item, "Suffix", "of the Brute", "Strength", 1, &["+(5-8) to Strength"], &["ring", "amulet", "armour", "default"], &[1, 1, 1, 0], &[], &[4080418644]),
-        mk_mod("Strength6", ModPoolKind::Item, "Suffix", "of the Goliath", "Strength", 60, &["+(28-33) to Strength"], &["ring", "amulet", "armour", "default"], &[1, 1, 1, 0], &[], &[4080418644]),
-
-        mk_mod("Intelligence1", ModPoolKind::Item, "Suffix", "of the Pupil", "Intelligence", 1, &["+(5-8) to Intelligence"], &["ring", "amulet", "armour", "wand", "default"], &[1, 1, 1, 1, 0], &[], &[328541901]),
-        mk_mod("Intelligence6", ModPoolKind::Item, "Suffix", "of the Sage", "Intelligence", 60, &["+(28-33) to Intelligence"], &["ring", "amulet", "armour", "wand", "default"], &[1, 1, 1, 1, 0], &[], &[328541901]),
-
-        mk_mod("CastSpeed1", ModPoolKind::Item, "Suffix", "of Skill", "CastSpeed", 8, &["(6-10)% increased Cast Speed"], &["wand", "ring", "amulet", "default"], &[1, 1, 1, 0], &[], &[2891184298]),
-        mk_mod("CastSpeed6", ModPoolKind::Item, "Suffix", "of Virtuosity", "CastSpeed", 72, &["(25-29)% increased Cast Speed"], &["wand", "ring", "amulet", "default"], &[1, 1, 1, 0], &[], &[2891184298]),
-
-        mk_mod("SpellCrit1", ModPoolKind::Item, "Suffix", "of Lore", "CriticalStrikeChanceSpell", 10, &["(15-24)% increased Critical Hit Chance for Spells"], &["wand", "amulet", "default"], &[1, 1, 0], &[], &[737908626]),
-        mk_mod("SpellCrit5", ModPoolKind::Item, "Suffix", "of Arcana", "CriticalStrikeChanceSpell", 72, &["(65-79)% increased Critical Hit Chance for Spells"], &["wand", "amulet", "default"], &[1, 1, 0], &[], &[737908626]),
-
+        mk_mod(
+            "FireResist1",
+            ModPoolKind::Item,
+            "Suffix",
+            "of the Whelpling",
+            "FireResistance",
+            1,
+            &["+(6-10)% to Fire Resistance"],
+            &["ring", "amulet", "armour", "default"],
+            &[1, 1, 1, 0],
+            &[],
+            &[3372524247],
+        ),
+        mk_mod(
+            "FireResist5",
+            ModPoolKind::Item,
+            "Suffix",
+            "of the Furnace",
+            "FireResistance",
+            48,
+            &["+(26-30)% to Fire Resistance"],
+            &["ring", "amulet", "armour", "default"],
+            &[1, 1, 1, 0],
+            &[],
+            &[3372524247],
+        ),
+        mk_mod(
+            "FireResist8",
+            ModPoolKind::Item,
+            "Suffix",
+            "of Tzteosh",
+            "FireResistance",
+            80,
+            &["+(41-45)% to Fire Resistance"],
+            &["ring", "amulet", "armour", "default"],
+            &[1, 1, 1, 0],
+            &[],
+            &[3372524247],
+        ),
+        mk_mod(
+            "ColdResist1",
+            ModPoolKind::Item,
+            "Suffix",
+            "of the Inuit",
+            "ColdResistance",
+            1,
+            &["+(6-10)% to Cold Resistance"],
+            &["ring", "amulet", "armour", "default"],
+            &[1, 1, 1, 0],
+            &[],
+            &[4220027924],
+        ),
+        mk_mod(
+            "ColdResist8",
+            ModPoolKind::Item,
+            "Suffix",
+            "of Haast",
+            "ColdResistance",
+            80,
+            &["+(41-45)% to Cold Resistance"],
+            &["ring", "amulet", "armour", "default"],
+            &[1, 1, 1, 0],
+            &[],
+            &[4220027924],
+        ),
+        mk_mod(
+            "LightningResist1",
+            ModPoolKind::Item,
+            "Suffix",
+            "of the Cloud",
+            "LightningResistance",
+            1,
+            &["+(6-10)% to Lightning Resistance"],
+            &["ring", "amulet", "armour", "default"],
+            &[1, 1, 1, 0],
+            &[],
+            &[1671376347],
+        ),
+        mk_mod(
+            "LightningResist8",
+            ModPoolKind::Item,
+            "Suffix",
+            "of Ephij",
+            "LightningResistance",
+            80,
+            &["+(41-45)% to Lightning Resistance"],
+            &["ring", "amulet", "armour", "default"],
+            &[1, 1, 1, 0],
+            &[],
+            &[1671376347],
+        ),
+        mk_mod(
+            "ChaosResist1",
+            ModPoolKind::Item,
+            "Suffix",
+            "of the Lost",
+            "ChaosResistance",
+            16,
+            &["+(7-11)% to Chaos Resistance"],
+            &["ring", "amulet", "armour", "default"],
+            &[1, 1, 1, 0],
+            &[],
+            &[2923486259],
+        ),
+        mk_mod(
+            "ChaosResist6",
+            ModPoolKind::Item,
+            "Suffix",
+            "of Bameth",
+            "ChaosResistance",
+            78,
+            &["+(24-27)% to Chaos Resistance"],
+            &["ring", "amulet", "armour", "default"],
+            &[1, 1, 1, 0],
+            &[],
+            &[2923486259],
+        ),
+        mk_mod(
+            "Strength1",
+            ModPoolKind::Item,
+            "Suffix",
+            "of the Brute",
+            "Strength",
+            1,
+            &["+(5-8) to Strength"],
+            &["ring", "amulet", "armour", "default"],
+            &[1, 1, 1, 0],
+            &[],
+            &[4080418644],
+        ),
+        mk_mod(
+            "Strength6",
+            ModPoolKind::Item,
+            "Suffix",
+            "of the Goliath",
+            "Strength",
+            60,
+            &["+(28-33) to Strength"],
+            &["ring", "amulet", "armour", "default"],
+            &[1, 1, 1, 0],
+            &[],
+            &[4080418644],
+        ),
+        mk_mod(
+            "Intelligence1",
+            ModPoolKind::Item,
+            "Suffix",
+            "of the Pupil",
+            "Intelligence",
+            1,
+            &["+(5-8) to Intelligence"],
+            &["ring", "amulet", "armour", "wand", "default"],
+            &[1, 1, 1, 1, 0],
+            &[],
+            &[328541901],
+        ),
+        mk_mod(
+            "Intelligence6",
+            ModPoolKind::Item,
+            "Suffix",
+            "of the Sage",
+            "Intelligence",
+            60,
+            &["+(28-33) to Intelligence"],
+            &["ring", "amulet", "armour", "wand", "default"],
+            &[1, 1, 1, 1, 0],
+            &[],
+            &[328541901],
+        ),
+        mk_mod(
+            "CastSpeed1",
+            ModPoolKind::Item,
+            "Suffix",
+            "of Skill",
+            "CastSpeed",
+            8,
+            &["(6-10)% increased Cast Speed"],
+            &["wand", "ring", "amulet", "default"],
+            &[1, 1, 1, 0],
+            &[],
+            &[2891184298],
+        ),
+        mk_mod(
+            "CastSpeed6",
+            ModPoolKind::Item,
+            "Suffix",
+            "of Virtuosity",
+            "CastSpeed",
+            72,
+            &["(25-29)% increased Cast Speed"],
+            &["wand", "ring", "amulet", "default"],
+            &[1, 1, 1, 0],
+            &[],
+            &[2891184298],
+        ),
+        mk_mod(
+            "SpellCrit1",
+            ModPoolKind::Item,
+            "Suffix",
+            "of Lore",
+            "CriticalStrikeChanceSpell",
+            10,
+            &["(15-24)% increased Critical Hit Chance for Spells"],
+            &["wand", "amulet", "default"],
+            &[1, 1, 0],
+            &[],
+            &[737908626],
+        ),
+        mk_mod(
+            "SpellCrit5",
+            ModPoolKind::Item,
+            "Suffix",
+            "of Arcana",
+            "CriticalStrikeChanceSpell",
+            72,
+            &["(65-79)% increased Critical Hit Chance for Spells"],
+            &["wand", "amulet", "default"],
+            &[1, 1, 0],
+            &[],
+            &[737908626],
+        ),
         // Perfect Essence target mod (weight 0 on normal pool, deterministic via Perfect Essence)
-        mk_mod("EssenceAmuletLifePerfect", ModPoolKind::Item, "Prefix", "of the Essence", "IncreasedLife", 75, &["+(140-159) to maximum Life"], &["default"], &[0], &[], &[3299347043]),
-        mk_mod("EssenceAmuletGlobalDefPerfect", ModPoolKind::Item, "Suffix", "of the Essence", "AllResistances", 75, &["+(16-20)% to all Elemental Resistances"], &["default"], &[0], &[], &[2901986750]),
-
+        mk_mod(
+            "EssenceAmuletLifePerfect",
+            ModPoolKind::Item,
+            "Prefix",
+            "of the Essence",
+            "IncreasedLife",
+            75,
+            &["+(140-159) to maximum Life"],
+            &["default"],
+            &[0],
+            &[],
+            &[3299347043],
+        ),
+        mk_mod(
+            "EssenceAmuletGlobalDefPerfect",
+            ModPoolKind::Item,
+            "Suffix",
+            "of the Essence",
+            "AllResistances",
+            75,
+            &["+(16-20)% to all Elemental Resistances"],
+            &["default"],
+            &[0],
+            &[],
+            &[2901986750],
+        ),
         // === Wand Dynamic Negative-Tag Mods ===
         mk_mod(
             "GlobalFireSpellGemsLevelWeaponPrefix4",
@@ -252,10 +749,33 @@ pub(crate) fn build_m3_test_pool() -> CraftPool {
             ],
             &[124131830],
         ),
-
         // === Veiled Abyssal Mods (for Ancient Bone + Abyssal Echoes) ===
-        mk_mod("AbyssModRingPrefixLifeLeech", ModPoolKind::Veiled, "Prefix", "Ulaman's", "AbyssRingLife", 65, &["+(80-100) to maximum Life"], &["ring", "default"], &[1, 0], &[], &[3299347043]),
-        mk_mod("AbyssModRingSuffixChaos", ModPoolKind::Veiled, "Suffix", "of Kurgal", "AbyssRingChaos", 65, &["+(15-20)% to Chaos Resistance"], &["ring", "default"], &[1, 0], &[], &[2923486259]),
+        mk_mod(
+            "AbyssModRingPrefixLifeLeech",
+            ModPoolKind::Veiled,
+            "Prefix",
+            "Ulaman's",
+            "AbyssRingLife",
+            65,
+            &["+(80-100) to maximum Life"],
+            &["ring", "default"],
+            &[1, 0],
+            &[],
+            &[3299347043],
+        ),
+        mk_mod(
+            "AbyssModRingSuffixChaos",
+            ModPoolKind::Veiled,
+            "Suffix",
+            "of Kurgal",
+            "AbyssRingChaos",
+            65,
+            &["+(15-20)% to Chaos Resistance"],
+            &["ring", "default"],
+            &[1, 0],
+            &[],
+            &[2923486259],
+        ),
     ];
 
     export.essences = vec![
@@ -406,10 +926,14 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
     let mut max_gap_pct = 0.0f64;
 
     let mut scenario_gaps: Vec<(&'static str, f64, f64, f64, f64, String)> = Vec::new();
-    let mut record = |name: &'static str, ev: f64, mc_val: f64, gap: f64, sr: f64, step0: String| {
-        println!("[{name}] ev={ev:.2} mc={mc_val:.2} gap={gap:.2}% sr={:.1}% step0={step0}", sr * 100.0);
-        scenario_gaps.push((name, ev, mc_val, gap, sr, step0));
-    };
+    let mut record =
+        |name: &'static str, ev: f64, mc_val: f64, gap: f64, sr: f64, step0: String| {
+            println!(
+                "[{name}] ev={ev:.2} mc={mc_val:.2} gap={gap:.2}% sr={:.1}% step0={step0}",
+                sr * 100.0
+            );
+            scenario_gaps.push((name, ev, mc_val, gap, sr, step0));
+        };
 
     // -------------------------------------------------------------------
     // Scenario 1: Single-target Magic -> Rare Essence (2-mod Magic Ruby Ring -> Greater Essence)
@@ -443,17 +967,34 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
         ];
         let cfg = CraftSolverConfig::default();
         let (report, _) = solve_and_verify_plan(
-            &pool, &item, &targets, &weights, &wallet, Some(&eco), &cfg, 10_000, 101,
+            &pool,
+            &item,
+            &targets,
+            &weights,
+            &wallet,
+            Some(&eco),
+            &cfg,
+            10_000,
+            101,
         );
         assert!(report.feasible);
         let mc = report.mc_summary.as_ref().unwrap();
         assert!(mc.success_rate > 0.999);
         assert!(
-            report.steps[0].action_label.contains("Greater Essence of the Body"),
+            report.steps[0]
+                .action_label
+                .contains("Greater Essence of the Body"),
             "Expected Greater Essence of the Body on 2-mod Magic ring, got {}",
             report.steps[0].action_label
         );
-        record("S01_MagicEssence", report.expected_cost_ex, mc.mean_ex, mc.abstract_vs_concrete_gap_pct, mc.success_rate, report.steps[0].action_label.clone());
+        record(
+            "S01_MagicEssence",
+            report.expected_cost_ex,
+            mc.mean_ex,
+            mc.abstract_vs_concrete_gap_pct,
+            mc.success_rate,
+            report.steps[0].action_label.clone(),
+        );
         max_gap_pct = max_gap_pct.max(mc.abstract_vs_concrete_gap_pct);
     }
 
@@ -489,12 +1030,27 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
         ];
         let cfg = CraftSolverConfig::default();
         let (report, _) = solve_and_verify_plan(
-            &pool, &item, &targets, &weights, &wallet, Some(&eco), &cfg, 10_000, 102,
+            &pool,
+            &item,
+            &targets,
+            &weights,
+            &wallet,
+            Some(&eco),
+            &cfg,
+            10_000,
+            102,
         );
         assert!(report.feasible);
         let mc = report.mc_summary.as_ref().unwrap();
         assert!(mc.success_rate > 0.99);
-        record("S02_EssenceExalt", report.expected_cost_ex, mc.mean_ex, mc.abstract_vs_concrete_gap_pct, mc.success_rate, report.steps[0].action_label.clone());
+        record(
+            "S02_EssenceExalt",
+            report.expected_cost_ex,
+            mc.mean_ex,
+            mc.abstract_vs_concrete_gap_pct,
+            mc.success_rate,
+            report.steps[0].action_label.clone(),
+        );
         max_gap_pct = max_gap_pct.max(mc.abstract_vs_concrete_gap_pct);
     }
 
@@ -507,24 +1063,78 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
             Some(&pool),
         );
         let targets = vec![
-            mk_target("IncreasedLife", "T1 Life", AffixSlot::Prefix, 1, 75, None, &["3299347043"], Some(140.0)),
-            mk_target("ColdResistance", "T1 Cold Res", AffixSlot::Suffix, 1, 80, None, &["4220027924"], None),
-            mk_target("FireResistance", "T1 Fire Res", AffixSlot::Suffix, 1, 80, None, &["3372524247"], Some(41.0)),
+            mk_target(
+                "IncreasedLife",
+                "T1 Life",
+                AffixSlot::Prefix,
+                1,
+                75,
+                None,
+                &["3299347043"],
+                Some(140.0),
+            ),
+            mk_target(
+                "ColdResistance",
+                "T1 Cold Res",
+                AffixSlot::Suffix,
+                1,
+                80,
+                None,
+                &["4220027924"],
+                None,
+            ),
+            mk_target(
+                "FireResistance",
+                "T1 Fire Res",
+                AffixSlot::Suffix,
+                1,
+                80,
+                None,
+                &["3372524247"],
+                Some(41.0),
+            ),
         ];
         let mut eco_w = eco.clone();
-        eco_w.exchange_items.get_mut("omen of whittling").unwrap().price_ex = 15.0;
-        eco_w.exchange_items.get_mut("greater chaos orb").unwrap().price_ex = 120.0;
-        eco_w.exchange_items.get_mut("perfect chaos orb").unwrap().price_ex = 350.0;
+        eco_w
+            .exchange_items
+            .get_mut("omen of whittling")
+            .unwrap()
+            .price_ex = 15.0;
+        eco_w
+            .exchange_items
+            .get_mut("greater chaos orb")
+            .unwrap()
+            .price_ex = 120.0;
+        eco_w
+            .exchange_items
+            .get_mut("perfect chaos orb")
+            .unwrap()
+            .price_ex = 350.0;
         let cfg = CraftSolverConfig {
             base_cost_ex: 1800.0,
             ..CraftSolverConfig::default()
         };
         let (report, _) = solve_and_verify_plan(
-            &pool, &item, &targets, &weights, &wallet, Some(&eco_w), &cfg, 10_000, 103,
+            &pool,
+            &item,
+            &targets,
+            &weights,
+            &wallet,
+            Some(&eco_w),
+            &cfg,
+            10_000,
+            103,
         );
         assert!(report.feasible);
         let mc = report.mc_summary.as_ref().unwrap();
-        record("S03_MultiWhittle", report.expected_cost_ex, mc.mean_ex, mc.abstract_vs_concrete_gap_pct, mc.success_rate, report.steps[0].action_label.clone());
+        record(
+            "S03_MultiWhittle",
+            report.expected_cost_ex,
+            mc.mean_ex,
+            mc.abstract_vs_concrete_gap_pct,
+            mc.success_rate,
+            report.steps[0].action_label.clone(),
+        );
         assert_eq!(
             report.steps[0].action,
             CraftPlanAction::WhittleChaos,
@@ -543,25 +1153,83 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
             Some(&pool),
         );
         let targets = vec![
-            mk_target("IncreasedLife", "T1 Life", AffixSlot::Prefix, 1, 75, None, &["3299347043"], None),
-            mk_target("CastSpeed", "Any Cast Speed", AffixSlot::Suffix, 2, 8, None, &["2891184298"], None),
-            mk_target("ColdDamage", "T1 Cold", AffixSlot::Prefix, 1, 76, None, &["4067062424"], None),
+            mk_target(
+                "IncreasedLife",
+                "T1 Life",
+                AffixSlot::Prefix,
+                1,
+                75,
+                None,
+                &["3299347043"],
+                None,
+            ),
+            mk_target(
+                "CastSpeed",
+                "Any Cast Speed",
+                AffixSlot::Suffix,
+                2,
+                8,
+                None,
+                &["2891184298"],
+                None,
+            ),
+            mk_target(
+                "ColdDamage",
+                "T1 Cold",
+                AffixSlot::Prefix,
+                1,
+                76,
+                None,
+                &["4067062424"],
+                None,
+            ),
         ];
         let mut eco_w = eco.clone();
-        eco_w.exchange_items.get_mut("omen of whittling").unwrap().price_ex = 15.0;
-        eco_w.exchange_items.get_mut("omen of sinistral erasure").unwrap().price_ex = 15.0;
-        eco_w.exchange_items.get_mut("greater chaos orb").unwrap().price_ex = 120.0;
-        eco_w.exchange_items.get_mut("perfect chaos orb").unwrap().price_ex = 350.0;
+        eco_w
+            .exchange_items
+            .get_mut("omen of whittling")
+            .unwrap()
+            .price_ex = 15.0;
+        eco_w
+            .exchange_items
+            .get_mut("omen of sinistral erasure")
+            .unwrap()
+            .price_ex = 15.0;
+        eco_w
+            .exchange_items
+            .get_mut("greater chaos orb")
+            .unwrap()
+            .price_ex = 120.0;
+        eco_w
+            .exchange_items
+            .get_mut("perfect chaos orb")
+            .unwrap()
+            .price_ex = 350.0;
         let cfg = CraftSolverConfig {
             base_cost_ex: 1800.0,
             ..CraftSolverConfig::default()
         };
         let (report, _) = solve_and_verify_plan(
-            &pool, &item_se, &targets, &weights, &wallet, Some(&eco_w), &cfg, 10_000, 104,
+            &pool,
+            &item_se,
+            &targets,
+            &weights,
+            &wallet,
+            Some(&eco_w),
+            &cfg,
+            10_000,
+            104,
         );
         assert!(report.feasible);
         let mc = report.mc_summary.as_ref().unwrap();
-        record("S04_SinistralErasure", report.expected_cost_ex, mc.mean_ex, mc.abstract_vs_concrete_gap_pct, mc.success_rate, report.steps[0].action_label.clone());
+        record(
+            "S04_SinistralErasure",
+            report.expected_cost_ex,
+            mc.mean_ex,
+            mc.abstract_vs_concrete_gap_pct,
+            mc.success_rate,
+            report.steps[0].action_label.clone(),
+        );
         assert_eq!(
             report.steps[0].action,
             CraftPlanAction::WhittleSinistralErasure,
@@ -580,25 +1248,83 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
             Some(&pool),
         );
         let targets = vec![
-            mk_target("IncreasedLife", "T2+ Life", AffixSlot::Prefix, 2, 54, None, &["3299347043"], None),
-            mk_target("ColdResistance", "T1 Cold Res", AffixSlot::Suffix, 1, 80, None, &["4220027924"], None),
-            mk_target("FireResistance", "T1 Fire Res", AffixSlot::Suffix, 1, 80, None, &["3372524247"], None),
+            mk_target(
+                "IncreasedLife",
+                "T2+ Life",
+                AffixSlot::Prefix,
+                2,
+                54,
+                None,
+                &["3299347043"],
+                None,
+            ),
+            mk_target(
+                "ColdResistance",
+                "T1 Cold Res",
+                AffixSlot::Suffix,
+                1,
+                80,
+                None,
+                &["4220027924"],
+                None,
+            ),
+            mk_target(
+                "FireResistance",
+                "T1 Fire Res",
+                AffixSlot::Suffix,
+                1,
+                80,
+                None,
+                &["3372524247"],
+                None,
+            ),
         ];
         let mut eco_w = eco.clone();
-        eco_w.exchange_items.get_mut("omen of whittling").unwrap().price_ex = 15.0;
-        eco_w.exchange_items.get_mut("omen of dextral erasure").unwrap().price_ex = 15.0;
-        eco_w.exchange_items.get_mut("greater chaos orb").unwrap().price_ex = 120.0;
-        eco_w.exchange_items.get_mut("perfect chaos orb").unwrap().price_ex = 350.0;
+        eco_w
+            .exchange_items
+            .get_mut("omen of whittling")
+            .unwrap()
+            .price_ex = 15.0;
+        eco_w
+            .exchange_items
+            .get_mut("omen of dextral erasure")
+            .unwrap()
+            .price_ex = 15.0;
+        eco_w
+            .exchange_items
+            .get_mut("greater chaos orb")
+            .unwrap()
+            .price_ex = 120.0;
+        eco_w
+            .exchange_items
+            .get_mut("perfect chaos orb")
+            .unwrap()
+            .price_ex = 350.0;
         let cfg = CraftSolverConfig {
             base_cost_ex: 1800.0,
             ..CraftSolverConfig::default()
         };
         let (report, _) = solve_and_verify_plan(
-            &pool, &item, &targets, &weights, &wallet, Some(&eco_w), &cfg, 10_000, 105,
+            &pool,
+            &item,
+            &targets,
+            &weights,
+            &wallet,
+            Some(&eco_w),
+            &cfg,
+            10_000,
+            105,
         );
         assert!(report.feasible);
         let mc = report.mc_summary.as_ref().unwrap();
-        record("S05_DextralErasure", report.expected_cost_ex, mc.mean_ex, mc.abstract_vs_concrete_gap_pct, mc.success_rate, report.steps[0].action_label.clone());
+        record(
+            "S05_DextralErasure",
+            report.expected_cost_ex,
+            mc.mean_ex,
+            mc.abstract_vs_concrete_gap_pct,
+            mc.success_rate,
+            report.steps[0].action_label.clone(),
+        );
         assert_eq!(
             report.steps[0].action,
             CraftPlanAction::WhittleDextralErasure,
@@ -617,16 +1343,51 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
             Some(&pool),
         );
         let targets = vec![
-            mk_target("Spirit", "T1 Spirit", AffixSlot::Prefix, 1, 75, None, &["3981240776"], Some(45.0)),
-            mk_target("SpellDamage", "T1 Spell Dmg", AffixSlot::Prefix, 1, 74, None, &["2974417149"], Some(60.0)),
-            mk_target("IncreasedLife", "Perfect Essence Life", AffixSlot::Prefix, 1, 75, Some("EssenceAmuletLifePerfect"), &["3299347043"], Some(140.0)),
+            mk_target(
+                "Spirit",
+                "T1 Spirit",
+                AffixSlot::Prefix,
+                1,
+                75,
+                None,
+                &["3981240776"],
+                Some(45.0),
+            ),
+            mk_target(
+                "SpellDamage",
+                "T1 Spell Dmg",
+                AffixSlot::Prefix,
+                1,
+                74,
+                None,
+                &["2974417149"],
+                Some(60.0),
+            ),
+            mk_target(
+                "IncreasedLife",
+                "Perfect Essence Life",
+                AffixSlot::Prefix,
+                1,
+                75,
+                Some("EssenceAmuletLifePerfect"),
+                &["3299347043"],
+                Some(140.0),
+            ),
         ];
         let cfg = CraftSolverConfig {
             base_cost_ex: 800.0,
             ..CraftSolverConfig::default()
         };
         let (report, _) = solve_and_verify_plan(
-            &pool, &item, &targets, &weights, &wallet, Some(&eco), &cfg, 10_000, 106,
+            &pool,
+            &item,
+            &targets,
+            &weights,
+            &wallet,
+            Some(&eco),
+            &cfg,
+            10_000,
+            106,
         );
         assert!(report.feasible);
         let mc = report.mc_summary.as_ref().unwrap();
@@ -641,7 +1402,14 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
             "Expected Perfect Essence + Dextral Crystallisation, got {:?}",
             report.steps[0].action
         );
-        record("S06_PerfectEssDextralCrys", report.expected_cost_ex, mc.mean_ex, mc.abstract_vs_concrete_gap_pct, mc.success_rate, report.steps[0].action_label.clone());
+        record(
+            "S06_PerfectEssDextralCrys",
+            report.expected_cost_ex,
+            mc.mean_ex,
+            mc.abstract_vs_concrete_gap_pct,
+            mc.success_rate,
+            report.steps[0].action_label.clone(),
+        );
         max_gap_pct = max_gap_pct.max(mc.abstract_vs_concrete_gap_pct);
     }
 
@@ -654,15 +1422,41 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
             Some(&pool),
         );
         let targets = vec![
-            mk_target("FireResistance", "T1 Fire Res", AffixSlot::Suffix, 1, 80, None, &["3372524247"], None),
-            mk_target("IncreasedLife", "Perfect Essence Life", AffixSlot::Prefix, 1, 75, Some("EssenceAmuletLifePerfect"), &["3299347043"], None),
+            mk_target(
+                "FireResistance",
+                "T1 Fire Res",
+                AffixSlot::Suffix,
+                1,
+                80,
+                None,
+                &["3372524247"],
+                None,
+            ),
+            mk_target(
+                "IncreasedLife",
+                "Perfect Essence Life",
+                AffixSlot::Prefix,
+                1,
+                75,
+                Some("EssenceAmuletLifePerfect"),
+                &["3299347043"],
+                None,
+            ),
         ];
         let cfg = CraftSolverConfig {
             base_cost_ex: 800.0,
             ..CraftSolverConfig::default()
         };
         let (report, _) = solve_and_verify_plan(
-            &pool, &item, &targets, &weights, &wallet, Some(&eco), &cfg, 10_000, 107,
+            &pool,
+            &item,
+            &targets,
+            &weights,
+            &wallet,
+            Some(&eco),
+            &cfg,
+            10_000,
+            107,
         );
         assert!(report.feasible);
         let mc = report.mc_summary.as_ref().unwrap();
@@ -678,7 +1472,14 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
             "Full Prefixes should use plain Perfect Essence (no Crystallisation needed!), got {:?}",
             report.steps[0].action
         );
-        record("S07_PerfectEssFullPrefix", report.expected_cost_ex, mc.mean_ex, mc.abstract_vs_concrete_gap_pct, mc.success_rate, report.steps[0].action_label.clone());
+        record(
+            "S07_PerfectEssFullPrefix",
+            report.expected_cost_ex,
+            mc.mean_ex,
+            mc.abstract_vs_concrete_gap_pct,
+            mc.success_rate,
+            report.steps[0].action_label.clone(),
+        );
         max_gap_pct = max_gap_pct.max(mc.abstract_vs_concrete_gap_pct);
     }
 
@@ -691,8 +1492,26 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
             Some(&pool),
         );
         let targets = vec![
-            mk_target("IncreasedLife", "T1 Life", AffixSlot::Prefix, 1, 75, None, &["3299347043"], None),
-            mk_target("FireResistance", "T1 Fire Res", AffixSlot::Suffix, 1, 80, None, &["3372524247"], None),
+            mk_target(
+                "IncreasedLife",
+                "T1 Life",
+                AffixSlot::Prefix,
+                1,
+                75,
+                None,
+                &["3299347043"],
+                None,
+            ),
+            mk_target(
+                "FireResistance",
+                "T1 Fire Res",
+                AffixSlot::Suffix,
+                1,
+                80,
+                None,
+                &["3372524247"],
+                None,
+            ),
         ];
         let model = BasePoolModel::build(&pool, &item, &targets, &weights);
         let frac_trans = concrete_step0_transitions(
@@ -716,11 +1535,26 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
 
         let cfg = CraftSolverConfig::default();
         let (report, _) = solve_and_verify_plan(
-            &pool, &item, &targets, &weights, &wallet, Some(&eco), &cfg, 10_000, 108,
+            &pool,
+            &item,
+            &targets,
+            &weights,
+            &wallet,
+            Some(&eco),
+            &cfg,
+            10_000,
+            108,
         );
         assert!(report.feasible);
         let mc = report.mc_summary.as_ref().unwrap();
-        record("S08_Fracture1of3", report.expected_cost_ex, mc.mean_ex, mc.abstract_vs_concrete_gap_pct, mc.success_rate, report.steps[0].action_label.clone());
+        record(
+            "S08_Fracture1of3",
+            report.expected_cost_ex,
+            mc.mean_ex,
+            mc.abstract_vs_concrete_gap_pct,
+            mc.success_rate,
+            report.steps[0].action_label.clone(),
+        );
         max_gap_pct = max_gap_pct.max(mc.abstract_vs_concrete_gap_pct);
     }
 
@@ -733,8 +1567,26 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
             Some(&pool),
         );
         let targets = vec![
-            mk_target("IncreasedLife", "T1 Life", AffixSlot::Prefix, 1, 75, None, &["3299347043"], None),
-            mk_target("FireResistance", "T1 Fire Res", AffixSlot::Suffix, 1, 80, None, &["3372524247"], None),
+            mk_target(
+                "IncreasedLife",
+                "T1 Life",
+                AffixSlot::Prefix,
+                1,
+                75,
+                None,
+                &["3299347043"],
+                None,
+            ),
+            mk_target(
+                "FireResistance",
+                "T1 Fire Res",
+                AffixSlot::Suffix,
+                1,
+                80,
+                None,
+                &["3372524247"],
+                None,
+            ),
         ];
         let model = BasePoolModel::build(&pool, &item, &targets, &weights);
         let frac_trans = concrete_step0_transitions(
@@ -758,11 +1610,26 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
 
         let cfg = CraftSolverConfig::default();
         let (report, _) = solve_and_verify_plan(
-            &pool, &item, &targets, &weights, &wallet, Some(&eco), &cfg, 10_000, 109,
+            &pool,
+            &item,
+            &targets,
+            &weights,
+            &wallet,
+            Some(&eco),
+            &cfg,
+            10_000,
+            109,
         );
         assert!(report.feasible);
         let mc = report.mc_summary.as_ref().unwrap();
-        record("S09_Fracture1of4", report.expected_cost_ex, mc.mean_ex, mc.abstract_vs_concrete_gap_pct, mc.success_rate, report.steps[0].action_label.clone());
+        record(
+            "S09_Fracture1of4",
+            report.expected_cost_ex,
+            mc.mean_ex,
+            mc.abstract_vs_concrete_gap_pct,
+            mc.success_rate,
+            report.steps[0].action_label.clone(),
+        );
         max_gap_pct = max_gap_pct.max(mc.abstract_vs_concrete_gap_pct);
     }
 
@@ -775,15 +1642,41 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
             Some(&pool),
         );
         let targets = vec![
-            mk_target("IncreasedLife", "T1 Life", AffixSlot::Prefix, 1, 75, None, &["3299347043"], None),
-            mk_target("AbyssRingLife", "Ulaman Abyssal Life", AffixSlot::Prefix, 1, 65, None, &["3299347043"], None),
+            mk_target(
+                "IncreasedLife",
+                "T1 Life",
+                AffixSlot::Prefix,
+                1,
+                75,
+                None,
+                &["3299347043"],
+                None,
+            ),
+            mk_target(
+                "AbyssRingLife",
+                "Ulaman Abyssal Life",
+                AffixSlot::Prefix,
+                1,
+                65,
+                None,
+                &["3299347043"],
+                None,
+            ),
         ];
         let cfg = CraftSolverConfig {
             base_cost_ex: 600.0,
             ..CraftSolverConfig::default()
         };
         let (report, _) = solve_and_verify_plan(
-            &pool, &item, &targets, &weights, &wallet, Some(&eco), &cfg, 10_000, 110,
+            &pool,
+            &item,
+            &targets,
+            &weights,
+            &wallet,
+            Some(&eco),
+            &cfg,
+            10_000,
+            110,
         );
         assert!(report.feasible);
         // Solver either uses DesecrateBone immediately or first blocks cheap Exalts to boost unveil odds!
@@ -793,7 +1686,11 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
                 .iter()
                 .any(|s| matches!(s.action, CraftPlanAction::DesecrateBone { .. })),
             "Veiled target plan must use DesecrateBone, got steps: {:?}",
-            report.steps.iter().map(|s| &s.action_label).collect::<Vec<_>>()
+            report
+                .steps
+                .iter()
+                .map(|s| &s.action_label)
+                .collect::<Vec<_>>()
         );
         let model = BasePoolModel::build(&pool, &item, &targets, &weights);
         let s0 = CraftAbstractState::project_from_concrete(&item, &targets);
@@ -819,12 +1716,27 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
             RulesConfig::default(),
             None,
         );
-        let p3: f64 = t_no_echo.iter().filter(|(s, _)| s.is_goal(2)).map(|(_, p)| *p).sum();
-        let p_echo: f64 = t_echo.iter().filter(|(s, _)| s.is_goal(2)).map(|(_, p)| *p).sum();
+        let p3: f64 = t_no_echo
+            .iter()
+            .filter(|(s, _)| s.is_goal(2))
+            .map(|(_, p)| *p)
+            .sum();
+        let p_echo: f64 = t_echo
+            .iter()
+            .filter(|(s, _)| s.is_goal(2))
+            .map(|(_, p)| *p)
+            .sum();
         assert!((p_echo - (1.0 - (1.0 - p3).powi(2))).abs() < 1e-6);
 
         let mc = report.mc_summary.as_ref().unwrap();
-        record("S10_AncientBoneEchoes", report.expected_cost_ex, mc.mean_ex, mc.abstract_vs_concrete_gap_pct, mc.success_rate, report.steps[0].action_label.clone());
+        record(
+            "S10_AncientBoneEchoes",
+            report.expected_cost_ex,
+            mc.mean_ex,
+            mc.abstract_vs_concrete_gap_pct,
+            mc.success_rate,
+            report.steps[0].action_label.clone(),
+        );
         max_gap_pct = max_gap_pct.max(mc.abstract_vs_concrete_gap_pct);
     }
 
@@ -839,22 +1751,73 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
         assert_eq!((item.max_prefixes, item.max_suffixes), (4, 2));
         assert_eq!((item.open_prefixes, item.open_suffixes), (1, 0));
         let targets = vec![
-            mk_target("IncreasedLife", "T1 Life", AffixSlot::Prefix, 1, 75, None, &["3299347043"], None),
-            mk_target("IncreasedMana", "T1 Mana", AffixSlot::Prefix, 1, 81, None, &["1050105434"], None),
-            mk_target("FireDamage", "T1 Flat Fire", AffixSlot::Prefix, 1, 76, None, &["1573130764"], None),
-            mk_target("ColdDamage", "T1 Flat Cold", AffixSlot::Prefix, 1, 76, None, &["4067062424"], None),
+            mk_target(
+                "IncreasedLife",
+                "T1 Life",
+                AffixSlot::Prefix,
+                1,
+                75,
+                None,
+                &["3299347043"],
+                None,
+            ),
+            mk_target(
+                "IncreasedMana",
+                "T1 Mana",
+                AffixSlot::Prefix,
+                1,
+                81,
+                None,
+                &["1050105434"],
+                None,
+            ),
+            mk_target(
+                "FireDamage",
+                "T1 Flat Fire",
+                AffixSlot::Prefix,
+                1,
+                76,
+                None,
+                &["1573130764"],
+                None,
+            ),
+            mk_target(
+                "ColdDamage",
+                "T1 Flat Cold",
+                AffixSlot::Prefix,
+                1,
+                76,
+                None,
+                &["4067062424"],
+                None,
+            ),
         ];
         let cfg = CraftSolverConfig {
             base_cost_ex: 900.0,
             ..CraftSolverConfig::default()
         };
         let (report, _) = solve_and_verify_plan(
-            &pool, &item, &targets, &weights, &wallet, Some(&eco), &cfg, 10_000, 111,
+            &pool,
+            &item,
+            &targets,
+            &weights,
+            &wallet,
+            Some(&eco),
+            &cfg,
+            10_000,
+            111,
         );
         assert!(report.feasible);
         let mc = report.mc_summary.as_ref().unwrap();
         assert!(mc.success_rate > 0.99);
-        record("S11_DuskRing4P2S", report.expected_cost_ex, mc.mean_ex, mc.abstract_vs_concrete_gap_pct, mc.success_rate, report.steps[0].action_label.clone());
+        record(
+            "S11_DuskRing4P2S",
+            report.expected_cost_ex,
+            mc.mean_ex,
+            mc.abstract_vs_concrete_gap_pct,
+            mc.success_rate,
+            report.steps[0].action_label.clone(),
+        );
         max_gap_pct = max_gap_pct.max(mc.abstract_vs_concrete_gap_pct);
     }
 
@@ -867,30 +1830,79 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
             Some(&pool),
         );
         let targets = vec![
-            mk_target("GlobalIncreaseFireSpellSkillGemLevelWeapon", "+4 Fire Spell", AffixSlot::Prefix, 1, 75, None, &["2442523699"], Some(4.0)),
-            mk_target("Intelligence", "T1 Int", AffixSlot::Suffix, 1, 60, None, &["328541901"], Some(28.0)),
+            mk_target(
+                "GlobalIncreaseFireSpellSkillGemLevelWeapon",
+                "+4 Fire Spell",
+                AffixSlot::Prefix,
+                1,
+                75,
+                None,
+                &["2442523699"],
+                Some(4.0),
+            ),
+            mk_target(
+                "Intelligence",
+                "T1 Int",
+                AffixSlot::Suffix,
+                1,
+                60,
+                None,
+                &["328541901"],
+                Some(28.0),
+            ),
         ];
         let abs_att = CraftAbstractState::project_from_concrete(&attuned, &targets);
-        assert_eq!(abs_att.elem_lock, 2, "Cold Spell must set elem_lock = 2 (WrongElem) for Fire target");
+        assert_eq!(
+            abs_att.elem_lock, 2,
+            "Cold Spell must set elem_lock = 2 (WrongElem) for Fire target"
+        );
         let cfg = CraftSolverConfig::default();
         let (report, _) = solve_and_verify_plan(
-            &pool, &attuned, &targets, &weights, &wallet, Some(&eco), &cfg, 10_000, 112,
+            &pool,
+            &attuned,
+            &targets,
+            &weights,
+            &wallet,
+            Some(&eco),
+            &cfg,
+            10_000,
+            112,
         );
         assert!(report.feasible);
         assert!(
-            !matches!(report.steps[0].action, CraftPlanAction::Exalt | CraftPlanAction::GreaterExalt | CraftPlanAction::PerfectExalt),
+            !matches!(
+                report.steps[0].action,
+                CraftPlanAction::Exalt
+                    | CraftPlanAction::GreaterExalt
+                    | CraftPlanAction::PerfectExalt
+            ),
             "Solver must remove Cold blocker or restart before Exalting Fire Spell, got {:?}",
             report.steps[0].action
         );
         let mc = report.mc_summary.as_ref().unwrap();
-        record("S12_WandNegTag", report.expected_cost_ex, mc.mean_ex, mc.abstract_vs_concrete_gap_pct, mc.success_rate, report.steps[0].action_label.clone());
+        record(
+            "S12_WandNegTag",
+            report.expected_cost_ex,
+            mc.mean_ex,
+            mc.abstract_vs_concrete_gap_pct,
+            mc.success_rate,
+            report.steps[0].action_label.clone(),
+        );
         max_gap_pct = max_gap_pct.max(mc.abstract_vs_concrete_gap_pct);
 
         let withered = CraftItemState::parse(
             "Item Class: Wands\nRarity: Normal\nWithered Wand\n--------\nItem Level: 82\n",
             Some(&pool),
         );
-        let withered_pol = solve_min_ev(&pool, &withered, &targets, &weights, &wallet, Some(&eco), &cfg);
+        let withered_pol = solve_min_ev(
+            &pool,
+            &withered,
+            &targets,
+            &weights,
+            &wallet,
+            Some(&eco),
+            &cfg,
+        );
         assert!(!withered_pol.feasible);
         assert!(withered_pol.warning.is_some());
     }
@@ -914,8 +1926,12 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
             None,
         )];
         let model = BasePoolModel::build(&pool, &item, &targets, &weights);
-        let s_none = model.get_side_stats(AffixSlot::Prefix, false, FloorBucket::None, 0).unwrap();
-        let s_f50 = model.get_side_stats(AffixSlot::Prefix, false, FloorBucket::F50, 0).unwrap();
+        let s_none = model
+            .get_side_stats(AffixSlot::Prefix, false, FloorBucket::None, 0)
+            .unwrap();
+        let s_f50 = model
+            .get_side_stats(AffixSlot::Prefix, false, FloorBucket::F50, 0)
+            .unwrap();
         assert!(
             s_f50.target_hit_w[0] > 0.0,
             "Max-Tier Retention must retain LowCapMod2 (iLv 25) even under floor 50!"
@@ -927,11 +1943,26 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
 
         let cfg = CraftSolverConfig::default();
         let (report, _) = solve_and_verify_plan(
-            &pool, &item, &targets, &weights, &wallet, Some(&eco), &cfg, 10_000, 113,
+            &pool,
+            &item,
+            &targets,
+            &weights,
+            &wallet,
+            Some(&eco),
+            &cfg,
+            10_000,
+            113,
         );
         assert!(report.feasible);
         let mc = report.mc_summary.as_ref().unwrap();
-        record("S13_MaxTierRetention", report.expected_cost_ex, mc.mean_ex, mc.abstract_vs_concrete_gap_pct, mc.success_rate, report.steps[0].action_label.clone());
+        record(
+            "S13_MaxTierRetention",
+            report.expected_cost_ex,
+            mc.mean_ex,
+            mc.abstract_vs_concrete_gap_pct,
+            mc.success_rate,
+            report.steps[0].action_label.clone(),
+        );
         max_gap_pct = max_gap_pct.max(mc.abstract_vs_concrete_gap_pct);
     }
 
@@ -944,8 +1975,26 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
             Some(&pool),
         );
         let targets = vec![
-            mk_target("IncreasedLife", "T2+ Life", AffixSlot::Prefix, 2, 54, Some("IncreasedLife7"), &["3299347043"], None),
-            mk_target("FireResistance", "T1 Fire Res", AffixSlot::Suffix, 1, 80, None, &["3372524247"], None),
+            mk_target(
+                "IncreasedLife",
+                "T2+ Life",
+                AffixSlot::Prefix,
+                2,
+                54,
+                Some("IncreasedLife7"),
+                &["3299347043"],
+                None,
+            ),
+            mk_target(
+                "FireResistance",
+                "T1 Fire Res",
+                AffixSlot::Suffix,
+                1,
+                80,
+                None,
+                &["3372524247"],
+                None,
+            ),
         ];
         let mut b_wallet = wallet.clone();
         b_wallet.budget_ex = Some(300.0);
@@ -953,9 +2002,21 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
             mode: SolveMode::MaxBudgetSurvival,
             ..CraftSolverConfig::default()
         };
-        let pol = solve_budget_survival(&pool, &item, &targets, &weights, &b_wallet, Some(&eco), &cfg);
+        let pol = solve_budget_survival(
+            &pool,
+            &item,
+            &targets,
+            &weights,
+            &b_wallet,
+            Some(&eco),
+            &cfg,
+        );
         assert!(pol.feasible);
-        assert_eq!(pol.survival_prob_at_budget(0.0), 0.0, "P*(s, 0) must be 0 for non-goal state");
+        assert_eq!(
+            pol.survival_prob_at_budget(0.0),
+            0.0,
+            "P*(s, 0) must be 0 for non-goal state"
+        );
 
         let curve = pol.survival_curve();
         assert!(!curve.is_empty());
@@ -971,9 +2032,25 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
         }
         assert!(pol.dp_budget_success_prob > 0.5);
 
-        let mc = verify_policy_mc(&pol, &item, &pool, &weights, &b_wallet, Some(&eco), 10_000, 114);
+        let mc = verify_policy_mc(
+            &pol,
+            &item,
+            &pool,
+            &weights,
+            &b_wallet,
+            Some(&eco),
+            10_000,
+            114,
+        );
         let surv_gap = (mc.prob_within_budget - pol.dp_budget_success_prob).abs() * 100.0;
-        record("S14_BudgetSurvivalDP", pol.dp_budget_success_prob * 100.0, mc.prob_within_budget * 100.0, surv_gap, mc.success_rate, "MaxBudgetSurvival".to_string());
+        record(
+            "S14_BudgetSurvivalDP",
+            pol.dp_budget_success_prob * 100.0,
+            mc.prob_within_budget * 100.0,
+            surv_gap,
+            mc.success_rate,
+            "MaxBudgetSurvival".to_string(),
+        );
         max_gap_pct = max_gap_pct.max(surv_gap);
     }
 
@@ -986,8 +2063,26 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
             Some(&pool),
         );
         let targets = vec![
-            mk_target("IncreasedLife", "T2+ Life", AffixSlot::Prefix, 2, 54, Some("IncreasedLife7"), &["3299347043"], None),
-            mk_target("FireResistance", "T1 Fire Res", AffixSlot::Suffix, 1, 80, None, &["3372524247"], None),
+            mk_target(
+                "IncreasedLife",
+                "T2+ Life",
+                AffixSlot::Prefix,
+                2,
+                54,
+                Some("IncreasedLife7"),
+                &["3299347043"],
+                None,
+            ),
+            mk_target(
+                "FireResistance",
+                "T1 Fire Res",
+                AffixSlot::Suffix,
+                1,
+                80,
+                None,
+                &["3372524247"],
+                None,
+            ),
         ];
         let mut ssf_wallet = WalletState::new("SSF Conquerors");
         ssf_wallet.mode = BudgetMode::SsfOwnedOnly;
@@ -1002,7 +2097,15 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
             base_stock_ssf: 12,
             ..CraftSolverConfig::default()
         };
-        let pol = solve_ssf_lagrangian(&pool, &item, &targets, &weights, &ssf_wallet, Some(&eco), &cfg);
+        let pol = solve_ssf_lagrangian(
+            &pool,
+            &item,
+            &targets,
+            &weights,
+            &ssf_wallet,
+            Some(&eco),
+            &cfg,
+        );
         assert!(pol.feasible);
         for act in &pol.graph.action_catalog {
             if matches!(act, CraftPlanAction::RestartFreshBase) {
@@ -1016,7 +2119,16 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
                 act, missing
             );
         }
-        let mc = verify_policy_mc(&pol, &item, &pool, &weights, &ssf_wallet, Some(&eco), 10_000, 115);
+        let mc = verify_policy_mc(
+            &pol,
+            &item,
+            &pool,
+            &weights,
+            &ssf_wallet,
+            Some(&eco),
+            10_000,
+            115,
+        );
         assert!(mc.success_rate > 0.30);
         for (curr, avg_used) in &mc.avg_currency_used {
             if curr == SSF_BASE_STOCK_KEY {
@@ -1033,7 +2145,13 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
             ..CraftSolverConfig::default()
         };
         let pol_no_base = solve_ssf_lagrangian(
-            &pool, &item, &targets, &weights, &ssf_wallet, Some(&eco), &cfg_no_base,
+            &pool,
+            &item,
+            &targets,
+            &weights,
+            &ssf_wallet,
+            Some(&eco),
+            &cfg_no_base,
         );
         assert!(
             !pol_no_base
@@ -1042,7 +2160,14 @@ fn fifteen_benchmark_craft_scenarios_and_mdp_vs_mc_agreement() {
                 .contains(&CraftPlanAction::RestartFreshBase),
             "base_stock_ssf == 0 must forbid RestartFreshBase"
         );
-        record("S15_LagrangianSSF", pol.abstract_ev_ex, mc.mean_ex, mc.abstract_vs_concrete_gap_pct, mc.success_rate, "SsfOwnedOnly".to_string());
+        record(
+            "S15_LagrangianSSF",
+            pol.abstract_ev_ex,
+            mc.mean_ex,
+            mc.abstract_vs_concrete_gap_pct,
+            mc.success_rate,
+            "SsfOwnedOnly".to_string(),
+        );
     }
 
     let failures: Vec<_> = scenario_gaps
@@ -1067,11 +2192,37 @@ fn mid_craft_auto_diff_tracks_hit_miss_unchanged_bricked_and_currency() {
         Some(&pool),
     );
     let targets = vec![
-        mk_target("IncreasedLife", "T2+ Life", AffixSlot::Prefix, 2, 54, Some("IncreasedLife7"), &["3299347043"], None),
-        mk_target("FireResistance", "T1 Fire Res", AffixSlot::Suffix, 1, 80, None, &["3372524247"], None),
+        mk_target(
+            "IncreasedLife",
+            "T2+ Life",
+            AffixSlot::Prefix,
+            2,
+            54,
+            Some("IncreasedLife7"),
+            &["3299347043"],
+            None,
+        ),
+        mk_target(
+            "FireResistance",
+            "T1 Fire Res",
+            AffixSlot::Suffix,
+            1,
+            80,
+            None,
+            &["3372524247"],
+            None,
+        ),
     ];
     let (plan, _) = solve_and_verify_plan(
-        &pool, &prev, &targets, &weights, &wallet, Some(&eco), &CraftSolverConfig::default(), 500, 7,
+        &pool,
+        &prev,
+        &targets,
+        &weights,
+        &wallet,
+        Some(&eco),
+        &CraftSolverConfig::default(),
+        500,
+        7,
     );
 
     // 1. Unchanged
@@ -1098,7 +2249,10 @@ fn mid_craft_auto_diff_tracks_hit_miss_unchanged_bricked_and_currency() {
     );
     let diff_miss = diff_craft_progress(&curr_hit, &curr_miss, &plan, &targets);
     assert_eq!(diff_miss.outcome, CraftProgressOutcome::Miss);
-    assert_eq!(diff_miss.added_mods, vec!["+15 to maximum Mana".to_string()]);
+    assert_eq!(
+        diff_miss.added_mods,
+        vec!["+15 to maximum Mana".to_string()]
+    );
     assert_eq!(
         diff_miss.suggested_deduct_currency,
         Some(("Exalted Orb".to_string(), 1))
@@ -1116,8 +2270,26 @@ fn mid_craft_auto_diff_tracks_hit_miss_unchanged_bricked_and_currency() {
 #[test]
 fn trade2_target_query_builder_schema_and_safe_refusal() {
     let targets = vec![
-        mk_target("IncreasedLife", "T1 Life", AffixSlot::Prefix, 1, 75, None, &["3299347043"], Some(140.0)),
-        mk_target("FireResistance", "T1 Fire Res", AffixSlot::Suffix, 1, 80, None, &["explicit.stat_3372524247"], Some(41.0)),
+        mk_target(
+            "IncreasedLife",
+            "T1 Life",
+            AffixSlot::Prefix,
+            1,
+            75,
+            None,
+            &["3299347043"],
+            Some(140.0),
+        ),
+        mk_target(
+            "FireResistance",
+            "T1 Fire Res",
+            AffixSlot::Suffix,
+            1,
+            80,
+            None,
+            &["explicit.stat_3372524247"],
+            Some(41.0),
+        ),
     ];
 
     let (payload, url) = build_craft_target_trade_query(
@@ -1146,10 +2318,21 @@ fn trade2_target_query_builder_schema_and_safe_refusal() {
     assert_eq!(filters[0]["value"]["min"], 140.0);
     assert_eq!(filters[1]["id"], "explicit.stat_3372524247");
     assert_eq!(filters[1]["value"]["min"], 41.0);
-    assert!(url.starts_with("https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast?q="));
+    assert!(url.starts_with(
+        "https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast?q="
+    ));
 
     // Safe refusal when zero mapped trade_hashes!
-    let unmapped = vec![mk_target("CustomMod", "Custom", AffixSlot::Prefix, 1, 1, None, &[], None)];
+    let unmapped = vec![mk_target(
+        "CustomMod",
+        "Custom",
+        AffixSlot::Prefix,
+        1,
+        1,
+        None,
+        &[],
+        None,
+    )];
     assert!(
         build_craft_target_trade_query("Ring", None, 82, &unmapped, "Standard").is_err(),
         "Must safely refuse when targets have zero mapped trade_hashes"
@@ -1166,14 +2349,31 @@ fn edge_cases_corrupted_unique_empty_and_legacy_homogenising_gate() {
     let eco = build_m3_test_economy();
     let weights = WeightTable::builtin_clean_room();
     let wallet = WalletState::default();
-    let targets = vec![mk_target("IncreasedLife", "T1 Life", AffixSlot::Prefix, 1, 75, None, &["3299347043"], None)];
+    let targets = vec![mk_target(
+        "IncreasedLife",
+        "T1 Life",
+        AffixSlot::Prefix,
+        1,
+        75,
+        None,
+        &["3299347043"],
+        None,
+    )];
 
     // Corrupted item -> infeasible, zero panics
     let corrupted = CraftItemState::parse(
         "Item Class: Rings\nRarity: Rare\nDead Band\nRuby Ring\n--------\nItem Level: 82\n--------\n+40 to maximum Life\n--------\nCorrupted\n",
         Some(&pool),
     );
-    let p_corr = solve_min_ev(&pool, &corrupted, &targets, &weights, &wallet, Some(&eco), &CraftSolverConfig::default());
+    let p_corr = solve_min_ev(
+        &pool,
+        &corrupted,
+        &targets,
+        &weights,
+        &wallet,
+        Some(&eco),
+        &CraftSolverConfig::default(),
+    );
     assert!(!p_corr.feasible);
 
     // Unique item -> infeasible, zero panics
@@ -1181,12 +2381,28 @@ fn edge_cases_corrupted_unique_empty_and_legacy_homogenising_gate() {
         "Item Class: Rings\nRarity: Unique\nDream Fragments\nSapphire Ring\n--------\nItem Level: 82\n--------\n+20% to Maximum Mana\n",
         Some(&pool),
     );
-    let p_uniq = solve_min_ev(&pool, &uniq, &targets, &weights, &wallet, Some(&eco), &CraftSolverConfig::default());
+    let p_uniq = solve_min_ev(
+        &pool,
+        &uniq,
+        &targets,
+        &weights,
+        &wallet,
+        Some(&eco),
+        &CraftSolverConfig::default(),
+    );
     assert!(!p_uniq.feasible);
 
     // Empty item + empty targets -> zero panics
     let empty = CraftItemState::parse("", Some(&pool));
-    let p_empty = solve_min_ev(&pool, &empty, &[], &weights, &wallet, Some(&eco), &CraftSolverConfig::default());
+    let p_empty = solve_min_ev(
+        &pool,
+        &empty,
+        &[],
+        &weights,
+        &wallet,
+        Some(&eco),
+        &CraftSolverConfig::default(),
+    );
     assert!(!p_empty.feasible);
 
     // Legacy Homogenising strictly excluded by default, only present when opted in!
@@ -1194,12 +2410,38 @@ fn edge_cases_corrupted_unique_empty_and_legacy_homogenising_gate() {
         "Item Class: Rings\nRarity: Normal\nRuby Ring\n--------\nItem Level: 82\n",
         Some(&pool),
     );
-    let p_default = solve_min_ev(&pool, &normal_ring, &targets, &weights, &wallet, Some(&eco), &CraftSolverConfig::default());
-    assert!(!p_default.graph.action_catalog.contains(&CraftPlanAction::LegacyHomogenisingExalt));
+    let p_default = solve_min_ev(
+        &pool,
+        &normal_ring,
+        &targets,
+        &weights,
+        &wallet,
+        Some(&eco),
+        &CraftSolverConfig::default(),
+    );
+    assert!(
+        !p_default
+            .graph
+            .action_catalog
+            .contains(&CraftPlanAction::LegacyHomogenisingExalt)
+    );
     let mut legacy_cfg = CraftSolverConfig::default();
     legacy_cfg.rules_config.allow_legacy_standard_omens = true;
-    let p_legacy = solve_min_ev(&pool, &normal_ring, &targets, &weights, &wallet, Some(&eco), &legacy_cfg);
-    assert!(p_legacy.graph.action_catalog.contains(&CraftPlanAction::LegacyHomogenisingExalt));
+    let p_legacy = solve_min_ev(
+        &pool,
+        &normal_ring,
+        &targets,
+        &weights,
+        &wallet,
+        Some(&eco),
+        &legacy_cfg,
+    );
+    assert!(
+        p_legacy
+            .graph
+            .action_catalog
+            .contains(&CraftPlanAction::LegacyHomogenisingExalt)
+    );
 }
 
 #[test]
@@ -1215,14 +2457,40 @@ fn bench_full_mdp_plus_10k_mc() {
         Some(&pool),
     );
     let targets = vec![
-        mk_target("IncreasedLife", "T2+ Life", AffixSlot::Prefix, 2, 54, Some("IncreasedLife7"), &["3299347043"], Some(100.0)),
-        mk_target("FireResistance", "T1 Fire Res", AffixSlot::Suffix, 1, 80, None, &["3372524247"], Some(41.0)),
+        mk_target(
+            "IncreasedLife",
+            "T2+ Life",
+            AffixSlot::Prefix,
+            2,
+            54,
+            Some("IncreasedLife7"),
+            &["3299347043"],
+            Some(100.0),
+        ),
+        mk_target(
+            "FireResistance",
+            "T1 Fire Res",
+            AffixSlot::Suffix,
+            1,
+            80,
+            None,
+            &["3372524247"],
+            Some(41.0),
+        ),
     ];
     let cfg = CraftSolverConfig::default();
 
     let t0 = Instant::now();
     let (report, pol) = solve_and_verify_plan(
-        &pool, &item, &targets, &weights, &wallet, Some(&eco), &cfg, 10_000, 42,
+        &pool,
+        &item,
+        &targets,
+        &weights,
+        &wallet,
+        Some(&eco),
+        &cfg,
+        10_000,
+        42,
     );
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let mc = report.mc_summary.as_ref().unwrap();
@@ -1315,7 +2583,9 @@ fn owned_free_step0_orbs_succeed_in_exact_budget_survival_dp() {
         "OwnedFree MaxBudgetSurvival must produce a valid non-empty recipe"
     );
     assert!(
-        report.steps[0].action_label.contains("Greater Essence of the Body"),
+        report.steps[0]
+            .action_label
+            .contains("Greater Essence of the Body"),
         "Expected owned Greater Essence as Step 1, got {}",
         report.steps[0].action_label
     );
@@ -1362,8 +2632,26 @@ fn uncapped_budget_preserved_in_min_ev_and_derived_from_ev_in_budget_survival() 
         Some(&pool),
     );
     let targets = vec![
-        mk_target("IncreasedLife", "T1 Life", AffixSlot::Prefix, 1, 75, None, &["3299347043"], None),
-        mk_target("FireResistance", "T1 Fire Res", AffixSlot::Suffix, 1, 80, None, &["3372524247"], None),
+        mk_target(
+            "IncreasedLife",
+            "T1 Life",
+            AffixSlot::Prefix,
+            1,
+            75,
+            None,
+            &["3299347043"],
+            None,
+        ),
+        mk_target(
+            "FireResistance",
+            "T1 Fire Res",
+            AffixSlot::Suffix,
+            1,
+            80,
+            None,
+            &["3372524247"],
+            None,
+        ),
     ];
 
     let mut uncapped_wallet = WalletState::new("Conquerors of Wraeclast");
@@ -1426,8 +2714,26 @@ fn uncapped_budget_preserved_in_min_ev_and_derived_from_ev_in_budget_survival() 
 fn diff_craft_progress_handles_staged_desecrate_hit_and_junk_transmute_miss() {
     let pool = build_m3_test_pool();
     let targets = vec![
-        mk_target("IncreasedLife", "T1 Life", AffixSlot::Prefix, 1, 75, None, &["3299347043"], None),
-        mk_target("FireResistance", "T1 Fire Res", AffixSlot::Suffix, 1, 80, None, &["3372524247"], None),
+        mk_target(
+            "IncreasedLife",
+            "T1 Life",
+            AffixSlot::Prefix,
+            1,
+            75,
+            None,
+            &["3299347043"],
+            None,
+        ),
+        mk_target(
+            "FireResistance",
+            "T1 Fire Res",
+            AffixSlot::Suffix,
+            1,
+            80,
+            None,
+            &["3372524247"],
+            None,
+        ),
     ];
 
     // 1. Step 1 = DesecrateStageUnrevealed -> staging unrevealed desecrated MUST classify as Hit!
@@ -1549,40 +2855,25 @@ fn trade2_target_query_routes_quarterstaff_and_buckler_subtypes() {
         "weapon.warstaff"
     );
 
-    let (caster_staff_payload, _) = build_craft_target_trade_query(
-        "Staff",
-        Some("Voltaic Staff"),
-        82,
-        &targets,
-        "Standard",
-    )
-    .expect("caster staff query succeeds");
+    let (caster_staff_payload, _) =
+        build_craft_target_trade_query("Staff", Some("Voltaic Staff"), 82, &targets, "Standard")
+            .expect("caster staff query succeeds");
     assert_eq!(
         caster_staff_payload["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
         "weapon.staff"
     );
 
-    let (buckler_payload, _) = build_craft_target_trade_query(
-        "Shield",
-        Some("Ornate Buckler"),
-        82,
-        &targets,
-        "Standard",
-    )
-    .expect("buckler query succeeds");
+    let (buckler_payload, _) =
+        build_craft_target_trade_query("Shield", Some("Ornate Buckler"), 82, &targets, "Standard")
+            .expect("buckler query succeeds");
     assert_eq!(
         buckler_payload["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
         "armour.buckler"
     );
 
-    let (targe_payload, _) = build_craft_target_trade_query(
-        "Shield",
-        Some("Painted Targe"),
-        82,
-        &targets,
-        "Standard",
-    )
-    .expect("targe query succeeds");
+    let (targe_payload, _) =
+        build_craft_target_trade_query("Shield", Some("Painted Targe"), 82, &targets, "Standard")
+            .expect("targe query succeeds");
     assert_eq!(
         targe_payload["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
         "armour.shield"
@@ -1602,10 +2893,46 @@ fn solver_robustness_pigeonhole_precheck_and_pack_u64_nibble_clamping() {
         Some(&pool),
     );
     let four_prefixes = vec![
-        mk_target("IncreasedLife", "Life", AffixSlot::Prefix, 1, 75, None, &["3299347043"], None),
-        mk_target("IncreasedMana", "Mana", AffixSlot::Prefix, 1, 81, None, &["1050105434"], None),
-        mk_target("FireDamage", "Fire", AffixSlot::Prefix, 1, 76, None, &["1573130764"], None),
-        mk_target("ColdDamage", "Cold", AffixSlot::Prefix, 1, 76, None, &["4067062424"], None),
+        mk_target(
+            "IncreasedLife",
+            "Life",
+            AffixSlot::Prefix,
+            1,
+            75,
+            None,
+            &["3299347043"],
+            None,
+        ),
+        mk_target(
+            "IncreasedMana",
+            "Mana",
+            AffixSlot::Prefix,
+            1,
+            81,
+            None,
+            &["1050105434"],
+            None,
+        ),
+        mk_target(
+            "FireDamage",
+            "Fire",
+            AffixSlot::Prefix,
+            1,
+            76,
+            None,
+            &["1573130764"],
+            None,
+        ),
+        mk_target(
+            "ColdDamage",
+            "Cold",
+            AffixSlot::Prefix,
+            1,
+            76,
+            None,
+            &["4067062424"],
+            None,
+        ),
     ];
     let pol = solve_min_ev(
         &pool,
@@ -1676,7 +3003,16 @@ fn bug_hunter_2_solver_regressions_dead_end_overflow_magic_caps_elem_lock_and_di
             "Item Class: Rings\nRarity: Normal\nRuby Ring\n--------\nItem Level: 82\n",
             Some(&pool),
         );
-        let targets = vec![mk_target("IncreasedLife", "T1 Life", AffixSlot::Prefix, 1, 75, None, &["3299347043"], None)];
+        let targets = vec![mk_target(
+            "IncreasedLife",
+            "T1 Life",
+            AffixSlot::Prefix,
+            1,
+            75,
+            None,
+            &["3299347043"],
+            None,
+        )];
         let mut ssf_w = WalletState::new("SSF");
         ssf_w.mode = BudgetMode::SsfOwnedOnly;
         ssf_w.add_to_stack("Orb of Transmutation", 5);
@@ -1703,9 +3039,36 @@ fn bug_hunter_2_solver_regressions_dead_end_overflow_magic_caps_elem_lock_and_di
             Some(&pool),
         );
         let targets = vec![
-            mk_target("IncreasedLife", "T1 Life", AffixSlot::Prefix, 1, 75, None, &["3299347043"], None),
-            mk_target("IncreasedMana", "T1 Mana", AffixSlot::Prefix, 1, 81, None, &["1050105434"], None),
-            mk_target("ColdDamage", "T1 Cold", AffixSlot::Prefix, 1, 76, None, &["4067062424"], None),
+            mk_target(
+                "IncreasedLife",
+                "T1 Life",
+                AffixSlot::Prefix,
+                1,
+                75,
+                None,
+                &["3299347043"],
+                None,
+            ),
+            mk_target(
+                "IncreasedMana",
+                "T1 Mana",
+                AffixSlot::Prefix,
+                1,
+                81,
+                None,
+                &["1050105434"],
+                None,
+            ),
+            mk_target(
+                "ColdDamage",
+                "T1 Cold",
+                AffixSlot::Prefix,
+                1,
+                76,
+                None,
+                &["4067062424"],
+                None,
+            ),
         ];
         let bw = WalletState {
             budget_ex: Some(1500.0),
@@ -1753,7 +3116,16 @@ fn bug_hunter_2_solver_regressions_dead_end_overflow_magic_caps_elem_lock_and_di
             "Item Class: Rings\nRarity: Normal\nDusk Ring\n--------\nItem Level: 82\n--------\n+1 Prefix Modifier allowed (implicit)\n-1 Suffix Modifier allowed (implicit)\n",
             Some(&pool),
         );
-        let targets = vec![mk_target("IncreasedLife", "T1 Life", AffixSlot::Prefix, 1, 75, None, &["3299347043"], None)];
+        let targets = vec![mk_target(
+            "IncreasedLife",
+            "T1 Life",
+            AffixSlot::Prefix,
+            1,
+            75,
+            None,
+            &["3299347043"],
+            None,
+        )];
         let model = BasePoolModel::build(&pool, &dusk, &targets, &weights);
         assert_eq!((model.max_prefixes, model.max_suffixes), (4, 2));
         assert_eq!((model.magic_max_prefixes, model.magic_max_suffixes), (2, 0));
@@ -1781,12 +3153,44 @@ fn bug_hunter_2_solver_regressions_dead_end_overflow_magic_caps_elem_lock_and_di
             Some(&pool),
         );
         let mutex_targets = vec![
-            mk_target("GlobalIncreaseFireSpellSkillGemLevelWeapon", "+4 Fire", AffixSlot::Prefix, 1, 75, None, &["2442523699"], None),
-            mk_target("GlobalIncreaseColdSpellSkillGemLevelWeapon", "+4 Cold", AffixSlot::Prefix, 1, 75, None, &["3264552905"], None),
+            mk_target(
+                "GlobalIncreaseFireSpellSkillGemLevelWeapon",
+                "+4 Fire",
+                AffixSlot::Prefix,
+                1,
+                75,
+                None,
+                &["2442523699"],
+                None,
+            ),
+            mk_target(
+                "GlobalIncreaseColdSpellSkillGemLevelWeapon",
+                "+4 Cold",
+                AffixSlot::Prefix,
+                1,
+                75,
+                None,
+                &["3264552905"],
+                None,
+            ),
         ];
-        let pol = solve_min_ev(&pool, &wand, &mutex_targets, &weights, &WalletState::default(), Some(&eco), &CraftSolverConfig::default());
-        assert!(!pol.feasible, "Mutually exclusive Fire + Cold Spell Skills must be infeasible");
-        assert_eq!(pol.reachable_states, 0, "Must reject mutually exclusive targets O(1) before graph build");
+        let pol = solve_min_ev(
+            &pool,
+            &wand,
+            &mutex_targets,
+            &weights,
+            &WalletState::default(),
+            Some(&eco),
+            &CraftSolverConfig::default(),
+        );
+        assert!(
+            !pol.feasible,
+            "Mutually exclusive Fire + Cold Spell Skills must be infeasible"
+        );
+        assert_eq!(
+            pol.reachable_states, 0,
+            "Must reject mutually exclusive targets O(1) before graph build"
+        );
     }
 
     // 5. [HIGH #7] Pool-indexed `spec.essence_mod_id` honored in BOTH solver and 10k MC!
@@ -1797,11 +3201,37 @@ fn bug_hunter_2_solver_regressions_dead_end_overflow_magic_caps_elem_lock_and_di
         );
         // Request min_ilvl = 75 (T1 Life) BUT explicitly accept pool-indexed `IncreasedLife7` (iLv 54) via essence_mod_id!
         let targets = vec![
-            mk_target("IncreasedLife", "Essence Life", AffixSlot::Prefix, 1, 75, Some("IncreasedLife7"), &["3299347043"], None),
-            mk_target("FireResistance", "T1 Fire Res", AffixSlot::Suffix, 1, 80, None, &["3372524247"], None),
+            mk_target(
+                "IncreasedLife",
+                "Essence Life",
+                AffixSlot::Prefix,
+                1,
+                75,
+                Some("IncreasedLife7"),
+                &["3299347043"],
+                None,
+            ),
+            mk_target(
+                "FireResistance",
+                "T1 Fire Res",
+                AffixSlot::Suffix,
+                1,
+                80,
+                None,
+                &["3372524247"],
+                None,
+            ),
         ];
         let (report, _) = solve_and_verify_plan(
-            &pool, &magic_ring, &targets, &weights, &WalletState::default(), Some(&eco), &CraftSolverConfig::default(), 2_000, 314,
+            &pool,
+            &magic_ring,
+            &targets,
+            &weights,
+            &WalletState::default(),
+            Some(&eco),
+            &CraftSolverConfig::default(),
+            2_000,
+            314,
         );
         assert!(report.feasible);
         let mc = report.mc_summary.as_ref().unwrap();
@@ -1818,14 +3248,34 @@ fn bug_hunter_2_solver_regressions_dead_end_overflow_magic_caps_elem_lock_and_di
             "Item Class: Rings\nRarity: Normal\nRuby Ring\n--------\nItem Level: 82\n",
             Some(&pool),
         );
-        let targets = vec![mk_target("IncreasedLife", "T1 Life", AffixSlot::Prefix, 1, 75, None, &["3299347043"], None)];
+        let targets = vec![mk_target(
+            "IncreasedLife",
+            "T1 Life",
+            AffixSlot::Prefix,
+            1,
+            75,
+            None,
+            &["3299347043"],
+            None,
+        )];
         let zero_w = WalletState {
             valuation: WalletValuationMode::OpportunityCost,
             budget_ex: Some(0.0),
             ..WalletState::default()
         };
-        let pol = solve_budget_survival(&pool, &ring, &targets, &weights, &zero_w, Some(&eco), &CraftSolverConfig::default());
-        assert_eq!(pol.budget_ex, 0.0, "Explicit Some(0.0) budget must not be overwritten with 1.5*EV");
+        let pol = solve_budget_survival(
+            &pool,
+            &ring,
+            &targets,
+            &weights,
+            &zero_w,
+            Some(&eco),
+            &CraftSolverConfig::default(),
+        );
+        assert_eq!(
+            pol.budget_ex, 0.0,
+            "Explicit Some(0.0) budget must not be overwritten with 1.5*EV"
+        );
         assert_eq!(pol.dp_budget_success_prob, 0.0);
     }
 
@@ -1840,7 +3290,16 @@ fn bug_hunter_2_solver_regressions_dead_end_overflow_magic_caps_elem_lock_and_di
             "Item Class: Rings\nRarity: Normal\nRuby Ring\n--------\nItem Level: 82\n",
             Some(&pool),
         );
-        let targets_low_t1 = vec![mk_target("Strength", "T1 Str", AffixSlot::Suffix, 1, 0, None, &["4080418644"], None)];
+        let targets_low_t1 = vec![mk_target(
+            "Strength",
+            "T1 Str",
+            AffixSlot::Suffix,
+            1,
+            0,
+            None,
+            &["4080418644"],
+            None,
+        )];
         let empty_plan = CraftPlanReport {
             mode: SolveMode::MinExpectedCost,
             targets: targets_low_t1.clone(),
@@ -1871,7 +3330,11 @@ fn bug_hunter_2_solver_regressions_dead_end_overflow_magic_caps_elem_lock_and_di
             Some(&pool),
         );
         let d_t1 = diff_craft_progress(&prev_rare, &hit_t1_str, &empty_plan, &targets_low_t1);
-        assert_eq!(d_t1.outcome, CraftProgressOutcome::Hit, "T1 iLv 60 mod must classify as Hit when min_tier=1, min_ilvl=0");
+        assert_eq!(
+            d_t1.outcome,
+            CraftProgressOutcome::Hit,
+            "T1 iLv 60 mod must classify as Hit when min_tier=1, min_ilvl=0"
+        );
 
         // Free Well of Souls DesecrateUnveil -> None (never Chaos Orb!)
         let prev_unrev = CraftItemState::parse(
@@ -1891,11 +3354,36 @@ fn bug_hunter_2_solver_regressions_dead_end_overflow_magic_caps_elem_lock_and_di
 
         // Partial unmapped targets in Trade2 query builder must return Err!
         let mixed_targets = vec![
-            mk_target("IncreasedLife", "T1 Life", AffixSlot::Prefix, 1, 75, None, &["3299347043"], None),
-            mk_target("UnmappedGroup", "Unmapped", AffixSlot::Suffix, 1, 1, None, &[], None),
+            mk_target(
+                "IncreasedLife",
+                "T1 Life",
+                AffixSlot::Prefix,
+                1,
+                75,
+                None,
+                &["3299347043"],
+                None,
+            ),
+            mk_target(
+                "UnmappedGroup",
+                "Unmapped",
+                AffixSlot::Suffix,
+                1,
+                1,
+                None,
+                &[],
+                None,
+            ),
         ];
         assert!(
-            build_craft_target_trade_query("Ring", Some("Ruby Ring"), 82, &mixed_targets, "Standard").is_err(),
+            build_craft_target_trade_query(
+                "Ring",
+                Some("Ruby Ring"),
+                82,
+                &mixed_targets,
+                "Standard"
+            )
+            .is_err(),
             "Partial unmapped target must fail closed instead of building an under-constrained Trade2 query"
         );
     }
@@ -2002,7 +3490,8 @@ fn r04_02_r04_10_r04_16_budget_survival_cheap_orb_interpolation_no_holes_and_tin
         overflow_restart_id: None,
     };
     let costs = vec![1.0, 25.0];
-    let (curve, pol, _delta, nb) = solve_budget_survival_graph(&graph, &costs, None, 5_000.0, 150, true);
+    let (curve, pol, _delta, nb) =
+        solve_budget_survival_graph(&graph, &costs, None, 5_000.0, 150, true);
     assert_eq!(nb, 150);
     assert_eq!(
         pol[1], 0,
@@ -2061,7 +3550,8 @@ fn r04_02_r04_10_r04_16_budget_survival_cheap_orb_interpolation_no_holes_and_tin
     let stride = hnb + 1;
     for b in 1..=hnb {
         assert_eq!(
-            hpol[stride + b], 1,
+            hpol[stride + b],
+            1,
             "State 1 must have no u8::MAX hole at bucket {b} above max_useful_b"
         );
     }
@@ -2194,8 +3684,26 @@ fn r04_03_r04_04_r04_05_cross_side_frac_desec_and_whittle_high_junk() {
     // 2. R04-04: Fractured revealed desecrated junk preserves has_desecrated() without double-counting or AnnulLight!
     let std_pool = build_m3_test_pool();
     let std_targets = vec![
-        mk_target("IncreasedLife", "T1 Life", AffixSlot::Prefix, 1, 75, None, &["3299347043"], None),
-        mk_target("FireResistance", "T1 Fire", AffixSlot::Suffix, 1, 80, None, &["3372524247"], None),
+        mk_target(
+            "IncreasedLife",
+            "T1 Life",
+            AffixSlot::Prefix,
+            1,
+            75,
+            None,
+            &["3299347043"],
+            None,
+        ),
+        mk_target(
+            "FireResistance",
+            "T1 Fire",
+            AffixSlot::Suffix,
+            1,
+            80,
+            None,
+            &["3372524247"],
+            None,
+        ),
     ];
     let mut frac_desec_item = CraftItemState::parse(
         "Item Class: Rings\nRarity: Rare\nTest Band\nRuby Ring\n--------\nItem Level: 82\n--------\n{ Desecrated Prefix Modifier \"Beryl\" (Tier: 3) }\n+14 to maximum Mana (desecrated)\n{ Prefix Modifier \"Vigorous\" (Tier: 1) }\n+150 to maximum Life\n{ Suffix Modifier \"of the Inuit\" (Tier: 2) }\n+8% to Cold Resistance\n",
@@ -2204,7 +3712,10 @@ fn r04_03_r04_04_r04_05_cross_side_frac_desec_and_whittle_high_junk() {
     frac_desec_item.explicit_mods[0].is_fractured = true;
     frac_desec_item.explicit_mods[0].is_desecrated = true;
     let abs_fd = CraftAbstractState::project_from_concrete(&frac_desec_item, &std_targets);
-    assert!(abs_fd.has_desecrated(), "Fractured desecrated junk must keep has_desecrated() == true");
+    assert!(
+        abs_fd.has_desecrated(),
+        "Fractured desecrated junk must keep has_desecrated() == true"
+    );
     assert!(abs_fd.is_desec_fractured_junk(2));
     assert_eq!(
         abs_fd.prefix_count(&[AffixSlot::Prefix, AffixSlot::Suffix]),
@@ -2213,7 +3724,14 @@ fn r04_03_r04_04_r04_05_cross_side_frac_desec_and_whittle_high_junk() {
     );
     let std_model = BasePoolModel::build(&std_pool, &frac_desec_item, &std_targets, &weights);
     assert!(
-        abstract_transitions(abs_fd, &CraftPlanAction::AnnulLight, &std_model, RulesConfig::default(), None).is_empty(),
+        abstract_transitions(
+            abs_fd,
+            &CraftPlanAction::AnnulLight,
+            &std_model,
+            RulesConfig::default(),
+            None
+        )
+        .is_empty(),
         "AnnulLight must be illegal on fractured desecrated junk"
     );
     assert!(
@@ -2261,8 +3779,26 @@ fn r04_03_r04_04_r04_05_cross_side_frac_desec_and_whittle_high_junk() {
 
     // 3. R04-05: High-junk Whittling math — `hi_p_cnt as f64`, conditioned P-vs-S split, & `lowest_len == 0` PMF compare!
     let whittle_targets = vec![
-        mk_target("TargetSuffixGroup", "T1 Fire", AffixSlot::Suffix, 1, 75, None, &["1005"], None),
-        mk_target("JunkPrefixA", "Low-ish Target", AffixSlot::Prefix, 1, 50, None, &["1002"], None),
+        mk_target(
+            "TargetSuffixGroup",
+            "T1 Fire",
+            AffixSlot::Suffix,
+            1,
+            75,
+            None,
+            &["1005"],
+            None,
+        ),
+        mk_target(
+            "JunkPrefixA",
+            "Low-ish Target",
+            AffixSlot::Prefix,
+            1,
+            50,
+            None,
+            &["1002"],
+            None,
+        ),
     ];
     let w_model = BasePoolModel::build(&pool, &ring, &whittle_targets, &weights);
     // State with T1 Fire (iLv 75, non-fractured), NO low junk, 1 high Prefix junk (can be iLv 60 < 75 or 80) vs 1 high Suffix junk (ONLY iLv 82 > 75!)
@@ -2282,10 +3818,30 @@ fn r04_03_r04_04_r04_05_cross_side_frac_desec_and_whittle_high_junk() {
         junk_p_high: 2,
         ..st_1p_1s
     };
-    let tr_1p = abstract_transitions(st_1p_1s, &CraftPlanAction::WhittleChaos, &w_model, RulesConfig::default(), None);
-    let tr_2p = abstract_transitions(st_2p_1s, &CraftPlanAction::WhittleChaos, &w_model, RulesConfig::default(), None);
-    let p_keep_tgt_1p: f64 = tr_1p.iter().filter(|(s, _)| (s.target_mask & 1) != 0).map(|(_, p)| *p).sum();
-    let p_keep_tgt_2p: f64 = tr_2p.iter().filter(|(s, _)| (s.target_mask & 1) != 0).map(|(_, p)| *p).sum();
+    let tr_1p = abstract_transitions(
+        st_1p_1s,
+        &CraftPlanAction::WhittleChaos,
+        &w_model,
+        RulesConfig::default(),
+        None,
+    );
+    let tr_2p = abstract_transitions(
+        st_2p_1s,
+        &CraftPlanAction::WhittleChaos,
+        &w_model,
+        RulesConfig::default(),
+        None,
+    );
+    let p_keep_tgt_1p: f64 = tr_1p
+        .iter()
+        .filter(|(s, _)| (s.target_mask & 1) != 0)
+        .map(|(_, p)| *p)
+        .sum();
+    let p_keep_tgt_2p: f64 = tr_2p
+        .iter()
+        .filter(|(s, _)| (s.target_mask & 1) != 0)
+        .map(|(_, p)| *p)
+        .sum();
     assert!(
         p_keep_tgt_2p > p_keep_tgt_1p + 0.05,
         "2 high Prefix junk mods must protect target strictly more than 1 (p2={p_keep_tgt_2p:.4} vs p1={p_keep_tgt_1p:.4})"
@@ -2436,7 +3992,10 @@ fn r04_06_r04_07_flask_charm_solver_and_owned_magic_corrupted_essences() {
         Some(&eco),
         &CraftSolverConfig::default(),
     );
-    assert!(flask_pol.feasible, "Flask solver must be feasible using ModPoolKind::Flask");
+    assert!(
+        flask_pol.feasible,
+        "Flask solver must be feasible using ModPoolKind::Flask"
+    );
     for act in &flask_pol.graph.action_catalog {
         assert!(
             matches!(
@@ -2480,7 +4039,10 @@ fn r04_06_r04_07_flask_charm_solver_and_owned_magic_corrupted_essences() {
         Some(&eco),
         &CraftSolverConfig::default(),
     );
-    assert!(charm_pol.feasible, "Charm solver must be feasible using ModPoolKind::Charm");
+    assert!(
+        charm_pol.feasible,
+        "Charm solver must be feasible using ModPoolKind::Charm"
+    );
 
     // 2. R04-07: Retain ALL qualifying Magic essences (so owned Greater isn't shadowed by Lesser in SSF!)
     //    AND retain Corrupted (`tier.is_rare_only()`) essences!
@@ -2581,8 +4143,26 @@ fn r04_06_r04_07_flask_charm_solver_and_owned_magic_corrupted_essences() {
         Some(&ess_pool),
     );
     let ess_targets = vec![
-        mk_target("IncreasedLife", "Life 36+", AffixSlot::Prefix, 0, 36, None, &["3299347043"], None),
-        mk_target("FireResistance", "T1 Fire", AffixSlot::Suffix, 1, 80, None, &["3372524247"], None),
+        mk_target(
+            "IncreasedLife",
+            "Life 36+",
+            AffixSlot::Prefix,
+            0,
+            36,
+            None,
+            &["3299347043"],
+            None,
+        ),
+        mk_target(
+            "FireResistance",
+            "T1 Fire",
+            AffixSlot::Suffix,
+            1,
+            80,
+            None,
+            &["3372524247"],
+            None,
+        ),
     ];
     let ess_model = BasePoolModel::build(&ess_pool, &magic_ring, &ess_targets, &weights);
     assert_eq!(
@@ -2662,8 +4242,26 @@ fn r04_08_r04_09_r04_11_to_r04_18_and_perf_gate_regressions() {
         Some(&pool),
     );
     let targets = vec![
-        mk_target("IncreasedLife", "T2+ Life", AffixSlot::Prefix, 2, 54, Some("IncreasedLife7"), &["3299347043"], None),
-        mk_target("FireResistance", "T1 Fire", AffixSlot::Suffix, 1, 80, None, &["3372524247"], None),
+        mk_target(
+            "IncreasedLife",
+            "T2+ Life",
+            AffixSlot::Prefix,
+            2,
+            54,
+            Some("IncreasedLife7"),
+            &["3299347043"],
+            None,
+        ),
+        mk_target(
+            "FireResistance",
+            "T1 Fire",
+            AffixSlot::Suffix,
+            1,
+            80,
+            None,
+            &["3372524247"],
+            None,
+        ),
     ];
     let min_ev_pol = solve_min_ev(
         &pool,
@@ -2740,10 +4338,16 @@ fn r04_08_r04_09_r04_11_to_r04_18_and_perf_gate_regressions() {
         Some(&eco),
         &buy_cfg,
     );
-    assert!(!zero_pol.feasible, "0-Ex budget with 0% survival must be infeasible");
+    assert!(
+        !zero_pol.feasible,
+        "0-Ex budget with 0% survival must be infeasible"
+    );
     let zero_rep = extract_plan_report(&zero_pol, &pool, &zero_w, Some(&eco), None);
     assert!(
-        !matches!(zero_rep.craft_vs_buy_verdict, CraftVsBuyVerdict::CraftWins { .. }),
+        !matches!(
+            zero_rep.craft_vs_buy_verdict,
+            CraftVsBuyVerdict::CraftWins { .. }
+        ),
         "Infeasible policy must NEVER emit CraftWins, got {:?}",
         zero_rep.craft_vs_buy_verdict
     );
@@ -2776,7 +4380,10 @@ fn r04_08_r04_09_r04_11_to_r04_18_and_perf_gate_regressions() {
     for (s, &val) in ssf_pol.min_ev_values.iter().enumerate() {
         if !ssf_pol.graph.is_goal[s] && ssf_pol.min_ev_policy[s] != u8::MAX && val.is_finite() {
             let aid = ssf_pol.min_ev_policy[s] as usize;
-            if matches!(ssf_pol.graph.action_catalog[aid], CraftPlanAction::EssenceMagic { .. }) {
+            if matches!(
+                ssf_pol.graph.action_catalog[aid],
+                CraftPlanAction::EssenceMagic { .. }
+            ) {
                 let st = ssf_pol.graph.states[s];
                 if (st.target_mask | 1) == 0b11 {
                     assert!(
@@ -2794,8 +4401,26 @@ fn r04_08_r04_09_r04_11_to_r04_18_and_perf_gate_regressions() {
         Some(&pool),
     );
     let wand_targets = vec![
-        mk_target("GlobalIncreaseFireSpellSkillGemLevelWeapon", "+4 Fire", AffixSlot::Prefix, 1, 75, None, &["2442523699"], None),
-        mk_target("Intelligence", "T1 Int", AffixSlot::Suffix, 1, 60, None, &["328541901"], None),
+        mk_target(
+            "GlobalIncreaseFireSpellSkillGemLevelWeapon",
+            "+4 Fire",
+            AffixSlot::Prefix,
+            1,
+            75,
+            None,
+            &["2442523699"],
+            None,
+        ),
+        mk_target(
+            "Intelligence",
+            "T1 Int",
+            AffixSlot::Suffix,
+            1,
+            60,
+            None,
+            &["328541901"],
+            None,
+        ),
     ];
     let wand_model = BasePoolModel::build(&pool, &wand, &wand_targets, &weights);
     // 2 Prefix junk mods (one of which is Cold Spell setting elem_lock = 2) -> Annul clears elem_lock with 50%!
@@ -2818,7 +4443,11 @@ fn r04_08_r04_09_r04_11_to_r04_18_and_perf_gate_regressions() {
         RulesConfig::default(),
         None,
     );
-    let p_cleared: f64 = annul_tr.iter().filter(|(s, _)| s.elem_lock == 0).map(|(_, p)| *p).sum();
+    let p_cleared: f64 = annul_tr
+        .iter()
+        .filter(|(s, _)| s.elem_lock == 0)
+        .map(|(_, p)| *p)
+        .sum();
     assert!(
         (p_cleared - 0.5).abs() < 1e-6,
         "Annul on 2 Prefix junk with elem_lock=2 must clear elem_lock with p=1/2, got {p_cleared}"
@@ -2931,8 +4560,12 @@ fn r04_08_r04_09_r04_11_to_r04_18_and_perf_gate_regressions() {
     )];
     let m_ess_ov = BasePoolModel::build(&pool, &normal_ring, &ess_override_targets, &weights);
     let m_plain = BasePoolModel::build(&pool, &normal_ring, &plain_targets, &weights);
-    let st_ov = m_ess_ov.get_side_stats(AffixSlot::Prefix, false, FloorBucket::None, 0).unwrap();
-    let st_pl = m_plain.get_side_stats(AffixSlot::Prefix, false, FloorBucket::None, 0).unwrap();
+    let st_ov = m_ess_ov
+        .get_side_stats(AffixSlot::Prefix, false, FloorBucket::None, 0)
+        .unwrap();
+    let st_pl = m_plain
+        .get_side_stats(AffixSlot::Prefix, false, FloorBucket::None, 0)
+        .unwrap();
     assert!(
         st_ov.target_hit_w[0] > st_pl.target_hit_w[0],
         "spec.essence_mod_id must count IncreasedLife7 as a hit in SideRollStats ({} vs {})",
@@ -3077,14 +4710,8 @@ fn reeval04_01_parallel_state_cuts_round_up_and_thread0_owns_state0() {
     };
     let costs = vec![1.0f64, 1.0];
     let step0_costs = vec![0.0f64, 1.0]; // free step-0 action -> `has_step0_free == true`!
-    let (curve, pol, _delta, nb) = solve_budget_survival_graph(
-        &par_graph,
-        &costs,
-        Some(&step0_costs),
-        20.0,
-        20,
-        true,
-    );
+    let (curve, pol, _delta, nb) =
+        solve_budget_survival_graph(&par_graph, &costs, Some(&step0_costs), 20.0, 20, true);
     assert_eq!(nb, 20);
     for b in 1..=nb {
         assert!(
@@ -3180,22 +4807,10 @@ fn reeval04_02_pass1b_subdelta_converges_through_desecrate_unveil_same_bucket() 
         overflow_restart_id: None,
     };
 
-    let (curve, pol, delta, nb) = solve_budget_survival_graph(
-        &unveil_graph,
-        &[120.0, 0.0, 1.0],
-        None,
-        30_000.0,
-        150,
-        true,
-    );
-    let (ref_curve, _ref_pol, ref_delta, ref_nb) = solve_budget_survival_graph(
-        &no_unveil_ref,
-        &[120.0, 1.0],
-        None,
-        30_000.0,
-        150,
-        true,
-    );
+    let (curve, pol, delta, nb) =
+        solve_budget_survival_graph(&unveil_graph, &[120.0, 0.0, 1.0], None, 30_000.0, 150, true);
+    let (ref_curve, _ref_pol, ref_delta, ref_nb) =
+        solve_budget_survival_graph(&no_unveil_ref, &[120.0, 1.0], None, 30_000.0, 150, true);
     assert!((delta - 200.0).abs() < 1e-9 && (ref_delta - 200.0).abs() < 1e-9);
     assert_eq!(nb, 150);
     assert_eq!(ref_nb, 150);
@@ -3272,22 +4887,10 @@ fn reeval04_02_pass1b_subdelta_converges_through_desecrate_unveil_same_bucket() 
         fresh_normal_id: 0,
         overflow_restart_id: None,
     };
-    let (c2_curve, _, _, _) = solve_budget_survival_graph(
-        &chain2_graph,
-        &[120.0, 0.0, 1.0],
-        None,
-        30_000.0,
-        150,
-        true,
-    );
-    let (c2_ref_curve, _, _, _) = solve_budget_survival_graph(
-        &chain2_ref,
-        &[120.0, 1.0],
-        None,
-        30_000.0,
-        150,
-        true,
-    );
+    let (c2_curve, _, _, _) =
+        solve_budget_survival_graph(&chain2_graph, &[120.0, 0.0, 1.0], None, 30_000.0, 150, true);
+    let (c2_ref_curve, _, _, _) =
+        solve_budget_survival_graph(&chain2_ref, &[120.0, 1.0], None, 30_000.0, 150, true);
     let expected_b1 = 0.4 * (1.0 - 1.0 / 200.0);
     assert!(
         (c2_curve[1] - expected_b1).abs() < 1e-4,
@@ -3539,7 +5142,10 @@ fn reeval04_03_magic_zero_target_retains_annul_actions_while_rare_prunes_them() 
     //    `target_mask == 0` state chooses Magic `Annul` / `AnnulSinistral` to stay Magic for
     //    `Perfect Augment` instead of being forced to Regal -> Chaos or RestartFreshBase!
     let mut eco = build_m3_test_economy();
-    eco.exchange_items.get_mut("orb of annulment").unwrap().price_ex = 10.0;
+    eco.exchange_items
+        .get_mut("orb of annulment")
+        .unwrap()
+        .price_ex = 10.0;
     eco.exchange_items
         .get_mut("omen of sinistral annulment")
         .unwrap()
@@ -3549,11 +5155,23 @@ fn reeval04_03_magic_zero_target_retains_annul_actions_while_rare_prunes_them() 
         .unwrap()
         .price_ex = 5.0;
     eco.exchange_items.get_mut("regal orb").unwrap().price_ex = 300.0;
-    eco.exchange_items.get_mut("greater regal orb").unwrap().price_ex = 300.0;
-    eco.exchange_items.get_mut("perfect regal orb").unwrap().price_ex = 300.0;
+    eco.exchange_items
+        .get_mut("greater regal orb")
+        .unwrap()
+        .price_ex = 300.0;
+    eco.exchange_items
+        .get_mut("perfect regal orb")
+        .unwrap()
+        .price_ex = 300.0;
     eco.exchange_items.get_mut("chaos orb").unwrap().price_ex = 300.0;
-    eco.exchange_items.get_mut("greater chaos orb").unwrap().price_ex = 400.0;
-    eco.exchange_items.get_mut("perfect chaos orb").unwrap().price_ex = 500.0;
+    eco.exchange_items
+        .get_mut("greater chaos orb")
+        .unwrap()
+        .price_ex = 400.0;
+    eco.exchange_items
+        .get_mut("perfect chaos orb")
+        .unwrap()
+        .price_ex = 500.0;
 
     let wallet = WalletState::default();
     let cfg = CraftSolverConfig {

@@ -125,8 +125,7 @@ pub struct CraftItemState {
     pub hybrid_ambiguous_slot: Option<AffixSlot>,
 }
 
-const HYBRID_ALT_CTRL_C_MSG: &str =
-    "Press Alt+Ctrl+C so Whittling checks the exact mod level instead of guessing merged hybrid lines.";
+const HYBRID_ALT_CTRL_C_MSG: &str = "Press Alt+Ctrl+C so Whittling checks the exact mod level instead of guessing merged hybrid lines.";
 
 const BLOODMARK_RUNEFORGE_MSG: &str =
     "Do NOT Runeforge this item: Runeforging silently deletes Bloodmark-granted skills.";
@@ -193,7 +192,9 @@ impl CraftItemState {
     }
 
     pub fn has_unrevealed_desecrated(&self) -> bool {
-        self.explicit_mods.iter().any(|m| m.is_unrevealed_desecrated)
+        self.explicit_mods
+            .iter()
+            .any(|m| m.is_unrevealed_desecrated)
     }
 
     pub fn has_desecrated(&self) -> bool {
@@ -215,9 +216,7 @@ impl CraftItemState {
     pub fn non_fractured_count(&self, side: Option<AffixSlot>) -> usize {
         self.explicit_mods
             .iter()
-            .filter(|m| {
-                !m.is_fractured && side.map(|s| m.slot == s).unwrap_or(true)
-            })
+            .filter(|m| !m.is_fractured && side.map(|s| m.slot == s).unwrap_or(true))
             .count()
     }
 
@@ -457,7 +456,10 @@ impl CraftItemState {
             detail: if !sockets_applicable {
                 "No standard rune sockets on this slot".to_string()
             } else if s_passed {
-                format!("Has {}/{} Artificer sockets", self.sockets, self.max_sockets)
+                format!(
+                    "Has {}/{} Artificer sockets",
+                    self.sockets, self.max_sockets
+                )
             } else {
                 format!(
                     "Only {}/{} sockets: use Artificer's Orb before locking",
@@ -487,7 +489,9 @@ impl CraftItemState {
         let expected_sockets = self.sockets.max(self.max_sockets);
         let runes_applicable = expected_sockets > 0;
         let r_passed = !runes_applicable
-            || (self.empty_sockets == 0 && self.filled_rune_sockets >= self.sockets && self.sockets >= self.max_sockets);
+            || (self.empty_sockets == 0
+                && self.filled_rune_sockets >= self.sockets
+                && self.sockets >= self.max_sockets);
         items.push(PreLockCheckItem {
             label: "Runes / Soul Cores Socketed".to_string(),
             passed: r_passed,
@@ -495,7 +499,10 @@ impl CraftItemState {
             detail: if !runes_applicable {
                 "No rune sockets on this slot".to_string()
             } else if r_passed {
-                format!("All {}/{} sockets filled", self.filled_rune_sockets, self.sockets)
+                format!(
+                    "All {}/{} sockets filled",
+                    self.filled_rune_sockets, self.sockets
+                )
             } else if self.empty_sockets > 0 {
                 format!(
                     "{} empty socket(s): fill with Runes or Soul Cores before locking",

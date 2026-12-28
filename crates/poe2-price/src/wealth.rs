@@ -275,10 +275,7 @@ pub fn extract_equipped_items_from_pob_xml(xml: &str) -> Vec<EquippedSlotItem> {
                 } else if items_body[after_item..].starts_with("Set") {
                     let after_set = after_item + 3;
                     if after_set < bytes.len()
-                        && matches!(
-                            bytes[after_set],
-                            b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'
-                        )
+                        && matches!(bytes[after_set], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
                         && let Some(gt_rel) = find_tag_end(&items_body[after_set..])
                     {
                         let gt_idx = after_set + gt_rel;
@@ -426,10 +423,7 @@ fn find_first_element<'a>(xml: &'a str, tag: &str, close_pat: &str) -> Option<(&
         {
             let next_pos = after_lt + tag_bytes.len();
             let boundary_ok = next_pos < bytes.len()
-                && matches!(
-                    bytes[next_pos],
-                    b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'
-                );
+                && matches!(bytes[next_pos], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/');
             if boundary_ok && let Some(gt_rel) = find_tag_end(&xml[next_pos..]) {
                 let gt_idx = next_pos + gt_rel;
                 let attrs_raw = &xml[next_pos..gt_idx];
@@ -473,10 +467,7 @@ fn for_each_opening_tag<'a>(xml: &'a str, tag: &str, mut f: impl FnMut(&'a str))
         {
             let next_pos = after_lt + tag_bytes.len();
             let boundary_ok = next_pos < bytes.len()
-                && matches!(
-                    bytes[next_pos],
-                    b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'
-                );
+                && matches!(bytes[next_pos], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/');
             if boundary_ok && let Some(gt_rel) = find_tag_end(&xml[next_pos..]) {
                 let gt_idx = next_pos + gt_rel;
                 let attrs = xml[next_pos..gt_idx].trim_end().trim_end_matches('/');
@@ -516,9 +507,7 @@ fn parse_xml_attr<'a>(attrs: &'a str, name: &str) -> Option<Cow<'a, str>> {
     let mut i = 0usize;
     while i < bytes.len() {
         let iter_start = i;
-        while i < bytes.len()
-            && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b'/')
-        {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b'/') {
             i += 1;
         }
         if i >= bytes.len() || bytes[i] == b'>' {
@@ -634,10 +623,9 @@ fn unescape_xml_entities_cow<'a>(s: &'a str) -> Cow<'a, str> {
                         .ok()
                         .and_then(char::from_u32)
                 }
-                _ if entity.starts_with('#') => entity[1..]
-                    .parse::<u32>()
-                    .ok()
-                    .and_then(char::from_u32),
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
                 _ => None,
             };
             if let Some(ch) = decoded {
@@ -959,7 +947,10 @@ fn is_pob_metadata_line(line: &str) -> bool {
 
 /// Parses PoB `{tags:...}{prefix}{range:...}` mod lines into resolved PoE 2 clipboard mod text.
 /// Returns `None` for lines excluded by `selected_variant` or PoE 2 `Bonded:` / skill-grant lines.
-fn clean_pob_mod_line<'a>(line: &'a str, selected_variant: Option<u32>) -> Option<(Cow<'a, str>, bool)> {
+fn clean_pob_mod_line<'a>(
+    line: &'a str,
+    selected_variant: Option<u32>,
+) -> Option<(Cow<'a, str>, bool)> {
     let mut rest = line.trim();
     let mut ranges_stack = [0.0f64; 4];
     let mut ranges_len = 0usize;
@@ -1205,7 +1196,9 @@ pub fn estimate_character_wealth(
     let divine_ex_rate = eco
         .map(|s| s.divine_ex_rate)
         .filter(|&r| r.is_finite() && r > 0.0)
-        .or_else(|| (fallback_div_ex.is_finite() && fallback_div_ex > 0.0).then_some(fallback_div_ex))
+        .or_else(|| {
+            (fallback_div_ex.is_finite() && fallback_div_ex > 0.0).then_some(fallback_div_ex)
+        })
         .unwrap_or(100.0);
 
     if items.is_empty() {
@@ -1223,8 +1216,8 @@ pub fn estimate_character_wealth(
     let mut slot_estimates: Vec<(String, String, f64)> = Vec::with_capacity(items.len());
 
     for item in items {
-        let is_unique = item.rarity.eq_ignore_ascii_case("unique")
-            || item.rarity.eq_ignore_ascii_case("relic");
+        let is_unique =
+            item.rarity.eq_ignore_ascii_case("unique") || item.rarity.eq_ignore_ascii_case("relic");
         let est_ex = if is_unique {
             estimate_unique_item_ex(item, eco, econ_scale)
         } else {
@@ -1310,7 +1303,8 @@ fn estimate_non_unique_item_ex(item: &EquippedSlotItem, econ_scale: f64) -> f64 
         && feat.pdps <= 0.0
         && feat.edps <= 0.0
     {
-        let (syn_pdps, syn_edps) = synthesize_pob_weapon_dps(&item.raw_text, &feat.category, feat.ilvl);
+        let (syn_pdps, syn_edps) =
+            synthesize_pob_weapon_dps(&item.raw_text, &feat.category, feat.ilvl);
         feat.pdps = syn_pdps;
         feat.edps = syn_edps;
     }
@@ -1364,7 +1358,8 @@ fn estimate_non_unique_item_ex(item: &EquippedSlotItem, econ_scale: f64) -> f64 
     // High local defenses on endgame armour/shield bases
     let high_es = (feat.category == "armour.chest" && feat.es >= 500.0)
         || (feat.category != "armour.chest" && feat.es >= 240.0);
-    let high_ar_ev = (feat.category == "armour.chest" && (feat.armour >= 1400.0 || feat.evasion >= 1400.0))
+    let high_ar_ev = (feat.category == "armour.chest"
+        && (feat.armour >= 1400.0 || feat.evasion >= 1400.0))
         || (feat.category != "armour.chest" && (feat.armour >= 600.0 || feat.evasion >= 600.0));
     if high_es {
         chase += 0.25 * endgame_gate;
@@ -1493,7 +1488,10 @@ fn first_number(s: &str) -> Option<f64> {
                 let b = bytes[end];
                 if b.is_ascii_digit() {
                     end += 1;
-                } else if b == b'.' && !dot && end + 1 < bytes.len() && bytes[end + 1].is_ascii_digit()
+                } else if b == b'.'
+                    && !dot
+                    && end + 1 < bytes.len()
+                    && bytes[end + 1].is_ascii_digit()
                 {
                     dot = true;
                     end += 1;
@@ -1681,8 +1679,9 @@ pub fn evaluate_sell_decision(
         .fixed_sell_threshold_ex
         .is_some_and(|v| v.is_finite() && v > 0.0);
 
-    let active_wealth = wealth
-        .filter(|w| w.valued_slots > 0 && w.effective_wealth_ex.is_finite() && w.effective_wealth_ex > 0.0);
+    let active_wealth = wealth.filter(|w| {
+        w.valued_slots > 0 && w.effective_wealth_ex.is_finite() && w.effective_wealth_ex > 0.0
+    });
     let wealth_ex = active_wealth.map(|w| w.effective_wealth_ex).unwrap_or(0.0);
     let calc_wealth_ex = if wealth_ex > 0.0 {
         wealth_ex
@@ -1720,11 +1719,9 @@ pub fn evaluate_sell_decision(
         } else {
             0.0
         }
-    } else if let Some(s) = estimate
-        .sellability
-        .as_ref()
-        .filter(|s| s.sell_prob_24h < 0.25 && s.clear_price_ex.is_finite() && s.clear_price_ex > 0.0)
-    {
+    } else if let Some(s) = estimate.sellability.as_ref().filter(|s| {
+        s.sell_prob_24h < 0.25 && s.clear_price_ex.is_finite() && s.clear_price_ex > 0.0
+    }) {
         s.clear_price_ex.min(item_fair_ex)
     } else {
         item_fair_ex
@@ -1892,12 +1889,30 @@ mod tests {
 
     #[test]
     fn strictness_presets_multipliers_labels_and_cycle() {
-        assert_eq!(SellStrictness::from_config("relaxed", None), SellStrictness::Relaxed);
-        assert_eq!(SellStrictness::from_config("balanced", None), SellStrictness::Balanced);
-        assert_eq!(SellStrictness::from_config("strict", None), SellStrictness::Strict);
-        assert_eq!(SellStrictness::from_config("uber_strict", None), SellStrictness::UberStrict);
-        assert_eq!(SellStrictness::from_config("UBER-STRICT", None), SellStrictness::UberStrict);
-        assert_eq!(SellStrictness::from_config("unknown", None), SellStrictness::Balanced);
+        assert_eq!(
+            SellStrictness::from_config("relaxed", None),
+            SellStrictness::Relaxed
+        );
+        assert_eq!(
+            SellStrictness::from_config("balanced", None),
+            SellStrictness::Balanced
+        );
+        assert_eq!(
+            SellStrictness::from_config("strict", None),
+            SellStrictness::Strict
+        );
+        assert_eq!(
+            SellStrictness::from_config("uber_strict", None),
+            SellStrictness::UberStrict
+        );
+        assert_eq!(
+            SellStrictness::from_config("UBER-STRICT", None),
+            SellStrictness::UberStrict
+        );
+        assert_eq!(
+            SellStrictness::from_config("unknown", None),
+            SellStrictness::Balanced
+        );
 
         assert!((SellStrictness::Relaxed.multiplier() - 0.50).abs() < 1e-9);
         assert!((SellStrictness::Balanced.multiplier() - 1.00).abs() < 1e-9);
@@ -1905,10 +1920,19 @@ mod tests {
         assert!((SellStrictness::UberStrict.multiplier() - 5.00).abs() < 1e-9);
 
         // Custom clamping 0.15..=20.0
-        assert!((SellStrictness::from_config("custom", Some(0.01)).multiplier() - 0.15).abs() < 1e-9);
-        assert!((SellStrictness::from_config("custom", Some(99.0)).multiplier() - 20.0).abs() < 1e-9);
-        assert!((SellStrictness::from_config("balanced", Some(1.75)).multiplier() - 1.75).abs() < 1e-9);
-        assert_eq!(SellStrictness::from_config("custom", Some(1.5)).label(), "Custom (1.5×)");
+        assert!(
+            (SellStrictness::from_config("custom", Some(0.01)).multiplier() - 0.15).abs() < 1e-9
+        );
+        assert!(
+            (SellStrictness::from_config("custom", Some(99.0)).multiplier() - 20.0).abs() < 1e-9
+        );
+        assert!(
+            (SellStrictness::from_config("balanced", Some(1.75)).multiplier() - 1.75).abs() < 1e-9
+        );
+        assert_eq!(
+            SellStrictness::from_config("custom", Some(1.5)).label(),
+            "Custom (1.5×)"
+        );
 
         // 1-click cycle: relaxed -> balanced -> strict -> uber_strict -> relaxed
         assert_eq!(SellStrictness::Relaxed.preset_key(), "relaxed");
@@ -1951,7 +1975,11 @@ mod tests {
         // Bonded: +40 life and removable `(rune)` resists are skipped; only native explicit mods
         // count in `ItemFeatures` so cheap socketed runes never inflate Trade2 queries or comps.
         // Explicit +(60-79) @ 0.052632 -> +61 life, explicit +11% Fire -> 11% total_ele_res.
-        assert!((chest_feat.life - 61.0).abs() < 1e-6, "life={}", chest_feat.life);
+        assert!(
+            (chest_feat.life - 61.0).abs() < 1e-6,
+            "life={}",
+            chest_feat.life
+        );
         assert!(
             (chest_feat.total_ele_res - 11.0).abs() < 1e-6,
             "ele_res={}",
@@ -2024,17 +2052,14 @@ mod tests {
             None,
             None,
         );
-        assert!(uncapped > 10_000.0, "expected uncapped > 10k Ex, got {uncapped}");
+        assert!(
+            uncapped > 10_000.0,
+            "expected uncapped > 10k Ex, got {uncapped}"
+        );
 
         // Floor bound (min_sell_ex)
-        let floored = compute_sell_threshold_ex(
-            10.0,
-            SellStrictness::Balanced,
-            Some(15.0),
-            None,
-            None,
-            None,
-        );
+        let floored =
+            compute_sell_threshold_ex(10.0, SellStrictness::Balanced, Some(15.0), None, None, None);
         assert!((floored - 15.0).abs() < 1e-9);
 
         // Cap bound (max_sell_ex)
@@ -2071,10 +2096,26 @@ mod tests {
         assert!((manual - 77.0).abs() < 1e-9);
 
         // TTS liquidity adjustment: <= 2h gets 0.85x, >= 72h gets 1.25x
-        let base = compute_sell_threshold_ex(300.0, SellStrictness::Balanced, None, None, None, None);
-        let fast = compute_sell_threshold_ex(300.0, SellStrictness::Balanced, None, None, None, Some(1.5));
-        let neutral = compute_sell_threshold_ex(300.0, SellStrictness::Balanced, None, None, None, Some(12.0));
-        let slow = compute_sell_threshold_ex(300.0, SellStrictness::Balanced, None, None, None, Some(96.0));
+        let base =
+            compute_sell_threshold_ex(300.0, SellStrictness::Balanced, None, None, None, None);
+        let fast =
+            compute_sell_threshold_ex(300.0, SellStrictness::Balanced, None, None, None, Some(1.5));
+        let neutral = compute_sell_threshold_ex(
+            300.0,
+            SellStrictness::Balanced,
+            None,
+            None,
+            None,
+            Some(12.0),
+        );
+        let slow = compute_sell_threshold_ex(
+            300.0,
+            SellStrictness::Balanced,
+            None,
+            None,
+            None,
+            Some(96.0),
+        );
         assert!((fast - base * 0.85).abs() < 1e-6);
         assert!((neutral - base).abs() < 1e-6);
         assert!((slow - base * 1.25).abs() < 1e-6);
@@ -2115,9 +2156,15 @@ mod tests {
         let t10_ex = w_t10.slot_estimates[0].2;
         let end_ex = w_end.slot_estimates[0].2;
 
-        assert!((0.4..=3.5).contains(&camp_ex), "campaign rare={camp_ex:.2} Ex");
+        assert!(
+            (0.4..=3.5).contains(&camp_ex),
+            "campaign rare={camp_ex:.2} Ex"
+        );
         assert!((15.0..=65.0).contains(&t10_ex), "t10 rare={t10_ex:.2} Ex");
-        assert!((100.0..=1_600.0).contains(&end_ex), "endgame rare={end_ex:.2} Ex");
+        assert!(
+            (100.0..=1_600.0).contains(&end_ex),
+            "endgame rare={end_ex:.2} Ex"
+        );
         assert!(camp_ex < t10_ex && t10_ex < end_ex);
     }
 
@@ -2197,8 +2244,14 @@ mod tests {
             ..Default::default()
         };
 
-        let sd_bad =
-            evaluate_sell_decision(false, Some(SlotDecision::Bad), &est, Some(&wealth), &cfg, None);
+        let sd_bad = evaluate_sell_decision(
+            false,
+            Some(SlotDecision::Bad),
+            &est,
+            Some(&wealth),
+            &cfg,
+            None,
+        );
         assert!(sd_bad.should_sell);
         assert!((sd_bad.threshold_ex - 2.5).abs() < 1e-6);
         assert!((sd_bad.wealth_share_pct - 40.0).abs() < 1e-6);
@@ -2223,8 +2276,14 @@ mod tests {
         );
         assert!(!sd_good.should_sell);
 
-        let sd_price_only =
-            evaluate_sell_decision(true, Some(SlotDecision::Bad), &est, Some(&wealth), &cfg, None);
+        let sd_price_only = evaluate_sell_decision(
+            true,
+            Some(SlotDecision::Bad),
+            &est,
+            Some(&wealth),
+            &cfg,
+            None,
+        );
         assert!(!sd_price_only.should_sell);
 
         // Strict preset (2.2x -> 5.5 Ex) suppresses a 4 Ex downgrade
@@ -2401,7 +2460,10 @@ mod tests {
     #[test]
     fn parse_xml_attr_terminates_on_malformed_gt_and_tokens() {
         assert_eq!(parse_xml_attr(r#"foo> bar="1""#, "bar"), None);
-        assert_eq!(parse_xml_attr(r#"id="7" > trailing"#, "id").as_deref(), Some("7"));
+        assert_eq!(
+            parse_xml_attr(r#"id="7" > trailing"#, "id").as_deref(),
+            Some("7")
+        );
         assert_eq!(parse_xml_attr("=== > ???", "id"), None);
         assert_eq!(parse_xml_attr("foo bar baz", "id"), None);
     }
@@ -2503,14 +2565,28 @@ mod tests {
 </PathOfBuilding2>"#;
 
         let items = extract_equipped_items_from_pob_xml(xml_ws2);
-        assert_eq!(items.len(), 3, "expected Weapon 1 Swap + Weapon 2 Swap + Ring 3");
-        assert!(items.iter().all(|i| i.slot != "Weapon 1" && i.slot != "Weapon 1 Set 3"));
+        assert_eq!(
+            items.len(),
+            3,
+            "expected Weapon 1 Swap + Weapon 2 Swap + Ring 3"
+        );
+        assert!(
+            items
+                .iter()
+                .all(|i| i.slot != "Weapon 1" && i.slot != "Weapon 1 Set 3")
+        );
 
-        let w1 = items.iter().find(|i| i.slot == "Weapon 1 Swap").expect("Weapon 1 Swap");
+        let w1 = items
+            .iter()
+            .find(|i| i.slot == "Weapon 1 Swap")
+            .expect("Weapon 1 Swap");
         assert_eq!(w1.name, "Set Two Bow");
         assert_eq!(w1.item_class, "Bows");
 
-        let w2 = items.iter().find(|i| i.slot == "Weapon 2 Swap").expect("Weapon 2 Swap");
+        let w2 = items
+            .iter()
+            .find(|i| i.slot == "Weapon 2 Swap")
+            .expect("Weapon 2 Swap");
         assert_eq!(w2.name, "Set Two Offhand");
         assert_eq!(w2.item_class, "Shields");
 
@@ -2522,7 +2598,11 @@ mod tests {
         let xml_ws3 = xml_ws2.replace(r#"weaponSet="2""#, r#"weaponSet="3""#);
         let items3 = extract_equipped_items_from_pob_xml(&xml_ws3);
         assert_eq!(items3.len(), 2, "expected Weapon 1 Set 3 + Ring 3");
-        assert!(items3.iter().any(|i| i.slot == "Weapon 1 Set 3" && i.name == "Set Three Staff"));
+        assert!(
+            items3
+                .iter()
+                .any(|i| i.slot == "Weapon 1 Set 3" && i.name == "Set Three Staff")
+        );
         assert!(items3.iter().any(|i| i.slot == "Ring 3"));
     }
 
@@ -2731,8 +2811,14 @@ mod tests {
             fixed_sell_threshold_ex: Some(30.0),
             ..Default::default()
         };
-        let sd_pass =
-            evaluate_sell_decision(false, Some(SlotDecision::Bad), &offline_est, None, &cfg_30, None);
+        let sd_pass = evaluate_sell_decision(
+            false,
+            Some(SlotDecision::Bad),
+            &offline_est,
+            None,
+            &cfg_30,
+            None,
+        );
         assert!(sd_pass.should_sell);
         assert!(
             sd_pass.reason.contains("Offline estimate Q25"),
@@ -2829,7 +2915,13 @@ mod tests {
                 ] {
                     for &loading in &[false, true] {
                         for &ok in &[true, false] {
-                            for &(q25, fair) in &[(20.0, 60.0), (80.0, 140.0), (150.0, 220.0), (0.0, 120.0), (f64::NAN, 120.0)] {
+                            for &(q25, fair) in &[
+                                (20.0, 60.0),
+                                (80.0, 140.0),
+                                (150.0, 220.0),
+                                (0.0, 120.0),
+                                (f64::NAN, 120.0),
+                            ] {
                                 let est = PriceEstimate {
                                     ok,
                                     loading,
@@ -2870,8 +2962,10 @@ mod tests {
     #[test]
     fn r05_08_12_leading_item_class_and_talisman_2h_dps() {
         // R05-08: PoB item block with leading BOM + `Item Class:` parses rarity, name, and base
-        let pob_block = "\u{feff}Item Class: Belts\nRarity: UNIQUE\nHeadhunter\nHeavy Belt\nItem Level: 82\n";
-        let parsed = parse_pob_item_block("Belt", pob_block).expect("must parse block with Item Class");
+        let pob_block =
+            "\u{feff}Item Class: Belts\nRarity: UNIQUE\nHeadhunter\nHeavy Belt\nItem Level: 82\n";
+        let parsed =
+            parse_pob_item_block("Belt", pob_block).expect("must parse block with Item Class");
         assert_eq!(parsed.rarity, "Unique");
         assert_eq!(parsed.name, "Headhunter");
         assert_eq!(parsed.base, "Heavy Belt");

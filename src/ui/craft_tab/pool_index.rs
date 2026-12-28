@@ -88,8 +88,16 @@ pub(super) fn group_pool_entries<'a>(
             .iter()
             .copied()
             .min_by(|a, b| {
-                let ra = if a.tier_rank == 0 { u8::MAX } else { a.tier_rank };
-                let rb = if b.tier_rank == 0 { u8::MAX } else { b.tier_rank };
+                let ra = if a.tier_rank == 0 {
+                    u8::MAX
+                } else {
+                    a.tier_rank
+                };
+                let rb = if b.tier_rank == 0 {
+                    u8::MAX
+                } else {
+                    b.tier_rank
+                };
                 ra.cmp(&rb)
                     .then_with(|| b.required_ilvl.cmp(&a.required_ilvl))
                     .then_with(|| a.mod_id.cmp(&b.mod_id))
@@ -504,7 +512,9 @@ fn target_priority_score(entry: &GroupedPoolEntry) -> i32 {
     if entry.already_on_item_group {
         score += 15;
     }
-    if low.contains("to level of all") || low.contains("movement speed") || low.contains("to spirit")
+    if low.contains("to level of all")
+        || low.contains("movement speed")
+        || low.contains("to spirit")
     {
         score += 60;
     } else if low.contains("maximum life")

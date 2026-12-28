@@ -17,15 +17,9 @@ pub(super) struct TradeFetchResponseDto {
 
 #[derive(Deserialize)]
 struct TradeFetchEntryDto {
-    #[serde(
-        default,
-        deserialize_with = "crate::model_v3::de_opt_map_or_php_empty"
-    )]
+    #[serde(default, deserialize_with = "crate::model_v3::de_opt_map_or_php_empty")]
     listing: Option<TradeFetchListingDto>,
-    #[serde(
-        default,
-        deserialize_with = "crate::model_v3::de_opt_map_or_php_empty"
-    )]
+    #[serde(default, deserialize_with = "crate::model_v3::de_opt_map_or_php_empty")]
     item: Option<crate::model_v3::TradeFetchItemDto>,
 }
 
@@ -80,8 +74,7 @@ impl<'de> Deserialize<'de> for TradeFetchOnlineDto {
                 let mut is_afk = false;
                 while let Some(k) = map.next_key::<Cow<'de, str>>()? {
                     if k.as_ref() == "status" {
-                        if let Some(st) =
-                            map.next_value::<crate::model_v3::OptLossyString>()?.0
+                        if let Some(st) = map.next_value::<crate::model_v3::OptLossyString>()?.0
                             && (st.eq_ignore_ascii_case("afk") || st.eq_ignore_ascii_case("dnd"))
                         {
                             is_afk = true;
@@ -118,15 +111,9 @@ struct TradeFetchListingDto {
     method: Option<String>,
     #[serde(default, deserialize_with = "crate::model_v3::de_bool_or_null")]
     instant_buyout: bool,
-    #[serde(
-        default,
-        deserialize_with = "crate::model_v3::de_opt_map_or_php_empty"
-    )]
+    #[serde(default, deserialize_with = "crate::model_v3::de_opt_map_or_php_empty")]
     price: Option<TradeFetchPriceDto>,
-    #[serde(
-        default,
-        deserialize_with = "crate::model_v3::de_opt_map_or_php_empty"
-    )]
+    #[serde(default, deserialize_with = "crate::model_v3::de_opt_map_or_php_empty")]
     account: Option<TradeFetchAccountDto>,
 }
 
@@ -146,11 +133,7 @@ fn parse_trade_fetch_entry_dto(
     if !amount.is_finite() || amount <= 0.0 {
         return None;
     }
-    let currency_raw = price_obj
-        .currency
-        .as_deref()
-        .unwrap_or("exalted")
-        .trim();
+    let currency_raw = price_obj.currency.as_deref().unwrap_or("exalted").trim();
     let mut cur_stack = [0u8; 32];
     let cur_owned: String;
     let currency: &str =

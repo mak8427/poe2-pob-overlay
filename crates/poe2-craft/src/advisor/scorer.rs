@@ -74,11 +74,15 @@ impl BuildModScorer {
         let primary = m.primary_stat();
         if m.stats.len() <= 1 {
             with_ascii_lower_buf(&m.group, |group_low| {
-                with_ascii_lower_buf(primary, |stat_low| self.score_lower_pair(group_low, stat_low))
+                with_ascii_lower_buf(primary, |stat_low| {
+                    self.score_lower_pair(group_low, stat_low)
+                })
             })
         } else {
             let joined = m.joined_stats().to_ascii_lowercase();
-            with_ascii_lower_buf(&m.group, |group_low| self.score_lower_pair(group_low, &joined))
+            with_ascii_lower_buf(&m.group, |group_low| {
+                self.score_lower_pair(group_low, &joined)
+            })
         }
     }
 
@@ -156,7 +160,9 @@ impl BuildModScorer {
             self.score_mod(cm)
         } else {
             with_ascii_lower_buf(&m.group, |group_low| {
-                with_ascii_lower_buf(&m.line, |line_low| self.score_lower_pair(group_low, line_low))
+                with_ascii_lower_buf(&m.line, |line_low| {
+                    self.score_lower_pair(group_low, line_low)
+                })
             })
         };
 
@@ -322,8 +328,7 @@ pub(super) fn short_stat_line(stat: &str) -> String {
         let is_leading_num_tok = !first_tok.is_empty()
             && first_tok.bytes().any(|b| b.is_ascii_digit() || b == b'#')
             && first_tok.bytes().all(|b| {
-                b.is_ascii_digit()
-                    || matches!(b, b'+' | b'-' | b'%' | b'.' | b'#' | b'(' | b')')
+                b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'%' | b'.' | b'#' | b'(' | b')')
             });
         if is_leading_num_tok {
             let trimmed_rest = rest.trim_start();
@@ -347,9 +352,7 @@ pub(super) fn short_stat_line(stat: &str) -> String {
             last_space_byte = Some(byte_idx);
         }
     }
-    let slice_end = last_space_byte
-        .filter(|&b| b >= 6)
-        .unwrap_or(cutoff_byte);
+    let slice_end = last_space_byte.filter(|&b| b >= 6).unwrap_or(cutoff_byte);
     let prefix = clean[..slice_end].trim_end();
     format!("{prefix}…")
 }
@@ -399,7 +402,10 @@ fn with_ascii_lower_buf<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
     f(&owned)
 }
 
-pub(super) fn mod_to_sensitivity_keys(group_low: &str, stat_low: &str) -> ([&'static str; 6], usize) {
+pub(super) fn mod_to_sensitivity_keys(
+    group_low: &str,
+    stat_low: &str,
+) -> ([&'static str; 6], usize) {
     let mut keys = [""; 6];
     let mut len = 0usize;
     let mut push = |k: &'static str| {
@@ -460,7 +466,8 @@ pub(super) fn mod_to_sensitivity_keys(group_low: &str, stat_low: &str) -> ([&'st
     {
         push("crit");
     }
-    if group_low.contains("criticalstrikemultiplier") || stat_low.contains("critical damage bonus") {
+    if group_low.contains("criticalstrikemultiplier") || stat_low.contains("critical damage bonus")
+    {
         push("crit_dmg");
     }
     let is_phys_defensive_or_leech = group_low.contains("thorns")

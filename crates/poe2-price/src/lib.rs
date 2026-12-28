@@ -23,8 +23,8 @@ use economy::{
 use poe2_core::config::PriceConfig;
 use poe2_core::fmt::format_wait_short;
 use poe2_core::item_text::{
-    clean_mod_line, first_signed_num, parse_item_header, parse_item_header_slices,
-    parse_range_avg, strip_ascii_suffix_ci, strip_bracket_markup_cow,
+    clean_mod_line, first_signed_num, parse_item_header, parse_item_header_slices, parse_range_avg,
+    strip_ascii_suffix_ci, strip_bracket_markup_cow,
 };
 use poe2_core::types::{
     AngeSafetyInfo, ComparableListing, ItemHeader, ItemRarity, PriceConfidence, PriceEstimate,
@@ -104,8 +104,7 @@ impl EconomyStore {
     fn record_refresh_attempt(&mut self, key: String, now: Instant) {
         if self.last_refresh_attempt.len() >= 16 && !self.last_refresh_attempt.contains_key(&key) {
             let retry = Duration::from_secs(ECONOMY_REFRESH_RETRY_SECS);
-            self.last_refresh_attempt
-                .retain(|_, t| t.elapsed() < retry);
+            self.last_refresh_attempt.retain(|_, t| t.elapsed() < retry);
         }
         self.last_refresh_attempt.insert(key, now);
     }
@@ -746,8 +745,8 @@ impl PriceService {
         }
 
         let stats_idx = self.ensure_trade_stats();
-        let is_fractured_probe = raw_text.contains("(fractured)")
-            || raw_text.contains("Fractured Item");
+        let is_fractured_probe =
+            raw_text.contains("(fractured)") || raw_text.contains("Fractured Item");
         let is_high_craftable = probe.ilvl >= 75
             || matches!(hdr.rarity, ItemRarity::Magic | ItemRarity::Normal)
             || is_fractured_probe;
@@ -838,7 +837,10 @@ impl PriceService {
         // On high-iLv craftables (>= 75), ensure canonical `type.ilvl` min is present so endgame
         // bases aren't priced against low-iLv drops; on leveling items (< 68), add an upper-bound
         // `type.ilvl_max` cap so iLv 15–29 gear never pulls iLv 82 endgame listings as fake comps!
-        if probe.ilvl >= 75 && !filters.iter().any(|f| f.id == "type.ilvl" || f.id == "misc.ilvl")
+        if probe.ilvl >= 75
+            && !filters
+                .iter()
+                .any(|f| f.id == "type.ilvl" || f.id == "misc.ilvl")
         {
             let min_ilvl = probe.ilvl.saturating_sub(2) as f64;
             filters.push(PriceFilterSpec {
@@ -1025,7 +1027,8 @@ impl PriceService {
                     query_total: Some(live.total_matches),
                     ..EstimatorParams::default()
                 };
-                let est = estimate_market_price(&target_features, &live.listings, &rates, &est_params);
+                let est =
+                    estimate_market_price(&target_features, &live.listings, &rates, &est_params);
                 // Break circular OOD self-confirmation: whenever `estimator.rs` retains significant
                 // offline ML prior (`live_weight < 0.65`) because ML was far higher than the real
                 // surviving Trade2 inliers, cap `eff_fair` by the pure empirical inlier ceiling!
@@ -1033,9 +1036,7 @@ impl PriceService {
                     .comps
                     .iter()
                     .filter(|c| {
-                        c.rejected_reason.is_none()
-                            && c.price_ex.is_finite()
-                            && c.price_ex > 0.0
+                        c.rejected_reason.is_none() && c.price_ex.is_finite() && c.price_ex > 0.0
                     })
                     .map(|c| c.price_ex)
                     .collect();
@@ -1059,7 +1060,8 @@ impl PriceService {
                     && ((est.live_weight < 0.15 && live.total_matches >= 10)
                         || est.fair_ex > emp_med * 1.15);
 
-                if est.ok && ((est.live_weight >= 0.15 && est.comp_count >= 2) || use_empirical_ceiling)
+                if est.ok
+                    && ((est.live_weight >= 0.15 && est.comp_count >= 2) || use_empirical_ceiling)
                 {
                     let (eff_fair, eff_q25, eff_q75, eff_w, eff_comps) = if use_empirical_ceiling {
                         (
@@ -1114,9 +1116,7 @@ impl PriceService {
                             live.listings
                                 .iter()
                                 .map(|l| {
-                                    l.features.armour
-                                        + l.features.evasion
-                                        + 2.5 * l.features.es
+                                    l.features.armour + l.features.evasion + 2.5 * l.features.es
                                 })
                                 .collect(),
                         );
@@ -1219,8 +1219,7 @@ impl PriceService {
         features: &ItemFeatures,
         rates: &CurrencyRates,
     ) -> Option<OfflinePriceEstimate> {
-        if raw_text.contains("Unidentified")
-            && raw_text.lines().any(|l| l.trim() == "Unidentified")
+        if raw_text.contains("Unidentified") && raw_text.lines().any(|l| l.trim() == "Unidentified")
         {
             return None;
         }
@@ -1311,9 +1310,8 @@ impl PriceService {
         let features = cached_features
             .unwrap_or_else(|| Arc::new(ItemFeatures::from_clipboard_with_header(raw_text, &hdr)));
         let effective_league = self.resolve_league(league, false);
-        let (divine_ex_rate, chaos_ex_rate) = self
-            .try_live_rates(&effective_league)
-            .unwrap_or_else(|| {
+        let (divine_ex_rate, chaos_ex_rate) =
+            self.try_live_rates(&effective_league).unwrap_or_else(|| {
                 let (_, fallback_chaos) = self.live_rates_resolved(&effective_league);
                 (Self::offline_model_ref_divine_ex(), fallback_chaos)
             });
@@ -1333,19 +1331,16 @@ impl PriceService {
                 let ratio_bits = clean_opts.min_roll_ratio.to_bits();
                 let reused = {
                     let guard = self.last_parse.lock().unwrap_or_else(|e| e.into_inner());
-                    guard
-                        .iter()
-                        .find(|c| c.sha256 == raw_hash)
-                        .and_then(|c| {
-                            if let Some((rb, api, ref flt)) = c.default_filters
-                                && rb == ratio_bits
-                                && api == stats_idx.loaded_from_api
-                            {
-                                Some(flt.clone())
-                            } else {
-                                None
-                            }
-                        })
+                    guard.iter().find(|c| c.sha256 == raw_hash).and_then(|c| {
+                        if let Some((rb, api, ref flt)) = c.default_filters
+                            && rb == ratio_bits
+                            && api == stats_idx.loaded_from_api
+                        {
+                            Some(flt.clone())
+                        } else {
+                            None
+                        }
+                    })
                 };
                 match reused {
                     Some(flt) => {
@@ -1354,8 +1349,13 @@ impl PriceService {
                         flt
                     }
                     None => {
-                        let flt =
-                            build_default_filters(raw_text, &hdr, &features, &stats_idx, &clean_opts);
+                        let flt = build_default_filters(
+                            raw_text,
+                            &hdr,
+                            &features,
+                            &stats_idx,
+                            &clean_opts,
+                        );
                         built_default_filters =
                             Some((ratio_bits, stats_idx.loaded_from_api, flt.clone()));
                         flt
@@ -1666,12 +1666,8 @@ impl PriceService {
                     query_total: Some(live.total_matches),
                     ..EstimatorParams::default()
                 };
-                let est = estimate_market_price(
-                    &target_features,
-                    &live.listings,
-                    &rates,
-                    &est_params,
-                );
+                let est =
+                    estimate_market_price(&target_features, &live.listings, &rates, &est_params);
                 if est.ok {
                     // When live comps contributed `< 15%` weight (`live_weight < 0.15`), keep
                     // `source = SOURCE_OFFLINE_MODEL` so conservative Q25 `SELL!` guards and
@@ -1861,7 +1857,11 @@ impl PriceService {
         Self::default_query_options_for(&cfg)
     }
 
-    fn resolve_league_cow<'a>(&self, requested: &'a str, allow_network_detect: bool) -> Cow<'a, str> {
+    fn resolve_league_cow<'a>(
+        &self,
+        requested: &'a str,
+        allow_network_detect: bool,
+    ) -> Cow<'a, str> {
         let req = requested.trim();
         if !req.is_empty() {
             return Cow::Borrowed(req);
@@ -1906,15 +1906,18 @@ impl PriceService {
         }
         let cached_in_mem: Option<(String, bool)> = {
             let store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
-            store.detected_league.as_ref().and_then(|(name, ts, verified_live)| {
-                let trimmed = name.trim();
-                if trimmed.is_empty() {
-                    return None;
-                }
-                let fresh_live =
-                    *verified_live && ts.elapsed() < Duration::from_secs(LEAGUE_DETECT_TTL_SECS);
-                Some((trimmed.to_string(), fresh_live))
-            })
+            store
+                .detected_league
+                .as_ref()
+                .and_then(|(name, ts, verified_live)| {
+                    let trimmed = name.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    let fresh_live = *verified_live
+                        && ts.elapsed() < Duration::from_secs(LEAGUE_DETECT_TTL_SECS);
+                    Some((trimmed.to_string(), fresh_live))
+                })
         };
         if let Some((name, true)) = cached_in_mem {
             return name;
@@ -2314,9 +2317,7 @@ impl PriceService {
             }
             store.is_disk_missing_recent(&key)
         };
-        if !disk_missing_now
-            && let Some((disk_snap, _)) = load_cached_economy(league)
-        {
+        if !disk_missing_now && let Some((disk_snap, _)) = load_cached_economy(league) {
             let arc = Arc::new(disk_snap);
             let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
             store.insert_snapshot(key, Arc::clone(&arc));
@@ -2829,13 +2830,8 @@ fn scan_meta_sleepers_with_features(raw_text: &str, feat: &ItemFeatures) -> Vec<
                         }
                     }
                     "weapon.sceptre" | "weapon.bow" | "armour.quiver" | "armour.focus" => 4.0,
-                    "weapon.staff"
-                        | "weapon.warstaff"
-                        | "weapon.twomace"
-                        | "weapon.twoaxe"
-                        | "weapon.twosword"
-                        | "weapon.crossbow"
-                        | "weapon.talisman" => 5.0,
+                    "weapon.staff" | "weapon.warstaff" | "weapon.twomace" | "weapon.twoaxe"
+                    | "weapon.twosword" | "weapon.crossbow" | "weapon.talisman" => 5.0,
                     _ => 4.0,
                 };
                 if val >= min_plus_skills {
@@ -3025,11 +3021,7 @@ fn scan_meta_sleepers_with_features(raw_text: &str, feat: &ItemFeatures) -> Vec<
 }
 
 fn ange_safety_precheck(raw_text: &str, est: &PriceEstimate) -> bool {
-    if !est.ok
-        || !est.fair_ex.is_finite()
-        || est.fair_ex <= 0.0
-        || est.stack_size.is_some()
-    {
+    if !est.ok || !est.fair_ex.is_finite() || est.fair_ex <= 0.0 || est.stack_size.is_some() {
         return false;
     }
 
@@ -3264,7 +3256,9 @@ mod tests {
 
         assert!(!PriceService::is_priceable_clipboard("hello world"));
         assert!(!PriceService::is_priceable_clipboard("Item Class: Boots\n"));
-        assert!(!PriceService::is_priceable_clipboard("Rarity: Rare\nOnly Two Lines"));
+        assert!(!PriceService::is_priceable_clipboard(
+            "Rarity: Rare\nOnly Two Lines"
+        ));
     }
 
     #[test]
@@ -3483,8 +3477,13 @@ Item Level: 80
             sell_strictness: "uber_strict".to_string(),
             ..Default::default()
         };
-        let sd_uber =
-            svc.evaluate_sell(false, Some(SlotDecision::Bad), &est, Some(&w1), Some(&uber_cfg));
+        let sd_uber = svc.evaluate_sell(
+            false,
+            Some(SlotDecision::Bad),
+            &est,
+            Some(&w1),
+            Some(&uber_cfg),
+        );
         assert!(!sd_uber.should_sell);
     }
 
@@ -3512,13 +3511,18 @@ Item Level: 80
         assert!((d_opts.min_roll_ratio - 0.85).abs() < 1e-9);
 
         // No cached snapshot for a nonexistent test league -> try_live_rates returns None
-        assert!(svc.try_live_rates("__nonexistent_test_league_xyz__").is_none());
+        assert!(
+            svc.try_live_rates("__nonexistent_test_league_xyz__")
+                .is_none()
+        );
         // Cold cache miss schedules a cooldown-tracked background refresh attempt
         {
             let store = svc.economy.lock().unwrap();
-            assert!(store
-                .last_refresh_attempt
-                .contains_key("__nonexistent_test_league_xyz__"));
+            assert!(
+                store
+                    .last_refresh_attempt
+                    .contains_key("__nonexistent_test_league_xyz__")
+            );
         }
         assert_eq!(
             svc.live_rates("__nonexistent_test_league_xyz__"),
@@ -3604,7 +3608,10 @@ Item Level: 80
             "Live New League"
         );
         assert_eq!(svc.effective_league(""), "Live New League");
-        assert_eq!(svc.effective_league("Explicit Override"), "Explicit Override");
+        assert_eq!(
+            svc.effective_league("Explicit Override"),
+            "Explicit Override"
+        );
     }
 
     #[test]
@@ -3676,7 +3683,10 @@ Item Level: 80
             TradeStatsIndex::builtin_fallback()
         });
         assert!(!idx2.loaded_from_api);
-        assert_eq!(calls, 1, "backoff must prevent hammering failing /data/stats");
+        assert_eq!(
+            calls, 1,
+            "backoff must prevent hammering failing /data/stats"
+        );
 
         // After 5m backoff expires -> retries cleanly!
         let _idx3 = svc.ensure_trade_stats_with(
@@ -3820,7 +3830,9 @@ Item Level: 80
         // Immediate second call within 60s MUST NOT re-invoke network fetch!
         let _snap2 = svc.ensure_economy_snapshot_with(test_league, |_| {
             econ_calls += 1;
-            Err(EconomyError::InvalidData("must not stall again".to_string()))
+            Err(EconomyError::InvalidData(
+                "must not stall again".to_string(),
+            ))
         });
         assert_eq!(
             econ_calls, 1,
@@ -3907,7 +3919,9 @@ Item Level: 80
         );
         {
             let mut store = svc.economy.lock().unwrap();
-            store.snapshots.insert(league.to_lowercase(), Arc::new(snap));
+            store
+                .snapshots
+                .insert(league.to_lowercase(), Arc::new(snap));
         }
 
         // Indexed currency still resolves cleanly via poe.ninja.
@@ -3988,7 +4002,9 @@ Item Level: 80
         );
         {
             let mut store = svc.economy.lock().unwrap();
-            store.snapshots.insert(league.to_lowercase(), Arc::new(snap));
+            store
+                .snapshots
+                .insert(league.to_lowercase(), Arc::new(snap));
         }
 
         // Stackable Liquid Emotion populates reforge_ev
@@ -4141,7 +4157,8 @@ Item Level: 78
         let missing_class = "Rarity: Rare\nMystery Item\nMystery Base\n";
         assert!(compute_ange_safety(missing_class, &est_hi).is_none());
 
-        let unique_flask = "Item Class: Life Flasks\nRarity: Unique\nOlroth's Resolve\nUltimate Life Flask\n";
+        let unique_flask =
+            "Item Class: Life Flasks\nRarity: Unique\nOlroth's Resolve\nUltimate Life Flask\n";
         let est_uniq = PriceEstimate {
             ok: true,
             loading: false,
@@ -4260,8 +4277,18 @@ Item Level: 82
 ";
         let es_info = compute_ange_safety(es_chest, &base_est).expect("es chest safety");
         assert!(es_info.is_meta_sleeper);
-        assert!(es_info.sleeper_reasons.iter().any(|r| r.contains("520 Energy Shield")));
-        assert!(es_info.sleeper_reasons.iter().any(|r| r.contains("Ele Res") && r.contains("98 Life")));
+        assert!(
+            es_info
+                .sleeper_reasons
+                .iter()
+                .any(|r| r.contains("520 Energy Shield"))
+        );
+        assert!(
+            es_info
+                .sleeper_reasons
+                .iter()
+                .any(|r| r.contains("Ele Res") && r.contains("98 Life"))
+        );
 
         let crit_bow = "\
 Item Class: Bows
@@ -4280,7 +4307,12 @@ Item Level: 82
         let bow_info = compute_ange_safety(crit_bow, &base_est).expect("bow safety");
         assert!(bow_info.is_meta_sleeper);
         assert!(bow_info.sleeper_reasons.iter().any(|r| r.contains("pDPS")));
-        assert!(bow_info.sleeper_reasons.iter().any(|r| r.contains("Crit Damage Bonus")));
+        assert!(
+            bow_info
+                .sleeper_reasons
+                .iter()
+                .any(|r| r.contains("Crit Damage Bonus"))
+        );
 
         // 5. Mundane junk + base Spirit: 100 Sceptre must return is_meta_sleeper == false
         let junk_ring = "\
@@ -4344,53 +4376,127 @@ Item Level: 72
         };
 
         // 1. Slot-aware +Skills
-        assert!(is_sleeper("Item Class: Amulets\nRarity: Rare\nA\nSolar Amulet\n--------\n+3 to Level of all Projectile Skills\n"));
-        assert!(!is_sleeper("Item Class: Amulets\nRarity: Rare\nA\nSolar Amulet\n--------\n+2 to Level of all Projectile Skills\n"));
-        assert!(is_sleeper("Item Class: Wands\nRarity: Rare\nW\nSiphoning Wand\n--------\n+3 to Level of all Spell Skills\n"));
-        assert!(!is_sleeper("Item Class: Wands\nRarity: Rare\nW\nSiphoning Wand\n--------\n+3 to Level of all Lightning Spell Skills\n"));
-        assert!(is_sleeper("Item Class: Wands\nRarity: Rare\nW\nSiphoning Wand\n--------\n+4 to Level of all Lightning Spell Skills\n"));
-        assert!(is_sleeper("Item Class: Gloves\nRarity: Rare\nG\nExpert Moulded Mitts\n--------\n+2 to Level of all Melee Skills\n"));
-        assert!(!is_sleeper("Item Class: Gloves\nRarity: Rare\nG\nExpert Moulded Mitts\n--------\n+1 to Level of all Melee Skills\n"));
-        assert!(is_sleeper("Item Class: Helmets\nRarity: Rare\nH\nExpert Feathered Tiara\n--------\n+2 to Level of all Minion Skills\n"));
-        assert!(!is_sleeper("Item Class: Staves\nRarity: Rare\nS\nChiming Staff\n--------\n+4 to Level of all Fire Spell Skills\n"));
-        assert!(is_sleeper("Item Class: Staves\nRarity: Rare\nS\nChiming Staff\n--------\n+5 to Level of all Fire Spell Skills\n"));
-        assert!(!is_sleeper("Item Class: Two Hand Maces\nRarity: Rare\nM\nExpert Cultist Greathammer\n--------\n+4 to Level of all Melee Skills\n"));
-        assert!(is_sleeper("Item Class: Two Hand Maces\nRarity: Rare\nM\nExpert Cultist Greathammer\n--------\n+5 to Level of all Melee Skills\n"));
+        assert!(is_sleeper(
+            "Item Class: Amulets\nRarity: Rare\nA\nSolar Amulet\n--------\n+3 to Level of all Projectile Skills\n"
+        ));
+        assert!(!is_sleeper(
+            "Item Class: Amulets\nRarity: Rare\nA\nSolar Amulet\n--------\n+2 to Level of all Projectile Skills\n"
+        ));
+        assert!(is_sleeper(
+            "Item Class: Wands\nRarity: Rare\nW\nSiphoning Wand\n--------\n+3 to Level of all Spell Skills\n"
+        ));
+        assert!(!is_sleeper(
+            "Item Class: Wands\nRarity: Rare\nW\nSiphoning Wand\n--------\n+3 to Level of all Lightning Spell Skills\n"
+        ));
+        assert!(is_sleeper(
+            "Item Class: Wands\nRarity: Rare\nW\nSiphoning Wand\n--------\n+4 to Level of all Lightning Spell Skills\n"
+        ));
+        assert!(is_sleeper(
+            "Item Class: Gloves\nRarity: Rare\nG\nExpert Moulded Mitts\n--------\n+2 to Level of all Melee Skills\n"
+        ));
+        assert!(!is_sleeper(
+            "Item Class: Gloves\nRarity: Rare\nG\nExpert Moulded Mitts\n--------\n+1 to Level of all Melee Skills\n"
+        ));
+        assert!(is_sleeper(
+            "Item Class: Helmets\nRarity: Rare\nH\nExpert Feathered Tiara\n--------\n+2 to Level of all Minion Skills\n"
+        ));
+        assert!(!is_sleeper(
+            "Item Class: Staves\nRarity: Rare\nS\nChiming Staff\n--------\n+4 to Level of all Fire Spell Skills\n"
+        ));
+        assert!(is_sleeper(
+            "Item Class: Staves\nRarity: Rare\nS\nChiming Staff\n--------\n+5 to Level of all Fire Spell Skills\n"
+        ));
+        assert!(!is_sleeper(
+            "Item Class: Two Hand Maces\nRarity: Rare\nM\nExpert Cultist Greathammer\n--------\n+4 to Level of all Melee Skills\n"
+        ));
+        assert!(is_sleeper(
+            "Item Class: Two Hand Maces\nRarity: Rare\nM\nExpert Cultist Greathammer\n--------\n+5 to Level of all Melee Skills\n"
+        ));
 
         // 2. Amulet Spirit >= 47, ES + Int, Evasion Chest >= 1200, Shield ES >= 200 & Armour >= 750
-        assert!(is_sleeper("Item Class: Amulets\nRarity: Rare\nA\nSolar Amulet\n--------\n+47 to Spirit\n"));
-        assert!(!is_sleeper("Item Class: Amulets\nRarity: Rare\nA\nSolar Amulet\n--------\n+46 to Spirit\n"));
-        assert!(is_sleeper("Item Class: Helmets\nRarity: Rare\nH\nExpert Tiara\n--------\nEnergy Shield: 210\n--------\n+32 to Intelligence\n"));
-        assert!(!is_sleeper("Item Class: Helmets\nRarity: Rare\nH\nExpert Tiara\n--------\nEnergy Shield: 210\n--------\n+20 to Intelligence\n"));
-        assert!(is_sleeper("Item Class: Body Armours\nRarity: Rare\nC\nExpert Studded Vest\n--------\nEvasion Rating: 1250\n"));
-        assert!(!is_sleeper("Item Class: Body Armours\nRarity: Rare\nC\nExpert Studded Vest\n--------\nEvasion Rating: 1050\n"));
-        assert!(is_sleeper("Item Class: Shields\nRarity: Rare\nS\nExpert Crest Shield\n--------\nEnergy Shield: 210\n"));
-        assert!(!is_sleeper("Item Class: Shields\nRarity: Rare\nS\nExpert Tower Shield\n--------\nArmour: 600\n"));
-        assert!(is_sleeper("Item Class: Shields\nRarity: Rare\nS\nExpert Tower Shield\n--------\nArmour: 780\n"));
+        assert!(is_sleeper(
+            "Item Class: Amulets\nRarity: Rare\nA\nSolar Amulet\n--------\n+47 to Spirit\n"
+        ));
+        assert!(!is_sleeper(
+            "Item Class: Amulets\nRarity: Rare\nA\nSolar Amulet\n--------\n+46 to Spirit\n"
+        ));
+        assert!(is_sleeper(
+            "Item Class: Helmets\nRarity: Rare\nH\nExpert Tiara\n--------\nEnergy Shield: 210\n--------\n+32 to Intelligence\n"
+        ));
+        assert!(!is_sleeper(
+            "Item Class: Helmets\nRarity: Rare\nH\nExpert Tiara\n--------\nEnergy Shield: 210\n--------\n+20 to Intelligence\n"
+        ));
+        assert!(is_sleeper(
+            "Item Class: Body Armours\nRarity: Rare\nC\nExpert Studded Vest\n--------\nEvasion Rating: 1250\n"
+        ));
+        assert!(!is_sleeper(
+            "Item Class: Body Armours\nRarity: Rare\nC\nExpert Studded Vest\n--------\nEvasion Rating: 1050\n"
+        ));
+        assert!(is_sleeper(
+            "Item Class: Shields\nRarity: Rare\nS\nExpert Crest Shield\n--------\nEnergy Shield: 210\n"
+        ));
+        assert!(!is_sleeper(
+            "Item Class: Shields\nRarity: Rare\nS\nExpert Tower Shield\n--------\nArmour: 600\n"
+        ));
+        assert!(is_sleeper(
+            "Item Class: Shields\nRarity: Rare\nS\nExpert Tower Shield\n--------\nArmour: 780\n"
+        ));
 
         // 3. Boots: 35% solo OR 30% + support (bare 30% MS must NOT trigger)
-        assert!(is_sleeper("Item Class: Boots\nRarity: Rare\nB\nGreaves\n--------\n35% increased Movement Speed\n"));
-        assert!(!is_sleeper("Item Class: Boots\nRarity: Rare\nB\nGreaves\n--------\n30% increased Movement Speed\n+12 to Light Radius\n"));
-        assert!(is_sleeper("Item Class: Boots\nRarity: Rare\nB\nGreaves\n--------\n30% increased Movement Speed\n+75 to maximum Life\n"));
-        assert!(is_sleeper("Item Class: Boots\nRarity: Rare\nB\nGreaves\n--------\n30% increased Movement Speed\n22% increased Rarity of Items found\n"));
+        assert!(is_sleeper(
+            "Item Class: Boots\nRarity: Rare\nB\nGreaves\n--------\n35% increased Movement Speed\n"
+        ));
+        assert!(!is_sleeper(
+            "Item Class: Boots\nRarity: Rare\nB\nGreaves\n--------\n30% increased Movement Speed\n+12 to Light Radius\n"
+        ));
+        assert!(is_sleeper(
+            "Item Class: Boots\nRarity: Rare\nB\nGreaves\n--------\n30% increased Movement Speed\n+75 to maximum Life\n"
+        ));
+        assert!(is_sleeper(
+            "Item Class: Boots\nRarity: Rare\nB\nGreaves\n--------\n30% increased Movement Speed\n22% increased Rarity of Items found\n"
+        ));
 
         // 4. Rings Chaos Res requires Life/ES or total_ele_res >= 65
-        assert!(!is_sleeper("Item Class: Rings\nRarity: Rare\nR\nAmethyst Ring\n--------\n+13% to Chaos Resistance (implicit)\n--------\n+25% to Chaos Resistance\n+38% to Fire Resistance\n"));
-        assert!(is_sleeper("Item Class: Rings\nRarity: Rare\nR\nAmethyst Ring\n--------\n+13% to Chaos Resistance (implicit)\n--------\n+25% to Chaos Resistance\n+38% to Fire Resistance\n+70 to maximum Life\n"));
-        assert!(is_sleeper("Item Class: Rings\nRarity: Rare\nR\nAmethyst Ring\n--------\n+13% to Chaos Resistance (implicit)\n--------\n+25% to Chaos Resistance\n+38% to Fire Resistance\n+30% to Cold Resistance\n"));
+        assert!(!is_sleeper(
+            "Item Class: Rings\nRarity: Rare\nR\nAmethyst Ring\n--------\n+13% to Chaos Resistance (implicit)\n--------\n+25% to Chaos Resistance\n+38% to Fire Resistance\n"
+        ));
+        assert!(is_sleeper(
+            "Item Class: Rings\nRarity: Rare\nR\nAmethyst Ring\n--------\n+13% to Chaos Resistance (implicit)\n--------\n+25% to Chaos Resistance\n+38% to Fire Resistance\n+70 to maximum Life\n"
+        ));
+        assert!(is_sleeper(
+            "Item Class: Rings\nRarity: Rare\nR\nAmethyst Ring\n--------\n+13% to Chaos Resistance (implicit)\n--------\n+25% to Chaos Resistance\n+38% to Fire Resistance\n+30% to Cold Resistance\n"
+        ));
 
         // 5. Split 1H (>= 400) vs 2H (>= 650) weapon DPS
-        assert!(is_sleeper("Item Class: One Hand Maces\nRarity: Rare\nM\nExpert Brigand Mace\n--------\nPhysical Damage: 200-360\nAttacks per Second: 1.50\n"));
-        assert!(!is_sleeper("Item Class: One Hand Maces\nRarity: Rare\nM\nExpert Brigand Mace\n--------\nPhysical Damage: 180-300\nAttacks per Second: 1.50\n"));
-        assert!(!is_sleeper("Item Class: Two Hand Maces\nRarity: Rare\nM\nExpert Greathammer\n--------\nPhysical Damage: 250-450\nAttacks per Second: 1.40\n"));
-        assert!(is_sleeper("Item Class: Two Hand Maces\nRarity: Rare\nM\nExpert Greathammer\n--------\nPhysical Damage: 360-600\nAttacks per Second: 1.40\n"));
+        assert!(is_sleeper(
+            "Item Class: One Hand Maces\nRarity: Rare\nM\nExpert Brigand Mace\n--------\nPhysical Damage: 200-360\nAttacks per Second: 1.50\n"
+        ));
+        assert!(!is_sleeper(
+            "Item Class: One Hand Maces\nRarity: Rare\nM\nExpert Brigand Mace\n--------\nPhysical Damage: 180-300\nAttacks per Second: 1.50\n"
+        ));
+        assert!(!is_sleeper(
+            "Item Class: Two Hand Maces\nRarity: Rare\nM\nExpert Greathammer\n--------\nPhysical Damage: 250-450\nAttacks per Second: 1.40\n"
+        ));
+        assert!(is_sleeper(
+            "Item Class: Two Hand Maces\nRarity: Rare\nM\nExpert Greathammer\n--------\nPhysical Damage: 360-600\nAttacks per Second: 1.40\n"
+        ));
 
         // 6. Meaningful Crit Chance (>= 25% inc or >= +2.5% base) + slot-scaled Crit Damage Bonus
-        assert!(is_sleeper("Item Class: Amulets\nRarity: Rare\nA\nSolar Amulet\n--------\n+26% to Critical Damage Bonus\n28% increased Critical Hit Chance\n"));
-        assert!(!is_sleeper("Item Class: Amulets\nRarity: Rare\nA\nSolar Amulet\n--------\n+26% to Critical Damage Bonus\n15% increased Critical Hit Chance\n"));
-        assert!(!is_sleeper("Item Class: Bows\nRarity: Rare\nB\nDualstring Bow\n--------\n+32% to Critical Damage Bonus\n+3.50% to Critical Hit Chance\n"));
-        assert!(!is_sleeper("Item Class: Bows\nRarity: Rare\nB\nDualstring Bow\n--------\n+45% to Critical Damage Bonus\n+1.80% to Critical Hit Chance\n"));
-        assert!(is_sleeper("Item Class: Bows\nRarity: Rare\nB\nDualstring Bow\n--------\n+42% to Critical Damage Bonus\n+2.60% to Critical Hit Chance\n"));
+        assert!(is_sleeper(
+            "Item Class: Amulets\nRarity: Rare\nA\nSolar Amulet\n--------\n+26% to Critical Damage Bonus\n28% increased Critical Hit Chance\n"
+        ));
+        assert!(!is_sleeper(
+            "Item Class: Amulets\nRarity: Rare\nA\nSolar Amulet\n--------\n+26% to Critical Damage Bonus\n15% increased Critical Hit Chance\n"
+        ));
+        assert!(!is_sleeper(
+            "Item Class: Bows\nRarity: Rare\nB\nDualstring Bow\n--------\n+32% to Critical Damage Bonus\n+3.50% to Critical Hit Chance\n"
+        ));
+        assert!(!is_sleeper(
+            "Item Class: Bows\nRarity: Rare\nB\nDualstring Bow\n--------\n+45% to Critical Damage Bonus\n+1.80% to Critical Hit Chance\n"
+        ));
+        assert!(is_sleeper(
+            "Item Class: Bows\nRarity: Rare\nB\nDualstring Bow\n--------\n+42% to Critical Damage Bonus\n+2.60% to Critical Hit Chance\n"
+        ));
     }
 
     #[test]
@@ -4463,7 +4569,10 @@ Item Level: 80
             ..Default::default()
         };
         let info = compute_ange_safety(ring, &est).expect("ange safety");
-        assert!(info.is_meta_sleeper, "Chaos + Ele Res + Life sleeper expected");
+        assert!(
+            info.is_meta_sleeper,
+            "Chaos + Ele Res + Life sleeper expected"
+        );
         assert_eq!(
             info.fixer_callout.as_deref(),
             Some("2 fake/lowball listings stripped · real Instant floor: 1.4 Div")
@@ -4626,7 +4735,10 @@ Item Level: 80
         // R05-09: UTF-8 BOM stripped in parse_item_header_borrowed
         let bom_wand = "\u{feff}Item Class: Wands\nRarity: Rare\nStorm Rod\nAttuned Wand\n--------\nItem Level: 81\n--------\n+3(3) to Level of all Spell Skills (unscalable)";
         let (cls, rar, name, base) = parse_item_header_slices(bom_wand);
-        assert_eq!((cls, rar, name, base), ("Wands", "Rare", "Storm Rod", "Attuned Wand"));
+        assert_eq!(
+            (cls, rar, name, base),
+            ("Wands", "Rare", "Storm Rod", "Attuned Wand")
+        );
 
         // R05-07: strip_mod_suffix_tags strips (unscalable) & (forgemarked) so meta sleeper fires
         assert_eq!(
@@ -4694,7 +4806,8 @@ Spirit: 250 ~price 1 divine";
             store.detecting_league = false;
             bg_svc.economy_cv.notify_all();
         });
-        let got_league = svc_cv.resolve_league_inner("", true, || Ok("ShouldNotCall".into()), false);
+        let got_league =
+            svc_cv.resolve_league_inner("", true, || Ok("ShouldNotCall".into()), false);
         t_league.join().unwrap();
         assert_eq!(got_league, "Dawn of the Hunt");
 
@@ -4834,8 +4947,7 @@ Spirit: 250 ~price 1 divine";
             let mut store = svc.economy.lock().unwrap();
             store.insert_snapshot("standard".into(), Arc::new(snap));
         }
-        let bom_currency =
-            "\u{feff}Item Class: Stackable Currency\nRarity: Currency\nDivine Orb\n--------\nStack Size: 1/20";
+        let bom_currency = "\u{feff}Item Class: Stackable Currency\nRarity: Currency\nDivine Orb\n--------\nStack Size: 1/20";
         let live_est = svc.price_item_live(bom_currency, "Standard", PriceQueryOptions::default());
         assert!(live_est.ok, "BOM-prefixed currency must price cleanly");
         assert_eq!(live_est.item_name, "Divine Orb");

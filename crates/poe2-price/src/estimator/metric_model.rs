@@ -64,7 +64,11 @@ impl CategoryMetricModel {
         s
     }
 
-    pub(super) fn mahal_d2(&self, a: &[f64; N_NONLINEAR_FEATS], b: &[f64; N_NONLINEAR_FEATS]) -> f64 {
+    pub(super) fn mahal_d2(
+        &self,
+        a: &[f64; N_NONLINEAR_FEATS],
+        b: &[f64; N_NONLINEAR_FEATS],
+    ) -> f64 {
         let mut acc = 0.0f64;
         for k in 0..N_NONLINEAR_FEATS {
             let diff = a[k] - b[k];
@@ -130,7 +134,11 @@ impl LearnedMetricModel {
             1.0
         };
         let global = CategoryMetricModel {
-            intercept: if payload.g.b.is_finite() { payload.g.b } else { 0.0 },
+            intercept: if payload.g.b.is_finite() {
+                payload.g.b
+            } else {
+                0.0
+            },
             beta_raw: g_beta,
             metric_raw: g_metric,
             metric_denom: g_metric_denom,
@@ -166,7 +174,11 @@ impl LearnedMetricModel {
             categories.insert(
                 normalize_category_key(&cat),
                 CategoryMetricModel {
-                    intercept: if cp.b.is_finite() { cp.b } else { global.intercept },
+                    intercept: if cp.b.is_finite() {
+                        cp.b
+                    } else {
+                        global.intercept
+                    },
                     beta_raw: c_beta,
                     metric_raw: final_metric,
                     metric_denom: final_denom,

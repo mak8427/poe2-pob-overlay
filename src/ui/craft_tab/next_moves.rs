@@ -275,11 +275,13 @@ fn build_profit_moves_list(
         act_l.set_hexpand(true);
         act_l.set_ellipsize(EllipsizeMode::End);
         act_l.set_max_width_chars(if detailed { 42 } else { 25 });
-        act_l.add_css_class(if idx == 0 && mv.verdict == ProfitCraftVerdict::Profitable {
-            "tbl-new"
-        } else {
-            "advice-text"
-        });
+        act_l.add_css_class(
+            if idx == 0 && mv.verdict == ProfitCraftVerdict::Profitable {
+                "tbl-new"
+            } else {
+                "advice-text"
+            },
+        );
         top.append(&act_l);
 
         let v_glyph = match mv.verification {
@@ -566,9 +568,9 @@ pub(super) fn build_next_moves_section(
     container.append(&hdr_row);
 
     match move_goal {
-        CraftMoveGoal::ForMyBuild => {
-            build_my_build_moves_list(container, report, eval_ctx, has_build, limit, detailed, tips)
-        }
+        CraftMoveGoal::ForMyBuild => build_my_build_moves_list(
+            container, report, eval_ctx, has_build, limit, detailed, tips,
+        ),
         CraftMoveGoal::ForProfit => {
             build_profit_moves_list(container, report, div_rate, limit, detailed, tips)
         }

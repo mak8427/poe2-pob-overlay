@@ -18,10 +18,7 @@ struct BreakpointDef {
 }
 
 /// Evaluates an already-parsed `CraftItemState` into a `crate::types::BaseCraftHint`.
-pub fn evaluate_base_craft_hint(
-    state: &CraftItemState,
-    pool: Option<&CraftPool>,
-) -> BaseCraftHint {
+pub fn evaluate_base_craft_hint(state: &CraftItemState, pool: Option<&CraftPool>) -> BaseCraftHint {
     evaluate_base_craft_hint_with_eligible(state, pool, None)
 }
 
@@ -54,11 +51,7 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
 
     // Never call out Unique / Currency / Corrupted / Mirrored / Sanctified items as craft bases,
     // and return `drop_tier_note: None` when corrupted / mirrored / sanctified.
-    if state.corrupted
-        || state.mirrored
-        || state.sanctified
-        || !state.rarity.is_craftable()
-    {
+    if state.corrupted || state.mirrored || state.sanctified || !state.rarity.is_craftable() {
         return BaseCraftHint {
             badge: String::new(),
             headline: String::new(),
@@ -96,22 +89,20 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
         || ((has_overcap_quality || has_extra_sockets) && state.ilvl >= 65);
 
     // 2. Already-Fractured T1 / High-Tier Base (ready to Chaos / Essence / Annul craft!)
-    let fractured_jackpot_line: Option<String> = if state.rarity == ItemRarity::Rare
-        && state.has_fractured()
-        && state.ilvl >= 70
-    {
-        state
-            .explicit_mods
-            .iter()
-            .find(|m| {
-                m.is_fractured
-                    && !m.is_unrevealed_desecrated
-                    && is_jackpot_mod(m, state, precomputed_ilvl100)
-            })
-            .map(|m| compact_mod_highlight(&m.line))
-    } else {
-        None
-    };
+    let fractured_jackpot_line: Option<String> =
+        if state.rarity == ItemRarity::Rare && state.has_fractured() && state.ilvl >= 70 {
+            state
+                .explicit_mods
+                .iter()
+                .find(|m| {
+                    m.is_fractured
+                        && !m.is_unrevealed_desecrated
+                        && is_jackpot_mod(m, state, precomputed_ilvl100)
+                })
+                .map(|m| compact_mod_highlight(&m.line))
+        } else {
+            None
+        };
 
     // 3. Magic Canvas (1-2 mod high-tier Magic starter ready for Greater Essence / Regal)
     let is_magic_canvas = state.rarity == ItemRarity::Magic
@@ -313,10 +304,7 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
 /// Fast-paths low-iLvl items (`ilvl < 75`) without running pool-backed explicit mod / rune
 /// resolution, since neither breakpoint evaluation nor Magic Canvas / Fracture Bait can trigger
 /// below iLvl 75.
-pub fn evaluate_base_craft_hint_raw(
-    raw_text: &str,
-    pool: Option<&CraftPool>,
-) -> BaseCraftHint {
+pub fn evaluate_base_craft_hint_raw(raw_text: &str, pool: Option<&CraftPool>) -> BaseCraftHint {
     let quick_ilvl = quick_extract_ilvl(raw_text);
     let parse_pool = if quick_ilvl.is_some_and(|v| v > 0 && v < 75) {
         None
@@ -380,9 +368,7 @@ fn evaluate_ilvl_breakpoints(
 
     // 2. When CraftPool is loaded AND `ilvl >= min_miss_ilvl`, enrich with exact top-tier
     //    iLvl 80/81/82 unlocks on this exact base! (Zero pool scan on low-iLvl items!)
-    if state.ilvl >= min_miss_ilvl
-        && (precomputed_ilvl100.is_some() || pool.is_some())
-    {
+    if state.ilvl >= min_miss_ilvl && (precomputed_ilvl100.is_some() || pool.is_some()) {
         let min_top_lvl: u8 = if is_ilvl_80_class { 80 } else { 81 };
         let owned_top;
         let all_top: &[EligibleMod<'_>] = if let Some(pre) = precomputed_ilvl100 {
@@ -694,9 +680,10 @@ fn has_high_tier_jackpot_mod_with_eligible(
     state: &CraftItemState,
     precomputed_ilvl100: Option<&[EligibleMod<'_>]>,
 ) -> bool {
-    state.explicit_mods.iter().any(|m| {
-        !m.is_unrevealed_desecrated && is_jackpot_mod(m, state, precomputed_ilvl100)
-    })
+    state
+        .explicit_mods
+        .iter()
+        .any(|m| !m.is_unrevealed_desecrated && is_jackpot_mod(m, state, precomputed_ilvl100))
 }
 
 /// Ultra-high-value Fracture targets (worth staging an unrevealed Bone on a 3-mod Rare for 1/3 odds).
@@ -777,12 +764,8 @@ fn is_jackpot_mod(
         && !is_dead_or_junk_jackpot_mod(&group_low, &low)
         && !(is_single_ele_res && (is_boots || is_weapon))
     {
-        let univ = crate::advisor::universal_mod_score(
-            &group_low,
-            &low,
-            &state.item_type,
-            base_bucket,
-        );
+        let univ =
+            crate::advisor::universal_mod_score(&group_low, &low, &state.item_type, base_bucket);
         let is_single_tier = precomputed_ilvl100.is_some_and(|elig| {
             m.mod_id.as_deref().is_some_and(|mid| {
                 elig.iter()
@@ -821,8 +804,7 @@ fn is_jackpot_mod(
     }
 
     // Weapon Physical, Hybrid Physical + Accuracy, Flat Physical / Elemental
-    if (low.contains("% increased physical damage")
-        && first_number(&low).unwrap_or(0.0) >= 155.0)
+    if (low.contains("% increased physical damage") && first_number(&low).unwrap_or(0.0) >= 155.0)
         || (low.contains("% increased physical damage")
             && low.contains("accuracy")
             && first_number(&low).unwrap_or(0.0) >= 70.0)
@@ -944,9 +926,24 @@ mod tests {
         );
         assert!(wand80.worth_crafting);
         assert_eq!(wand80.badge, "CRAFT BASE!");
-        assert!(wand80.unlocked_highlights.iter().any(|h| h.contains("T1 Spell")));
-        assert!(wand80.unlocked_highlights.iter().any(|h| h.contains("+4 Ele Spell")));
-        assert!(!wand80.unlocked_highlights.iter().any(|h| h.contains("+5 Skills")));
+        assert!(
+            wand80
+                .unlocked_highlights
+                .iter()
+                .any(|h| h.contains("T1 Spell"))
+        );
+        assert!(
+            wand80
+                .unlocked_highlights
+                .iter()
+                .any(|h| h.contains("+4 Ele Spell"))
+        );
+        assert!(
+            !wand80
+                .unlocked_highlights
+                .iter()
+                .any(|h| h.contains("+5 Skills"))
+        );
 
         // Caster Staff iLv 80 -> +5 Ele Spell (iLv 78) + T1 Spell (iLv 80)
         let staff80 = evaluate_base_craft_hint_raw(
@@ -955,7 +952,12 @@ mod tests {
         );
         assert!(staff80.worth_crafting);
         assert_eq!(staff80.badge, "CRAFT BASE!");
-        assert!(staff80.unlocked_highlights.iter().any(|h| h.contains("+5 Ele Spell")));
+        assert!(
+            staff80
+                .unlocked_highlights
+                .iter()
+                .any(|h| h.contains("+5 Ele Spell"))
+        );
 
         // Warstaff / Quarterstaff (even with Item Class: Staves when base is Quarterstaff)
         let qstaff82 = evaluate_base_craft_hint_raw(
@@ -963,8 +965,18 @@ mod tests {
             None,
         );
         assert!(qstaff82.worth_crafting);
-        assert!(qstaff82.unlocked_highlights.iter().any(|h| h.contains("170–179% Phys")));
-        assert!(qstaff82.unlocked_highlights.iter().any(|h| h.contains("+5 Melee Skills")));
+        assert!(
+            qstaff82
+                .unlocked_highlights
+                .iter()
+                .any(|h| h.contains("170–179% Phys"))
+        );
+        assert!(
+            qstaff82
+                .unlocked_highlights
+                .iter()
+                .any(|h| h.contains("+5 Melee Skills"))
+        );
 
         // Sceptre iLv 82 -> T1 Spirit/Presence & +4 Minion Skills
         let sceptre82 = evaluate_base_craft_hint_raw(
@@ -972,8 +984,18 @@ mod tests {
             None,
         );
         assert!(sceptre82.worth_crafting);
-        assert!(sceptre82.unlocked_highlights.iter().any(|h| h.contains("T1 Spirit")));
-        assert!(sceptre82.unlocked_highlights.iter().any(|h| h.contains("+4 Minion")));
+        assert!(
+            sceptre82
+                .unlocked_highlights
+                .iter()
+                .any(|h| h.contains("T1 Spirit"))
+        );
+        assert!(
+            sceptre82
+                .unlocked_highlights
+                .iter()
+                .any(|h| h.contains("+4 Minion"))
+        );
 
         // Body Armour iLv 80 -> CRAFT BASE! (aligned with is_endgame_base!)
         let body80 = evaluate_base_craft_hint_raw(
@@ -982,7 +1004,12 @@ mod tests {
         );
         assert!(body80.worth_crafting);
         assert_eq!(body80.badge, "CRAFT BASE!");
-        assert!(body80.unlocked_highlights.iter().any(|h| h.contains("225–250 Life")));
+        assert!(
+            body80
+                .unlocked_highlights
+                .iter()
+                .any(|h| h.contains("225–250 Life"))
+        );
     }
 
     #[test]
@@ -993,7 +1020,12 @@ mod tests {
             None,
         );
         assert!(normal_stellar.worth_crafting);
-        assert!(normal_stellar.unlocked_highlights.iter().any(|h| h.contains("Chance")));
+        assert!(
+            normal_stellar
+                .unlocked_highlights
+                .iter()
+                .any(|h| h.contains("Chance"))
+        );
 
         let rare_stellar = evaluate_base_craft_hint_raw(
             "Item Class: Amulets\nRarity: Rare\nDoom Torc\nStellar Amulet\n--------\nItem Level: 60\n--------\n+20 to maximum Life\n",

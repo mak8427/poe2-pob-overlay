@@ -10,7 +10,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "First half of a [[rare_item|Rare]] item's modifiers, capped at **3** on standard gear.",
         in_practice: "⚔ Typically rolls flat/local Damage, Life, Armour/Evasion/ES, [[move_speed]], and [[spirit]].\n⚒ An [[open_affix|open Prefix]] accepts Exalted Orbs, Essences, or Abyssal Bones without removing mods.\n✦ Rare Jewels (**2P/2S**) and special rings shift the normal **3P/3S** cap (see [[craft_base_caps]]).",
-        note: Some("Fill all **3** Prefixes first if you want Exalts to target [[suffix|Suffixes]] only."),
+        note: Some(
+            "Fill all **3** Prefixes first if you want Exalts to target [[suffix|Suffixes]] only.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
     },
     GlossaryEntry {
@@ -19,7 +21,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Second half of a Rare item's modifiers, capped at **3** on standard gear.",
         in_practice: "⚔ Typically rolls [[resistances]], [[attributes]], [[attack_cast_speed|Attack/Cast Speed]], Crit, Accuracy, and [[skill_level|+Skill Levels]].\n⚒ An [[open_affix|open Suffix]] lets you slam resists, stats, or speed without risking existing rolls.\n✦ Special bases and Rare Jewels can alter the normal **3P/3S** limit.",
-        note: Some("Fill all **3** Suffixes first if you want Exalts to target [[prefix|Prefixes]] only."),
+        note: Some(
+            "Fill all **3** Suffixes first if you want Exalts to target [[prefix|Prefixes]] only.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
     },
     GlossaryEntry {
@@ -28,7 +32,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Empty [[prefix]] or [[suffix]] slots on an unlocked item ready to hold extra modifiers.",
         in_practice: "⚒ Shown as **1P/2S open** (1 empty Prefix, 2 empty Suffixes) on a non-[[corrupted|Corrupted]] item.\n✓ Gear with **3–5 mods** can safely add stats via Exalted Orbs or [[desecrated_mods|Abyssal Bones]].\n⚠ Full **6-mod (0P/0S)** items need Chaos, Annulment, Essences, or Vaal Orbs to change.",
-        note: Some("Verify open slots against [[craft_base_caps]] before slamming; a full side blocks Exalts."),
+        note: Some(
+            "Verify open slots against [[craft_base_caps]] before slamming; a full side blocks Exalts.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
     },
     GlossaryEntry {
@@ -46,7 +52,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Shows where a stat landed inside its tier's min–max range (**100%** max, **0%** min).",
         in_practice: "✦ Measures roll quality strictly within the current [[mod_tier]], not across different tiers.\n◈ On [[unique_item|Uniques]] and chase Rares, a **90–100%** main roll sells for multiples of a low roll.\n⚒ Divine Orbs reroll numbers inside their existing tier without changing tiers.",
-        note: Some("Price **90%+** key rolls near [[patient_price]] instead of matching cheap bottom-roll listings."),
+        note: Some(
+            "Price **90%+** key rolls near [[patient_price]] instead of matching cheap bottom-roll listings.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
     },
     GlossaryEntry {
@@ -55,7 +63,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Monster level that dropped the item, setting the highest [[mod_tier]] brackets it can roll.",
         in_practice: "✦ Grants no stats on its own and is separate from character Required Level.\n⚒ Key endgame cutoffs: **iLv 81** (**+5** Spell/Ele/Chaos Skills) and **iLv 82** (T1 defenses, **35%** [[move_speed]]).\n⚠ Lower bases lock out top tiers permanently (see [[ilvl_breakpoints]]).",
-        note: Some("Check iLv before spending Divines; **iLv 81–84+** bases unlock top endgame craft pools."),
+        note: Some(
+            "Check iLv before spending Divines; **iLv 81–84+** bases unlock top endgame craft pools.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Item_level"),
     },
     GlossaryEntry {
@@ -64,7 +74,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Multiplicative boost up to **+20%** on weapon Physical Damage or armour base defenses.",
         in_practice: "⚔ Acts as a true **MORE** multiplier on local base stats (see [[increased_vs_more]] and [[local_vs_global]]).\n⚒ Raised with Whetstones, Armourer's Scraps, or Catalysts up to **Q20**.\n✕ Locked permanently once an item becomes [[corrupted|Corrupted]] or [[sanctified|Sanctified]].",
-        note: Some("Check [[item_potential|Q20 Potential]] on raw **Q0** drops before vendoring; **+20% MORE** adds real power."),
+        note: Some(
+            "Check [[item_potential|Q20 Potential]] on raw **Q0** drops before vendoring; **+20% MORE** adds real power.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Quality"),
     },
     GlossaryEntry {
@@ -73,7 +85,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Artificer's Orbs add **1–2** gear sockets where Runes or Soul Cores grant free extra stats.",
         in_practice: "⚒ Caps at **1** socket on 1H/helm/gloves/boots and **2** on 2H weapons or body armour.\n⚔ Iron Runes add **+20%** [[local_vs_global|local]] Physical Damage or **+20%** local Armour/EV/ES.\n✓ Resistance Runes patch missing [[resistances]] or [[chaos_resistance]], and you can overwrite Runes later.",
-        note: Some("Add max Artificer Sockets BEFORE Vaaling or using [[sanctification|Omen of Sanctification]] to lock an item."),
+        note: Some(
+            "Add max Artificer Sockets BEFORE Vaaling or using [[sanctification|Omen of Sanctification]] to lock an item.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Rune"),
     },
     GlossaryEntry {
@@ -82,7 +96,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Vaal Orb state that permanently locks modifiers, [[quality|Quality]], Sockets, and Anoints from crafting.",
         in_practice: "✦ Can grant a strong Vaal implicit, an extra [[sockets_runes|Rune Socket]], or reroll stats unpredictably.\n⚠ Blocks Whetstones, Scraps, Artificer's Orbs, [[amulet_anoint|Amulet Anoints]], and all crafting orbs forever.\n◈ Turn on the **Corrupted** filter in the Price tab when valuing strong Vaal implicits.",
-        note: Some("Finish **Q20**, max Sockets, and Anoint BEFORE Vaaling; judge corrupted drops strictly as-is."),
+        note: Some(
+            "Finish **Q20**, max Sockets, and Anoint BEFORE Vaaling; judge corrupted drops strictly as-is.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Corrupted"),
     },
     GlossaryEntry {
@@ -91,7 +107,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Permanently locked item state blocking all currency crafting, [[quality|Quality]], Sockets, and Anoints.",
         in_practice: "✦ **Sanctified** items come from [[sanctification|Omen of Sanctification]] and roll **80–120%** of normal tier ranges.\n◈ **Mirrored** items are exact locked copies created by a Mirror of Kalandra.\n✕ No orb, Essence, Whetstone, or [[sockets_runes|Artificer's Orb]] works on either state.",
-        note: Some("Judge Sanctified and Mirrored items strictly on current stats, never future crafting upside."),
+        note: Some(
+            "Judge Sanctified and Mirrored items strictly on current stats, never future crafting upside.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Omen_of_Sanctification"),
     },
     GlossaryEntry {
@@ -109,7 +127,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Copper gear with fixed build-defining effects that normal Rare items cannot roll.",
         in_practice: "✦ Not automatically stronger than a [[rare_item|Rare]]; power comes from enabling mechanics (see [[combo_enabler]]).\n◈ Price swings sharply by [[roll_pct|roll quality]] on the key stat and extra [[corrupted|Vaal]] sockets.\n⚠ Leveling Uniques stay cheap, while chase boss drops trade for multiple Divines.",
-        note: Some("Check roll percentile and sockets before listing; **95%+** Unique rolls command huge premiums."),
+        note: Some(
+            "Check roll percentile and sockets before listing; **95%+** Unique rolls command huge premiums.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Rarity"),
     },
     GlossaryEntry {
@@ -118,7 +138,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Blue item holding at most **1** [[prefix]] and **1** [[suffix]].",
         in_practice: "✓ Useful early in campaign or as a clean high-[[item_level|iLv]] base holding one **T1** roll.\n⚒ Upgrade directly to a [[rare_item|Rare]] with a Regal Orb or targeted Greater Essence.\n✦ High-iLv Magic bases with chase **T1** rolls (like **35%** Move Speed) sell well to crafters.",
-        note: Some("Chaos Orbs do not work on Magic gear; upgrade to Rare before [[whittling|Whittling]] or slamming."),
+        note: Some(
+            "Chaos Orbs do not work on Magic gear; upgrade to Rare before [[whittling|Whittling]] or slamming.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Rarity"),
     },
     GlossaryEntry {
@@ -127,7 +149,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "waystone",
         summary: "Consumable Atlas map (**T1–T16**) trading deadlier monsters for extra [[item_rarity|Rarity]], Pack Size, and Waystones.",
         in_practice: "✕ **BRICK** flags mods that hard-counter your build; **WARN** marks high rip risk; **SAFE** is clean.\n✦ Scales loot alongside Lost Tower [[precursor_tablet|Precursor Tablets]] across your Atlas.\n⚒ Roll and sort full stash tabs fast using [[stash_regex|Stash Regex]].",
-        note: Some("Filter out BRICK mods before running **T15–T16** maps to protect XP and [[map_session|Div/hr]] pace."),
+        note: Some(
+            "Filter out BRICK mods before running **T15–T16** maps to protect XP and [[map_session|Div/hr]] pace.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Waystone"),
     },
     GlossaryEntry {
@@ -136,10 +160,11 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Simulates an item's DPS and [[ehp]] after adding **20%** [[quality|Quality]] and filling [[sockets_runes|Rune]] sockets.",
         in_practice: "⚔ Applies **+20%** local Quality and Iron Runes to raw **Q0** drops for fair comparisons.\n✓ Spots uncrafted drops that beat your already-upgraded equipped gear once finished.\n✕ Disabled on [[corrupted|Corrupted]] or [[sanctified|Sanctified]] items whose Quality and sockets are locked.",
-        note: Some("Always check the **Q20 Potential** banner before vendoring raw **Q0** weapons or armour."),
+        note: Some(
+            "Always check the **Q20 Potential** banner before vendoring raw **Q0** weapons or armour.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Quality"),
     },
-
     // ── Pricing & Market Mechanics ──
     GlossaryEntry {
         key: "offline_estimate",
@@ -147,7 +172,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Local price guess calculated in under **1 ms** from affixes, defenses, and [[item_level]].",
         in_practice: "◈ Shows instantly on **Ctrl+C**, then updates automatically once live Trade2 listings load.\n⏳ Serves as a backup when Trade2 is cooling down or returns zero matching comps.\n⚠ Carries a wider band than live [[fair_value]] because league meta shifts faster than local data.",
-        note: Some("Verify live comps or **Open on Trade** before listing [[meta_sleeper|Meta Sleepers]] or big drops."),
+        note: Some(
+            "Verify live comps or **Open on Trade** before listing [[meta_sleeper|Meta Sleepers]] or big drops.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {
@@ -156,7 +183,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Realistic market midpoint (**Q50**) computed from comparable listings after removing fake bait.",
         in_practice: "◈ Weights [[instant_buyout]] listings highest and discounts stale or AFK [[in_person_trade|In-Person]] sellers.\n✓ Scores [[comp_similarity]] closely and strips suspected [[price_fixer|price-fixer]] outliers from the bottom.\n★ Best default price for steady sales without leaving Exalts on the table.",
-        note: Some("List at [[quick_sell]] for fast cash, or [[patient_price]] when rolls sit near tier caps."),
+        note: Some(
+            "List at [[quick_sell]] for fast cash, or [[patient_price]] when rolls sit near tier caps.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {
@@ -165,7 +194,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Fast-turnover price (**25th percentile**) built to sell within minutes instead of waiting.",
         in_practice: "◈ Sits above fake [[price_fixer|price-fixer]] bottom bait while undercutting most active sellers.\n✓ Ideal for liquid rares and mid-tier drops when you want immediate Exalts or Divines.\n⚠ On Merchant Tabs, check [[ange_safe_floor]] so snipers do not steal underpriced gems.",
-        note: Some("Use Quick-Sell for common rares; start high-roll chase items at [[patient_price]]."),
+        note: Some(
+            "Use Quick-Sell for common rares; start high-roll chase items at [[patient_price]].",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {
@@ -174,7 +205,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Higher starting price (**75th percentile**) for strong rolls when you have stash space to wait.",
         in_practice: "✦ Best when your item has high [[roll_pct]], [[open_affix|open craft slots]], or a top base.\n◈ Protects against underpricing in [[instant_buyout|Merchant Tabs]], where mistakes sell in seconds.\n• Step down by **10–15%** every few hours until a buyer bites.",
-        note: Some("Start here on **LOW** [[confidence]] or [[meta_sleeper]] drops rather than dumping cheap."),
+        note: Some(
+            "Start here on **LOW** [[confidence]] or [[meta_sleeper]] drops rather than dumping cheap.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {
@@ -183,7 +216,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Middle **50%** band of realistic market listings, spanning from [[quick_sell]] to [[patient_price]].",
         in_practice: "✓ A tight band (such as **12–15 Ex**) means sellers agree closely on value.\n⚠ A wide band (such as **1–4 Div**) means [[roll_pct|roll quality]] or secondary mods swing prices.\n◈ Inspect Top Comps and the [[histogram]] whenever the range stretches wide.",
-        note: Some("Wide spreads mean rolls matter; match exact numbers against Top Comps before listing."),
+        note: Some(
+            "Wide spreads mean rolls matter; match exact numbers against Top Comps before listing.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {
@@ -192,7 +227,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Grades price trust (**HIGH / MED / LOW**) from seller count, [[instant_buyout]] share, and spread.",
         in_practice: "✓ **HIGH:** Many distinct sellers agree closely with strong [[comp_similarity]].\n⚠ **MED:** Solid guide, though secondary stats or tighter rolls can shift value.\n✕ **LOW:** Few comps, relaxed filters, or wide [[price_spread]]; double-check before listing.",
-        note: Some("On **LOW** confidence drops, start at [[patient_price]] or click **Open on Trade** first."),
+        note: Some(
+            "On **LOW** confidence drops, start at [[patient_price]] or click **Open on Trade** first.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {
@@ -201,7 +238,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Catches and strips fake cheap listings posted by non-responding accounts to bait low listings.",
         in_practice: "⚠ Flags clusters of ultra-cheap [[in_person_trade|In-Person]] listings from repeated or stale accounts.\n✓ Compares whisper floors against binding [[instant_buyout]] sales where fake bait gets sniped.\n◈ Keeps your [[fair_value]] and [[ange_safe_floor]] anchored to real tradeable prices.",
-        note: Some("Never price a drop off the **1–3** cheapest whisper listings at the top of Trade."),
+        note: Some(
+            "Never price a drop off the **1–3** cheapest whisper listings at the top of Trade.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {
@@ -210,7 +249,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Asynchronous Merchant Tab listing that buyers purchase immediately with a Gold fee.",
         in_practice: "✓ Fake [[price_fixer|price-fixer]] bait cannot survive here because any buyer can snap it up instantly.\n◈ Weighted highest in [[fair_value]] as the cleanest real-money signal on Trade2.\n⚠ Underpriced listings sell in seconds with zero warning (check [[ange_safe_floor]] first).",
-        note: Some("Trust Instant Buyout prices far more than stale [[in_person_trade|In-Person]] whisper floors."),
+        note: Some(
+            "Trust Instant Buyout prices far more than stale [[in_person_trade|In-Person]] whisper floors.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {
@@ -219,7 +260,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Standard whisper-to-trade listing where the seller must invite you and trade manually.",
         in_practice: "⚠ Prone to AFK accounts and fake [[price_fixer|price-fixer]] bait at the bottom of search results.\n◈ Weighted lower than binding [[instant_buyout]] listings when calculating [[fair_value]].\n• Still helpful for niche rares when Merchant Tab supply is scarce.",
-        note: Some("Ignore the **1–3** cheapest In-Person listings if they sit far below Instant Buyouts."),
+        note: Some(
+            "Ignore the **1–3** cheapest In-Person listings if they sit far below Instant Buyouts.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {
@@ -228,7 +271,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Pings you when a build downgrade is still valuable enough to sell instead of vendoring.",
         in_practice: "◈ Scales automatically to your equipped gear wealth and [[sell_strictness]].\n✓ Alerts on **10 Ex** drops while leveling, then raises the bar in rich endgame gear.\n★ Catches profitable [[meta_demand|cross-build]] drops before you accidentally disenchant them.",
-        note: Some("Verify [[ange_safe_floor|Safe Floor]] before dumping any **SELL!** drop into a Merchant Tab."),
+        note: Some(
+            "Verify [[ange_safe_floor|Safe Floor]] before dumping any **SELL!** drop into a Merchant Tab.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {
@@ -237,7 +282,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Sets how high an item's [[fair_value]] must sit before triggering the green [[sell_callout|SELL!]] banner.",
         in_practice: "◈ Scales off your character's equipped gear wealth so alerts stay useful from Act 1 to T16.\n• Four presets on the Price tab: **Relaxed**, **Balanced**, **Strict**, and **Uber**.\n✓ Click the **Sell:** button anytime to cycle presets without leaving PoE 2.",
-        note: Some("Raise to **Strict** or **Uber** in fast endgame maps so small drops stop pinging."),
+        note: Some(
+            "Raise to **Strict** or **Uber** in fast endgame maps so small drops stop pinging.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {
@@ -246,7 +293,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Shows what share of live ladder builds actively want this item's modifier mix.",
         in_practice: "◈ Explains why an item useless to your class still sells for multiple Divines elsewhere.\n★ High ladder share means faster turnover and stronger [[patient_price]] power.\n⚠ Works alongside [[meta_sleeper]] alerts to save off-class chase drops from vendors.",
-        note: Some("High meta demand brings fast liquidity; start near [[fair_value]] or Patient Price."),
+        note: Some(
+            "High meta demand brings fast liquidity; start near [[fair_value]] or Patient Price.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {
@@ -255,7 +304,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "A [[unique_item|Unique]] or multi-synergy Rare that powers a popular endgame [[skill_combo]].",
         in_practice: "★ Strong [[meta_demand|ladder demand]] keeps these items liquid and quick to move on Trade.\n✦ Value hinges on [[roll_pct|roll quality]] of the enabling stat and extra sockets.\n◈ Worth checking live comps even when the raw stats do nothing for your build.",
-        note: Some("Check the key enabling roll first; **95%+** rolls belong near [[patient_price]]."),
+        note: Some(
+            "Check the key enabling roll first; **95%+** rolls belong near [[patient_price]].",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {
@@ -264,7 +315,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Sets the minimum stat percentage comparable Trade2 listings must match relative to your rolls.",
         in_practice: "• Default **85%** searches tightly for comps holding at least **85%** of each checked stat.\n✓ Drop to **75%** when too few comps match on niche multi-mod rares.\n✦ Raise to **95%** when your [[roll_pct|rolls]] sit near top [[mod_tier|T1]] caps.",
-        note: Some("Tighten to **95%** on near-max **T1** gear so weak rolls do not drag prices down."),
+        note: Some(
+            "Tighten to **95%** on near-max **T1** gear so weak rolls do not drag prices down.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {
@@ -273,7 +326,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Restricts Trade2 comparables to your item's exact base instead of all items in that slot.",
         in_practice: "✓ Turn **ON** when the base drives price (top [[local_vs_global|local]] defenses, weapons, or Amethyst Rings).\n• Leave **OFF** on general rares to pull more comps and boost [[confidence]].\n✦ Essential on special implicit rings like Dusk or Penumbra (see [[craft_base_caps]]).",
-        note: Some("Enable Same Base whenever high local stats or a chase implicit make the base valuable."),
+        note: Some(
+            "Enable Same Base whenever high local stats or a chase implicit make the base valuable.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {
@@ -282,7 +337,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Scores how closely a listed item matches your base stats, [[item_level]], sockets, and mods.",
         in_practice: "✓ Comps at **80%+** similarity carry the heaviest weight inside [[fair_value]].\n⚠ Loose matches under **60%** only fill gaps when closer listings are scarce.\n◈ Scan the **Sim %** column in Top Comps to spot mismatched bases or missing mods.",
-        note: Some("Trust estimates most when top listings cluster at **80%+** similarity and **HIGH** [[confidence]]."),
+        note: Some(
+            "Trust estimates most when top listings cluster at **80%+** similarity and **HIGH** [[confidence]].",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {
@@ -291,7 +348,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Bar chart showing where comparable listings cluster by price, with [[fair_value]] marked.",
         in_practice: "✓ One tight tall peak signals strong market consensus and clean pricing.\n⚠ Isolated tiny bars far below the main cluster usually expose [[price_fixer|price-fixer]] bait.\n◈ Two separate peaks mean a key roll or [[corrupted|Vaal implicit]] splits the market.",
-        note: Some("Hover any bar to check how many [[instant_buyout]] listings support that price band."),
+        note: Some(
+            "Hover any bar to check how many [[instant_buyout]] listings support that price band.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {
@@ -300,10 +359,11 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Live league exchange rate placing Divine Orbs and Exalted Orbs on one shared scale.",
         in_practice: "◈ Normalizes mixed Exalt and Divine comps so [[fair_value]] and [[histogram]] compare cleanly.\n• Switches display automatically to Divines once an item reaches **1 Div** or higher.\n⚒ Also powers live orb pricing inside the [[craft_wallet|Crafting Wallet]] and profit estimates.",
-        note: Some("Rates update automatically for your league; glance at the rate pill before big Divine trades."),
+        note: Some(
+            "Rates update automatically for your league; glance at the rate pill before big Divine trades.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Currency_Exchange"),
     },
-
     // ── Build, Tiering & HUD Mechanics ──
     GlossaryEntry {
         key: "verdict_tiers",
@@ -311,7 +371,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "build",
         summary: "Grades gear from **MASSIVE UPGRADE (U4)** to **SEVERE DOWNGRADE (D3)** or **BLOCKED** via PoB 2.",
         in_practice: "⚔ Combines real PoB 2 shifts across [[mapping_axis]], [[bossing_axis]], and [[tankiness_axis]].\n★ **FUTURE UPGRADE** beats equipped gear once you meet level or [[attributes|stat requirements]]; stash it.\n⚠ **SIDEGRADE** flags real offense-vs-defense tradeoffs worth checking before equipping.",
-        note: Some("Inspect [[build_breakage]] on **BLOCKED** or **SIDEGRADE** swaps before buying or equipping."),
+        note: Some(
+            "Inspect [[build_breakage]] on **BLOCKED** or **SIDEGRADE** swaps before buying or equipping.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Passive_skill"),
     },
     GlossaryEntry {
@@ -320,7 +382,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "build",
         summary: "Measures map-clear pace from clear [[combo_dps]], [[move_speed]], [[aoe]], and sustain.",
         in_practice: "⚔ Positive grades mean faster pack clears and smoother movement through Atlas maps.\n⚠ Drops sharply when a swap strips Boot Movement Speed or shrinks clear area.\n✓ Tracked separately from [[bossing_axis]] so clear gear and boss gear stay distinct.",
-        note: Some("Prioritize Mapping pace once your [[tankiness_axis]] already survives **T15+** rares cleanly."),
+        note: Some(
+            "Prioritize Mapping pace once your [[tankiness_axis]] already survives **T15+** rares cleanly.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Passive_skill"),
     },
     GlossaryEntry {
@@ -329,7 +393,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "build",
         summary: "Measures boss-fight readiness: single-target DPS, [[mana_loop|Mana Loop]] sustain, and slam survival ([[max_hit]]).",
         in_practice: "⚔ Tracks sustained boss output rather than pack clear or on-kill procs.\n🛡 Penalizes swaps that shrink your [[weakest_vector]] or risk one-shots from boss slams.\n⚠ A [[mapping_axis]] upgrade can still hurt bossing if it breaks Mana sustain.",
-        note: Some("Fix red Bossing drops before entering Citadel, Breach, or pinnacle boss fights."),
+        note: Some(
+            "Fix red Bossing drops before entering Citadel, Breach, or pinnacle boss fights.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Passive_skill"),
     },
     GlossaryEntry {
@@ -365,7 +431,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "build",
         summary: "Binds skills and separate passive points to two weapon sets that swap automatically on cast.",
         in_practice: "⚔ Put fast clear skills on **Set 1** and boss setup skills on **Set 2**.\n✓ Common Set 2 setups apply curses, [[exposure]], [[shock]], or single-target nukes.\n✦ Separate weapon-set passives scale both setups without wasting main tree points.",
-        note: Some("Check which Weapon Set a drop equips into before judging its [[combo_dps]] delta."),
+        note: Some(
+            "Check which Weapon Set a drop equips into before judging its [[combo_dps]] delta.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Weapon_set"),
     },
     GlossaryEntry {
@@ -383,7 +451,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "build",
         summary: "Compares your gear, passives, and gems against a linked Maxroll, pobb.in, Mobalytics, or PoB guide.",
         in_practice: "★ Switch stages (**Campaign**, **Maps**, **Endgame**) to match target affixes to your progression.\n✓ Tracks wanted slot stats alongside missing [[notable|Notables]] and [[keystone|Keystones]].\n⚒ Feeds priority stat weights into [[craft_goal_build|For My Build]] crafting picks.",
-        note: Some("Advance your guide stage as you progress so early targets stop skewing endgame verdicts."),
+        note: Some(
+            "Advance your guide stage as you progress so early targets stop skewing endgame verdicts.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Passive_skill"),
     },
     GlossaryEntry {
@@ -392,7 +462,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "build",
         summary: "Major passive tree node pairing a build-defining power with a steep downside.",
         in_practice: "✦ Reshapes how you gear (such as [[chaos_inoculation]], Unwavering Stance, or Giant's Blood).\n⚠ Allocating too early can break [[attributes]], [[life]], or [[ci_stun_freeze|stun defense]].\n✓ Read both the upside and penalty carefully before committing on your tree.",
-        note: Some("Check [[build_breakage]] and required gear before switching into a major Keystone."),
+        note: Some(
+            "Check [[build_breakage]] and required gear before switching into a major Keystone.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Keystone_passive_skill"),
     },
     GlossaryEntry {
@@ -401,7 +473,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "build",
         summary: "High-impact medium passive node crowning each wheel on your passive skill tree.",
         in_practice: "★ Primary power spikes you path toward for damage, survival, or core mechanics.\n⚒ Can be instilled onto any unlocked Amulet via [[amulet_anoint]] without spending tree points.\n✓ Strong anoints save **6–12** travel points across the far side of the tree.",
-        note: Some("Instill far-side Notables on your Amulet BEFORE locking it with Vaal or [[sanctification|Omen of Sanctification]]."),
+        note: Some(
+            "Instill far-side Notables on your Amulet BEFORE locking it with Vaal or [[sanctification|Omen of Sanctification]].",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Notable_passive_skill"),
     },
     GlossaryEntry {
@@ -410,7 +484,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "build",
         summary: "Custom stat pinned in your profile so key rolls stand out immediately in affix tables.",
         in_practice: "★ Highlights build-critical stats (like [[armour]], [[block]], [[spirit]], or [[energy_shield]]) with a clear badge.\n✓ Speeds up mid-map scanning so keeper rolls jump out in under half a second.\n• Complements your linked [[build_guide|Build Guide]] targets without altering PoB 2 math.",
-        note: Some("Pin your **2–4** hardest-to-find stats per slot so upgrades pop out instantly."),
+        note: Some(
+            "Pin your **2–4** hardest-to-find stats per slot so upgrades pop out instantly.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Passive_skill"),
     },
     GlossaryEntry {
@@ -419,7 +495,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "control",
         summary: "Drag the top grip bar or item title plate anywhere on screen; position saves automatically.",
         in_practice: "• Position the overlay where it never hides your skill bar, minimap, or loot drops.\n✓ Double-click the grip (or click **Dock Flip**) to snap cleanly back to a screen corner.\n🛡 Clamps automatically inside visible monitor bounds when you change displays.",
-        note: Some("Combine custom placement with [[hud_scale]] and [[hud_pin]] for smooth Trade2 browsing."),
+        note: Some(
+            "Combine custom placement with [[hud_scale]] and [[hud_pin]] for smooth Trade2 browsing.",
+        ),
         wiki: None,
     },
     GlossaryEntry {
@@ -428,7 +506,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "control",
         summary: "Adapts window size, icons, and fonts to your resolution automatically, plus **65%–225%** manual zoom.",
         in_practice: "• Drag any corner or press **Ctrl + Scroll** to resize smoothly anytime.\n✓ Saves your zoom automatically and re-adapts across **1080p**, **1440p**, and **4K** monitors.\n• Keeps nested tooltips crisp without clipping past screen edges.",
-        note: Some("Set zoom once per display; pair with [[hud_move]] to lock in your corner layout."),
+        note: Some(
+            "Set zoom once per display; pair with [[hud_move]] to lock in your corner layout.",
+        ),
         wiki: None,
     },
     GlossaryEntry {
@@ -437,7 +517,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "control",
         summary: "Disables auto-hide and keeps your active tab open across repeated **Ctrl+C** item checks.",
         in_practice: "✓ Holds your current tab (Price, Craft, Breakdown) open while scanning multiple items.\n🛡 Still hides automatically when switching apps or desktops, then returns with PoE 2.\n• Ideal when pricing a full dump tab or stepping through a [[craft_mdp_plan|craft plan]].",
-        note: Some("Pin open during crafting or stash-pricing sessions, then unpin for clean mapping."),
+        note: Some(
+            "Pin open during crafting or stash-pricing sessions, then unpin for clean mapping.",
+        ),
         wiki: None,
     },
     GlossaryEntry {
@@ -446,10 +528,11 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "control",
         summary: "Imports your latest equipped gear, skill gems, level, and passive tree into Path of Building 2.",
         in_practice: "✓ Keeps [[verdict_tiers]], [[build_breakage]], and [[craft_goal_build]] math synced to your character.\n• Runs automatically on zone changes when auto-sync is enabled, or on demand via click.\n⚠ Re-sync right after swapping gear, gems, or passives so upgrade deltas stay accurate.",
-        note: Some("Click Sync right after major gear or tree swaps before trusting new DPS diffs."),
+        note: Some(
+            "Click Sync right after major gear or tree swaps before trusting new DPS diffs.",
+        ),
         wiki: None,
     },
-
     // ── PoE 2 1.0 Endgame Crafting Mechanics ──
     GlossaryEntry {
         key: "whittling",
@@ -457,7 +540,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Makes your next Chaos Orb replace the lowest-level stat on a [[rare_item|Rare]] instead of a random one.",
         in_practice: "✓ **Protects top rolls:** Deletes only the unlocked stat with the smallest required mod level (**i##** in the Risk Ladder), keeping high-level stats safe.\n⚠ **Checks i## level, NOT tier:** A T1 Light Radius (**i33**) gets removed before T4 Life (**i44**), regardless of [[mod_tier|T1–T13]] rank.\n⚒ **Tie & lock rules:** [[fracturing_orb|Fractured]] stats are immune, tied **i##** levels split **50/50**, and Sinistral / Dextral Erasure limit removal to [[prefix|Prefixes]] or [[suffix|Suffixes]].",
-        note: Some("Rare items only; press **Alt+Ctrl+C** on hybrids and unveil [[desecrated_mods|Desecrated mods]] first for exact targeting."),
+        note: Some(
+            "Rare items only; press **Alt+Ctrl+C** on hybrids and unveil [[desecrated_mods|Desecrated mods]] first for exact targeting.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Omen_of_Whittling"),
     },
     GlossaryEntry {
@@ -466,7 +551,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Permanently locks **1** random explicit modifier on a [[rare_item|Rare]] with **4+** explicit mods and no Fracture.",
         in_practice: "🛡 Locked stats become immune to Chaos Orbs, Annulments, Essences, and [[whittling]].\n✦ **1-in-3 trick (33.3%):** An unrevealed [[desecrated_mods|Desecrated mod]] counts toward the **4-mod** minimum yet **cannot be fractured**.\n⚠ Adding a 5th or 6th mod cuts hit odds from **25%** (1-in-4) down to **20%** or **16.7%**.",
-        note: Some("Stop at **4** mods (**3** real + **1** unrevealed Desecrated) to maximize **33.3%** lock odds."),
+        note: Some(
+            "Stop at **4** mods (**3** real + **1** unrevealed Desecrated) to maximize **33.3%** lock odds.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Fracturing_Orb"),
     },
     GlossaryEntry {
@@ -475,7 +562,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Abyssal Bones add **1** hidden Desecrated mod unveiled at the Well of Souls from **3** choices.",
         in_practice: "✦ **Bone tiers:** **Gnawed** caps at **iLv 64** bases, **Preserved** has no mod-level floor, and **Ancient** blocks low mods below **iLv 40**.\n⚒ Unveiling draws **3** distinct normal/Abyssal groups (Omen of the Abyssal Lord forces Abyssal-only; [[abyssal_echoes]] grants 1 reroll).\n⚠ Once revealed, Chaos Orbs, [[whittling]], Annuls, and Essences can delete it, while **Omen of Light + Annul** guarantees removing ONLY the Desecrated mod.",
-        note: Some("Keep unrevealed for **33.3%** [[fracturing_orb]] odds, but unveil BEFORE Whittling so highlights stay synced."),
+        note: Some(
+            "Keep unrevealed for **33.3%** [[fracturing_orb]] odds, but unveil BEFORE Whittling so highlights stay synced.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Desecrated_modifier"),
     },
     GlossaryEntry {
@@ -493,7 +582,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Adds **1** of **68** exclusive Bloodmarked [[suffix|Suffixes]] via Bloodvials at Varric's Reforging Bench.",
         in_practice: "✦ Hard-capped at **1** Bloodmark per item and occupies a normal Suffix slot (needs an [[open_affix|open Suffix]]).\n⚔ Rolls exclusive utility stats or grants active skills unavailable in standard modifier pools.\n✕ **Hazard:** Runeforging an item with a Bloodmark-granted skill **silently deletes that skill**.",
-        note: Some("Never Runeforge an item if your build relies on its Bloodmark-granted active skill."),
+        note: Some(
+            "Never Runeforge an item if your build relies on its Bloodmark-granted active skill.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Reforging_Bench"),
     },
     GlossaryEntry {
@@ -502,7 +593,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Restricts a Perfect or Corrupted Essence on a [[rare_item|Rare]] to remove only a [[prefix]] or [[suffix]].",
         in_practice: "⚠ Without it, Perfect and Corrupted Essences delete **1** random non-[[fracturing_orb|fractured]] mod from either side.\n🛡 **Sinistral Crystallisation** removes only a Prefix (protects your finished Suffixes).\n🛡 **Dextral Crystallisation** removes only a Suffix (protects your finished Prefixes).",
-        note: Some("Check whether the Essence adds a Prefix or Suffix before clicking so your finished half stays safe."),
+        note: Some(
+            "Check whether the Essence adds a Prefix or Suffix before clicking so your finished half stays safe.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Essence"),
     },
     GlossaryEntry {
@@ -511,7 +604,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Final crafting lock: **Omen of Sanctification + Divine** or a **Vaal Orb** permanently seals the item.",
         in_practice: "✦ **Sanctification** scales rolls to **80–120%** of tier ranges (up to **1.2×** max or down to **0.8×** min).\n✕ Both [[sanctified|Sanctified]] and [[corrupted|Corrupted]] states block [[quality|Quality]], Artificer Sockets, [[amulet_anoint|Anoints]], and all future orbs.\n✓ Pre-lock checklist: finish **Q20**, max [[sockets_runes|Sockets & Runes]], and Amulet Anoint first.",
-        note: Some("Only lock an item once every reversible step (**Q20**, Sockets, Runes, Anoint) is finished."),
+        note: Some(
+            "Only lock an item once every reversible step (**Q20**, Sockets, Runes, Anoint) is finished.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Omen_of_Sanctification"),
     },
     GlossaryEntry {
@@ -520,7 +615,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Minimum [[item_level]] thresholds required for top-tier [[mod_tier|T1 modifiers]] to exist in a base's craft pool.",
         in_practice: "✕ No orb can roll a stat whose required level exceeds the base's item level.\n✦ **iLv 81:** Unlocks **+5** [[skill_level|Spell/Ele/Chaos Skills]] on Wands (**+5** Melee/Proj on 2H weapons) and **T1** [[chaos_resistance]].\n✦ **iLv 82:** Unlocks **T1** local Phys%/AR/EV/ES%, top [[resistances]], and **35%** [[move_speed]] Boots (top jewellery starts around **iLv 78+**).",
-        note: Some("Check missed iLv cutoffs before spending Divines on **iLv 79–80** bases locked out of **T1**."),
+        note: Some(
+            "Check missed iLv cutoffs before spending Divines on **iLv 79–80** bases locked out of **T1**.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Item_level"),
     },
     GlossaryEntry {
@@ -529,7 +626,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Unidentified **Drop Tier (Tier 1–5)** and identified [[mod_tier|Modifier Tier (T1–T13)]] run in opposite directions.",
         in_practice: "✦ **Unidentified Drop Tier:** **Tier 5 is best**, filtering out low-level junk on the initial ID roll only.\n★ **Identified Modifier Tier:** **T1 is best**, ranking each revealed stat on its own table.\n⚠ Every orb used after ID ignores Drop Tier and checks [[item_level]] and [[ilvl_breakpoints]] instead.",
-        note: Some("Never overpay for an identified Tier 5 brick; Drop Tier only counts on initial ID."),
+        note: Some(
+            "Never overpay for an identified Tier 5 brick; Drop Tier only counts on initial ID.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
     },
     GlossaryEntry {
@@ -538,7 +637,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Combines **3** identical Liquid Emotions, Essences, Runes, or Waystones into **1** next-tier item.",
         in_practice: "◈ Yields guaranteed profit with no RNG whenever **1** upgraded output trades above **3×** the input [[fair_value]].\n⚒ Also recycles weak [[precursor_tablet|Tablets]], [[sekhema_relic|Magic Relics]], and [[waystone|Waystones]] into fresh rolls.\n⚠ Never reforge Unique Tablets or thin-liquidity outputs where wide spreads erase small margins.",
-        note: Some("Check buy-order demand on the higher tier before converting huge stacks for slim profit."),
+        note: Some(
+            "Check buy-order demand on the higher tier before converting huge stacks for slim profit.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Reforging_Bench"),
     },
     GlossaryEntry {
@@ -547,7 +648,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Spends **3** Liquid Emotions to allocate a passive tree [[notable]] directly on your Amulet.",
         in_practice: "★ Grants a full Notable without tree points (huge DPS or [[ci_stun_freeze|defense]] spike).\n✓ This overlay copies your equipped anoint onto raw Amulet drops so PoB 2 compares fairly.\n✕ Permanently blocked once an Amulet becomes [[corrupted|Corrupted]] or [[sanctified|Sanctified]].",
-        note: Some("Instill your target Notable BEFORE Vaaling or using [[sanctification|Omen of Sanctification]] on any Amulet."),
+        note: Some(
+            "Instill your target Notable BEFORE Vaaling or using [[sanctification|Omen of Sanctification]] on any Amulet.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Instilling"),
     },
     GlossaryEntry {
@@ -556,10 +659,11 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Standard [[rare_item|Rares]] hold **3P/3S**, while Jewels, [[magic_item|Magic]] gear, and special bases change that split.",
         in_practice: "• **Standard caps:** Rares **3P/3S**, Rare Jewels **2P/2S**, Magic items **1P/1S**.\n✦ **Special rings:** **Dusk (4P/2S)**, **Gloam (2P/4S)**, **Penumbra (5P/1S)**, **Tenebrous (1P/5S)**.\n✦ **Special amulets:** **Absent Amulet** caps at **2P/2S** total ([[open_affix|4 max mods]]).",
-        note: Some("Verify real base caps before slamming Exalts or planning a **4-mod** [[fracturing_orb|Fracture]]."),
+        note: Some(
+            "Verify real base caps before slamming Exalts or planning a **4-mod** [[fracturing_orb|Fracture]].",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
     },
-
     // ── Wave 2: Ange Safety, Build Doctor, Weighted Trade & Crafting Wallet ──
     GlossaryEntry {
         key: "ange_safe_floor",
@@ -567,7 +671,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Minimum anti-snipe price for Ange Merchant Tab [[instant_buyout|Instant Buyouts]], which sell with zero warning.",
         in_practice: "⚠ Underpricing a rare by **50%** in a Merchant Tab gets sniped in **2 seconds** before you can pull it.\n🛡 Floor holds **85%+** of [[fair_value]], or **100%** on **LOW** [[confidence]] and [[meta_sleeper]] drops.\n✓ Strips fake [[price_fixer|price-fixer]] bottom bait so your floor tracks real binding sales.",
-        note: Some("Start at [[patient_price|Patient List]] and lower **10–15%** every few hours instead of undercutting Safe Floor."),
+        note: Some(
+            "Start at [[patient_price|Patient List]] and lower **10–15%** every few hours instead of undercutting Safe Floor.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {
@@ -576,7 +682,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Flags drops that look weak for your build yet hit multi-Divine breakpoints for other classes.",
         in_practice: "★ Catches **+4/+5** [[skill_level|Skill]] weapons, **30–35%** [[move_speed]] Boots, and **50+** [[spirit]] Body/Amulets/Sceptres.\n✦ Also spots high local [[energy_shield]] or Armour, **450+ DPS** / dual-crit weapons, and triple [[resistances]] + Life.\n🛡 Automatically raises your [[ange_safe_floor]] so live-search snipers cannot steal off-class jackpots.",
-        note: Some("Never vendor or toss a flagged Meta Sleeper into a dump tab without checking live Trade."),
+        note: Some(
+            "Never vendor or toss a flagged Meta Sleeper into a dump tab without checking live Trade.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {
@@ -585,7 +693,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "build",
         summary: "Checks if equipping an item breaks [[attributes]], [[spirit]] budget, [[resistance_cap|75% Resistance Cap]], or active gems.",
         in_practice: "✕ Falling short on STR/DEX/INT or Spirit silently disables equipped gear, gems, and auras.\n⚠ Dropping any elemental resist below **75%** spikes incoming elemental hit damage sharply.\n✓ Suggests cheap fixes via [[sockets_runes|Runes / Soul Cores]] or swapping **1–2** passive travel nodes.",
-        note: Some("Add the Rune or gold-respec fix to total cost before buying any flagged Trade upgrade."),
+        note: Some(
+            "Add the Rune or gold-respec fix to total cost before buying any flagged Trade upgrade.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Attribute"),
     },
     GlossaryEntry {
@@ -594,7 +704,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Ranks Trade2 listings by **stat × PoB 2 weight** instead of rigid all-or-nothing AND filters.",
         in_practice: "✕ Rigid **5-mod AND** searches often return zero listings or hide stronger, cheaper stat mixes.\n✓ Scores combinations of [[life]], [[energy_shield]], [[resistances]], [[spirit]], and [[skill_level]] from your live [[ehp]] and DPS.\n◈ Keeps every result inside your chosen Exalt or Divine budget cap.",
-        note: Some("Ctrl+C top Trade listings to verify exact PoB 2 gains and breakage before buying."),
+        note: Some(
+            "Ctrl+C top Trade listings to verify exact PoB 2 gains and breakage before buying.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {
@@ -603,7 +715,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "defense",
         summary: "PoE 2 scales [[stun_threshold]] and [[ailment_threshold]] from Max Life, leaving 1-Life [[chaos_inoculation|CI]] builds stun-prone.",
         in_practice: "⚠ Even at **8,000+** [[energy_shield]], small hits micro-stun or freeze you without ES-to-Threshold conversion.\n🛡 Fix via ES Threshold passives, an [[amulet_anoint]] like **Icebreaker**, or flat Threshold jewels.\n✓ Slotting Stun and Thawing Charms in [[charm_slots]] stops map chain-lockups immediately.",
-        note: Some("If casts keep cancelling on a CI/ES build, fix Stun and Freeze Threshold before stacking more ES."),
+        note: Some(
+            "If casts keep cancelling on a CI/ES build, fix Stun and Freeze Threshold before stacking more ES.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Stun"),
     },
     GlossaryEntry {
@@ -612,7 +726,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Shows how exact each craft step's odds are, since GGG keeps spawn weights server-side.",
         in_practice: "✓ **Exact (Det):** **100%** guaranteed PoE 2 rules ([[whittling]], [[fracturing_orb]] counts, guaranteed Essences).\n◈ **Cal Est.:** Estimated from observed relative pool weights (roughly **±15%** band).\n⚠ **Range Est.:** Honest min–max interval shown whenever observed weight data is thin.",
-        note: Some("Trust **Det** as exact rules; treat **Cal Est.** and **Range Est.** as rough cost estimates before spending Divines."),
+        note: Some(
+            "Trust **Det** as exact rules; treat **Cal Est.** and **Range Est.** as rough cost estimates before spending Divines.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Crafting"),
     },
     GlossaryEntry {
@@ -621,10 +737,11 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Plans crafts using either your **Trade Liquid** Ex/Div budget or **SSF Owned Only** stash orbs.",
         in_practice: "◈ **Trade Liquid:** Prices every orb against your [[divine_exalt_rate|Ex/Div]] budget using current [[fair_value|market prices]].\n⚒ **SSF Owned Only:** Tracks stacks captured passively when you **Ctrl+C** orbs, Omens, Essences, or Bones.\n✓ Zero external logins; tags every craft move you can run straight from stash.",
-        note: Some("Toggle **Opportunity Cost** vs **Owned = Free** on the Wallet tab to price owned orbs your way."),
+        note: Some(
+            "Toggle **Opportunity Cost** vs **Owned = Free** on the Wallet tab to price owned orbs your way.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Currency_Exchange"),
     },
-
     // ── Wave 3: Endgame Mapping Suite (Regex, Session Tracker, Tablets & Relics) ──
     GlossaryEntry {
         key: "stash_regex",
@@ -632,7 +749,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "waystone",
         summary: "Builds a PoE 2 search string (**250-byte** max) highlighting safe [[waystone|Waystones]], [[precursor_tablet|Tablets]], [[sekhema_relic|Relics]], or vendor gear.",
         in_practice: "✕ Quoted exclusions like **\"!mum pl|penetrate\"** dim every item containing a brick modifier.\n✦ Quoted OR groups like **\"pack size|quantity\"** highlight your target juice or vendor rolls.\n✓ Packs top-priority bricks first so output never exceeds PoE 2's **250-character** search box.",
-        note: Some("Click **Copy Regex**, then press **Ctrl+F** and **Ctrl+V** inside your Stash or Town Vendor."),
+        note: Some(
+            "Click **Copy Regex**, then press **Ctrl+F** and **Ctrl+V** inside your Stash or Town Vendor.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Waystone"),
     },
     GlossaryEntry {
@@ -641,7 +760,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "waystone",
         summary: "Reads PoE 2's local **Client.txt** log to track clear pace, hideout downtime, deaths, and **Div/hr**.",
         in_practice: "⏳ Hideout dumps under **90 seconds** pause the active timer and resume the same [[waystone|map]] on return.\n◈ Logs **Ctrl+C** loot worth [[fair_value|1 Ex+]] once per item with automatic duplicate filtering.\n🛡 Pure local file reading with zero memory access and zero external API logins.",
-        note: Some("Keep hideout downtime under **15–20%** to boost **Div/hr** faster than minor DPS upgrades."),
+        note: Some(
+            "Keep hideout downtime under **15–20%** to boost **Div/hr** faster than minor DPS upgrades.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Waystone"),
     },
     GlossaryEntry {
@@ -650,7 +771,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "waystone",
         summary: "Atlas item slotted into Lost Towers to add Breach, Delirium, Ritual, Expedition, or Boss juice.",
         in_practice: "✦ **Item Quantity**, **Mechanic Juice**, [[item_rarity]], **Pack Size**, and **Rare Monsters** scale **6–10** maps in range.\n★ Pairing two **S/A-tier** rolls on a high-reach Tablet beats rolling any single [[waystone]] alone.\n⚒ Recycle weak **C-tier** filler Tablets at the [[reforge_3to1|3-to-1 Reforging Bench]] for fresh rolls.",
-        note: Some("Save high-reach **Quantity + Juice** Tablets for overlapping Towers; never reforge Unique Tablets."),
+        note: Some(
+            "Save high-reach **Quantity + Juice** Tablets for overlapping Towers; never reforge Unique Tablets.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Precursor_Tablet"),
     },
     GlossaryEntry {
@@ -659,10 +782,11 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "waystone",
         summary: "Relic Altar charm boosting Honour defense, Merchant options, Boss damage, and Relic drops.",
         in_practice: "🛡 Capping **Honour Resistance at 75%** is mandatory for smooth **Floor 4** clears.\n★ Next priorities: **Merchant Choices**, **Bosses Take Increased Damage**, **Quantity of Relics**, and [[move_speed]].\n✦ Compact **1×2 Urns** and **2×1 Seals** fit more strong mods onto your Altar.",
-        note: Some("Combine unwanted Magic Relics **3:1** at the [[reforge_3to1|Reforging Bench]] to fish for dual **S-tier** rolls."),
+        note: Some(
+            "Combine unwanted Magic Relics **3:1** at the [[reforge_3to1|Reforging Bench]] to fish for dual **S-tier** rolls.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Relic"),
     },
-
     // ── Craft M3: Multi-Step Planner, Budget DP, 10k MC & Virtual Bench ──
     GlossaryEntry {
         key: "craft_mdp_plan",
@@ -670,7 +794,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Finds the cheapest legal PoE 2 crafting sequence to hit your chosen target modifiers.",
         in_practice: "⚒ Evaluates Transmutes, Regals, tiered Exalts, [[whittling]], Annuls, Essences, [[desecrated_mods|Abyssal Bones]], and [[fracturing_orb|Fractures]].\n◈ Because PoE 2 lacks Orbs of Scouring, checks whether restarting on a fresh base beats salvaging.\n✓ Pin a craft plan to track your next orb live in Compact Craft on every **Ctrl+C**.",
-        note: Some("Check [[craft_vs_buy_trade|Craft vs. Buy]] and [[mc_percentiles|unlucky cost (p90)]] before starting multi-Divine craft lines."),
+        note: Some(
+            "Check [[craft_vs_buy_trade|Craft vs. Buy]] and [[mc_percentiles|unlucky cost (p90)]] before starting multi-Divine craft lines.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Crafting"),
     },
     GlossaryEntry {
@@ -679,7 +805,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Optimizes your [[craft_mdp_plan|craft sequence]] for the highest odds of finishing inside your Ex/Div budget cap.",
         in_practice: "⚠ Lowest average-cost lines can still bust a small stash on one unlucky [[fracturing_orb|Fracture]] streak.\n🛡 Shifts toward safer Essences, tiered Exalts, and earlier bailouts as remaining currency drops.\n◈ Reports exact **P(≤Budget)** completion odds before you spend the first orb.",
-        note: Some("Switch to **Max Budget %** when you have a fixed [[craft_wallet|currency budget]] you cannot exceed."),
+        note: Some(
+            "Switch to **Max Budget %** when you have a fixed [[craft_wallet|currency budget]] you cannot exceed.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Crafting"),
     },
     GlossaryEntry {
@@ -688,7 +816,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Simulates **10,000** full crafts on concrete PoE 2 mod pools to show lucky, typical, and unlucky costs.",
         in_practice: "◈ Reports **p10** (lucky), **p50** (typical median), **mean** (average), and **p90** (1-in-10 unlucky) total spend.\n⚠ Craft costs skew high: holding only **p50** still carries a **~50%** chance of running dry.\n✓ Verifies every [[craft_mdp_plan|craft plan]] against real pool odds and [[craft_weights_provenance|weight confidence]].",
-        note: Some("Bring enough currency for unlucky runs (**p75–p90**) and check [[budget_survival_dp|budget survival odds]] before starting costly crafts."),
+        note: Some(
+            "Bring enough currency for unlucky runs (**p75–p90**) and check [[budget_survival_dp|budget survival odds]] before starting costly crafts.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Crafting"),
     },
     GlossaryEntry {
@@ -697,7 +827,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Risk-free crafting sandbox to test real orbs, Omens, and live PoB 2 diffs without spending currency.",
         in_practice: "⚒ Uses real PoE 2 mod pools, required **i##** levels, [[whittling]] targeting, and [[fracturing_orb]] odds.\n✓ Includes **50-step** Undo and Reset so you can practice risky slams freely.\n⚔ Click **PoB Diff** anytime to inspect simulated [[combo_dps]], [[ehp]], and [[max_hit]] without touching your real item.",
-        note: Some("Simulate landing your target **T1** roll first to confirm it genuinely upgrades your build."),
+        note: Some(
+            "Simulate landing your target **T1** roll first to confirm it genuinely upgrades your build.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Crafting"),
     },
     GlossaryEntry {
@@ -706,7 +838,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Compares your simulated craft cost against buying a finished item on Trade2 [[instant_buyout]].",
         in_practice: "◈ Builds a live Trade2 search from your target mods, item base type, and minimum [[item_level|iLv]].\n⚒ **Craft wins** when finished listings are scarce, overpriced, or on rare [[ilvl_breakpoints|iLv 82+]] bases.\n✓ **Buy wins** when common **2–3 mod** rares already trade cheaper than expected orb spend.",
-        note: Some("Always click **Buy Similar** before burning Divines; finished rares often sell below craft cost."),
+        note: Some(
+            "Always click **Buy Similar** before burning Divines; finished rares often sell below craft cost.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
     GlossaryEntry {
@@ -715,7 +849,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Ranks legal crafting orbs by real PoB 2 upgrade value per Exalt spent for your character.",
         in_practice: "⚔ Scores every rollable stat using your live [[combo_dps]], [[ehp]], [[max_hit]], and [[build_guide]] weights.\n⚠ Destructive moves (Perfect Essences, [[whittling]]) subtract the expected value of mods they can delete.\n◈ Ignores resale profit; switch to [[craft_goal_profit|For Profit]] when crafting gear to flip.",
-        note: Some("Check the verdict banner above; on low-iLv bases, buying a cheap Rare usually beats crafting."),
+        note: Some(
+            "Check the verdict banner above; on low-iLv bases, buying a cheap Rare usually beats crafting.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Crafting"),
     },
     GlossaryEntry {
@@ -724,7 +860,9 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "pricing",
         summary: "Ranks crafting orbs by net resale profit: expected post-craft value minus current value minus orb cost.",
         in_practice: "◈ Scores stats across full [[meta_demand|market demand]] using [[offline_estimate|offline pricing]] and current orb costs.\n✓ Marks **+EV** (positive expected profit) only when expected resale gain beats both orb cost and price uncertainty.\n✕ Warns **Do Not Craft** when every legal move loses Exalts (use [[craft_goal_build|For My Build]] for self-use).",
-        note: Some("Treat **Thin Margin** moves cautiously; check live [[fair_value]] on Trade2 before spending Divines."),
+        note: Some(
+            "Treat **Thin Margin** moves cautiously; check live [[fair_value]] on Trade2 before spending Divines.",
+        ),
         wiki: Some("https://www.poe2wiki.net/wiki/Trading"),
     },
 ];

@@ -5,8 +5,8 @@
 //! guarantees consistent bracket stripping, tag removal, category mapping, and UTF-8-safe
 //! slicing across every parser path.
 
-pub use crate::text::strip_ascii_suffix_ci;
 use crate::text::contains_ascii_ci;
+pub use crate::text::strip_ascii_suffix_ci;
 use crate::types::{ItemHeader, ItemRarity};
 use std::borrow::Cow;
 
@@ -114,7 +114,10 @@ pub fn parse_stack_size(raw_text: &str) -> Option<u64> {
             for b in num_part.bytes() {
                 if b.is_ascii_digit() {
                     any_digit = true;
-                    match acc.checked_mul(10).and_then(|v| v.checked_add((b - b'0') as u64)) {
+                    match acc
+                        .checked_mul(10)
+                        .and_then(|v| v.checked_add((b - b'0') as u64))
+                    {
                         Some(next) => acc = next,
                         None => {
                             overflow = true;
@@ -177,7 +180,10 @@ pub fn slot_to_trade2_category(slot: &str) -> &'static str {
         "weapon.crossbow" | "Crossbow" | "Crossbows" => return "weapon.crossbow",
         "weapon.wand" | "Wand" | "Wands" => return "weapon.wand",
         "weapon.staff" | "Staff" | "Staves" => return "weapon.staff",
-        "weapon.warstaff" | "weapon.quarterstaff" | "Quarterstaff" | "Quarterstaves"
+        "weapon.warstaff"
+        | "weapon.quarterstaff"
+        | "Quarterstaff"
+        | "Quarterstaves"
         | "Warstaff" => {
             return "weapon.warstaff";
         }
@@ -697,9 +703,7 @@ pub fn normalize_mod_skeleton(cleaned: &str) -> String {
     while i < bytes.len() {
         let b = bytes[i];
         let is_num_start = b.is_ascii_digit()
-            || ((b == b'+' || b == b'-')
-                && i + 1 < bytes.len()
-                && bytes[i + 1].is_ascii_digit());
+            || ((b == b'+' || b == b'-') && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit());
         if is_num_start {
             if b == b'+' || b == b'-' {
                 i += 1;
@@ -742,9 +746,7 @@ pub fn first_signed_num(s: &str) -> Option<f64> {
     while i < bytes.len() {
         let b = bytes[i];
         let num_start = b.is_ascii_digit()
-            || ((b == b'+' || b == b'-')
-                && i + 1 < bytes.len()
-                && bytes[i + 1].is_ascii_digit());
+            || ((b == b'+' || b == b'-') && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit());
         if num_start {
             let start = i;
             if b == b'+' || b == b'-' {
@@ -838,12 +840,15 @@ mod tests {
             strip_bracket_markup("[Resistances|Fire Resistance]"),
             "Fire Resistance"
         );
+        assert_eq!(strip_bracket_markup("[Physical] Damage"), "Physical Damage");
         assert_eq!(
-            strip_bracket_markup("[Physical] Damage"),
-            "Physical Damage"
+            strip_bracket_markup("unclosed [bracket"),
+            "unclosed [bracket"
         );
-        assert_eq!(strip_bracket_markup("unclosed [bracket"), "unclosed [bracket");
-        assert!(matches!(strip_bracket_markup_cow("plain"), Cow::Borrowed("plain")));
+        assert!(matches!(
+            strip_bracket_markup_cow("plain"),
+            Cow::Borrowed("plain")
+        ));
         assert!(matches!(
             strip_bracket_markup_cow("[Cold]"),
             Cow::Owned(ref s) if s == "Cold"
@@ -854,10 +859,7 @@ mod tests {
     fn clean_mod_multiline_and_skeleton_match_v3_contract() {
         let cleaned = clean_mod_multiline("  +45% to [Resistances|Fire Resistance]\n (fractured) ");
         assert_eq!(cleaned, "+45% to Fire Resistance");
-        assert_eq!(
-            normalize_mod_skeleton(&cleaned),
-            "#% to fire resistance"
-        );
+        assert_eq!(normalize_mod_skeleton(&cleaned), "#% to fire resistance");
     }
 
     #[test]

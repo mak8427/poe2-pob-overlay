@@ -1,5 +1,7 @@
-pub use crate::text::{contains_ascii_ci, ends_with_ascii_ci, lowercase_into, starts_with_ascii_ci};
 use crate::text::find_ascii_ci;
+pub use crate::text::{
+    contains_ascii_ci, ends_with_ascii_ci, lowercase_into, starts_with_ascii_ci,
+};
 use crate::types::{AffixTier, AffixType, GuideItemMatch, ItemMeta, ModKind, RankedAffix};
 use std::collections::HashMap;
 
@@ -223,8 +225,8 @@ pub fn is_downside_mod(m: &str) -> bool {
         return true;
     }
     if m.contains("reduced ") || m.contains("less ") {
-        let explicit_downside = m.contains("cooldown recovery")
-            || (has_enemy && m.contains("against "));
+        let explicit_downside =
+            m.contains("cooldown recovery") || (has_enemy && m.contains("against "));
         if explicit_downside {
             return true;
         }
@@ -423,10 +425,7 @@ fn classify_affix_type_with_kind(kind: ModKind, m: &str, item_class: &str) -> Af
 
     // Check PoE 2 Prefixes that could otherwise collide with suffix substrings
     // (e.g. hybrid "% increased Physical Damage + Accuracy", Shield Block Chance)
-    if m.contains("increased physical damage")
-        || m.contains("block")
-        || m.contains("charm slot")
-    {
+    if m.contains("increased physical damage") || m.contains("block") || m.contains("charm slot") {
         return AffixType::Prefix;
     }
 
@@ -667,9 +666,7 @@ fn trailing_number(s: &str) -> Option<f64> {
 /// identical implicit/rune/enchant rows and non-explicit rows never carry `mod_tier`.
 fn parse_advanced_mod_info(candidate_raw: &str) -> HashMap<String, [Option<AdvancedModInfo>; 4]> {
     let mut map: HashMap<String, [Option<AdvancedModInfo>; 4]> = HashMap::new();
-    if candidate_raw.is_empty()
-        || (!candidate_raw.contains('{') && !candidate_raw.contains('('))
-    {
+    if candidate_raw.is_empty() || (!candidate_raw.contains('{') && !candidate_raw.contains('(')) {
         return map;
     }
     let mut cur_bucket = AdvKindBucket::Explicit;
@@ -695,10 +692,7 @@ fn parse_advanced_mod_info(candidate_raw: &str) -> HashMap<String, [Option<Advan
             let parse_tier = |s: &str| {
                 find_ascii_ci(s, "(tier:").and_then(|pos| {
                     let rest = s[pos + 6..].trim_start();
-                    let end = rest
-                        .bytes()
-                        .take_while(|b| b.is_ascii_digit())
-                        .count();
+                    let end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
                     rest[..end].parse::<u8>().ok()
                 })
             };
@@ -767,7 +761,8 @@ fn parse_advanced_mod_info(candidate_raw: &str) -> HashMap<String, [Option<Advan
 
         if eff_prefix.is_some() || eff_tier.is_some() || l.contains('(') {
             let (norm, roll_pct) = strip_ranges_and_compute_roll(l);
-            if !norm.is_empty() && (eff_prefix.is_some() || eff_tier.is_some() || roll_pct.is_some())
+            if !norm.is_empty()
+                && (eff_prefix.is_some() || eff_tier.is_some() || roll_pct.is_some())
             {
                 let slots = map.entry(norm).or_insert([None, None, None, None]);
                 slots[line_bucket.as_index()] = Some(AdvancedModInfo {
@@ -817,8 +812,7 @@ fn count_advanced_modifier_blocks(candidate_raw: &str) -> Option<(u8, u8)> {
         }
         if l.starts_with('{') && l.ends_with('}') {
             saw_brace_header = true;
-            if contains_ascii_ci(l, "prefix modifier")
-                || contains_ascii_ci(l, "desecrated prefix")
+            if contains_ascii_ci(l, "prefix modifier") || contains_ascii_ci(l, "desecrated prefix")
             {
                 pre = pre.saturating_add(1);
                 found_any = true;
@@ -904,10 +898,10 @@ fn parse_affix_cap_mod_line(line: &str) -> Option<(i32, i32)> {
 fn special_base_affix_delta(text: &str) -> Option<(i32, i32)> {
     const SPECIAL_BASES: &[(&str, (i32, i32))] = &[
         // Ring bases (Data/Bases/ring.lua)
-        ("dusk ring", (1, -1)),       // 4P / 2S
-        ("gloam ring", (-1, 1)),      // 2P / 4S
-        ("penumbra ring", (2, -2)),   // 5P / 1S
-        ("tenebrous ring", (-2, 2)),  // 1P / 5S
+        ("dusk ring", (1, -1)),      // 4P / 2S
+        ("gloam ring", (-1, 1)),     // 2P / 4S
+        ("penumbra ring", (2, -2)),  // 5P / 1S
+        ("tenebrous ring", (-2, 2)), // 1P / 5S
         // Amulet bases (Data/Bases/amulet.lua)
         ("dusk amulet", (1, -1)),      // 4P / 2S
         ("gloam amulet", (-1, 1)),     // 2P / 4S
@@ -973,8 +967,8 @@ fn base_affix_caps_inner(
         !r.eq_ignore_ascii_case("magic") && !r.eq_ignore_ascii_case("rare") && !r.is_empty()
     });
     let mut is_jewel = is_jewel_base_name(item_type_or_base);
-    let mut is_flask_or_charm =
-        contains_ascii_ci(item_type_or_base, "flask") || contains_ascii_ci(item_type_or_base, "charm");
+    let mut is_flask_or_charm = contains_ascii_ci(item_type_or_base, "flask")
+        || contains_ascii_ci(item_type_or_base, "charm");
 
     for raw_line in raw_text.lines() {
         let l = raw_line.trim();
@@ -1296,11 +1290,9 @@ pub fn rank_item_affixes(
             && !m.contains("enemy");
         let grants_all_ele_res = is_resist_line && m.contains("all elemental resistances");
         let grants_fire_res = is_resist_line
-            && (m.contains("fire resistance")
-                || (m.contains("resistances") && m.contains("fire")));
+            && (m.contains("fire resistance") || (m.contains("resistances") && m.contains("fire")));
         let grants_cold_res = is_resist_line
-            && (m.contains("cold resistance")
-                || (m.contains("resistances") && m.contains("cold")));
+            && (m.contains("cold resistance") || (m.contains("resistances") && m.contains("cold")));
         let grants_light_res = is_resist_line
             && (m.contains("lightning resistance")
                 || (m.contains("resistances") && m.contains("lightning")));
@@ -1334,7 +1326,11 @@ pub fn rank_item_affixes(
             if is_boots {
                 tag = "Mandatory";
             }
-        } else if !is_minion_line && m.contains("armour") && m.contains("elemental") && !is_armour_break {
+        } else if !is_minion_line
+            && m.contains("armour")
+            && m.contains("elemental")
+            && !is_armour_break
+        {
             score = 94;
             tag = "Chase";
         } else if !is_minion_line && m.contains("spirit") && !m.contains("spirit reservation") {
@@ -1454,9 +1450,10 @@ pub fn rank_item_affixes(
             } else {
                 82
             };
-            let uncapped_ele_count = usize::from(has_base_stats && grants_fire_res && fire_res < fire_cap)
-                + usize::from(has_base_stats && grants_cold_res && cold_res < cold_cap)
-                + usize::from(has_base_stats && grants_light_res && light_res < light_cap);
+            let uncapped_ele_count =
+                usize::from(has_base_stats && grants_fire_res && fire_res < fire_cap)
+                    + usize::from(has_base_stats && grants_cold_res && cold_res < cold_cap)
+                    + usize::from(has_base_stats && grants_light_res && light_res < light_cap);
             let fixes_chaos = has_base_stats && grants_chaos_res && chaos_res < 0.0;
             let total_uncapped = uncapped_ele_count + usize::from(fixes_chaos);
             if total_uncapped > 0 {
@@ -1824,8 +1821,7 @@ fn guide_affix_matches_mod(
         return m.contains("leech") && m.contains("life");
     }
     if g.eq_ignore_ascii_case("Mana Regen") {
-        return m.contains("mana regeneration")
-            || (m.contains("regenerate") && m.contains("mana"));
+        return m.contains("mana regeneration") || (m.contains("regenerate") && m.contains("mana"));
     }
     if g.eq_ignore_ascii_case("Mana Leech") {
         return m.contains("leech") && m.contains("mana");
@@ -2007,8 +2003,13 @@ Cultist Greathammer
             },
             ..Default::default()
         };
-        let ranked_unknown = rank_item_affixes("Bow", &unknown_meta, &HashMap::new(), &[], None, "");
-        assert!(ranked_unknown.iter().any(|r| r.affix_type == AffixType::Mod));
+        let ranked_unknown =
+            rank_item_affixes("Bow", &unknown_meta, &HashMap::new(), &[], None, "");
+        assert!(
+            ranked_unknown
+                .iter()
+                .any(|r| r.affix_type == AffixType::Mod)
+        );
         assert_eq!(
             count_open_affixes("Rare", "Bow", &ranked_unknown, ""),
             (None, None)
@@ -2104,7 +2105,8 @@ Cultist Greathammer
         // Empty base_stats must NOT falsely tag "Fixes Res", and pinned block/armour must not promote
         // Stun & Block Recovery or Armour Break.
         let pinned = vec!["block".to_string(), "armour".to_string()];
-        let ranked = rank_item_affixes("Weapon 2", &shield_meta, &HashMap::new(), &pinned, None, "");
+        let ranked =
+            rank_item_affixes("Weapon 2", &shield_meta, &HashMap::new(), &pinned, None, "");
 
         let sbr = ranked
             .iter()
@@ -2263,11 +2265,17 @@ Cultist Greathammer
             ("Critical Chance", "25% increased Critical Hit Chance"),
             ("Critical Damage", "+28% to Critical Damage Bonus"),
             ("Accuracy", "+180 to Accuracy Rating"),
-            ("Elemental Damage", "32% increased Elemental Damage with Attacks"),
+            (
+                "Elemental Damage",
+                "32% increased Elemental Damage with Attacks",
+            ),
             ("Spell Damage", "48% increased Spell Damage"),
             ("Minion Damage", "Minions deal 30% increased Damage"),
             ("Damage over Time", "24% increased Bleed Damage"),
-            ("Gain Extra Damage", "Gain 12% of Damage as Extra Lightning Damage"),
+            (
+                "Gain Extra Damage",
+                "Gain 12% of Damage as Extra Lightning Damage",
+            ),
             ("Dexterity", "+32 to Dexterity"),
             ("Intelligence", "+34 to Intelligence"),
             ("All Attributes", "+16 to all Attributes"),
@@ -2289,8 +2297,14 @@ Cultist Greathammer
             ("+Melee Skill Levels", "+2 to Level of all Melee Skills"),
             ("+Spell Skill Levels", "+3 to Level of Spell Skills"),
             ("+Minion Skill Levels", "+2 to Level of Minion Skills"),
-            ("+Projectile Skill Levels", "+2 to Level of Projectile Skills"),
-            ("Armour applies to Ele", "25% of Armour also applies to Elemental Damage"),
+            (
+                "+Projectile Skill Levels",
+                "+2 to Level of Projectile Skills",
+            ),
+            (
+                "Armour applies to Ele",
+                "25% of Armour also applies to Elemental Damage",
+            ),
         ];
 
         for &(guide_tag, mod_line) in cases {
@@ -2310,7 +2324,8 @@ Cultist Greathammer
                 ..Default::default()
             };
             let base = rank_item_affixes("Amulet", &meta, &HashMap::new(), &[], None, "");
-            let boosted = rank_item_affixes("Amulet", &meta, &HashMap::new(), &[], Some(&guide), "");
+            let boosted =
+                rank_item_affixes("Amulet", &meta, &HashMap::new(), &[], Some(&guide), "");
             assert_eq!(base.len(), 1);
             assert_eq!(boosted.len(), 1);
             let expected = (base[0].priority + 10).min(99);
@@ -2357,7 +2372,14 @@ Cultist Greathammer
             ..Default::default()
         };
         let base_neg = rank_item_affixes("Helmet", &neg_meta, &HashMap::new(), &[], None, "");
-        let with_neg = rank_item_affixes("Helmet", &neg_meta, &HashMap::new(), &[], Some(&neg_guide), "");
+        let with_neg = rank_item_affixes(
+            "Helmet",
+            &neg_meta,
+            &HashMap::new(),
+            &[],
+            Some(&neg_guide),
+            "",
+        );
         for i in 0..base_neg.len() {
             assert_eq!(base_neg[i].priority, with_neg[i].priority);
         }
@@ -2379,7 +2401,14 @@ Cultist Greathammer
             ..Default::default()
         };
         let g0 = rank_item_affixes("Amulet", &all_gems_meta, &HashMap::new(), &[], None, "");
-        let g1 = rank_item_affixes("Amulet", &all_gems_meta, &HashMap::new(), &[], Some(&spell_guide), "");
+        let g1 = rank_item_affixes(
+            "Amulet",
+            &all_gems_meta,
+            &HashMap::new(),
+            &[],
+            Some(&spell_guide),
+            "",
+        );
         assert_eq!(g1[0].priority, (g0[0].priority + 10).min(99));
     }
 
@@ -2420,7 +2449,10 @@ Item Level: 80
 
         // Dusk Ring short/header-only fallback without implicit lines
         assert_eq!(
-            base_affix_caps("Ring", "Item Class: Rings\nRarity: Rare\nStorm Loop\nDusk Ring\n"),
+            base_affix_caps(
+                "Ring",
+                "Item Class: Rings\nRarity: Rare\nStorm Loop\nDusk Ring\n"
+            ),
             (4, 2)
         );
         assert_eq!(base_affix_caps("Dusk Amulet", ""), (4, 2));
@@ -2436,7 +2468,10 @@ Gloam Ring
 +1 to Maximum Suffix Modifiers (implicit)";
         assert_eq!(base_affix_caps("Ring", gloam_max_wording), (2, 4));
         assert_eq!(
-            base_affix_caps("Ring", "Item Class: Rings\nRarity: Rare\nShadow Coil\nGloam Ring\n"),
+            base_affix_caps(
+                "Ring",
+                "Item Class: Rings\nRarity: Rare\nShadow Coil\nGloam Ring\n"
+            ),
             (2, 4)
         );
         assert_eq!(base_affix_caps("Gloam Amulet", ""), (2, 4));
@@ -2454,7 +2489,10 @@ Penumbra Ring
         assert_eq!(base_affix_caps("Tenebrous Ring", ""), (1, 5));
 
         // 2P/2S bases: Absent Amulet (by base name and by explicit -1/-1 implicit lines)
-        assert_eq!(base_affix_caps("Amulet", "Rarity: Rare\nVoid Pendant\nAbsent Amulet\n"), (2, 2));
+        assert_eq!(
+            base_affix_caps("Amulet", "Rarity: Rare\nVoid Pendant\nAbsent Amulet\n"),
+            (2, 2)
+        );
         assert_eq!(
             base_affix_caps(
                 "Amulet",
@@ -2480,7 +2518,10 @@ Penumbra Ring
         // Magic items apply ±N base deltas to (1, 1) clamped to (0..=2):
         // Magic Iron Ring (1P/1S), Magic Dusk (2P/0S), Magic Gloam (0P/2S), Magic Absent (0P/0S), Magic Jewel (1P/1S)
         assert_eq!(
-            base_affix_caps("Ring", "Item Class: Rings\nRarity: Magic\nHealthy Iron Ring\n"),
+            base_affix_caps(
+                "Ring",
+                "Item Class: Rings\nRarity: Magic\nHealthy Iron Ring\n"
+            ),
             (1, 1)
         );
         assert_eq!(
@@ -2491,11 +2532,17 @@ Penumbra Ring
             (2, 0)
         );
         assert_eq!(
-            base_affix_caps("Ring", "Item Class: Rings\nRarity: Magic\nGloam Ring of the Volcano\n"),
+            base_affix_caps(
+                "Ring",
+                "Item Class: Rings\nRarity: Magic\nGloam Ring of the Volcano\n"
+            ),
             (0, 2)
         );
         assert_eq!(
-            base_affix_caps("Amulet", "Item Class: Amulets\nRarity: Magic\nAbsent Amulet\n"),
+            base_affix_caps(
+                "Amulet",
+                "Item Class: Amulets\nRarity: Magic\nAbsent Amulet\n"
+            ),
             (0, 0)
         );
         assert_eq!(
@@ -2544,7 +2591,10 @@ Penumbra Ring
 
         // Rare Jewel (2P/2S) & Potent Liquid Contempt crafted jewel (+1 Prefix -> 3P/2S)
         assert_eq!(
-            base_affix_caps("Jewel", "Item Class: Jewels\nRarity: Rare\nBlight Eye\nRuby\n"),
+            base_affix_caps(
+                "Jewel",
+                "Item Class: Jewels\nRarity: Rare\nBlight Eye\nRuby\n"
+            ),
             (2, 2)
         );
         assert_eq!(
@@ -2588,7 +2638,11 @@ Penumbra Ring
             ..Default::default()
         };
         let ranked = rank_item_affixes("Ring 1", &meta, &HashMap::new(), &[], None, "");
-        assert!(ranked.iter().any(|r| r.text == "Desecrated Prefix" && r.affix_type == AffixType::Prefix));
+        assert!(
+            ranked
+                .iter()
+                .any(|r| r.text == "Desecrated Prefix" && r.affix_type == AffixType::Prefix)
+        );
         assert_eq!(
             count_open_affixes("Rare", "Ring", &ranked, ""),
             (Some(0), Some(2)),
@@ -2754,12 +2808,16 @@ Ruby Ring
         assert!(is_property_line("Consumes 10 of 75 Charges on use"));
         assert!(is_property_line("Currently has 75 Charges"));
         assert!(is_property_line("Lasts 3.00 Seconds"));
-        assert!(is_property_line("Place into a Charm slot to gain its effect"));
+        assert!(is_property_line(
+            "Place into a Charm slot to gain its effect"
+        ));
         assert!(is_property_line("Can be used in a Map Device"));
         assert!(is_property_line("Place in a Map Device"));
         assert!(!is_property_line("Desecrated Prefix"));
         assert!(!is_property_line("Unrevealed Desecrated Suffix"));
-        assert!(!is_property_line("(10-20)% increased Fire Damage (implicit)"));
+        assert!(!is_property_line(
+            "(10-20)% increased Fire Damage (implicit)"
+        ));
 
         // 2. Expanded downside detection
         assert!(is_downside_mod("cannot regenerate life"));
@@ -2768,13 +2826,17 @@ Ruby Ring
         assert!(!is_downside_mod("cannot be cursed"));
         assert!(!is_downside_mod("hits cannot be evaded"));
         assert!(is_downside_mod("deal no physical damage"));
-        assert!(is_downside_mod("20% slower start of energy shield recharge"));
+        assert!(is_downside_mod(
+            "20% slower start of energy shield recharge"
+        ));
         assert!(is_downside_mod("10% increased damage taken"));
         assert!(is_downside_mod("you take 15% more fire damage"));
         assert!(!is_downside_mod("12% of damage taken recouped as life"));
         assert!(!is_downside_mod("15% reduced damage taken"));
         assert!(is_downside_mod("you have -15% to fire resistance"));
-        assert!(!is_downside_mod("nearby enemies have -15% to fire resistance"));
+        assert!(!is_downside_mod(
+            "nearby enemies have -15% to fire resistance"
+        ));
         assert!(is_downside_mod("20% reduced effect of your auras"));
         assert!(!is_downside_mod("25% reduced effect of chill on you"));
         assert!(!is_downside_mod("15% reduced reload time"));
@@ -2794,8 +2856,14 @@ Ruby Ring
             classify_affix_type("Gain 15% of Damage as Extra Lightning Damage"),
             AffixType::Prefix
         );
-        assert_eq!(classify_affix_type("Unrevealed Desecrated Prefix"), AffixType::Prefix);
-        assert_eq!(classify_affix_type("Unrevealed Desecrated Suffix"), AffixType::Suffix);
+        assert_eq!(
+            classify_affix_type("Unrevealed Desecrated Prefix"),
+            AffixType::Prefix
+        );
+        assert_eq!(
+            classify_affix_type("Unrevealed Desecrated Suffix"),
+            AffixType::Suffix
+        );
 
         // 4. Bucketed Alt+Ctrl+C info: explicit does not overwrite identical implicit & implicit has no mod_tier
         let dup_raw = "\
@@ -2820,26 +2888,53 @@ Note: ~price 10 div { Prefix Modifier \"Fake\" (Tier: 1) }
             item_type: "Ring".into(),
             props: ItemProps {
                 raw_mods: vec![
-                    RawMod { line: "+25% to Fire Resistance (implicit)".into(), kind: ModKind::Explicit },
-                    RawMod { line: "+25% to Fire Resistance".into(), kind: ModKind::Explicit },
-                    RawMod { line: "+75 to maximum Life (forgemarked)".into(), kind: ModKind::Explicit },
-                    RawMod { line: "Unrevealed Desecrated Suffix".into(), kind: ModKind::Explicit },
+                    RawMod {
+                        line: "+25% to Fire Resistance (implicit)".into(),
+                        kind: ModKind::Explicit,
+                    },
+                    RawMod {
+                        line: "+25% to Fire Resistance".into(),
+                        kind: ModKind::Explicit,
+                    },
+                    RawMod {
+                        line: "+75 to maximum Life (forgemarked)".into(),
+                        kind: ModKind::Explicit,
+                    },
+                    RawMod {
+                        line: "Unrevealed Desecrated Suffix".into(),
+                        kind: ModKind::Explicit,
+                    },
                 ],
                 ..Default::default()
             },
             ..Default::default()
         };
         let ranked = rank_item_affixes("Ring 1", &dup_meta, &HashMap::new(), &[], None, dup_raw);
-        let imp = ranked.iter().find(|r| r.affix_type == AffixType::Implicit).unwrap();
-        assert_eq!(imp.mod_tier, None, "implicit row must never receive explicit mod_tier");
+        let imp = ranked
+            .iter()
+            .find(|r| r.affix_type == AffixType::Implicit)
+            .unwrap();
+        assert_eq!(
+            imp.mod_tier, None,
+            "implicit row must never receive explicit mod_tier"
+        );
         assert_eq!(imp.roll_pct, Some(50));
-        let exp = ranked.iter().find(|r| r.affix_type == AffixType::Suffix && r.text.contains("Fire")).unwrap();
+        let exp = ranked
+            .iter()
+            .find(|r| r.affix_type == AffixType::Suffix && r.text.contains("Fire"))
+            .unwrap();
         assert_eq!(exp.mod_tier, Some(3));
         assert_eq!(exp.roll_pct, Some(100));
-        let fm = ranked.iter().find(|r| r.text.contains("forgemarked")).unwrap();
+        let fm = ranked
+            .iter()
+            .find(|r| r.text.contains("forgemarked"))
+            .unwrap();
         assert_eq!(fm.affix_type, AffixType::Fractured);
         assert_eq!(fm.mod_tier, Some(1));
-        assert_eq!(count_open_affixes("Rare", "Ring", &ranked, dup_raw), (Some(2), Some(1)));
+        assert_eq!(
+            count_open_affixes("Rare", "Ring", &ranked, dup_raw),
+            (Some(2), Some(1))
+        );
 
         // 5. (rune) (unscalable) cap line & Note: cutoff in base_affix_caps_inner
         let cap_raw = "\
@@ -2859,9 +2954,18 @@ Note: +2 Prefix Modifiers allowed
             item_type: "Staves".into(),
             props: ItemProps {
                 raw_mods: vec![
-                    RawMod { line: "Gain 22% of Damage as Extra Cold Damage".into(), kind: ModKind::Explicit },
-                    RawMod { line: "Minions have +120 to maximum Life".into(), kind: ModKind::Explicit },
-                    RawMod { line: "Special Relic Power".into(), kind: ModKind::Explicit },
+                    RawMod {
+                        line: "Gain 22% of Damage as Extra Cold Damage".into(),
+                        kind: ModKind::Explicit,
+                    },
+                    RawMod {
+                        line: "Minions have +120 to maximum Life".into(),
+                        kind: ModKind::Explicit,
+                    },
+                    RawMod {
+                        line: "Special Relic Power".into(),
+                        kind: ModKind::Explicit,
+                    },
                 ],
                 ..Default::default()
             },
@@ -2872,8 +2976,14 @@ Note: +2 Prefix Modifiers allowed
         assert_eq!(extra.affix_type, AffixType::Prefix);
         assert_eq!(extra.tag, "DPS Core");
         let minion_life = er.iter().find(|r| r.text.contains("Minions have")).unwrap();
-        assert!(minion_life.priority < 70, "minion life must not score as player Core life");
-        let relic_mod = er.iter().find(|r| r.text.contains("Special Relic")).unwrap();
+        assert!(
+            minion_life.priority < 70,
+            "minion life must not score as player Core life"
+        );
+        let relic_mod = er
+            .iter()
+            .find(|r| r.text.contains("Special Relic"))
+            .unwrap();
         assert_eq!(relic_mod.tag, "Unique");
     }
 
@@ -2912,14 +3022,38 @@ Adds 12(10-15) to 24(20-25) Physical Damage to Attacks
             item_type: "Ring".into(),
             props: ItemProps {
                 raw_mods: vec![
-                    RawMod { line: "+25% to Fire Resistance (implicit)".into(), kind: ModKind::Explicit },
-                    RawMod { line: "+10% to Cold Resistance (enchant)".into(), kind: ModKind::Explicit },
-                    RawMod { line: "+15 to maximum Mana (rune)".into(), kind: ModKind::Explicit },
-                    RawMod { line: "+65 to maximum Mana".into(), kind: ModKind::Explicit },
-                    RawMod { line: "30% increased Mana Regeneration Rate".into(), kind: ModKind::Explicit },
-                    RawMod { line: "Adds 12 to 24 Physical Damage to Attacks".into(), kind: ModKind::Explicit },
-                    RawMod { line: "+45 to maximum Energy Shield".into(), kind: ModKind::Explicit },
-                    RawMod { line: "+18 to Intelligence".into(), kind: ModKind::Explicit },
+                    RawMod {
+                        line: "+25% to Fire Resistance (implicit)".into(),
+                        kind: ModKind::Explicit,
+                    },
+                    RawMod {
+                        line: "+10% to Cold Resistance (enchant)".into(),
+                        kind: ModKind::Explicit,
+                    },
+                    RawMod {
+                        line: "+15 to maximum Mana (rune)".into(),
+                        kind: ModKind::Explicit,
+                    },
+                    RawMod {
+                        line: "+65 to maximum Mana".into(),
+                        kind: ModKind::Explicit,
+                    },
+                    RawMod {
+                        line: "30% increased Mana Regeneration Rate".into(),
+                        kind: ModKind::Explicit,
+                    },
+                    RawMod {
+                        line: "Adds 12 to 24 Physical Damage to Attacks".into(),
+                        kind: ModKind::Explicit,
+                    },
+                    RawMod {
+                        line: "+45 to maximum Energy Shield".into(),
+                        kind: ModKind::Explicit,
+                    },
+                    RawMod {
+                        line: "+18 to Intelligence".into(),
+                        kind: ModKind::Explicit,
+                    },
                 ],
                 ..Default::default()
             },
@@ -2927,31 +3061,55 @@ Adds 12(10-15) to 24(20-25) Physical Damage to Attacks
         };
         let ranked = rank_item_affixes("Ring 1", &meta, &HashMap::new(), &[], None, adv_raw);
 
-        let imp = ranked.iter().find(|r| r.affix_type == AffixType::Implicit).unwrap();
+        let imp = ranked
+            .iter()
+            .find(|r| r.affix_type == AffixType::Implicit)
+            .unwrap();
         assert_eq!(imp.mod_tier, None);
-        let enc = ranked.iter().find(|r| r.affix_type == AffixType::Enchant).unwrap();
+        let enc = ranked
+            .iter()
+            .find(|r| r.affix_type == AffixType::Enchant)
+            .unwrap();
         assert_eq!(enc.mod_tier, None);
-        let rune = ranked.iter().find(|r| r.affix_type == AffixType::Rune).unwrap();
+        let rune = ranked
+            .iter()
+            .find(|r| r.affix_type == AffixType::Rune)
+            .unwrap();
         assert_eq!(rune.mod_tier, None);
 
-        let enchanters = ranked.iter().find(|r| r.text == "+65 to maximum Mana").unwrap();
+        let enchanters = ranked
+            .iter()
+            .find(|r| r.text == "+65 to maximum Mana")
+            .unwrap();
         assert_eq!(enchanters.affix_type, AffixType::Prefix);
         assert_eq!(enchanters.mod_tier, Some(1));
         assert_eq!(enchanters.roll_pct, Some(56));
 
-        let of_enchanter = ranked.iter().find(|r| r.text.contains("Mana Regeneration")).unwrap();
+        let of_enchanter = ranked
+            .iter()
+            .find(|r| r.text.contains("Mana Regeneration"))
+            .unwrap();
         assert_eq!(of_enchanter.affix_type, AffixType::Suffix);
         assert_eq!(of_enchanter.mod_tier, Some(2));
 
-        let trenchant = ranked.iter().find(|r| r.text.contains("Physical Damage")).unwrap();
+        let trenchant = ranked
+            .iter()
+            .find(|r| r.text.contains("Physical Damage"))
+            .unwrap();
         assert_eq!(trenchant.affix_type, AffixType::Prefix);
         assert_eq!(trenchant.mod_tier, Some(1));
 
-        let eidolon = ranked.iter().find(|r| r.text.contains("Energy Shield")).unwrap();
+        let eidolon = ranked
+            .iter()
+            .find(|r| r.text.contains("Energy Shield"))
+            .unwrap();
         assert_eq!(eidolon.affix_type, AffixType::Prefix);
         assert_eq!(eidolon.mod_tier, Some(1));
 
-        let of_enchanting = ranked.iter().find(|r| r.text.contains("Intelligence")).unwrap();
+        let of_enchanting = ranked
+            .iter()
+            .find(|r| r.text.contains("Intelligence"))
+            .unwrap();
         assert_eq!(of_enchanting.affix_type, AffixType::Suffix);
         assert_eq!(of_enchanting.mod_tier, Some(3));
 
@@ -2960,8 +3118,12 @@ Adds 12(10-15) to 24(20-25) Physical Damage to Attacks
         assert!(!is_downside_mod("skills have -5 mana cost"));
         assert!(!is_downside_mod("-7 to total mana cost of skills"));
         assert!(!is_downside_mod("skills have -4 life cost"));
-        assert!(!is_downside_mod("energy shield recharge delay -0.5 seconds"));
-        assert!(!is_downside_mod("corrupted blood cannot be inflicted on you"));
+        assert!(!is_downside_mod(
+            "energy shield recharge delay -0.5 seconds"
+        ));
+        assert!(!is_downside_mod(
+            "corrupted blood cannot be inflicted on you"
+        ));
         assert!(!is_downside_mod("you cannot be light stunned"));
         assert!(!is_downside_mod("you cannot be heavy stunned"));
         assert!(!is_downside_mod("cannot be knocked back"));

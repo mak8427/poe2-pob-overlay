@@ -127,8 +127,7 @@ pub(super) fn evaluate_magic_essences_profit(
             })
             .sum::<f64>()
             / (cand_mods.len() as f64);
-        let (unit_ex, _) =
-            price_canon_material_ex(&canonicalize_currency_name(&ess.name), economy);
+        let (unit_ex, _) = price_canon_material_ex(&canonicalize_currency_name(&ess.name), economy);
         let pre_rank = avg_mkt / unit_ex.max(0.25);
         let entry = (pre_rank, ess, cand_mods, slot);
         match tier {
@@ -164,14 +163,8 @@ pub(super) fn evaluate_magic_essences_profit(
         for cm in &cand_mods {
             let sim_ext = apply_mod_to_v3_extract(base_ext, Some("Rare"), cm, false);
             if let Some(pred) = evaluate_v3_raw_mode(&sim_ext, V3EvalMode::RawPointOnly) {
-                let (fair_post, q75_post, fam_sig, iqr) = v3_pred_post_lcb(
-                    pred,
-                    base_pred,
-                    live_div,
-                    base_cal_ln,
-                    price_cap,
-                    item.ilvl,
-                );
+                let (fair_post, q75_post, fam_sig, iqr) =
+                    v3_pred_post_lcb(pred, base_pred, live_div, base_cal_ln, price_cap, item.ilvl);
                 if fair_post.is_finite() && fair_post > 0.0 {
                     let px = fair_post;
                     let up = q75_post.max(px);
@@ -311,8 +304,13 @@ pub(super) fn evaluate_perfect_essences_profit(
     // top-demand Perfect & Corrupted Essences (Haste, Battle, Sorcery, Horror, Hysteria, Delirium)
     // are NEVER evicted by 0.5 Ex filler essences before v4 evaluates them!
     #[allow(clippy::type_complexity)]
-    let mut all_cands: Vec<(f64, f64, &crate::data::CraftEssence, Vec<&CraftMod>, AffixSlot)> =
-        Vec::new();
+    let mut all_cands: Vec<(
+        f64,
+        f64,
+        &crate::data::CraftEssence,
+        Vec<&CraftMod>,
+        AffixSlot,
+    )> = Vec::new();
     for ess in &pool.essences {
         let tier = ess.tier_enum();
         if !tier.is_rare_only() {
@@ -351,8 +349,7 @@ pub(super) fn evaluate_perfect_essences_profit(
             })
             .sum::<f64>()
             / (cand_mods.len() as f64);
-        let (unit_ex, _) =
-            price_canon_material_ex(&canonicalize_currency_name(&ess.name), economy);
+        let (unit_ex, _) = price_canon_material_ex(&canonicalize_currency_name(&ess.name), economy);
         all_cands.push((avg_mkt, avg_mkt / unit_ex.max(1.0), ess, cand_mods, slot));
     }
 
@@ -361,7 +358,11 @@ pub(super) fn evaluate_perfect_essences_profit(
     let mut by_roi_idx: Vec<usize> = (0..all_cands.len()).collect();
     by_roi_idx.sort_by(|&a, &b| all_cands[b].1.total_cmp(&all_cands[a].1));
     let mut picked: Vec<usize> = Vec::with_capacity(8);
-    for idx in by_mkt_idx.into_iter().take(5).chain(by_roi_idx.into_iter().take(5)) {
+    for idx in by_mkt_idx
+        .into_iter()
+        .take(5)
+        .chain(by_roi_idx.into_iter().take(5))
+    {
         if !picked.contains(&idx) {
             picked.push(idx);
         }
@@ -518,10 +519,7 @@ pub(super) fn evaluate_perfect_essences_profit(
                 .map(|(p, _)| *p / p_sum)
                 .sum::<f64>()
                 .clamp(0.0, 1.0);
-            let upside = outcomes
-                .iter()
-                .map(|(_, px)| *px)
-                .fold(exp_post, f64::max);
+            let upside = outcomes.iter().map(|(_, px)| *px).fold(exp_post, f64::max);
 
             let gain = exp_post - current_price_ex;
             let net_profit = gain - cost_ex;
@@ -597,4 +595,3 @@ pub(super) fn evaluate_perfect_essences_profit(
     recs.sort_by(|a, b| b.net_profit_ex.total_cmp(&a.net_profit_ex));
     out.extend(recs.into_iter().take(4));
 }
-

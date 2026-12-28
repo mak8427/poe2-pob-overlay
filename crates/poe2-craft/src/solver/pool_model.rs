@@ -8,9 +8,7 @@ use crate::item_state::CraftItemState;
 use crate::rules::filter_mods_with_floor_and_retention;
 use crate::weights::{ALPHA_MID, WeightProvenance, WeightTable, normalize_base_bucket};
 
-use super::types::{
-    CraftTargetSpec, MAX_TARGETS, SideCutoffs, compute_side_cutoffs_from_specs,
-};
+use super::types::{CraftTargetSpec, MAX_TARGETS, SideCutoffs, compute_side_cutoffs_from_specs};
 
 // ===========================================================================
 // Precomputed Pool Statistics & CSR MDP Graph
@@ -64,7 +62,12 @@ impl FloorBucket {
 }
 
 #[inline]
-const fn side_stats_idx(is_suffix: bool, include_veiled: bool, floor: FloorBucket, elock: u8) -> usize {
+const fn side_stats_idx(
+    is_suffix: bool,
+    include_veiled: bool,
+    floor: FloorBucket,
+    elock: u8,
+) -> usize {
     let e = if elock > 2 { 2 } else { elock as usize };
     (is_suffix as usize) * 36 + (include_veiled as usize) * 18 + floor.idx() * 3 + e
 }
@@ -254,7 +257,9 @@ impl BasePoolModel {
                 if !em.mod_entry.group.eq_ignore_ascii_case(&spec.group) {
                     continue;
                 }
-                if spec.affix_type != AffixSlot::Unknown && pool.mod_slot(em.mod_entry) != spec.affix_type {
+                if spec.affix_type != AffixSlot::Unknown
+                    && pool.mod_slot(em.mod_entry) != spec.affix_type
+                {
                     continue;
                 }
                 saw_any_elig_for_spec = true;
@@ -275,7 +280,8 @@ impl BasePoolModel {
             // Also scan pool.mods directly ONLY if base tags blocked the target completely (e.g. Withered Wand!).
             if blocker_set.is_empty() && !saw_any_elig_for_spec {
                 for m in pool.mods_in_group(&spec.group) {
-                    if spec.affix_type != AffixSlot::Unknown && pool.mod_slot(m) != spec.affix_type {
+                    if spec.affix_type != AffixSlot::Unknown && pool.mod_slot(m) != spec.affix_type
+                    {
                         continue;
                     }
                     for (key, is_pos) in pool.mod_weight_rules_iter(m) {
@@ -421,9 +427,7 @@ impl BasePoolModel {
 
                 for &floor_b in &floors {
                     // Only F40 & None are relevant for veiled/bone; all floors for item.
-                    if include_veiled
-                        && !matches!(floor_b, FloorBucket::None | FloorBucket::F40)
-                    {
+                    if include_veiled && !matches!(floor_b, FloorBucket::None | FloorBucket::F40) {
                         continue;
                     }
                     let raw_refs: Vec<&CraftMod> =
@@ -461,7 +465,8 @@ impl BasePoolModel {
                                 target_can_block_high_mask |= 1u8 << i;
                             }
                         }
-                        side_stats[side_stats_idx(is_suffix, include_veiled, floor_b, elock)] = Some(stats);
+                        side_stats[side_stats_idx(is_suffix, include_veiled, floor_b, elock)] =
+                            Some(stats);
                     }
                 }
             }
@@ -519,7 +524,11 @@ impl BasePoolModel {
 
     /// O(1) rollability check: true if target `i` can roll natively on its target slot OR via any resolved Essence.
     pub(crate) fn is_target_rollable(&self, target_idx: usize) -> bool {
-        if self.essences.iter().any(|e| e.target_idx == target_idx && e.hit_prob > 0.0) {
+        if self
+            .essences
+            .iter()
+            .any(|e| e.target_idx == target_idx && e.hit_prob > 0.0)
+        {
             return true;
         }
         let el = if self.has_elem_lock_mechanics {
@@ -749,7 +758,11 @@ fn build_side_roll_stats(
         sum_jg += gw;
         sum_jg_sq += gw * gw;
     }
-    let avg_junk_group_w = if sum_jg > 0.0 { sum_jg_sq / sum_jg } else { 0.0 };
+    let avg_junk_group_w = if sum_jg > 0.0 {
+        sum_jg_sq / sum_jg
+    } else {
+        0.0
+    };
     let junk_group_count = junk_group_weights.len().min(u8::MAX as usize) as u8;
     let high_junk_group_max_lvls: Vec<u8> = if need_whittle_pmfs {
         high_junk_group_max.into_values().collect()
@@ -765,7 +778,10 @@ fn build_side_roll_stats(
         };
         let low_sum: f64 = chosen.values().sum();
         if low_sum > 0.0 {
-            chosen.into_iter().map(|(lvl, w)| (lvl, w / low_sum)).collect()
+            chosen
+                .into_iter()
+                .map(|(lvl, w)| (lvl, w / low_sum))
+                .collect()
         } else {
             Vec::new()
         }

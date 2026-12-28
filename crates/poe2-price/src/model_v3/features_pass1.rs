@@ -43,26 +43,11 @@ pub(super) fn cat_to_slot_group(cat: &str) -> &'static str {
 
 pub(super) fn normal_socket_cap_for_cat(cat: &str) -> i64 {
     match cat {
-        "armour.chest"
-        | "weapon.bow"
-        | "weapon.crossbow"
-        | "weapon.staff"
-        | "weapon.warstaff"
-        | "weapon.twomace"
-        | "weapon.twosword"
-        | "weapon.talisman" => 2,
-        "armour.helmet"
-        | "armour.gloves"
-        | "armour.boots"
-        | "armour.shield"
-        | "armour.buckler"
-        | "armour.focus"
-        | "weapon.wand"
-        | "weapon.sceptre"
-        | "weapon.dagger"
-        | "weapon.onemace"
-        | "weapon.onesword"
-        | "weapon.spear" => 1,
+        "armour.chest" | "weapon.bow" | "weapon.crossbow" | "weapon.staff" | "weapon.warstaff"
+        | "weapon.twomace" | "weapon.twosword" | "weapon.talisman" => 2,
+        "armour.helmet" | "armour.gloves" | "armour.boots" | "armour.shield" | "armour.buckler"
+        | "armour.focus" | "weapon.wand" | "weapon.sceptre" | "weapon.dagger"
+        | "weapon.onemace" | "weapon.onesword" | "weapon.spear" => 1,
         _ => 0,
     }
 }
@@ -458,7 +443,8 @@ pub(super) fn extract_pass1(
             };
             let skel = normalize_mod_skeleton(&cleaned);
             if !skel.is_empty() {
-                let (is_p, is_s, pob_max) = model.lookup_mod_meta(slot_g, &skel).unwrap_or((0, 0, 0.0));
+                let (is_p, is_s, pob_max) =
+                    model.lookup_mod_meta(slot_g, &skel).unwrap_or((0, 0, 0.0));
                 let pob_ratio = if pob_max > 0.0 {
                     (num_v / (pob_max as f64)).min(2.0)
                 } else {
@@ -904,7 +890,11 @@ pub(super) fn extract_pass1(
         0.0
     };
 
-    let es = if raw.prop_es > 0.0 { raw.prop_es } else { mod_es };
+    let es = if raw.prop_es > 0.0 {
+        raw.prop_es
+    } else {
+        mod_es
+    };
     let spirit = if raw.prop_spirit > 0.0 {
         raw.prop_spirit
     } else {

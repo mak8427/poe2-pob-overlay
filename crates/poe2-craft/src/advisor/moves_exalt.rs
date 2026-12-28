@@ -248,11 +248,8 @@ pub(super) fn evaluate_rare_exalts(
                             let (c_prob, c_ev, _) =
                                 single_roll_stats_mixed_slots(&cat_filtered, &allowed_slots);
                             if c_prob.mid > single_prob.mid + 0.02 {
-                                let mut c_mats: [(&str, u32); 3] = [
-                                    (orb_mat, 1),
-                                    ("Omen of Catalysing Exaltation", 1),
-                                    ("", 0),
-                                ];
+                                let mut c_mats: [(&str, u32); 3] =
+                                    [(orb_mat, 1), ("Omen of Catalysing Exaltation", 1), ("", 0)];
                                 let mut c_len = 2usize;
                                 let c_label = match side {
                                     None => format!("{orb_label} + Catalysing Exaltation"),

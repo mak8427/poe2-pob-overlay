@@ -270,7 +270,9 @@ pub(crate) fn price_canon_material_ex(
 /// Looks up a currency/omen/essence/bone price in Exalts from live `EconomySnapshot`,
 /// falling back cleanly to realistic PoE 2 1.0 priors when offline.
 pub fn price_material_ex(display_name: &str, economy: Option<&EconomySnapshot>) -> (f64, bool) {
-    with_canon_currency_name(display_name, |canon| price_canon_material_ex(canon, economy))
+    with_canon_currency_name(display_name, |canon| {
+        price_canon_material_ex(canon, economy)
+    })
 }
 
 fn currency_rate_alias(canon: &str) -> Option<&'static str> {

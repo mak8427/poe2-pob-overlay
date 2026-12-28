@@ -6,12 +6,9 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use super::format::{BeLayerOff, TabMTrunkOff, V4Backend, V4ModelKind, read_f32, read_u16};
-use super::v4_cdf::{
-    accumulate_laplace_cdf, interp_edges_cdf_to_grid, survival_pava_to_grid_cdf,
-};
+use super::v4_cdf::{accumulate_laplace_cdf, interp_edges_cdf_to_grid, survival_pava_to_grid_cdf};
 use super::{
-    MAX_V4_BINS, MAX_V4_EXP, MAX_V4_GRID, MAX_V4_H, MAX_V4_K, MAX_V4_THRESH, N_GBDT_V4,
-    Poe2M3Model,
+    MAX_V4_BINS, MAX_V4_EXP, MAX_V4_GRID, MAX_V4_H, MAX_V4_K, MAX_V4_THRESH, N_GBDT_V4, Poe2M3Model,
 };
 
 #[cold]
@@ -124,18 +121,22 @@ unsafe fn eval_be_layer8_f16_avx2(
             // SAFETY: AVX2/FMA/F16C enabled by caller; `i < d_in <= xr.len()` and `off + 2 <= stride`.
             unsafe {
                 let xv = _mm256_loadu_ps(xr[i].as_ptr());
-                let w0 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
-                    u16::from_le_bytes([r0[off], r0[off + 1]]) as i32,
-                )));
-                let w1 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
-                    u16::from_le_bytes([r1[off], r1[off + 1]]) as i32,
-                )));
-                let w2 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
-                    u16::from_le_bytes([r2[off], r2[off + 1]]) as i32,
-                )));
-                let w3 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
-                    u16::from_le_bytes([r3[off], r3[off + 1]]) as i32,
-                )));
+                let w0 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(u16::from_le_bytes([
+                    r0[off],
+                    r0[off + 1],
+                ]) as i32)));
+                let w1 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(u16::from_le_bytes([
+                    r1[off],
+                    r1[off + 1],
+                ]) as i32)));
+                let w2 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(u16::from_le_bytes([
+                    r2[off],
+                    r2[off + 1],
+                ]) as i32)));
+                let w3 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(u16::from_le_bytes([
+                    r3[off],
+                    r3[off + 1],
+                ]) as i32)));
                 a0 = _mm256_fmadd_ps(_mm256_set1_ps(w0), xv, a0);
                 a1 = _mm256_fmadd_ps(_mm256_set1_ps(w1), xv, a1);
                 a2 = _mm256_fmadd_ps(_mm256_set1_ps(w2), xv, a2);
@@ -202,9 +203,10 @@ unsafe fn eval_be_layer8_f16_avx2(
             let off = i * 2;
             // SAFETY: AVX2/FMA/F16C enabled by caller; `i < d_in <= xr.len()` and `off + 2 <= stride`.
             unsafe {
-                let w = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
-                    u16::from_le_bytes([row[off], row[off + 1]]) as i32,
-                )));
+                let w = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(u16::from_le_bytes([
+                    row[off],
+                    row[off + 1],
+                ]) as i32)));
                 acc = _mm256_fmadd_ps(_mm256_set1_ps(w), _mm256_loadu_ps(xr[i].as_ptr()), acc);
             }
             i += 1;
@@ -444,7 +446,11 @@ impl Poe2M3Model {
                 0.0
             };
             let z = (xi - mu) * inv;
-            let v = if z.is_finite() { z.clamp(-8.0, 8.0) } else { 0.0 };
+            let v = if z.is_finite() {
+                z.clamp(-8.0, 8.0)
+            } else {
+                0.0
+            };
             buf[i][..k_ens].fill(v);
         }
         let emb_row = trunk.cat_emb_off + cid * trunk.cat_dim * 2;
@@ -455,7 +461,12 @@ impl Poe2M3Model {
         }
 
         // fc1 -> ln1 -> SiLU (reads `buf[..d_in0]`, writes `h[..h1]`; `buf` is now free!)
-        self.eval_be_layer8(trunk.fc1, &buf[..d_in0], &mut xr[..d_in0], &mut h[..trunk.h1]);
+        self.eval_be_layer8(
+            trunk.fc1,
+            &buf[..d_in0],
+            &mut xr[..d_in0],
+            &mut h[..trunk.h1],
+        );
         self.layernorm_silu8(h, trunk.h1, k_ens, trunk.ln1w_off, trunk.ln1b_off);
 
         // residual: h += 0.5 * silu(res_ln(res_fc(h))) (reuses `buf[..h1]` as res_buf)
@@ -625,7 +636,11 @@ impl Poe2M3Model {
                     0.0
                 };
                 let z = (xi - mu) * inv;
-                let v = if z.is_finite() { z.clamp(-8.0, 8.0) } else { 0.0 };
+                let v = if z.is_finite() {
+                    z.clamp(-8.0, 8.0)
+                } else {
+                    0.0
+                };
                 buf[i][..k_ens].fill(v);
             }
             let emb_row = trunk.cat_emb_off + cid * trunk.cat_dim * 2;
@@ -634,7 +649,12 @@ impl Poe2M3Model {
                 let v = if v.is_finite() { v } else { 0.0 };
                 buf[d_num + c][..k_ens].fill(v);
             }
-            self.eval_be_layer_wide(trunk.fc1, &buf[..d_in0], &mut xr[..d_in0], &mut h[..trunk.h1]);
+            self.eval_be_layer_wide(
+                trunk.fc1,
+                &buf[..d_in0],
+                &mut xr[..d_in0],
+                &mut h[..trunk.h1],
+            );
             self.layernorm_silu_wide(h, trunk.h1, k_ens, trunk.ln1w_off, trunk.ln1b_off);
             self.eval_be_layer_wide(
                 trunk.res_fc,
@@ -673,7 +693,16 @@ impl Poe2M3Model {
                 coral_w,
                 coral_b_off,
             } => {
-                run_trunk(*d_num, *k_ens, *mu_off, *inv_sd_off, *trunk, &mut h, &mut buf, &mut xr);
+                run_trunk(
+                    *d_num,
+                    *k_ens,
+                    *mu_off,
+                    *inv_sd_off,
+                    *trunk,
+                    &mut h,
+                    &mut buf,
+                    &mut xr,
+                );
                 let mut hl_log = vec![[0.0f32; MAX_V4_K]; *n_hl];
                 self.eval_be_layer_wide(
                     *hl_head,
@@ -708,7 +737,12 @@ impl Poe2M3Model {
                 interp_edges_cdf_to_grid(&edges[..=*n_hl], &p_hl[..*n_hl], &v4.grid, &mut hl_cdf);
 
                 let mut cw_out = [[0.0f32; MAX_V4_K]; 1];
-                self.eval_be_layer_wide(*coral_w, &buf[..trunk.h2], &mut xr[..trunk.h2], &mut cw_out);
+                self.eval_be_layer_wide(
+                    *coral_w,
+                    &buf[..trunk.h2],
+                    &mut xr[..trunk.h2],
+                    &mut cw_out,
+                );
                 let mut surv = [0.0f64; MAX_V4_THRESH];
                 for (c, s_slot) in surv.iter_mut().enumerate().take(*n_coral) {
                     let mut acc = 0.0f64;
@@ -751,7 +785,16 @@ impl Poe2M3Model {
                 exp_b,
                 exp_b_bias_off,
             } => {
-                run_trunk(*d_num, *k_ens, *mu_off, *inv_sd_off, *trunk, &mut h, &mut buf, &mut xr);
+                run_trunk(
+                    *d_num,
+                    *k_ens,
+                    *mu_off,
+                    *inv_sd_off,
+                    *trunk,
+                    &mut h,
+                    &mut buf,
+                    &mut xr,
+                );
                 let mut g_log = vec![[0.0f32; MAX_V4_K]; *n_exp];
                 let mut mu_d = vec![[0.0f32; MAX_V4_K]; *n_exp];
                 let mut b_raw = vec![[0.0f32; MAX_V4_K]; *n_exp];
@@ -783,9 +826,10 @@ impl Poe2M3Model {
                             continue;
                         }
                         let off_ke = (k * *n_exp + e) * 4;
-                        let mu_e = (read_f32(b, *anchors_off + off_ke) as f64) + (mu_d[e][k] as f64);
-                        let rb = (b_raw[e][k] as f64)
-                            + (read_f32(b, *exp_b_bias_off + off_ke) as f64);
+                        let mu_e =
+                            (read_f32(b, *anchors_off + off_ke) as f64) + (mu_d[e][k] as f64);
+                        let rb =
+                            (b_raw[e][k] as f64) + (read_f32(b, *exp_b_bias_off + off_ke) as f64);
                         let sp = if rb > 20.0 {
                             rb
                         } else {
@@ -795,7 +839,16 @@ impl Poe2M3Model {
                         if !mu_e.is_finite() || !inv_be.is_finite() {
                             continue;
                         }
-                        accumulate_laplace_cdf(&v4.grid, g_lo, dg, inv_dg, mu_e, inv_be, w_ke, &mut cdf_acc);
+                        accumulate_laplace_cdf(
+                            &v4.grid,
+                            g_lo,
+                            dg,
+                            inv_dg,
+                            mu_e,
+                            inv_be,
+                            w_ke,
+                            &mut cdf_acc,
+                        );
                     }
                 }
                 for g in 0..n_grid {

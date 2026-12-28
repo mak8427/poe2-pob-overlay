@@ -456,7 +456,8 @@ pub(super) fn parse_maxroll_planner_json(
             if let Some(variants) = pv.get("variants").and_then(|v| v.as_array())
                 && let Some(active_var) = variants.get(active_idx).or_else(|| variants.first())
             {
-                let (active_nodes, had_explicit_nodes) = extract_maxroll_variant_passives(active_var);
+                let (active_nodes, had_explicit_nodes) =
+                    extract_maxroll_variant_passives(active_var);
                 if !had_explicit_nodes && variants.len() > 1 && active_nodes.len() < 60 {
                     // Some Maxroll Endgame profiles leave an unfinished secondary variant active
                     // (e.g. 41 nodes vs a complete 150-node variant); prefer the complete tree.
@@ -578,10 +579,16 @@ pub(super) fn parse_maxroll_planner_json(
                             push_unique_affix(&mut item_affixes, "Spirit");
                         }
                         if norm_slot == "Weapon 1" || norm_slot == "Weapon 2" {
-                            if prop_positive(props, &["physical_dps", "phys_dps", "physDps", "physical_damage"]) {
+                            if prop_positive(
+                                props,
+                                &["physical_dps", "phys_dps", "physDps", "physical_damage"],
+                            ) {
                                 push_unique_affix(&mut item_affixes, "Physical Damage");
                             }
-                            if prop_positive(props, &["elemental_dps", "ele_dps", "eleDps", "elemental_damage"]) {
+                            if prop_positive(
+                                props,
+                                &["elemental_dps", "ele_dps", "eleDps", "elemental_damage"],
+                            ) {
                                 push_unique_affix(&mut item_affixes, "Elemental Damage");
                             }
                         }

@@ -200,8 +200,9 @@ pub(super) fn apply_mod_to_v3_extract(
                 }
             } else if is_weapon {
                 if low.starts_with("adds ") && low.contains("physical damage") {
-                    ext.phys_avg +=
-                        parse_range_avg(&line) * (1.0 + existing_local_phys_pct / 100.0) * qual_mult;
+                    ext.phys_avg += parse_range_avg(&line)
+                        * (1.0 + existing_local_phys_pct / 100.0)
+                        * qual_mult;
                 } else if low.starts_with("adds ")
                     && (low.contains("fire damage")
                         || low.contains("cold damage")
@@ -234,9 +235,7 @@ pub(super) fn apply_mod_to_v3_extract(
                             / (1.0 + existing_local_crit_pct / 100.0);
                         ext.crit_base *= ratio;
                         existing_local_crit_pct += v;
-                    } else if is_sceptre
-                        && low.contains("to spirit")
-                        && !low.contains("increased")
+                    } else if is_sceptre && low.contains("to spirit") && !low.contains("increased")
                     {
                         ext.prop_spirit += v * (1.0 + existing_local_spirit_pct / 100.0);
                     } else if is_sceptre && line_matches_local_pct(&low, LocalPctKind::Spirit) {
@@ -376,7 +375,10 @@ pub(super) fn normalize_mod_for_match(raw: &str) -> String {
     clean_mod_multiline(&clean_mod_line(raw)).to_ascii_lowercase()
 }
 
-pub(super) fn remove_mod_from_v3_extract(base_ext: &V3RawExtract, rem: &ResolvedCraftMod) -> V3RawExtract {
+pub(super) fn remove_mod_from_v3_extract(
+    base_ext: &V3RawExtract,
+    rem: &ResolvedCraftMod,
+) -> V3RawExtract {
     let mut ext = base_ext.clone();
     let targets: Vec<String> = rem
         .line
@@ -556,8 +558,7 @@ pub(super) fn remove_mod_from_v3_extract(base_ext: &V3RawExtract, rem: &Resolved
                 && v > 0.0
             {
                 if low.contains("to armour") && !low.contains("increased") {
-                    ext.armour =
-                        (ext.armour - v * (1.0 + cur_ar_pct / 100.0) * qual_mult).max(0.0);
+                    ext.armour = (ext.armour - v * (1.0 + cur_ar_pct / 100.0) * qual_mult).max(0.0);
                 } else if low.contains("to evasion") && !low.contains("increased") {
                     ext.evasion =
                         (ext.evasion - v * (1.0 + cur_ev_pct / 100.0) * qual_mult).max(0.0);
@@ -575,7 +576,7 @@ pub(super) fn remove_mod_from_v3_extract(base_ext: &V3RawExtract, rem: &Resolved
             if low.starts_with("adds ") && low.contains("physical damage") {
                 ext.phys_avg = (ext.phys_avg
                     - parse_range_avg(line) * (1.0 + cur_phys_pct / 100.0) * qual_mult)
-                .max(0.0);
+                    .max(0.0);
             } else if low.starts_with("adds ")
                 && (low.contains("fire damage")
                     || low.contains("cold damage")
@@ -592,10 +593,7 @@ pub(super) fn remove_mod_from_v3_extract(base_ext: &V3RawExtract, rem: &Resolved
                     && !low.contains("for spells")
                 {
                     ext.crit_base = (ext.crit_base - v).max(0.0);
-                } else if is_sceptre
-                    && low.contains("to spirit")
-                    && !low.contains("increased")
-                {
+                } else if is_sceptre && low.contains("to spirit") && !low.contains("increased") {
                     ext.prop_spirit =
                         (ext.prop_spirit - v * (1.0 + cur_spirit_pct / 100.0)).max(0.0);
                 }
@@ -605,4 +603,3 @@ pub(super) fn remove_mod_from_v3_extract(base_ext: &V3RawExtract, rem: &Resolved
 
     ext
 }
-

@@ -21,10 +21,10 @@ pub use query::{
     build_trade_query, build_trade_query_web_url, build_trade_web_url,
 };
 pub use rate_limit::TradeRateLimiter;
+pub use stats_index::{TradeStatsIndex, load_cached_trade_stats, normalize_mod_template};
 pub(crate) use stats_index::{
     load_cached_trade_stats_with_age, trade_stats_cache_age, validate_live_trade_target,
 };
-pub use stats_index::{TradeStatsIndex, load_cached_trade_stats, normalize_mod_template};
 
 pub(crate) const STATS_CACHE_TTL_SECS: u64 = 24 * 3600;
 
@@ -40,13 +40,22 @@ const TRADE_WEB_BASE: &str = "https://www.pathofexile.com/trade2/search/poe2";
 #[derive(Debug)]
 pub enum TradeApiError {
     Cancelled,
-    RateLimited { retry_after_secs: u64 },
-    UnsupportedTarget { label: String },
+    RateLimited {
+        retry_after_secs: u64,
+    },
+    UnsupportedTarget {
+        label: String,
+    },
     MissingTargetIdentity,
     Transport(std::io::Error),
-    CurlFailed { stderr: String },
+    CurlFailed {
+        stderr: String,
+    },
     MalformedHttpResponse(&'static str),
-    HttpStatus { status: u16, message: Option<String> },
+    HttpStatus {
+        status: u16,
+        message: Option<String>,
+    },
     Json(serde_json::Error),
     InvalidQueryId,
 }

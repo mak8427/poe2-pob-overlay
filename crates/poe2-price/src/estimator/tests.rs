@@ -1,4 +1,3 @@
-use super::*;
 use super::features::N_NONLINEAR_FEATS;
 use super::market_filter::WeightedInlier;
 use super::metric_model::METRIC_KNN_MODEL_JSON;
@@ -6,6 +5,7 @@ use super::robust_stats::{
     build_price_histogram_inliers, compute_sellability_metrics, robust_half_mads_scratch,
     two_step_core_theil_sen_slope_scratch,
 };
+use super::*;
 use poe2_core::item_text::{clean_mod_line, parse_item_header_slices};
 use serde_json::json;
 
@@ -72,7 +72,14 @@ fn bot_swarm_dedup_and_outlier_keeps_price_in_real_band() {
     let mut listings = Vec::new();
     // 1 bot account spamming 10 listings at 1 Ex
     for _ in 0..10 {
-        listings.push(mk_listing(1.0, "bot_account_1", false, false, 0.2, target.clone()));
+        listings.push(mk_listing(
+            1.0,
+            "bot_account_1",
+            false,
+            false,
+            0.2,
+            target.clone(),
+        ));
     }
     // 8 real players listing at 40-60 Ex
     for (i, &p) in [40.0, 44.0, 47.0, 50.0, 52.0, 55.0, 57.0, 60.0]
@@ -112,9 +119,30 @@ fn stale_afk_lowball_cartel_is_flagged_and_filtered() {
     let target = sample_boots(30.0, 95.0, 80.0, 140.0);
     let mut listings = Vec::new();
     // 3 distinct cartel accounts (25% of 12) posting stale/AFK lowballs at 15-20 Ex
-    listings.push(mk_listing(15.0, "fixer_1", false, true, 0.5, target.clone()));
-    listings.push(mk_listing(18.0, "fixer_2", false, false, 4.0, target.clone()));
-    listings.push(mk_listing(20.0, "fixer_3", false, true, 6.0, target.clone()));
+    listings.push(mk_listing(
+        15.0,
+        "fixer_1",
+        false,
+        true,
+        0.5,
+        target.clone(),
+    ));
+    listings.push(mk_listing(
+        18.0,
+        "fixer_2",
+        false,
+        false,
+        4.0,
+        target.clone(),
+    ));
+    listings.push(mk_listing(
+        20.0,
+        "fixer_3",
+        false,
+        true,
+        6.0,
+        target.clone(),
+    ));
     // 9 legitimate listings at 80-110 Ex (mix of instant & online in-person)
     for (i, &p) in [80.0, 85.0, 90.0, 92.0, 95.0, 98.0, 102.0, 105.0, 110.0]
         .iter()
@@ -139,8 +167,17 @@ fn stale_afk_lowball_cartel_is_flagged_and_filtered() {
     assert!(out.ok);
     assert_eq!(out.comp_count, 9);
     assert_eq!(out.filtered_outliers, 3);
-    assert!(out.fixer_warning.as_deref().unwrap_or("").contains("price-fixer"));
-    assert!((85.0..=105.0).contains(&out.fair_ex), "fair_ex={}", out.fair_ex);
+    assert!(
+        out.fixer_warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("price-fixer")
+    );
+    assert!(
+        (85.0..=105.0).contains(&out.fair_ex),
+        "fair_ex={}",
+        out.fair_ex
+    );
     let rejected_fixers = out
         .comps
         .iter()
@@ -157,11 +194,28 @@ fn stale_afk_lowball_cartel_is_flagged_and_filtered() {
 fn troll_upper_outlier_is_rejected() {
     let target = sample_boots(30.0, 85.0, 70.0, 100.0);
     let mut listings = Vec::new();
-    for (i, &p) in [45.0, 48.0, 50.0, 52.0, 55.0, 58.0, 60.0].iter().enumerate() {
-        listings.push(mk_listing(p, &format!("p_{i}"), true, false, 1.0, target.clone()));
+    for (i, &p) in [45.0, 48.0, 50.0, 52.0, 55.0, 58.0, 60.0]
+        .iter()
+        .enumerate()
+    {
+        listings.push(mk_listing(
+            p,
+            &format!("p_{i}"),
+            true,
+            false,
+            1.0,
+            target.clone(),
+        ));
     }
     // Troll listing at 999 Divines (99,900 Ex)
-    listings.push(mk_listing(99_900.0, "troll_1", true, false, 1.0, target.clone()));
+    listings.push(mk_listing(
+        99_900.0,
+        "troll_1",
+        true,
+        false,
+        1.0,
+        target.clone(),
+    ));
 
     let out = estimate_market_price(
         &target,
@@ -172,7 +226,11 @@ fn troll_upper_outlier_is_rejected() {
     assert!(out.ok);
     assert_eq!(out.comp_count, 7);
     assert_eq!(out.filtered_outliers, 1);
-    assert!(out.fair_ex < 65.0 && out.patient_ex < 70.0, "fair={}", out.fair_ex);
+    assert!(
+        out.fair_ex < 65.0 && out.patient_ex < 70.0,
+        "fair={}",
+        out.fair_ex
+    );
 }
 
 #[test]
@@ -356,16 +414,28 @@ fn sellability_model_distinguishes_liquid_1ex_from_stale_dominated_floor_and_sta
         80,
     )
     .expect("fresh sellability");
-    assert!(s_fresh.sell_prob_24h > 0.90, "fresh 1Ex should sell fast: {:?}", s_fresh);
+    assert!(
+        s_fresh.sell_prob_24h > 0.90,
+        "fresh 1Ex should sell fast: {:?}",
+        s_fresh
+    );
     assert!(!s_fresh.below_trade_friction);
     assert!((s_fresh.clear_price_ex - 1.0).abs() < 0.05);
 
     // 2. Saturated stale 1 Ex dump floor (Hale Studded Boots: 8d-12d unsold, 80% stronger
     //    comps at 1 Ex, 10,000 total matches) -> naturally unsellable below 1 Ex trade friction!
     let in_dead: Vec<_> = (0..20)
-        .map(|i| mk_inlier(1.0, if i < 16 { 0.85 } else { 0.15 }, if i < 16 { 0.5 } else { 0.0 }))
+        .map(|i| {
+            mk_inlier(
+                1.0,
+                if i < 16 { 0.85 } else { 0.15 },
+                if i < 16 { 0.5 } else { 0.0 },
+            )
+        })
         .collect();
-    let co_dead: Vec<_> = (0..20).map(|i| mk_comp(1.0, if i < 5 { 48.0 } else { 240.0 })).collect();
+    let co_dead: Vec<_> = (0..20)
+        .map(|i| mk_comp(1.0, if i < 5 { 48.0 } else { 240.0 }))
+        .collect();
     let s_dead = compute_sellability_metrics(
         &in_dead,
         &co_dead,
@@ -378,9 +448,17 @@ fn sellability_model_distinguishes_liquid_1ex_from_stale_dominated_floor_and_sta
         10_000,
     )
     .expect("dead floor sellability");
-    assert!(s_dead.sell_prob_24h < 0.05, "dominated 10d floor should have tiny 24h odds: {:?}", s_dead);
+    assert!(
+        s_dead.sell_prob_24h < 0.05,
+        "dominated 10d floor should have tiny 24h odds: {:?}",
+        s_dead
+    );
     assert!(s_dead.dominating_share >= 0.75);
-    assert!(s_dead.clear_price_ex < 0.60, "clearing price should fall well below 1 Ex: {:?}", s_dead);
+    assert!(
+        s_dead.clear_price_ex < 0.60,
+        "clearing price should fall well below 1 Ex: {:?}",
+        s_dead
+    );
     assert!(s_dead.below_trade_friction);
 
     // 3. Stale 20 Ex mid-tier item (7d unsold) -> actionable fast-clear steal price, NOT vendor!
@@ -398,7 +476,11 @@ fn sellability_model_distinguishes_liquid_1ex_from_stale_dominated_floor_and_sta
         120,
     )
     .expect("stale mid sellability");
-    assert!(s_mid.sell_prob_24h < 0.15, "7d stale 20Ex should be slow: {:?}", s_mid);
+    assert!(
+        s_mid.sell_prob_24h < 0.15,
+        "7d stale 20Ex should be slow: {:?}",
+        s_mid
+    );
     assert!(
         s_mid.clear_price_ex > 6.0 && s_mid.clear_price_ex < 15.0,
         "stale 20Ex should have a real steal price: {:?}",
@@ -645,7 +727,14 @@ fn adversarial_attacks_a_b_c_d_are_crushed() {
             let f = sample_boots(ms, life, res, es);
             let h_c = cm.score(&f.nonlinear_features());
             let p = (h_c + eps).clamp(0.5, 10.0).exp().max(20.0);
-            mk_listing(p, &format!("clean_{i}"), i % 3 != 0, false, 1.0 + (i as f64) * 0.2, f)
+            mk_listing(
+                p,
+                &format!("clean_{i}"),
+                i % 3 != 0,
+                false,
+                1.0 + (i as f64) * 0.2,
+                f,
+            )
         })
         .collect();
     // Verify clean pool's learned residual spread beats quality-score spread (stays in learned kNN!)
@@ -771,7 +860,14 @@ fn uniform_2x_live_market_inflation_tracks_at_least_70_percent() {
 
     // Cross-league Divine-rate normalization check:
     // 1) Stale AFK non-instant single comp (lam=0.0) scales cleanly 4x with divine_ex
-    let single_stale = vec![mk_listing(100.0, "only_stale", false, true, 12.0, target.clone())];
+    let single_stale = vec![mk_listing(
+        100.0,
+        "only_stale",
+        false,
+        true,
+        12.0,
+        target.clone(),
+    )];
     let rates_early = CurrencyRates {
         divine_ex: 75.0,
         chaos_ex: 3.0,
@@ -790,7 +886,14 @@ fn uniform_2x_live_market_inflation_tracks_at_least_70_percent() {
     );
 
     // 2) Fresh Instant single comp blends lam=0.60 toward the live listing (doesn't discard it!)
-    let single_fresh_hi = vec![mk_listing(500.0, "only_inst", true, false, 0.5, target.clone())];
+    let single_fresh_hi = vec![mk_listing(
+        500.0,
+        "only_inst",
+        true,
+        false,
+        0.5,
+        target.clone(),
+    )];
     let est_fresh = estimate_market_price(&target, &single_fresh_hi, &rates_early, &params);
     assert!(
         est_fresh.fair_ex > est_early_stale.fair_ex * 1.5,
@@ -807,9 +910,23 @@ fn stage1_in_person_bait_is_never_promoted_to_instant() {
     // Manipulator posts 9 fake In-Person bait listings at 5 Ex + 1 real Instant Buyout at 100 Ex.
     // Stage 1 MUST pick the 100 Ex Instant Buyout as their representative, NEVER 5 Ex marked instant!
     for _ in 0..9 {
-        listings.push(mk_listing(5.0, "hybrid_fixer", false, false, 3.0, target.clone()));
+        listings.push(mk_listing(
+            5.0,
+            "hybrid_fixer",
+            false,
+            false,
+            3.0,
+            target.clone(),
+        ));
     }
-    listings.push(mk_listing(100.0, "hybrid_fixer", true, false, 1.0, target.clone()));
+    listings.push(mk_listing(
+        100.0,
+        "hybrid_fixer",
+        true,
+        false,
+        1.0,
+        target.clone(),
+    ));
     for i in 0..6 {
         listings.push(mk_listing(
             95.0 + (i as f64) * 3.0,
@@ -839,7 +956,11 @@ fn stage1_in_person_bait_is_never_promoted_to_instant() {
         "bait price {} must never be promoted to instant",
         rep.price_ex
     );
-    assert!((85.0..=115.0).contains(&out.fair_ex), "fair={}", out.fair_ex);
+    assert!(
+        (85.0..=115.0).contains(&out.fair_ex),
+        "fair={}",
+        out.fair_ex
+    );
 }
 
 #[test]
@@ -851,7 +972,14 @@ fn stage4_pigeonhole_cap_preserves_weights_for_n_4_to_7() {
         let mut listings = Vec::with_capacity(n);
         // 1 fresh Instant Buyout at 175 Ex (comfortably inside Stage 3 Half-MAD inlier band)
         // + (n-1) stale AFK In-Person listings at 222..232 Ex
-        listings.push(mk_listing(175.0, "inst_0", true, false, 0.2, target.clone()));
+        listings.push(mk_listing(
+            175.0,
+            "inst_0",
+            true,
+            false,
+            0.2,
+            target.clone(),
+        ));
         for i in 1..n {
             listings.push(mk_listing(
                 220.0 + (i as f64) * 2.0,
@@ -909,7 +1037,10 @@ Item Level: 82
     let est1 = estimate_market_price(
         &target,
         &one_comp,
-        &CurrencyRates { divine_ex: 297.1, chaos_ex: 10.8 },
+        &CurrencyRates {
+            divine_ex: 297.1,
+            chaos_ex: 10.8,
+        },
         &EstimatorParams::default(),
     );
     assert!(est1.ok);
@@ -927,7 +1058,10 @@ Item Level: 82
     let est3 = estimate_market_price(
         &target,
         &three_comps,
-        &CurrencyRates { divine_ex: 297.1, chaos_ex: 10.8 },
+        &CurrencyRates {
+            divine_ex: 297.1,
+            chaos_ex: 10.8,
+        },
         &EstimatorParams::default(),
     );
     assert!(est3.ok);
@@ -972,9 +1106,20 @@ Allies in your Presence have +30% to Fire Resistance
     assert!((f.es - 42.0).abs() < 1e-6, "amulet flat es={}", f.es);
     assert!((f.attack_cast_speed - 12.0).abs() < 1e-6);
     assert!((f.crit - 45.0).abs() < 1e-6);
-    assert!((f.total_ele_res - 18.0).abs() < 1e-6, "ele_res={}", f.total_ele_res);
-    assert!((f.chaos_res - 18.0).abs() < 1e-6, "chaos_res={}", f.chaos_res);
-    assert!((f.move_speed - 0.0).abs() < 1e-6, "minion MS must be ignored");
+    assert!(
+        (f.total_ele_res - 18.0).abs() < 1e-6,
+        "ele_res={}",
+        f.total_ele_res
+    );
+    assert!(
+        (f.chaos_res - 18.0).abs() < 1e-6,
+        "chaos_res={}",
+        f.chaos_res
+    );
+    assert!(
+        (f.move_speed - 0.0).abs() < 1e-6,
+        "minion MS must be ignored"
+    );
     assert!((f.life - 0.0).abs() < 1e-6, "downside life clamped to 0");
 
     // NaN age_hours must never poison estimate_market_price
@@ -1013,10 +1158,26 @@ fn poe2_bracket_markup_in_trade_json_extracts_all_stats() {
     let f = ItemFeatures::from_trade_json(&trade_item, "weapon.onemace");
     assert!((f.pdps - 240.0).abs() < 1e-6, "pdps={}", f.pdps);
     assert!((f.edps - 90.0).abs() < 1e-6, "edps={}", f.edps);
-    assert!((f.plus_skills - 3.0).abs() < 1e-6, "skills={}", f.plus_skills);
-    assert!((f.total_ele_res - 36.0).abs() < 1e-6, "res={}", f.total_ele_res);
-    assert!((f.total_attrs - 28.0).abs() < 1e-6, "attrs={}", f.total_attrs);
-    assert!((f.rarity_pct - 18.0).abs() < 1e-6, "rarity={}", f.rarity_pct);
+    assert!(
+        (f.plus_skills - 3.0).abs() < 1e-6,
+        "skills={}",
+        f.plus_skills
+    );
+    assert!(
+        (f.total_ele_res - 36.0).abs() < 1e-6,
+        "res={}",
+        f.total_ele_res
+    );
+    assert!(
+        (f.total_attrs - 28.0).abs() < 1e-6,
+        "attrs={}",
+        f.total_attrs
+    );
+    assert!(
+        (f.rarity_pct - 18.0).abs() < 1e-6,
+        "rarity={}",
+        f.rarity_pct
+    );
 }
 
 #[test]
@@ -1092,8 +1253,15 @@ Bonded: +40 to maximum Life
 Twice Corrupted
 ";
     let f_clip = ItemFeatures::from_clipboard(bonded_clip);
-    assert!((f_clip.life - 90.0).abs() < 1e-6, "Bonded life must be skipped, got {}", f_clip.life);
-    assert_eq!(f_clip.open_affixes, 5.0, "Bonded & Grants Skill must not consume explicit affix count");
+    assert!(
+        (f_clip.life - 90.0).abs() < 1e-6,
+        "Bonded life must be skipped, got {}",
+        f_clip.life
+    );
+    assert_eq!(
+        f_clip.open_affixes, 5.0,
+        "Bonded & Grants Skill must not consume explicit affix count"
+    );
     assert!(f_clip.corrupted);
     assert!(!f_clip.mirrored && !f_clip.sanctified);
     assert!(f_clip.is_uncraftable());
@@ -1121,8 +1289,14 @@ Twice Corrupted
     let f_json = ItemFeatures::from_trade_json(&trade_double_corr, "armour.chest");
     assert!(f_json.corrupted, "doubleCorrupted must set corrupted=true");
     assert!(f_json.is_uncraftable());
-    assert_eq!(f_json.sockets, 2, "jewel sockets (type/attr/sColour) must be excluded");
-    assert!((f_json.life - 90.0).abs() < 1e-6, "Bonded life must be skipped in trade JSON");
+    assert_eq!(
+        f_json.sockets, 2,
+        "jewel sockets (type/attr/sColour) must be excluded"
+    );
+    assert!(
+        (f_json.life - 90.0).abs() < 1e-6,
+        "Bonded life must be skipped in trade JSON"
+    );
     assert_eq!(f_json.open_affixes, 5.0);
 
     // 3. Trade2 JSON duplicated/mirrored and sanctified parity with clipboard
@@ -1177,8 +1351,16 @@ Item Level: 81
 +80 to maximum Life
 ";
     let f_shield_clip = ItemFeatures::from_clipboard(shield_clip);
-    assert!((f_shield_clip.block - 27.0).abs() < 1e-6, "block={}", f_shield_clip.block);
-    assert!((f_shield_clip.evasion - 310.0).abs() < 1e-6, "ev={}", f_shield_clip.evasion);
+    assert!(
+        (f_shield_clip.block - 27.0).abs() < 1e-6,
+        "block={}",
+        f_shield_clip.block
+    );
+    assert!(
+        (f_shield_clip.evasion - 310.0).abs() < 1e-6,
+        "ev={}",
+        f_shield_clip.evasion
+    );
 
     let shield_json = json!({
         "baseType": "Expert Tower Shield",
@@ -1192,8 +1374,16 @@ Item Level: 81
         "explicitMods": ["+80 to maximum Life"]
     });
     let f_shield_json = ItemFeatures::from_trade_json(&shield_json, "armour.shield");
-    assert!((f_shield_json.block - 27.0).abs() < 1e-6, "json block={}", f_shield_json.block);
-    assert!((f_shield_json.evasion - 310.0).abs() < 1e-6, "json ev={}", f_shield_json.evasion);
+    assert!(
+        (f_shield_json.block - 27.0).abs() < 1e-6,
+        "json block={}",
+        f_shield_json.block
+    );
+    assert!(
+        (f_shield_json.evasion - 310.0).abs() < 1e-6,
+        "json ev={}",
+        f_shield_json.evasion
+    );
 
     // 2. Foil/Relic Unique (`frameType == 9`) maps to `is_unique = true`, `open_affixes = 0.0`
     let foil_unique = json!({
@@ -1204,7 +1394,10 @@ Item Level: 81
         "explicitMods": ["+50 to Strength"]
     });
     let f_foil = ItemFeatures::from_trade_json(&foil_unique, "accessory.belt");
-    assert!(f_foil.is_unique, "frameType=9 Foil/Relic Unique must set is_unique=true");
+    assert!(
+        f_foil.is_unique,
+        "frameType=9 Foil/Relic Unique must set is_unique=true"
+    );
     assert_eq!(f_foil.open_affixes, 0.0);
 
     // 3. Unique clipboard `Sockets: S S` section (zero digits!) must NOT be skipped as flavor text
@@ -1324,7 +1517,10 @@ Time bends to those who dare command it.
 fn clean_mod_line_handles_multibyte_utf8_without_panicking() {
     // Multi-byte UTF-8 where `s.len() - tag.len()` lands mid-character (e.g. inside `ü` for `(rune)`).
     assert_eq!(clean_mod_line("Erhöhte Rüstung"), "Erhöhte Rüstung");
-    assert_eq!(clean_mod_line("Erhöhte Rüstung (implicit)"), "Erhöhte Rüstung");
+    assert_eq!(
+        clean_mod_line("Erhöhte Rüstung (implicit)"),
+        "Erhöhte Rüstung"
+    );
     assert_eq!(clean_mod_line("Erhöhte Rüstung (RUNE)"), "Erhöhte Rüstung");
     assert_eq!(clean_mod_line("Übungss"), "Übungss");
     assert_eq!(
@@ -1524,10 +1720,7 @@ Corrupted
 Armour: 9999
 ";
     let f_note = ItemFeatures::from_clipboard(note_clip);
-    assert!(
-        !f_note.corrupted,
-        "Corrupted after Note: must be ignored"
-    );
+    assert!(!f_note.corrupted, "Corrupted after Note: must be ignored");
     assert!(
         (f_note.armour - 420.0).abs() < 1e-6,
         "Armour after Note: must not overwrite real Armour: {}",
@@ -1618,7 +1811,10 @@ Item Level: 82
 +40% to Cold Resistance
 +24% to Chaos Resistance";
     let f = ItemFeatures::from_clipboard(clip);
-    assert!(f.v3_pred.is_some(), "v3_pred must populate on valid PoE 2 clipboard");
+    assert!(
+        f.v3_pred.is_some(),
+        "v3_pred must populate on valid PoE 2 clipboard"
+    );
     let r1 = CurrencyRates {
         divine_ex: 200.0,
         chaos_ex: 10.0,
@@ -1672,7 +1868,16 @@ Item Level: 45
 11% increased Spell Damage";
     let junk_feat = ItemFeatures::from_clipboard(junk_clip);
     let junk_comps: Vec<MarketListing> = (0..8)
-        .map(|i| mk_listing(5.0, &format!("seller_{i}"), true, false, 1.0, junk_feat.clone()))
+        .map(|i| {
+            mk_listing(
+                5.0,
+                &format!("seller_{i}"),
+                true,
+                false,
+                1.0,
+                junk_feat.clone(),
+            )
+        })
         .collect();
     let tight = estimate_market_price(
         &target,
@@ -1730,7 +1935,9 @@ Adds 2 to 3 Fire damage to Attacks
 +1 to Level of all Melee Skills
 +12 to Dexterity";
     let target = ItemFeatures::from_clipboard(gloves_clip);
-    let comp_life_vals = [26, 28, 30, 33, 34, 37, 38, 44, 53, 76, 102, 125, 140, 29, 25, 30];
+    let comp_life_vals = [
+        26, 28, 30, 33, 34, 37, 38, 44, 53, 76, 102, 125, 140, 29, 25, 30,
+    ];
     let comps: Vec<MarketListing> = comp_life_vals
         .iter()
         .enumerate()
@@ -1899,7 +2106,16 @@ Item Level: 45
 11% increased Spell Damage";
     let junk_feat = ItemFeatures::from_clipboard(junk_clip);
     let mut mixed_comps: Vec<MarketListing> = (0..10)
-        .map(|i| mk_listing(5.0, &format!("junk_{i}"), false, false, 4.0, junk_feat.clone()))
+        .map(|i| {
+            mk_listing(
+                5.0,
+                &format!("junk_{i}"),
+                false,
+                false,
+                4.0,
+                junk_feat.clone(),
+            )
+        })
         .collect();
     for i in 0..2 {
         mixed_comps.push(mk_listing(
@@ -1951,7 +2167,16 @@ Item Level: 81
     // >50% stale/AFK cartel: 7 AFK stale fixers at 15 Ex + 3 fresh online real sellers at 120 Ex
     // (NO instant buyouts). Stage 2 must anchor on fresh subset `idx_b` (~120 Ex), NOT median of all (15 Ex)!
     let mut cartel: Vec<MarketListing> = (0..7)
-        .map(|i| mk_listing(15.0, &format!("afk_fixer_{i}"), false, true, 48.0, ring.clone()))
+        .map(|i| {
+            mk_listing(
+                15.0,
+                &format!("afk_fixer_{i}"),
+                false,
+                true,
+                48.0,
+                ring.clone(),
+            )
+        })
         .collect();
     for i in 0..3 {
         cartel.push(mk_listing(
@@ -2000,11 +2225,28 @@ Item Level: 30
     let t_gloves = ItemFeatures::from_clipboard(target_clip);
     let w_gloves = ItemFeatures::from_clipboard(weaker_clip);
     let mut flat_pool: Vec<MarketListing> = (0..8)
-        .map(|i| mk_listing(1.0, &format!("flat_{i}"), true, false, 6.0, t_gloves.clone()))
+        .map(|i| {
+            mk_listing(
+                1.0,
+                &format!("flat_{i}"),
+                true,
+                false,
+                6.0,
+                t_gloves.clone(),
+            )
+        })
         .collect();
     flat_pool.push(mk_listing(1.0, "weak_1ex", true, false, 6.0, w_gloves));
-    flat_pool.push(mk_listing(999.0 * 300.0, "troll_999div", false, false, 6.0, t_gloves.clone()));
-    let out_flat = estimate_market_price(&t_gloves, &flat_pool, &rates, &EstimatorParams::default());
+    flat_pool.push(mk_listing(
+        999.0 * 300.0,
+        "troll_999div",
+        false,
+        false,
+        6.0,
+        t_gloves.clone(),
+    ));
+    let out_flat =
+        estimate_market_price(&t_gloves, &flat_pool, &rates, &EstimatorParams::default());
     assert!(out_flat.ok);
     assert_eq!(
         out_flat.filtered_outliers, 1,
@@ -2040,7 +2282,16 @@ fn r05_05_06_09_p04_01_live_weight_mixed_v3_bom_and_light() {
     let mut unid_comp = light;
     unid_comp.unidentified = true;
     let comps: Vec<MarketListing> = (0..4)
-        .map(|i| mk_listing(10.0, &format!("u_{i}"), false, false, 12.0, unid_comp.clone()))
+        .map(|i| {
+            mk_listing(
+                10.0,
+                &format!("u_{i}"),
+                false,
+                false,
+                12.0,
+                unid_comp.clone(),
+            )
+        })
         .collect();
     let out = estimate_market_price(
         &full,
@@ -2307,7 +2558,8 @@ fn stale_dump_tab_monopolies_and_non_equipment_never_hijack_estimate() {
         mk_listing(350.0, "afk1", false, true, 336.0, low_target.clone()),
         mk_listing(350.0, "afk2", false, true, 336.0, low_target.clone()),
     ];
-    let est_afk = estimate_market_price(&low_target, &afk_dump, &rates, &EstimatorParams::default());
+    let est_afk =
+        estimate_market_price(&low_target, &afk_dump, &rates, &EstimatorParams::default());
     assert!(
         est_afk.fair_ex < 8.0,
         "2 stale 14d AFK 1-Div listings must not hijack 2 Ex prior, got {:.2} Ex",
@@ -2319,7 +2571,8 @@ fn stale_dump_tab_monopolies_and_non_equipment_never_hijack_estimate() {
         mk_listing(50.0, "inst1", true, false, 240.0, low_target.clone()),
         mk_listing(50.0, "inst2", true, false, 240.0, low_target.clone()),
     ];
-    let est_inst = estimate_market_price(&low_target, &inst_dump, &rates, &EstimatorParams::default());
+    let est_inst =
+        estimate_market_price(&low_target, &inst_dump, &rates, &EstimatorParams::default());
     assert!(
         est_inst.fair_ex < 8.0,
         "2 stale 10d Instant 50-Ex listings must not hijack 2 Ex prior, got {:.2} Ex",
@@ -2327,8 +2580,16 @@ fn stale_dump_tab_monopolies_and_non_equipment_never_hijack_estimate() {
     );
 
     // Attack 3: 1 stale 15-day Instant 2-Div (700 Ex) twink monopoly
-    let mono_dump = vec![mk_listing(700.0, "twink1", true, false, 360.0, low_target.clone())];
-    let est_mono = estimate_market_price(&low_target, &mono_dump, &rates, &EstimatorParams::default());
+    let mono_dump = vec![mk_listing(
+        700.0,
+        "twink1",
+        true,
+        false,
+        360.0,
+        low_target.clone(),
+    )];
+    let est_mono =
+        estimate_market_price(&low_target, &mono_dump, &rates, &EstimatorParams::default());
     assert!(
         est_mono.fair_ex < 8.0,
         "1 stale 15d 2-Div twink monopoly must not hijack 2 Ex prior, got {:.2} Ex",
@@ -2342,7 +2603,16 @@ fn stale_dump_tab_monopolies_and_non_equipment_never_hijack_estimate() {
         ..Default::default()
     };
     let ws_comps: Vec<MarketListing> = (0..4)
-        .map(|i| mk_listing(15.0 + i as f64, &format!("ws_{i}"), true, false, 1.0, ws_target.clone()))
+        .map(|i| {
+            mk_listing(
+                15.0 + i as f64,
+                &format!("ws_{i}"),
+                true,
+                false,
+                1.0,
+                ws_target.clone(),
+            )
+        })
         .collect();
     let est_ws = estimate_market_price(&ws_target, &ws_comps, &rates, &EstimatorParams::default());
     assert!(

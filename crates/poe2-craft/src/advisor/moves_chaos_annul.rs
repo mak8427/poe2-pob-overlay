@@ -324,8 +324,16 @@ pub(super) fn evaluate_plain_and_erasure_chaos(
 
         for (orb, orb_mat, orb_short) in [
             (CurrencyOrb::Chaos, "Chaos Orb", "Chaos Orb"),
-            (CurrencyOrb::GreaterChaos, "Greater Chaos Orb", "Greater Chaos"),
-            (CurrencyOrb::PerfectChaos, "Perfect Chaos Orb", "Perfect Chaos"),
+            (
+                CurrencyOrb::GreaterChaos,
+                "Greater Chaos Orb",
+                "Greater Chaos",
+            ),
+            (
+                CurrencyOrb::PerfectChaos,
+                "Perfect Chaos Orb",
+                "Perfect Chaos",
+            ),
         ] {
             let action = CraftAction::Chaos { orb, omens };
             if !validate_action(item, &action, *rules_cfg).legal {
@@ -443,15 +451,7 @@ pub(super) fn evaluate_plain_and_erasure_chaos(
                 ),
             };
             if let Some(rec) = build_recommendation_str(
-                label,
-                prob_est,
-                &mats,
-                net_val,
-                gain_note,
-                risk_note,
-                wallet,
-                economy,
-                div_rate,
+                label, prob_est, &mats, net_val, gain_note, risk_note, wallet, economy, div_rate,
             ) {
                 if erasure.is_some() {
                     recs.push(rec);

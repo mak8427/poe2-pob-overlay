@@ -181,12 +181,9 @@ impl PobEngine {
                     .rpc("decode_pob_code", json!({ "code": code }))
                     .map_err(PobError::from)
                     .and_then(|res| {
-                        let xml = res
-                            .get("xml")
-                            .and_then(|v| v.as_str())
-                            .ok_or_else(|| {
-                                PobError::Invalid("decode_pob_code returned no xml".to_string())
-                            })?;
+                        let xml = res.get("xml").and_then(|v| v.as_str()).ok_or_else(|| {
+                            PobError::Invalid("decode_pob_code returned no xml".to_string())
+                        })?;
                         let provider = provider_for_pob_source(&source_url);
                         parse_pob_xml_guide(xml, &source_url, provider).map_err(PobError::from)
                     });

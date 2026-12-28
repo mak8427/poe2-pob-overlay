@@ -741,7 +741,13 @@ pub(crate) fn validate_cdn_url(url: &str) -> Option<&'static str> {
     if !CDN_ALLOWED_HOSTS.contains(&host) || path.is_empty() {
         return None;
     }
-    let safe = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/' | b'%' | b'+' | b'=' | b',');
+    let safe = |b: u8| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'_' | b'.' | b'~' | b'/' | b'%' | b'+' | b'=' | b','
+            )
+    };
     if !path.bytes().all(safe) {
         return None;
     }
@@ -1019,12 +1025,7 @@ pub(crate) fn currency_orb_widget(
 }
 
 /// Updates an existing orb image for a new price (keeps its pixel size).
-pub(crate) fn set_currency_orb(
-    img: &Image,
-    ex: f64,
-    divine_ex_rate: f64,
-    cdn_warm: &CdnWarmState,
-) {
+pub(crate) fn set_currency_orb(img: &Image, ex: f64, divine_ex_rate: f64, cdn_warm: &CdnWarmState) {
     let key = currency_key_for(ex, divine_ex_rate);
     set_cdn_or_svg(img, key, svg_fallback_for(key), cdn_warm);
 }
@@ -1090,7 +1091,11 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), ASSETS.len());
         for (i, (name, _)) in ASSETS.iter().enumerate() {
-            assert_eq!(asset_index(name), Some(i), "asset_index mismatch for {name}");
+            assert_eq!(
+                asset_index(name),
+                Some(i),
+                "asset_index mismatch for {name}"
+            );
         }
         assert_eq!(asset_index("nope.svg"), None);
         for n in [
@@ -1230,7 +1235,10 @@ mod tests {
             ),
             Some("png")
         );
-        for url in crate::price::economy::KNOWN_CURRENCY_ICONS.iter().map(|(_, u)| *u) {
+        for url in crate::price::economy::KNOWN_CURRENCY_ICONS
+            .iter()
+            .map(|(_, u)| *u)
+        {
             assert_eq!(validate_cdn_url(url), Some("webp"), "{url}");
         }
         // Rejected: scheme, host spoofing, userinfo, ports, traversal, queries, other types.
@@ -1287,11 +1295,17 @@ mod tests {
         let mut webp = b"RIFF\x20\x00\x00\x00WEBPVP8 ".to_vec();
         webp.resize(64, 0);
         fs::write(dir.join("divine.webp"), &webp).expect("write");
-        assert_eq!(cached_icon_in(&dir, "Divine"), Some(dir.join("divine.webp")));
+        assert_eq!(
+            cached_icon_in(&dir, "Divine"),
+            Some(dir.join("divine.webp"))
+        );
         let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
         png.resize(64, 0);
         fs::write(dir.join("exalted.png"), &png).expect("write");
-        assert_eq!(cached_icon_in(&dir, "exalted"), Some(dir.join("exalted.png")));
+        assert_eq!(
+            cached_icon_in(&dir, "exalted"),
+            Some(dir.join("exalted.png"))
+        );
         // Keys are sanitized: no path traversal through the key.
         assert!(cached_icon_in(&dir, "../divine").is_some_and(|p| p.starts_with(&dir)));
         assert!(cached_icon_in(&dir, "///").is_none());
@@ -1303,8 +1317,14 @@ mod tests {
         assert!(cached_icon_in(&dir, "chaos").is_none());
         // Already cached icons are skipped by the warm-up; unknown URLs are rejected.
         let urls: HashMap<String, String> = [
-            ("divine".to_string(), "https://evil.example/d.webp".to_string()),
-            ("chaos".to_string(), "http://assets.poe.ninja/c.webp".to_string()),
+            (
+                "divine".to_string(),
+                "https://evil.example/d.webp".to_string(),
+            ),
+            (
+                "chaos".to_string(),
+                "http://assets.poe.ninja/c.webp".to_string(),
+            ),
         ]
         .into_iter()
         .collect();
@@ -1330,7 +1350,10 @@ mod tests {
         assert_eq!(svg_fallback_for("???"), ORB_EXALTED);
         for k in CORE_CURRENCIES {
             assert!(embedded(svg_fallback_for(k)).is_some(), "{k}");
-            assert!(crate::price::economy::known_currency_icon_url(k).is_some(), "{k}");
+            assert!(
+                crate::price::economy::known_currency_icon_url(k).is_some(),
+                "{k}"
+            );
         }
     }
 
@@ -1343,7 +1366,11 @@ mod tests {
         assert_eq!(names.len(), EMBLEMS.len());
         for (i, (name, bytes)) in EMBLEMS.iter().enumerate() {
             assert!(name.ends_with(".png"), "{name}");
-            assert_eq!(emblem_index(name), Some(i), "emblem_index mismatch for {name}");
+            assert_eq!(
+                emblem_index(name),
+                Some(i),
+                "emblem_index mismatch for {name}"
+            );
             assert!(
                 bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
                 "{name} invalid PNG header"
@@ -1357,20 +1384,44 @@ mod tests {
         assert_eq!(emblem_index("nope.png"), None);
 
         // Specialized PoE 2 mechanic routing
-        assert_eq!(tooltip_emblem_for("defense", "Life Regeneration"), EMBLEM_VITALITY);
+        assert_eq!(
+            tooltip_emblem_for("defense", "Life Regeneration"),
+            EMBLEM_VITALITY
+        );
         assert_eq!(tooltip_emblem_for("defense", "Evasion"), EMBLEM_DEFENSE);
-        assert_eq!(tooltip_emblem_for("defense", "Fire Resistance"), EMBLEM_RESIST);
-        assert_eq!(tooltip_emblem_for("mechanic", "Omen of Whittling"), EMBLEM_WHITTLING);
-        assert_eq!(tooltip_emblem_for("mechanic", "Fracturing Orb"), EMBLEM_FRACTURE);
+        assert_eq!(
+            tooltip_emblem_for("defense", "Fire Resistance"),
+            EMBLEM_RESIST
+        );
+        assert_eq!(
+            tooltip_emblem_for("mechanic", "Omen of Whittling"),
+            EMBLEM_WHITTLING
+        );
+        assert_eq!(
+            tooltip_emblem_for("mechanic", "Fracturing Orb"),
+            EMBLEM_FRACTURE
+        );
         assert_eq!(tooltip_emblem_for("stat", "Spirit"), EMBLEM_SPIRIT);
-        assert_eq!(tooltip_emblem_for("mechanic", "Vaal Orb Corruption"), EMBLEM_CORRUPT);
-        assert_eq!(tooltip_emblem_for("pricing", "Preserved Rib"), EMBLEM_DESECRATE);
-        assert_eq!(tooltip_emblem_for("mechanic", "Amulet Anointing"), EMBLEM_ANOINT);
+        assert_eq!(
+            tooltip_emblem_for("mechanic", "Vaal Orb Corruption"),
+            EMBLEM_CORRUPT
+        );
+        assert_eq!(
+            tooltip_emblem_for("pricing", "Preserved Rib"),
+            EMBLEM_DESECRATE
+        );
+        assert_eq!(
+            tooltip_emblem_for("mechanic", "Amulet Anointing"),
+            EMBLEM_ANOINT
+        );
         // Category fallbacks
         assert_eq!(tooltip_emblem_for("offense", "Combo DPS"), EMBLEM_OFFENSE);
         assert_eq!(tooltip_emblem_for("pricing", "Exalted Orb"), EMBLEM_PRICING);
         assert_eq!(tooltip_emblem_for("build", "Build Archetype"), EMBLEM_BUILD);
-        assert_eq!(tooltip_emblem_for("waystone", "Waystone Tier"), EMBLEM_WAYSTONE);
+        assert_eq!(
+            tooltip_emblem_for("waystone", "Waystone Tier"),
+            EMBLEM_WAYSTONE
+        );
         assert_eq!(tooltip_emblem_for("modifier", "Prefix"), EMBLEM_MODIFIER);
         assert_eq!(tooltip_emblem_for("control", "Pin Overlay"), EMBLEM_CONTROL);
         assert_eq!(tooltip_emblem_for("mechanic", "Quality"), EMBLEM_MECHANIC);

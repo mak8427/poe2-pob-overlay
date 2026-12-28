@@ -249,7 +249,10 @@ pub(crate) fn recommend_next_moves_with_precomputed(
                     wallet,
                     economy,
                     div_rate,
-                    format!("✓ Safe: adds to open Magic {}", slot_list_label(&open_slots)),
+                    format!(
+                        "✓ Safe: adds to open Magic {}",
+                        slot_list_label(&open_slots)
+                    ),
                 ) {
                     recs.push(rec);
                 }
@@ -265,8 +268,16 @@ pub(crate) fn recommend_next_moves_with_precomputed(
             if !rare_slots.is_empty() {
                 for (orb, orb_name, short_label) in [
                     (CurrencyOrb::Regal, "Regal Orb", "Regal Orb"),
-                    (CurrencyOrb::GreaterRegal, "Greater Regal Orb", "Greater Regal"),
-                    (CurrencyOrb::PerfectRegal, "Perfect Regal Orb", "Perfect Regal"),
+                    (
+                        CurrencyOrb::GreaterRegal,
+                        "Greater Regal Orb",
+                        "Greater Regal",
+                    ),
+                    (
+                        CurrencyOrb::PerfectRegal,
+                        "Perfect Regal Orb",
+                        "Perfect Regal",
+                    ),
                 ] {
                     let action = CraftAction::Regal {
                         orb,
@@ -586,10 +597,9 @@ pub(crate) fn recommend_next_moves_with_precomputed(
     let overall_prov = if recs.is_empty() {
         WeightProvenance::Deterministic
     } else {
-        recs.iter()
-            .fold(WeightProvenance::Deterministic, |acc, r| {
-                acc.combine(r.provenance)
-            })
+        recs.iter().fold(WeightProvenance::Deterministic, |acc, r| {
+            acc.combine(r.provenance)
+        })
     };
 
     AdvisorOutput {

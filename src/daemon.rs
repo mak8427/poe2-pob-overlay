@@ -333,7 +333,11 @@ pub(crate) fn resolve_league_with_hint(price_cfg: &PriceConfig, char_league: &st
     String::new()
 }
 
-pub(crate) fn sync_shared_economy_into(eng: &mut PobEngine, price_svc: &PriceService, league: &str) {
+pub(crate) fn sync_shared_economy_into(
+    eng: &mut PobEngine,
+    price_svc: &PriceService,
+    league: &str,
+) {
     let eff = price_svc.effective_league(league);
     let eff = if eff.trim().is_empty() {
         "Standard".to_string()
@@ -503,9 +507,8 @@ fn handle_control_connection(
     let req: Value = match serde_json::from_str(&raw) {
         Ok(v @ Value::Object(_)) => v,
         Ok(_) => {
-            let _ = stream.write_all(
-                br#"{"ok":false,"error":"socket request must be a JSON object"}"#,
-            );
+            let _ =
+                stream.write_all(br#"{"ok":false,"error":"socket request must be a JSON object"}"#);
             return;
         }
         Err(e) => {
@@ -522,9 +525,8 @@ fn handle_control_connection(
         None | Some(Value::Null) => "compare",
         Some(Value::String(s)) => s.as_str(),
         Some(_) => {
-            let _ = stream.write_all(
-                br#"{"ok":false,"error":"invalid 'action' field: expected string"}"#,
-            );
+            let _ = stream
+                .write_all(br#"{"ok":false,"error":"invalid 'action' field: expected string"}"#);
             return;
         }
     };
@@ -551,8 +553,7 @@ fn handle_control_connection(
             let (ui_cfg, ui_notified, pending_guide) = {
                 let mut eng = lock_engine(&engine);
                 let prev_ui = eng.config.ui.clone();
-                let reloaded =
-                    reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
+                let reloaded = reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
                 price_svc.update_config(&eng.config.price);
                 (
                     eng.config.ui.clone(),
@@ -630,7 +631,10 @@ fn handle_control_connection(
                     let lv = v.get("level").and_then(|x| x.as_i64()).unwrap_or(0);
                     let (gp, ar) = {
                         let eng_g = lock_engine(&engine);
-                        (eng_g.current_guide_progress(), eng_g.current_archetype_report())
+                        (
+                            eng_g.current_guide_progress(),
+                            eng_g.current_archetype_report(),
+                        )
                     };
                     rt.ui.send(UiEvent::SyncDone {
                         ok: true,
@@ -654,10 +658,7 @@ fn handle_control_connection(
             serde_json::to_vec(&v).unwrap_or_default()
         }
         "equip" => {
-            let item_text = req
-                .get("item_text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let item_text = req.get("item_text").and_then(|v| v.as_str()).unwrap_or("");
             let slot = req.get("slot").and_then(|v| v.as_str()).unwrap_or("");
             let (v, equip_notify) = {
                 let mut eng = lock_engine(&engine);
@@ -665,10 +666,8 @@ fn handle_control_connection(
                     Ok(v) => {
                         let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(true);
                         let notify = if ok {
-                            let item_name = v
-                                .get("itemName")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("item");
+                            let item_name =
+                                v.get("itemName").and_then(|x| x.as_str()).unwrap_or("item");
                             Some((
                                 format!("✓ Equipped {item_name} in {slot} & saved PoB XML"),
                                 eng.current_archetype_report(),
@@ -780,20 +779,28 @@ fn handle_control_connection(
                             } else {
                                 let applied = {
                                     let mut eng = lock_engine(&engine);
-                                    let still_desired = eng
-                                        .active_profile()
-                                        .guide_source
-                                        .as_deref()
-                                        .map(str::trim)
-                                        == Some(desired.as_str());
+                                    let still_desired =
+                                        eng.active_profile().guide_source.as_deref().map(str::trim)
+                                            == Some(desired.as_str());
                                     if !still_desired {
                                         let gp = eng.current_guide_progress();
-                                        Err((false, gp, "Guide source changed during reload".to_string()))
+                                        Err((
+                                            false,
+                                            gp,
+                                            "Guide source changed during reload".to_string(),
+                                        ))
                                     } else if !lease.is_current() {
                                         let gp = eng.current_guide_progress();
-                                        Err((false, gp, "Guide reload superseded by a newer request".to_string()))
+                                        Err((
+                                            false,
+                                            gp,
+                                            "Guide reload superseded by a newer request"
+                                                .to_string(),
+                                        ))
                                     } else {
-                                        match eng.apply_fetched_guide_opts(&desired, fetched, !force) {
+                                        match eng
+                                            .apply_fetched_guide_opts(&desired, fetched, !force)
+                                        {
                                             Ok(()) => {
                                                 rt.guide_fetch.clear_failure(&desired);
                                                 let gp = eng.current_guide_progress();
@@ -870,10 +877,7 @@ fn handle_control_connection(
                             if lease.is_current() {
                                 let still_desired = {
                                     let eng = lock_engine(&engine);
-                                    eng.active_profile()
-                                        .guide_source
-                                        .as_deref()
-                                        .map(str::trim)
+                                    eng.active_profile().guide_source.as_deref().map(str::trim)
                                         == Some(desired.as_str())
                                 };
                                 if lease.is_current() {
@@ -920,10 +924,7 @@ fn handle_control_connection(
             serde_json::to_vec(&v).unwrap_or_default()
         }
         "price" => {
-            let item_text = req
-                .get("item_text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let item_text = req.get("item_text").and_then(|v| v.as_str()).unwrap_or("");
             if item_text.trim().is_empty() {
                 br#"{"ok":false,"error":"missing item_text"}"#.to_vec()
             } else {
@@ -972,14 +973,8 @@ fn handle_control_connection(
             }
         }
         "compare" => {
-            let item_text = req
-                .get("item_text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let show_ui = req
-                .get("show_ui")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+            let item_text = req.get("item_text").and_then(|v| v.as_str()).unwrap_or("");
+            let show_ui = req.get("show_ui").and_then(|v| v.as_bool()).unwrap_or(true);
             if crate::maps::is_tablet_or_relic(item_text) {
                 let (price_cfg, league, sync_info, build_name, archetype_report) = {
                     let mut eng = lock_engine(&engine);
@@ -1132,78 +1127,78 @@ pub(crate) fn spawn_control_socket(
         .name("control-socket".to_string())
         .stack_size(worker_stack_small())
         .spawn(move || {
-        if rt.shutdown.is_requested() {
-            return;
-        }
-        if let Err(e) = prepare_sock_dir(&sock_path) {
-            eprintln!("failed to prepare socket dir for {:?}: {e}", sock_path);
-            return;
-        }
-        if rt.shutdown.is_requested() {
-            return;
-        }
-        let _ = fs::remove_file(&sock_path);
-        let listener = match UnixListener::bind(&sock_path) {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("failed to bind {:?}: {e}", sock_path);
+            if rt.shutdown.is_requested() {
                 return;
             }
-        };
-        if let Err(e) = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)) {
-            eprintln!("warning: failed to chmod 0600 {:?}: {e}", sock_path);
-        }
-        if let Some(guard) = SocketGuard::from_bound_path(sock_path.clone())
-            && !rt.register_socket_guard_unless_shutdown(guard)
-        {
-            drop(listener);
-            return;
-        }
-        println!("poe2-pob-overlay listening on {:?}", sock_path);
-
-        loop {
-            if rt.shutdown.is_requested() {
-                break;
+            if let Err(e) = prepare_sock_dir(&sock_path) {
+                eprintln!("failed to prepare socket dir for {:?}: {e}", sock_path);
+                return;
             }
-            let mut stream = match listener.accept() {
-                Ok((s, _)) => s,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            if rt.shutdown.is_requested() {
+                return;
+            }
+            let _ = fs::remove_file(&sock_path);
+            let listener = match UnixListener::bind(&sock_path) {
+                Ok(l) => l,
                 Err(e) => {
-                    if rt.shutdown.is_requested() {
-                        break;
-                    }
-                    eprintln!("control-socket: accept error ({e}); backing off briefly");
-                    thread::sleep(Duration::from_millis(50));
-                    continue;
+                    eprintln!("failed to bind {:?}: {e}", sock_path);
+                    return;
                 }
             };
-            if rt.shutdown.is_requested() {
-                break;
+            if let Err(e) = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)) {
+                eprintln!("warning: failed to chmod 0600 {:?}: {e}", sock_path);
             }
-            let Some(permit) = rt.socket_permits.try_acquire(MAX_SOCKET_CONNS) else {
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                let _ = stream.write_all(
-                    br#"{"ok":false,"error":"too many concurrent socket requests"}"#,
-                );
-                continue;
-            };
-            let eng = engine.clone();
-            let psvc = price_svc.clone();
-            let csvc = craft_svc.clone();
-            let lbs = last_base_stats.clone();
-            let conn_rt = rt.clone();
-            let spawned = thread::Builder::new()
-                .name("socket-conn".to_string())
-                .stack_size(worker_stack_medium())
-                .spawn(move || {
-                    let _permit = permit;
-                    handle_control_connection(stream, eng, psvc, csvc, lbs, conn_rt);
-                });
-            if let Err(e) = spawned {
-                eprintln!("control-socket: failed to spawn connection thread: {e}");
+            if let Some(guard) = SocketGuard::from_bound_path(sock_path.clone())
+                && !rt.register_socket_guard_unless_shutdown(guard)
+            {
+                drop(listener);
+                return;
             }
-        }
-    });
+            println!("poe2-pob-overlay listening on {:?}", sock_path);
+
+            loop {
+                if rt.shutdown.is_requested() {
+                    break;
+                }
+                let mut stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        if rt.shutdown.is_requested() {
+                            break;
+                        }
+                        eprintln!("control-socket: accept error ({e}); backing off briefly");
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                };
+                if rt.shutdown.is_requested() {
+                    break;
+                }
+                let Some(permit) = rt.socket_permits.try_acquire(MAX_SOCKET_CONNS) else {
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                    let _ = stream.write_all(
+                        br#"{"ok":false,"error":"too many concurrent socket requests"}"#,
+                    );
+                    continue;
+                };
+                let eng = engine.clone();
+                let psvc = price_svc.clone();
+                let csvc = craft_svc.clone();
+                let lbs = last_base_stats.clone();
+                let conn_rt = rt.clone();
+                let spawned = thread::Builder::new()
+                    .name("socket-conn".to_string())
+                    .stack_size(worker_stack_medium())
+                    .spawn(move || {
+                        let _permit = permit;
+                        handle_control_connection(stream, eng, psvc, csvc, lbs, conn_rt);
+                    });
+                if let Err(e) = spawned {
+                    eprintln!("control-socket: failed to spawn connection thread: {e}");
+                }
+            }
+        });
 }
 
 pub(crate) fn spawn_config_watcher(

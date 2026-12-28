@@ -131,7 +131,10 @@ pub(crate) fn build_guide_body(
         toggle_src_btn.add_css_class("active");
     }
     toggle_src_btn.set_valign(Align::Center);
-    tips.attach(&toggle_src_btn, explain_control("guide_toggle_source", None));
+    tips.attach(
+        &toggle_src_btn,
+        explain_control("guide_toggle_source", None),
+    );
     {
         let gs_c = Rc::clone(&guide_state);
         let ui_c = ui.clone();
@@ -308,7 +311,8 @@ pub(crate) fn build_guide_body(
 
         let clear_btn = Button::with_label("✕ Clear");
         clear_btn.add_css_class("hdr-btn");
-        clear_btn.set_sensitive((has_any_source || state_snap.error.is_some()) && !state_snap.loading);
+        clear_btn
+            .set_sensitive((has_any_source || state_snap.error.is_some()) && !state_snap.loading);
         tips.attach(&clear_btn, explain_control("guide_clear", None));
         {
             let ui_c = ui.clone();
@@ -441,7 +445,11 @@ pub(crate) fn build_guide_body(
         nhdr.append(&nsh);
         if gp.notes.len() > 3 {
             let expanded = state_snap.notes_expanded;
-            let nbtn = Button::with_label(if expanded { "Show less ▴" } else { "Show all ▾" });
+            let nbtn = Button::with_label(if expanded {
+                "Show less ▴"
+            } else {
+                "Show all ▾"
+            });
             nbtn.add_css_class("hdr-btn");
             if expanded {
                 nbtn.add_css_class("active");
@@ -527,7 +535,10 @@ pub(crate) fn build_guide_body(
     }
 
     // 8. Next Passive Nodes
-    inner.append(&section_header_with_tip("NEXT PASSIVE NODES TO ALLOCATE", tips));
+    inner.append(&section_header_with_tip(
+        "NEXT PASSIVE NODES TO ALLOCATE",
+        tips,
+    ));
 
     let nbox = GtkBox::new(Orientation::Vertical, 4);
     nbox.add_css_class("table-box");

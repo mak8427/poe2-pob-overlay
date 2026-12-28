@@ -4,9 +4,9 @@ use poe2_core::item_text::{clean_mod_line_fast, strip_ascii_suffix_ci};
 use poe2_core::text::{
     contains_ascii_ci, ends_with_ascii_ci, lowercase_into, strip_ascii_prefix_ci,
 };
-use poe2_core::types::{ItemHeader, ItemMeta, ItemProps};
 #[cfg(test)]
 use poe2_core::types::ItemRarity;
+use poe2_core::types::{ItemHeader, ItemMeta, ItemProps};
 use std::borrow::Cow;
 
 fn is_non_equippable_class(item_class: &str) -> bool {
@@ -56,7 +56,10 @@ fn is_non_equippable_class(item_class: &str) -> bool {
 }
 
 pub fn is_poe_item(text: &str) -> bool {
-    let t = text.trim_start().trim_start_matches('\u{feff}').trim_start();
+    let t = text
+        .trim_start()
+        .trim_start_matches('\u{feff}')
+        .trim_start();
     if !(t.starts_with("Item Class:") || t.starts_with("Rarity:")) {
         return false;
     }
@@ -114,7 +117,9 @@ pub(crate) struct ClipboardItemExtras {
 }
 
 fn parse_req_int(rest: &str) -> Option<i64> {
-    parse_leading_f64(rest).map(|v| v.round() as i64).filter(|&v| v > 0)
+    parse_leading_f64(rest)
+        .map(|v| v.round() as i64)
+        .filter(|&v| v > 0)
 }
 
 fn skip_paren_tags(mut s: &str) -> &str {
@@ -722,7 +727,11 @@ fn single_rune_cap(low: &str, ctx: RuneSlotContext) -> Option<(f64, bool)> {
         return Some((75.0, false));
     }
     if low.contains("adds ") && low.contains("damage") {
-        let cap = if low.contains("lightning") { 40.0 } else { 20.0 };
+        let cap = if low.contains("lightning") {
+            40.0
+        } else {
+            20.0
+        };
         return Some((cap, true));
     }
     if low.contains("increased attack speed") || low.contains("increased cast speed") {
@@ -901,7 +910,9 @@ pub(crate) fn normalize_item_potential_with_runes(
 
     let used_runes = known_used_runes
         .map(|u| u.clamp(0, sockets))
-        .unwrap_or_else(|| estimate_used_rune_sockets_with_header(raw_text, sockets, Some(&header)));
+        .unwrap_or_else(|| {
+            estimate_used_rune_sockets_with_header(raw_text, sockets, Some(&header))
+        });
     let empty_sockets = (sockets - used_runes).max(0);
     let needs_q20 = quality < 20;
 
@@ -942,10 +953,9 @@ pub(crate) fn normalize_item_potential_with_runes(
     // identical Iron Rune lines into a single summed percentage line just like PoE 2's clipboard.
     if empty_sockets > 0 {
         let (rune_stat_needle, rune_stat_text) = match pot_class {
-            PotentialClass::MartialWeapon => (
-                "increased physical damage",
-                "increased Physical Damage",
-            ),
+            PotentialClass::MartialWeapon => {
+                ("increased physical damage", "increased Physical Damage")
+            }
             PotentialClass::ArmourOrOffhand => (
                 "increased armour, evasion and energy shield",
                 "increased Armour, Evasion and Energy Shield",
@@ -1128,8 +1138,8 @@ Item Level: 70
 --------
 80% increased Physical Damage"#;
 
-        let (norm, label) =
-            normalize_item_potential_for_level(one_rune, Some(70)).expect("should fill 1 empty socket");
+        let (norm, label) = normalize_item_potential_for_level(one_rune, Some(70))
+            .expect("should fill 1 empty socket");
         assert_eq!(label, "+1× Iron Rune");
         assert!(norm.contains("40% increased Physical Damage (rune)"));
         // Re-running on already Q20 + 2x Iron Rune returns None
@@ -1158,10 +1168,12 @@ Item Level: 72
         let unid_shield = format!("{shield}\n--------\nUnidentified");
         assert!(normalize_item_potential(&unid_shield).is_none());
 
-        let ring = "Item Class: Rings\nRarity: Rare\nBand\nIron Ring\n--------\n+50 to maximum Life";
+        let ring =
+            "Item Class: Rings\nRarity: Rare\nBand\nIron Ring\n--------\n+50 to maximum Life";
         assert!(normalize_item_potential(ring).is_none());
 
-        let waystone = "Item Class: Waystones\nRarity: Rare\nWaystone (Tier 15)\n--------\nWaystone Tier: 15";
+        let waystone =
+            "Item Class: Waystones\nRarity: Rare\nWaystone (Tier 15)\n--------\nWaystone Tier: 15";
         assert!(normalize_item_potential(waystone).is_none());
     }
 
@@ -1234,10 +1246,11 @@ Item Level: 60
 --------
 100% increased Physical Damage"#;
         // Also tests fallback PotentialClass inference when `Item Class:` is absent!
-        assert!(normalize_item_potential(&format!("{base_weapon}\n--------\nSanctified")).is_none());
+        assert!(
+            normalize_item_potential(&format!("{base_weapon}\n--------\nSanctified")).is_none()
+        );
         assert!(normalize_item_potential(&format!("{base_weapon}\n--------\nMirrored")).is_none());
-        let ex_sanc =
-            parse_clipboard_item_extras(&format!("{base_weapon}\n--------\nSanctified"));
+        let ex_sanc = parse_clipboard_item_extras(&format!("{base_weapon}\n--------\nSanctified"));
         assert!(ex_sanc.corrupted);
 
         // Iron Rune scaling across character level brackets
@@ -1265,8 +1278,8 @@ Sockets: S S
 Item Level: 70
 --------
 110% increased Physical Damage"#;
-        let (norm_bow, label_bow) =
-            normalize_item_potential_for_level(dualstring, Some(70)).expect("Dualstring Bow must normalize");
+        let (norm_bow, label_bow) = normalize_item_potential_for_level(dualstring, Some(70))
+            .expect("Dualstring Bow must normalize");
         assert_eq!(label_bow, "Q20 + 2× Iron Rune");
         assert!(norm_bow.contains("Quality: +20% (augmented)"));
         assert!(norm_bow.contains("40% increased Physical Damage (rune)"));
@@ -1282,8 +1295,8 @@ Sockets: S
 Item Level: 60
 --------
 +85 to maximum Life"#;
-        let (norm_arm, label_arm) =
-            normalize_item_potential_for_level(ringmail, Some(60)).expect("Ringmail must normalize");
+        let (norm_arm, label_arm) = normalize_item_potential_for_level(ringmail, Some(60))
+            .expect("Ringmail must normalize");
         assert_eq!(label_arm, "Q20 + 1× Iron Rune");
         assert!(norm_arm.contains("20% increased Armour, Evasion and Energy Shield (rune)"));
 
@@ -1303,9 +1316,11 @@ Item Level: 65
         // Actual Rings, Wands, and Caster Staves without Item Class must still be excluded
         let real_ring = "Rarity: Rare\nDoom Band\nIron Ring\n--------\n+50 to maximum Life";
         assert!(normalize_item_potential(real_ring).is_none());
-        let real_wand = "Rarity: Rare\nBlight Branch\nAttuned Wand\n--------\n+50% increased Spell Damage";
+        let real_wand =
+            "Rarity: Rare\nBlight Branch\nAttuned Wand\n--------\n+50% increased Spell Damage";
         assert!(normalize_item_potential(real_wand).is_none());
-        let caster_staff = "Rarity: Rare\nRuin Pillar\nChiming Staff\n--------\n+80% increased Spell Damage";
+        let caster_staff =
+            "Rarity: Rare\nRuin Pillar\nChiming Staff\n--------\n+80% increased Spell Damage";
         assert!(normalize_item_potential(caster_staff).is_none());
     }
 
@@ -1502,7 +1517,10 @@ Item Level: 82
     #[test]
     fn huge_numeric_inputs_never_overflow_or_accept_infinity() {
         let huge_f = format!("{}.0", "9".repeat(400));
-        assert!(parse_leading_f64(&huge_f).is_none(), "non-finite f64 must return None");
+        assert!(
+            parse_leading_f64(&huge_f).is_none(),
+            "non-finite f64 must return None"
+        );
 
         let huge_runes = "\
 Item Class: Body Armours
@@ -1564,7 +1582,10 @@ Note: ~price 5 div corrupted";
         assert_eq!(ex.req_dex, 88);
         assert_eq!(ex.req_int, 42);
         assert_eq!(ex.item_level, 82);
-        assert!(!ex.corrupted, "Note: line containing 'corrupted' must not mark item corrupted");
+        assert!(
+            !ex.corrupted,
+            "Note: line containing 'corrupted' must not mark item corrupted"
+        );
         // R01-11: Wrapped Bonded: continuation ending in (rune) must NOT be counted as 2nd socket
         assert_eq!(ex.est_runes, 1);
 
@@ -1572,7 +1593,10 @@ Note: ~price 5 div corrupted";
         assert!(is_two_hand_type("Staves"));
         assert!(is_two_hand_type("Warstaves"));
         assert!(is_two_hand_type("Quarterstaves"));
-        assert_eq!(classify_potential_item("Warstaves"), Some(PotentialClass::MartialWeapon));
+        assert_eq!(
+            classify_potential_item("Warstaves"),
+            Some(PotentialClass::MartialWeapon)
+        );
         assert_eq!(
             infer_rune_slot_context(req_item, None),
             RuneSlotContext::MartialWeapon
@@ -1586,7 +1610,9 @@ Note: ~price 5 div corrupted";
         assert!(norm.contains("20% increased Physical Damage (rune)"));
 
         // R01-14: Reject Rarity: Currency|Gem|Divination Card even with new/omitted Item Class
-        assert!(!is_poe_item("Item Class: Brand New Currency\nRarity: Currency\nOrb\n"));
+        assert!(!is_poe_item(
+            "Item Class: Brand New Currency\nRarity: Currency\nOrb\n"
+        ));
         assert!(!is_poe_item("Rarity: Gem\nSpark\n"));
         assert!(!is_poe_item("Rarity: Divination Card\nThe Doctor\n"));
 
@@ -1611,7 +1637,10 @@ Note: ~b/o 10 ex";
         let meta = parse_lightweight_item_meta(unique_adv);
         assert_eq!(meta.props.ele_dps, 1.0);
         assert_eq!(meta.props.chaos_dps, 1.0);
-        assert_eq!(meta.props.mods, vec!["+25% to Lightning Resistance".to_string()]);
+        assert_eq!(
+            meta.props.mods,
+            vec!["+25% to Lightning Resistance".to_string()]
+        );
     }
 
     #[test]
@@ -1624,7 +1653,8 @@ Note: ~b/o 10 ex";
         assert_eq!(hdr.name, "Bom Band");
         assert_eq!(hdr.base, "Gold Ring");
 
-        let bom_headerless = " \n\u{feff}Rarity: Unique\nHeadhunter\nHeavy Belt\n--------\nItem Level: 82";
+        let bom_headerless =
+            " \n\u{feff}Rarity: Unique\nHeadhunter\nHeavy Belt\n--------\nItem Level: 82";
         assert!(is_poe_item(bom_headerless));
         let hdr2 = parse_item_header(bom_headerless);
         assert_eq!(hdr2.item_class, "");

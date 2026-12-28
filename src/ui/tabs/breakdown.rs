@@ -205,7 +205,13 @@ fn build_breakdown_tables(
                 &fmt_signed(spd_d, 2, 0.005, "/s"),
                 diff_cls(spd_d, 0.01),
             );
-            attach_stat_row_tooltip(&row_box, tips, Cow::Borrowed("Attack / Cast Rate"), b_s, n_s);
+            attach_stat_row_tooltip(
+                &row_box,
+                tips,
+                Cow::Borrowed("Attack / Cast Rate"),
+                b_s,
+                n_s,
+            );
         }
         let crit_d = d.new_crit - d.old_crit;
         if crit_d.abs() >= 0.2 {
@@ -243,7 +249,10 @@ fn build_breakdown_tables(
     }
 
     // Defenses, Resists & Pinned Build Stats Table
-    body.append(&section_header_with_tip("DEFENSES, RESISTS & KEY STATS", tips));
+    body.append(&section_header_with_tip(
+        "DEFENSES, RESISTS & KEY STATS",
+        tips,
+    ));
 
     let dbox = GtkBox::new(Orientation::Vertical, 0);
     dbox.add_css_class("table-box");
@@ -252,7 +261,12 @@ fn build_breakdown_tables(
     let pinned = &res.pinned_stats;
     let is_pinned = |k: &str| pinned.iter().any(|p| p.eq_ignore_ascii_case(k));
 
-    let add_def_row = |lbl: &'static str, name_cls: &str, now_s: String, new_s: String, diff_s: String, diff_c: &str| {
+    let add_def_row = |lbl: &'static str,
+                       name_cls: &str,
+                       now_s: String,
+                       new_s: String,
+                       diff_s: String,
+                       diff_c: &str| {
         let (row_box, _) = add_table_row(&dg, lbl, name_cls, &now_s, &new_s, &diff_s, diff_c);
         attach_stat_row_tooltip(&row_box, tips, Cow::Borrowed(lbl), now_s, new_s);
     };
@@ -260,7 +274,11 @@ fn build_breakdown_tables(
     // Life (Core Rare Gold)
     add_def_row(
         "Max Life",
-        if d.life.abs() >= 30.0 { "poe-unique" } else { "poe-rare" },
+        if d.life.abs() >= 30.0 {
+            "poe-unique"
+        } else {
+            "poe-rare"
+        },
         fmt_num(d.old_life),
         fmt_num(d.new_life),
         fmt_diff(d.life, "", None),
@@ -270,7 +288,11 @@ fn build_breakdown_tables(
     if d.es.abs() >= 1.0 || d.new_es > 0.0 || is_pinned("es") {
         add_def_row(
             "Energy Shield",
-            if is_pinned("es") { "poe-unique" } else { "poe-rare" },
+            if is_pinned("es") {
+                "poe-unique"
+            } else {
+                "poe-rare"
+            },
             fmt_num(d.old_es),
             fmt_num(d.new_es),
             fmt_diff(d.es, "", None),
@@ -302,10 +324,7 @@ fn build_breakdown_tables(
         };
         add_def_row(
             "Spirit (Unres)",
-            if is_pinned("spirit")
-                || d.spirit.abs() >= 20.0
-                || d.new_spirit_unreserved < 0.0
-            {
+            if is_pinned("spirit") || d.spirit.abs() >= 20.0 || d.new_spirit_unreserved < 0.0 {
                 "poe-unique"
             } else {
                 "poe-rare"
@@ -345,7 +364,11 @@ fn build_breakdown_tables(
     if d.armour.abs() >= 1.0 || is_pinned("armour") {
         add_def_row(
             "Armour (PDR)",
-            if is_pinned("armour") { "poe-unique" } else { "poe-rare" },
+            if is_pinned("armour") {
+                "poe-unique"
+            } else {
+                "poe-rare"
+            },
             format!("{} ({:.0}%)", fmt_num(d.old_armour), d.old_pdr),
             format!("{} ({:.0}%)", fmt_num(d.new_armour), d.new_pdr),
             fmt_diff(d.armour, "", None),
@@ -376,7 +399,11 @@ fn build_breakdown_tables(
     if d.block.abs() >= 0.5 || (is_pinned("block") && d.new_block > 0.0) {
         add_def_row(
             "Block Chance",
-            if is_pinned("block") { "poe-unique" } else { "poe-rare" },
+            if is_pinned("block") {
+                "poe-unique"
+            } else {
+                "poe-rare"
+            },
             format!("{:.0}%", d.old_block),
             format!("{:.0}%", d.new_block),
             fmt_diff(d.block, "%", None),
@@ -397,10 +424,42 @@ fn build_breakdown_tables(
 
     // Resistances that changed (with overcap & accurate old_cap vs new_cap check)
     for (lbl, ov, nv, dv, oc, old_max, new_max) in [
-        ("Fire Resist", d.old_fire_res, d.new_fire_res, d.fire_res, d.new_fire_overcap, d.fire_res_max_old, d.fire_res_max_new),
-        ("Cold Resist", d.old_cold_res, d.new_cold_res, d.cold_res, d.new_cold_overcap, d.cold_res_max_old, d.cold_res_max_new),
-        ("Light Resist", d.old_light_res, d.new_light_res, d.light_res, d.new_light_overcap, d.light_res_max_old, d.light_res_max_new),
-        ("Chaos Resist", d.old_chaos_res, d.new_chaos_res, d.chaos_res, d.new_chaos_overcap, d.chaos_res_max_old, d.chaos_res_max_new),
+        (
+            "Fire Resist",
+            d.old_fire_res,
+            d.new_fire_res,
+            d.fire_res,
+            d.new_fire_overcap,
+            d.fire_res_max_old,
+            d.fire_res_max_new,
+        ),
+        (
+            "Cold Resist",
+            d.old_cold_res,
+            d.new_cold_res,
+            d.cold_res,
+            d.new_cold_overcap,
+            d.cold_res_max_old,
+            d.cold_res_max_new,
+        ),
+        (
+            "Light Resist",
+            d.old_light_res,
+            d.new_light_res,
+            d.light_res,
+            d.new_light_overcap,
+            d.light_res_max_old,
+            d.light_res_max_new,
+        ),
+        (
+            "Chaos Resist",
+            d.old_chaos_res,
+            d.new_chaos_res,
+            d.chaos_res,
+            d.new_chaos_overcap,
+            d.chaos_res_max_old,
+            d.chaos_res_max_new,
+        ),
     ] {
         if dv.abs() >= 0.5 {
             let drops = lbl != "Chaos Resist" && drops_res_cap(ov, old_max, nv, new_max);
@@ -425,7 +484,11 @@ fn build_breakdown_tables(
                 format!("{ov:.0}%"),
                 new_s,
                 diff_s,
-                if drops { "diff-warn" } else { diff_cls(dv, 0.5) },
+                if drops {
+                    "diff-warn"
+                } else {
+                    diff_cls(dv, 0.5)
+                },
             );
         }
     }
@@ -493,9 +556,27 @@ fn build_breakdown_tables(
 
     // Attribute changes (highlight if breaking reqs!)
     for (lbl, ov, nv, dv, breq) in [
-        ("Strength", d.old_str, d.new_str, d.str_delta, d.build_req_str),
-        ("Dexterity", d.old_dex, d.new_dex, d.dex_delta, d.build_req_dex),
-        ("Intelligence", d.old_int, d.new_int, d.int_delta, d.build_req_int),
+        (
+            "Strength",
+            d.old_str,
+            d.new_str,
+            d.str_delta,
+            d.build_req_str,
+        ),
+        (
+            "Dexterity",
+            d.old_dex,
+            d.new_dex,
+            d.dex_delta,
+            d.build_req_dex,
+        ),
+        (
+            "Intelligence",
+            d.old_int,
+            d.new_int,
+            d.int_delta,
+            d.build_req_int,
+        ),
     ] {
         if dv.abs() >= 1.0 || (breq > 0.0 && nv < breq) {
             let breaks = breq > 0.0 && nv < breq;
@@ -651,7 +732,9 @@ pub(crate) fn build_full_pob_body(
             Cow::Borrowed("Spirit (Unreserved)"),
             format!("{:.0} ({:.0})", d.old_spirit, d.old_spirit_unreserved),
             format!("{:.0} ({:.0})", d.new_spirit, d.new_spirit_unreserved),
-            if d.spirit.abs() >= 1.0 || (d.new_spirit_unreserved - d.old_spirit_unreserved).abs() < 1.0 {
+            if d.spirit.abs() >= 1.0
+                || (d.new_spirit_unreserved - d.old_spirit_unreserved).abs() < 1.0
+            {
                 fmt_diff(d.spirit, "", None)
             } else {
                 format!(
@@ -1013,7 +1096,10 @@ pub(super) fn build_archetype_section(
         return false;
     };
 
-    inner.append(&section_header_with_tip("DETECTED ARCHETYPE & COMBOS", tips));
+    inner.append(&section_header_with_tip(
+        "DETECTED ARCHETYPE & COMBOS",
+        tips,
+    ));
 
     // 1. Detected Archetype Banner
     let banner = GtkBox::new(Orientation::Vertical, 2);
@@ -1181,7 +1267,12 @@ pub(super) fn build_archetype_section(
 
     // 4. Stacked Optimization Tips (AoE Clear · Single-Target Boss · Defense / Sustain)
     append_optimization_tip_group(inner, "AOE CLEAR OPTIMIZATION", &rep.aoe_clear_tips, tips);
-    append_optimization_tip_group(inner, "SINGLE-TARGET BOSSING", &rep.single_target_tips, tips);
+    append_optimization_tip_group(
+        inner,
+        "SINGLE-TARGET BOSSING",
+        &rep.single_target_tips,
+        tips,
+    );
     append_optimization_tip_group(inner, "DEFENSE & SUSTAIN", &rep.defense_sustain_tips, tips);
 
     true

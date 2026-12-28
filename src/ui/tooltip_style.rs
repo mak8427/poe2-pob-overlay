@@ -266,12 +266,7 @@ fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens, software_cairo:
         pill_radius,
         ..
     } = *t;
-    let (text, accent, accent_bg, hair_soft) = (
-        pal.text,
-        pal.accent,
-        pal.accent_bg,
-        pal.hair_soft,
-    );
+    let (text, accent, accent_bg, hair_soft) = (pal.text, pal.accent, pal.accent_bg, pal.hair_soft);
     let dragging_shadow = if software_cairo {
         format!("inset 0 0 0 1px rgba({lock_rgb}, 0.45)")
     } else {
@@ -382,13 +377,7 @@ fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens, software_cairo:
 }
 
 /// Tooltip window/popover shell, card, depth cascade, locked state, lock progress bar.
-fn write_card_css(
-    css: &mut String,
-    fam: Family,
-    pal: &Palette,
-    t: &Tokens,
-    software_cairo: bool,
-) {
+fn write_card_css(css: &mut String, fam: Family, pal: &Palette, t: &Tokens, software_cairo: bool) {
     let Tokens {
         rim_rgb,
         lock,
@@ -586,11 +575,7 @@ fn write_content_css(
             "rgba(136, 180, 230, 0.085)",
             "rgba(136, 180, 230, 0.025)",
         ),
-        _ => (
-            lock,
-            "rgba(0, 0, 0, 0.0)",
-            "rgba(0, 0, 0, 0.0)",
-        ),
+        _ => (lock, "rgba(0, 0, 0, 0.0)", "rgba(0, 0, 0, 0.0)"),
     };
     let note_bg_css = match fam {
         Family::T3 => format!(
@@ -1145,7 +1130,10 @@ mod tests {
                 css.contains("padding: 8px 11px 8px 11px;"),
                 "{theme} body pad"
             );
-            assert!(!css.contains(".scale-badge"), "{theme} obsolete zoom button");
+            assert!(
+                !css.contains(".scale-badge"),
+                "{theme} obsolete zoom button"
+            );
             assert!(css.contains("font-size: 11.5px;"), "{theme} summary");
             assert!(css.contains("min-height: 3px;"), "{theme} lock bar");
         }

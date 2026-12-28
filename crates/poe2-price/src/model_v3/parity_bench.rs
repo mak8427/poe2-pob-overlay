@@ -79,9 +79,7 @@ pub fn run_v4_parity_500_bench(
             .unwrap_or("")
             .lines()
             .map(str::trim)
-            .filter(|l| {
-                !l.is_empty() && !l.starts_with("Item Class:") && !l.starts_with("Rarity:")
-            })
+            .filter(|l| !l.is_empty() && !l.starts_with("Item Class:") && !l.starts_with("Rarity:"))
             .collect();
         let (hdr_name, hdr_base) = if lines.len() >= 2 {
             (lines[0], lines[1])
@@ -92,9 +90,10 @@ pub fn run_v4_parity_500_bench(
         };
 
         let t0 = std::time::Instant::now();
-        let pred = evaluate_v3_from_clipboard(clip, cat, rar, hdr_name, hdr_base).ok_or_else(
-            || EconomyError::InvalidData(format!("Item {i} ({cat}/{rar}/{base}) returned None!")),
-        )?;
+        let pred =
+            evaluate_v3_from_clipboard(clip, cat, rar, hdr_name, hdr_base).ok_or_else(|| {
+                EconomyError::InvalidData(format!("Item {i} ({cat}/{rar}/{base}) returned None!"))
+            })?;
         let dt_us = t0.elapsed().as_secs_f64() * 1e6;
         times_us.push(dt_us);
 

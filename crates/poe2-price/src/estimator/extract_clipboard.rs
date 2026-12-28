@@ -252,7 +252,10 @@ impl ItemFeatures {
                     continue;
                 }
 
-                if in_flavor_or_note || is_property_line(line) || line == hdr_name || line == hdr_base
+                if in_flavor_or_note
+                    || is_property_line(line)
+                    || line == hdr_name
+                    || line == hdr_base
                 {
                     continue;
                 }
@@ -271,10 +274,9 @@ impl ItemFeatures {
                 let is_rune_or_bonded = in_rune_adv_block
                     || strip_ascii_suffix_ci(line, "(rune)").is_some()
                     || starts_with_ascii_ci(line, "bonded:");
-                let is_non_explicit =
-                    strip_ascii_suffix_ci(line, "(implicit)").is_some()
-                        || strip_ascii_suffix_ci(line, "(enchant)").is_some()
-                        || is_rune_or_bonded;
+                let is_non_explicit = strip_ascii_suffix_ci(line, "(implicit)").is_some()
+                    || strip_ascii_suffix_ci(line, "(enchant)").is_some()
+                    || is_rune_or_bonded;
                 if !is_non_explicit {
                     explicit_mod_count += 1;
                 }
@@ -335,7 +337,12 @@ impl ItemFeatures {
     }
 }
 
-pub(super) fn affix_cap_for(rarity: &str, category: &str, base_type: &str, raw_text: &str) -> usize {
+pub(super) fn affix_cap_for(
+    rarity: &str,
+    category: &str,
+    base_type: &str,
+    raw_text: &str,
+) -> usize {
     if !rarity.eq_ignore_ascii_case("rare") && !rarity.eq_ignore_ascii_case("magic") {
         return 0;
     }
@@ -362,9 +369,7 @@ pub(crate) fn parse_inline_req_level(rest: &str) -> Option<i64> {
                 saw_level = true;
                 continue;
             }
-            if saw_level
-                && let Some(v) = parse_leading_number(tok)
-            {
+            if saw_level && let Some(v) = parse_leading_number(tok) {
                 return Some(v.round() as i64);
             }
         }
@@ -492,9 +497,7 @@ pub(super) fn accumulate_mod_line_clean(
     let signed = if downside { -val.abs() } else { val };
 
     // Movement speed
-    if low.contains("movement speed")
-        && !low.contains("penalty")
-        && !is_non_player_target_mod(low)
+    if low.contains("movement speed") && !low.contains("penalty") && !is_non_player_target_mod(low)
     {
         feat.move_speed += signed;
         return;
@@ -562,8 +565,7 @@ pub(super) fn accumulate_mod_line_clean(
             let has_fire = low.contains("fire");
             let has_cold = low.contains("cold");
             let has_light = low.contains("lightning");
-            let ele_hits =
-                usize::from(has_fire) + usize::from(has_cold) + usize::from(has_light);
+            let ele_hits = usize::from(has_fire) + usize::from(has_cold) + usize::from(has_light);
             if ele_hits > 0 {
                 feat.total_ele_res += signed * (ele_hits as f64);
                 matched_res = true;

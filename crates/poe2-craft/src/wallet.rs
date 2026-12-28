@@ -40,7 +40,7 @@ pub enum BudgetMode {
 pub enum WalletValuationMode {
     #[default]
     OpportunityCost, // Trade default: owned orbs priced at market value, consumed first
-    OwnedFree,       // Sunk cost: owned orbs treated as 0 Ex
+    OwnedFree, // Sunk cost: owned orbs treated as 0 Ex
 }
 
 /// Per-league crafting wallet state.
@@ -171,9 +171,7 @@ impl WalletState {
                 continue;
             }
             let canon = canonicalize_currency_name(display);
-            let entry = needed
-                .entry(canon)
-                .or_insert_with(|| (display.clone(), 0));
+            let entry = needed.entry(canon).or_insert_with(|| (display.clone(), 0));
             entry.1 = entry.1.saturating_add(*qty);
         }
 
@@ -237,10 +235,8 @@ impl WalletState {
 
     /// Disk persistence path: `~/.cache/poe2-pob-overlay/wallet_<sanitized_league>.json`.
     pub fn path_for_league(league: &str) -> PathBuf {
-        poe2_core::config::cache_dir().join(format!(
-            "wallet_{}.json",
-            sanitize_league_filename(league)
-        ))
+        poe2_core::config::cache_dir()
+            .join(format!("wallet_{}.json", sanitize_league_filename(league)))
     }
 
     /// Atomically persists the wallet to disk (tmp + `0600` fd perms + rename; `0700` dir on Unix).
@@ -281,7 +277,11 @@ impl WalletState {
             return None;
         }
         let cap = meta_len
-            .map(|len| (len as usize).min(MAX_WALLET_FILE_BYTES as usize).saturating_add(1))
+            .map(|len| {
+                (len as usize)
+                    .min(MAX_WALLET_FILE_BYTES as usize)
+                    .saturating_add(1)
+            })
             .unwrap_or(0);
         let mut raw_bytes = Vec::with_capacity(cap);
         if let Err(e) = file
@@ -368,7 +368,9 @@ pub fn canonicalize_currency_name(name: &str) -> String {
 /// Omen, Essence, Abyssal Bone, Socketable Rune/Soul Core/Augment, Liquid/Distilled Emotion,
 /// Catalyst, Bloodmark/Bloodvial, Verisium Alloy, or Forgemark.
 fn parse_wallet_clipboard_item(raw_text: &str) -> Option<(String, u32)> {
-    let normalized = raw_text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let normalized = raw_text
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n");
     let header = normalized.split("--------").next()?.trim();
     if header.is_empty() {
         return None;
@@ -807,12 +809,15 @@ Item Level: 82
             .unwrap()
             .filter_map(Result::ok)
             .filter(|e| {
-                e.file_name()
-                    .to_str()
-                    .is_some_and(|n| n.starts_with("wallet_test.json.corrupt.") && n.ends_with(".bak"))
+                e.file_name().to_str().is_some_and(|n| {
+                    n.starts_with("wallet_test.json.corrupt.") && n.ends_with(".bak")
+                })
             })
             .count();
-        assert_eq!(bak_count, 1, "expected exactly one .corrupt.<epoch>.bak backup");
+        assert_eq!(
+            bak_count, 1,
+            "expected exactly one .corrupt.<epoch>.bak backup"
+        );
 
         // 5. Invalid non-UTF-8 bytes are ALSO backed up to `.corrupt.<epoch>.bak`
         let utf8_path = dir.join("wallet_utf8.json");
@@ -826,12 +831,15 @@ Item Level: 82
             .unwrap()
             .filter_map(Result::ok)
             .filter(|e| {
-                e.file_name()
-                    .to_str()
-                    .is_some_and(|n| n.starts_with("wallet_utf8.json.corrupt.") && n.ends_with(".bak"))
+                e.file_name().to_str().is_some_and(|n| {
+                    n.starts_with("wallet_utf8.json.corrupt.") && n.ends_with(".bak")
+                })
             })
             .count();
-        assert_eq!(utf8_baks, 1, "expected .corrupt.<epoch>.bak for invalid UTF-8 wallet");
+        assert_eq!(
+            utf8_baks, 1,
+            "expected .corrupt.<epoch>.bak for invalid UTF-8 wallet"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

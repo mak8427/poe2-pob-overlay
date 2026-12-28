@@ -54,7 +54,9 @@ fn dedup_and_normalize_in_place(raw: &mut Vec<(CraftAbstractState, f64)>) {
 }
 
 /// Probability mass over successor abstract states (deduplicated & normalized, zero HashMap).
-fn normalize_transitions(mut raw: Vec<(CraftAbstractState, f64)>) -> Vec<(CraftAbstractState, f64)> {
+fn normalize_transitions(
+    mut raw: Vec<(CraftAbstractState, f64)>,
+) -> Vec<(CraftAbstractState, f64)> {
     dedup_and_normalize_in_place(&mut raw);
     raw
 }
@@ -100,10 +102,7 @@ fn roll_one_mod_into(
 
     let mut sides_adj = [EMPTY_ADJ; 2];
     let mut sides_len = 0usize;
-    let candidate_slots = [
-        (allow_p, AffixSlot::Prefix),
-        (allow_s, AffixSlot::Suffix),
-    ];
+    let candidate_slots = [(allow_p, AffixSlot::Prefix), (allow_s, AffixSlot::Suffix)];
 
     for (allowed, slot) in candidate_slots {
         if !allowed {
@@ -330,7 +329,16 @@ fn roll_one_mod_transitions(
     let allow_p = allowed_slots.contains(&AffixSlot::Prefix);
     let allow_s = allowed_slots.contains(&AffixSlot::Suffix);
     let mut outcomes: Vec<(CraftAbstractState, f64)> = Vec::with_capacity(12);
-    roll_one_mod_into(state, model, allow_p, allow_s, floor, next_rarity, 1.0, &mut outcomes);
+    roll_one_mod_into(
+        state,
+        model,
+        allow_p,
+        allow_s,
+        floor,
+        next_rarity,
+        1.0,
+        &mut outcomes,
+    );
     outcomes
 }
 
@@ -387,18 +395,14 @@ fn unveil_transitions_on_side_into(
         .filter(|&i| model.target_slots[i] == side && (state.blocked_target_mask & (1u8 << i)) != 0)
         .count() as u8;
     let existing_junk = match side {
-        AffixSlot::Prefix => {
-            (state.junk_p_low
-                + state.junk_p_high
-                + u8::from(state.frac_slot == CraftAbstractState::frac_junk_p(k)))
-                .saturating_sub(blocked_on_side)
-        }
-        AffixSlot::Suffix => {
-            (state.junk_s_low
-                + state.junk_s_high
-                + u8::from(state.frac_slot == CraftAbstractState::frac_junk_s(k)))
-                .saturating_sub(blocked_on_side)
-        }
+        AffixSlot::Prefix => (state.junk_p_low
+            + state.junk_p_high
+            + u8::from(state.frac_slot == CraftAbstractState::frac_junk_p(k)))
+        .saturating_sub(blocked_on_side),
+        AffixSlot::Suffix => (state.junk_s_low
+            + state.junk_s_high
+            + u8::from(state.frac_slot == CraftAbstractState::frac_junk_s(k)))
+        .saturating_sub(blocked_on_side),
         _ => 0,
     };
     let key = pack_unveil_key(
@@ -414,7 +418,8 @@ fn unveil_transitions_on_side_into(
     let dist = if let Some(&c) = cache.as_ref().and_then(|m| m.get(&key)) {
         c
     } else {
-        let computed = compute_unveil_dist(state, model, side, floor, echoes, existing_junk as usize);
+        let computed =
+            compute_unveil_dist(state, model, side, floor, echoes, existing_junk as usize);
         if let Some(m) = cache {
             m.insert(key, computed);
         }
@@ -570,7 +575,8 @@ fn compute_unveil_dist(
             active_groups.push(g);
         } else {
             let should_skip = if skip_cnt > 0 && total_junk_groups > 0 {
-                let next_slot = (skipped_junk * total_junk_groups + total_junk_groups / 2) / skip_cnt;
+                let next_slot =
+                    (skipped_junk * total_junk_groups + total_junk_groups / 2) / skip_cnt;
                 skipped_junk < skip_cnt && junk_idx == next_slot
             } else {
                 false
@@ -708,7 +714,10 @@ fn compute_unveil_dist(
                 let p_all_wrong = if block_w <= 0.0 {
                     p_all_harmful
                 } else {
-                    (wrong_w / tot_miss_w).clamp(0.0, 1.0).powi(3).min(p_all_harmful)
+                    (wrong_w / tot_miss_w)
+                        .clamp(0.0, 1.0)
+                        .powi(3)
+                        .min(p_all_harmful)
                 };
                 if p_all_wrong > 1e-12 && wrong_w > 0.0 {
                     let frac_low = (wrong_low_w / wrong_w).clamp(0.0, 1.0);
@@ -817,9 +826,8 @@ fn push_junk_removal_with_unblock(
     };
     let slot_bit = if slot == AffixSlot::Prefix { 1u8 } else { 2u8 };
     let rem_wrong_capable = wrong_capable_junk_count(ns_base, model);
-    let can_clear_elem = ns_base.elem_lock == 2
-        && model.base_elem_lock == 0
-        && (wrong_mask & slot_bit) != 0;
+    let can_clear_elem =
+        ns_base.elem_lock == 2 && model.base_elem_lock == 0 && (wrong_mask & slot_bit) != 0;
     let cleared_elem_lock = if (0..k).any(|j| {
         (ns_base.target_mask & (1u8 << j)) != 0 && !model.target_elem_blockers[j].is_empty()
     }) {
@@ -950,7 +958,15 @@ fn remove_uniform_non_fractured_into(
         let mut ns = state;
         ns.junk_p_low -= 1;
         clear_wrong_elem_if_no_junk(&mut ns, model);
-        push_junk_removal_with_unblock(entries, ns, AffixSlot::Prefix, true, state.junk_p_low, c, model);
+        push_junk_removal_with_unblock(
+            entries,
+            ns,
+            AffixSlot::Prefix,
+            true,
+            state.junk_p_low,
+            c,
+            model,
+        );
         total_cnt += c;
     }
     if allow_p && state.junk_p_high > 0 {
@@ -958,7 +974,15 @@ fn remove_uniform_non_fractured_into(
         let mut ns = state;
         ns.junk_p_high -= 1;
         clear_wrong_elem_if_no_junk(&mut ns, model);
-        push_junk_removal_with_unblock(entries, ns, AffixSlot::Prefix, false, state.junk_p_high, c, model);
+        push_junk_removal_with_unblock(
+            entries,
+            ns,
+            AffixSlot::Prefix,
+            false,
+            state.junk_p_high,
+            c,
+            model,
+        );
         total_cnt += c;
     }
     if allow_s && state.junk_s_low > 0 {
@@ -966,7 +990,15 @@ fn remove_uniform_non_fractured_into(
         let mut ns = state;
         ns.junk_s_low -= 1;
         clear_wrong_elem_if_no_junk(&mut ns, model);
-        push_junk_removal_with_unblock(entries, ns, AffixSlot::Suffix, true, state.junk_s_low, c, model);
+        push_junk_removal_with_unblock(
+            entries,
+            ns,
+            AffixSlot::Suffix,
+            true,
+            state.junk_s_low,
+            c,
+            model,
+        );
         total_cnt += c;
     }
     if allow_s && state.junk_s_high > 0 {
@@ -974,7 +1006,15 @@ fn remove_uniform_non_fractured_into(
         let mut ns = state;
         ns.junk_s_high -= 1;
         clear_wrong_elem_if_no_junk(&mut ns, model);
-        push_junk_removal_with_unblock(entries, ns, AffixSlot::Suffix, false, state.junk_s_high, c, model);
+        push_junk_removal_with_unblock(
+            entries,
+            ns,
+            AffixSlot::Suffix,
+            false,
+            state.junk_s_high,
+            c,
+            model,
+        );
         total_cnt += c;
     }
 
@@ -997,7 +1037,15 @@ fn remove_uniform_non_fractured_into(
             } else {
                 state.junk_p_high.saturating_add(1)
             };
-            push_junk_removal_with_unblock(entries, ns, AffixSlot::Prefix, is_low, prev_cnt, 1.0, model);
+            push_junk_removal_with_unblock(
+                entries,
+                ns,
+                AffixSlot::Prefix,
+                is_low,
+                prev_cnt,
+                1.0,
+                model,
+            );
         }
         total_cnt += 1.0;
     }
@@ -1019,7 +1067,15 @@ fn remove_uniform_non_fractured_into(
             } else {
                 state.junk_s_high.saturating_add(1)
             };
-            push_junk_removal_with_unblock(entries, ns, AffixSlot::Suffix, is_low, prev_cnt, 1.0, model);
+            push_junk_removal_with_unblock(
+                entries,
+                ns,
+                AffixSlot::Suffix,
+                is_low,
+                prev_cnt,
+                1.0,
+                model,
+            );
         }
         total_cnt += 1.0;
     }
@@ -1084,12 +1140,7 @@ fn clear_wrong_elem_if_no_junk(ns: &mut CraftAbstractState, model: &BasePoolMode
 
 /// Exact zero-alloc O(|p|+|s|) probability that `min(n_p Prefix draws)` is strictly lower than
 /// `min(n_s Suffix draws)` (with proportional tie split) given sorted `(level, prob)` PMFs!
-fn prob_min_prefix_beats_suffix(
-    pmf_p: &[(u8, f64)],
-    n_p: u8,
-    pmf_s: &[(u8, f64)],
-    n_s: u8,
-) -> f64 {
+fn prob_min_prefix_beats_suffix(pmf_p: &[(u8, f64)], n_p: u8, pmf_s: &[(u8, f64)], n_s: u8) -> f64 {
     if n_p == 0 {
         return 0.0;
     }
@@ -1248,8 +1299,16 @@ fn whittle_removal_abstract_into(
 
     let rev_p_lo = u8::from(state.desec_state == CraftAbstractState::desec_rev_junk_p_low(k));
     let rev_s_lo = u8::from(state.desec_state == CraftAbstractState::desec_rev_junk_s_low(k));
-    let low_p_cnt = if allow_p { state.junk_p_low + rev_p_lo } else { 0 };
-    let low_s_cnt = if allow_s { state.junk_s_low + rev_s_lo } else { 0 };
+    let low_p_cnt = if allow_p {
+        state.junk_p_low + rev_p_lo
+    } else {
+        0
+    };
+    let low_s_cnt = if allow_s {
+        state.junk_s_low + rev_s_lo
+    } else {
+        0
+    };
 
     // Lowest active non-fractured target iLvl among allowed sides!
     let mut min_active_target_lvl = u8::MAX;
@@ -1298,7 +1357,15 @@ fn whittle_removal_abstract_into(
                 let mut ns = state;
                 ns.junk_p_low -= 1;
                 clear_wrong_elem_if_no_junk(&mut ns, model);
-                push_junk_removal_with_unblock(out, ns, AffixSlot::Prefix, true, state.junk_p_low, share, model);
+                push_junk_removal_with_unblock(
+                    out,
+                    ns,
+                    AffixSlot::Prefix,
+                    true,
+                    state.junk_p_low,
+                    share,
+                    model,
+                );
             }
             if rev_p_lo > 0 {
                 let share = p_remove_p / (low_p_cnt as f64);
@@ -1322,7 +1389,15 @@ fn whittle_removal_abstract_into(
                 let mut ns = state;
                 ns.junk_s_low -= 1;
                 clear_wrong_elem_if_no_junk(&mut ns, model);
-                push_junk_removal_with_unblock(out, ns, AffixSlot::Suffix, true, state.junk_s_low, share, model);
+                push_junk_removal_with_unblock(
+                    out,
+                    ns,
+                    AffixSlot::Suffix,
+                    true,
+                    state.junk_s_low,
+                    share,
+                    model,
+                );
             }
             if rev_s_lo > 0 {
                 let share = p_remove_s / (low_s_cnt as f64);
@@ -1346,11 +1421,21 @@ fn whittle_removal_abstract_into(
     // 2. No `low` junk mods — only `high` junk mods (`>= l_min`) and/or non-fractured targets exist.
     let rev_p_hi = u8::from(state.desec_state == CraftAbstractState::desec_rev_junk_p_high(k));
     let rev_s_hi = u8::from(state.desec_state == CraftAbstractState::desec_rev_junk_s_high(k));
-    let hi_p_cnt = if allow_p { state.junk_p_high + rev_p_hi } else { 0 };
-    let hi_s_cnt = if allow_s { state.junk_s_high + rev_s_hi } else { 0 };
+    let hi_p_cnt = if allow_p {
+        state.junk_p_high + rev_p_hi
+    } else {
+        0
+    };
+    let hi_s_cnt = if allow_s {
+        state.junk_s_high + rev_s_hi
+    } else {
+        0
+    };
 
-    let stats_p = model.get_side_stats(AffixSlot::Prefix, false, FloorBucket::None, state.elem_lock);
-    let stats_s = model.get_side_stats(AffixSlot::Suffix, false, FloorBucket::None, state.elem_lock);
+    let stats_p =
+        model.get_side_stats(AffixSlot::Prefix, false, FloorBucket::None, state.elem_lock);
+    let stats_s =
+        model.get_side_stats(AffixSlot::Suffix, false, FloorBucket::None, state.elem_lock);
     let pmf_hi_p = stats_p.map(|s| s.high_level_pmf.as_slice()).unwrap_or(&[]);
     let pmf_hi_s = stats_s.map(|s| s.high_level_pmf.as_slice()).unwrap_or(&[]);
 
@@ -1633,7 +1718,16 @@ pub(super) fn abstract_transitions_into(
                 CraftPlanAction::PerfectTransmute => FloorBucket::F70,
                 _ => FloorBucket::None,
             };
-            roll_one_mod_into(state, model, allow_p, allow_s, floor, 1, 1.0, &mut scratch.trans);
+            roll_one_mod_into(
+                state,
+                model,
+                allow_p,
+                allow_s,
+                floor,
+                1,
+                1.0,
+                &mut scratch.trans,
+            );
         }
 
         CraftPlanAction::Augment
@@ -1696,13 +1790,8 @@ pub(super) fn abstract_transitions_into(
             let p_split = 1.0 / (splits.len() as f64);
             let mut dist: HashMap<CraftAbstractState, f64> = HashMap::new();
             for (np, ns_cnt) in splits {
-                let mut cur: Vec<(CraftAbstractState, f64)> = vec![(
-                    CraftAbstractState {
-                        rarity: 2,
-                        ..state
-                    },
-                    p_split,
-                )];
+                let mut cur: Vec<(CraftAbstractState, f64)> =
+                    vec![(CraftAbstractState { rarity: 2, ..state }, p_split)];
                 for _ in 0..np {
                     let mut next_map: HashMap<CraftAbstractState, f64> = HashMap::new();
                     for (st, p) in cur {
@@ -1762,15 +1851,11 @@ pub(super) fn abstract_transitions_into(
                 CraftPlanAction::ExaltGreaterSinistral => {
                     (Some(AffixSlot::Prefix), FloorBucket::F35)
                 }
-                CraftPlanAction::ExaltGreaterDextral => {
-                    (Some(AffixSlot::Suffix), FloorBucket::F35)
-                }
+                CraftPlanAction::ExaltGreaterDextral => (Some(AffixSlot::Suffix), FloorBucket::F35),
                 CraftPlanAction::ExaltPerfectSinistral => {
                     (Some(AffixSlot::Prefix), FloorBucket::F50)
                 }
-                CraftPlanAction::ExaltPerfectDextral => {
-                    (Some(AffixSlot::Suffix), FloorBucket::F50)
-                }
+                CraftPlanAction::ExaltPerfectDextral => (Some(AffixSlot::Suffix), FloorBucket::F50),
                 _ => (None, FloorBucket::None),
             };
             let (allow_p, allow_s) = match side {
@@ -1781,7 +1866,16 @@ pub(super) fn abstract_transitions_into(
             if !allow_p && !allow_s {
                 return;
             }
-            roll_one_mod_into(state, model, allow_p, allow_s, floor, 2, 1.0, &mut scratch.trans);
+            roll_one_mod_into(
+                state,
+                model,
+                allow_p,
+                allow_s,
+                floor,
+                2,
+                1.0,
+                &mut scratch.trans,
+            );
         }
 
         CraftPlanAction::LegacyHomogenisingExalt => {
@@ -1863,7 +1957,9 @@ pub(super) fn abstract_transitions_into(
             dedup_and_normalize_in_place(&mut scratch.trans);
         }
 
-        CraftPlanAction::Annul | CraftPlanAction::AnnulSinistral | CraftPlanAction::AnnulDextral => {
+        CraftPlanAction::Annul
+        | CraftPlanAction::AnnulSinistral
+        | CraftPlanAction::AnnulDextral => {
             if state.rarity == 0 {
                 return;
             }
@@ -1917,11 +2013,19 @@ pub(super) fn abstract_transitions_into(
                 let (slot, is_low, prev_cnt) = if state.desec_state == rev_p_lo {
                     (AffixSlot::Prefix, true, state.junk_p_low.saturating_add(1))
                 } else if state.desec_state == rev_p_hi {
-                    (AffixSlot::Prefix, false, state.junk_p_high.saturating_add(1))
+                    (
+                        AffixSlot::Prefix,
+                        false,
+                        state.junk_p_high.saturating_add(1),
+                    )
                 } else if state.desec_state == rev_s_lo {
                     (AffixSlot::Suffix, true, state.junk_s_low.saturating_add(1))
                 } else {
-                    (AffixSlot::Suffix, false, state.junk_s_high.saturating_add(1))
+                    (
+                        AffixSlot::Suffix,
+                        false,
+                        state.junk_s_high.saturating_add(1),
+                    )
                 };
                 let mut ns = state;
                 ns.desec_state = 0;
@@ -1958,11 +2062,9 @@ pub(super) fn abstract_transitions_into(
             {
                 return;
             }
-            let Some(ess) = model
-                .essences
-                .iter()
-                .find(|e| e.essence_id == *essence_id && e.target_idx == *target_idx && e.tier.is_magic_only())
-            else {
+            let Some(ess) = model.essences.iter().find(|e| {
+                e.essence_id == *essence_id && e.target_idx == *target_idx && e.tier.is_magic_only()
+            }) else {
                 return;
             };
             let rare_open = if ess.target_slot == AffixSlot::Prefix {
@@ -2008,11 +2110,9 @@ pub(super) fn abstract_transitions_into(
             {
                 return;
             }
-            let Some(ess) = model
-                .essences
-                .iter()
-                .find(|e| e.essence_id == *essence_id && e.target_idx == *target_idx && e.tier.is_rare_only())
-            else {
+            let Some(ess) = model.essences.iter().find(|e| {
+                e.essence_id == *essence_id && e.target_idx == *target_idx && e.tier.is_rare_only()
+            }) else {
                 return;
             };
             let target_side_open = if ess.target_slot == AffixSlot::Prefix {
@@ -2026,7 +2126,8 @@ pub(super) fn abstract_transitions_into(
             {
                 return;
             }
-            let rem_side = crystallisation.or_else(|| (!target_side_open).then_some(ess.target_slot));
+            let rem_side =
+                crystallisation.or_else(|| (!target_side_open).then_some(ess.target_slot));
             let rem_slice: &[(CraftAbstractState, AffixSlot, f64)] = if rem_side.is_none() {
                 if !scratch.rem_none_valid {
                     remove_uniform_non_fractured_into(state, model, None, &mut scratch.rem_none);
@@ -2077,13 +2178,19 @@ pub(super) fn abstract_transitions_into(
             if CraftPlanAction::bone_noun_for_type(&model.item_type).is_none() {
                 return;
             }
-            let floor = FloorBucket::from_floor(orb_level_floor(CurrencyOrb::AbyssalBone(*bone_tier)));
+            let floor =
+                FloorBucket::from_floor(orb_level_floor(CurrencyOrb::AbyssalBone(*bone_tier)));
             let is_full = open_p == 0 && open_s == 0;
 
             if is_full {
                 if necro.is_none() {
                     if !scratch.rem_none_valid {
-                        remove_uniform_non_fractured_into(state, model, None, &mut scratch.rem_none);
+                        remove_uniform_non_fractured_into(
+                            state,
+                            model,
+                            None,
+                            &mut scratch.rem_none,
+                        );
                         scratch.rem_none_valid = true;
                     }
                     let rem_len = scratch.rem_none.len();
@@ -2188,7 +2295,12 @@ pub(super) fn abstract_transitions_into(
             if is_full {
                 let rem_slice: &[(CraftAbstractState, AffixSlot, f64)] = if necro.is_none() {
                     if !scratch.rem_none_valid {
-                        remove_uniform_non_fractured_into(state, model, None, &mut scratch.rem_none);
+                        remove_uniform_non_fractured_into(
+                            state,
+                            model,
+                            None,
+                            &mut scratch.rem_none,
+                        );
                         scratch.rem_none_valid = true;
                     }
                     &scratch.rem_none
@@ -2251,7 +2363,8 @@ pub(super) fn abstract_transitions_into(
             } else {
                 AffixSlot::Prefix
             };
-            let floor = FloorBucket::from_floor(orb_level_floor(CurrencyOrb::AbyssalBone(*bone_tier)));
+            let floor =
+                FloorBucket::from_floor(orb_level_floor(CurrencyOrb::AbyssalBone(*bone_tier)));
             let mut stripped = state;
             stripped.desec_state = 0;
             unveil_transitions_on_side_into(
@@ -2453,7 +2566,8 @@ pub(super) fn concrete_step0_transitions(
         if !has_added_tags && !model.cached_base_elig.is_empty() {
             // Fast path: reuse clean-base precomputed `(mod_idx, tier_rank, w_mid)` instead of
             // rescanning all 2,672+ mods and recomputing weights up to 31x on Step 0!
-            let mut raw_refs: Vec<&CraftMod> = Vec::with_capacity(model.cached_base_elig.len() / 2 + 16);
+            let mut raw_refs: Vec<&CraftMod> =
+                Vec::with_capacity(model.cached_base_elig.len() / 2 + 16);
             let mut weight_by_mid: Vec<(usize, AffixSlot, f64)> =
                 Vec::with_capacity(model.cached_base_elig.len() / 2 + 16);
             for &(midx, _tr, w) in &model.cached_base_elig {
@@ -2480,7 +2594,8 @@ pub(super) fn concrete_step0_transitions(
             if homogenising {
                 let homog_tags = collect_item_homogenising_tags(cur_item);
                 if !homog_tags.is_empty() {
-                    raw_refs = filter_homogenising_pool_with_pool(&raw_refs, &homog_tags, Some(pool));
+                    raw_refs =
+                        filter_homogenising_pool_with_pool(&raw_refs, &homog_tags, Some(pool));
                 }
             }
             let retained_ids: HashSet<&str> =
@@ -2522,7 +2637,8 @@ pub(super) fn concrete_step0_transitions(
             if homogenising {
                 let homog_tags = collect_item_homogenising_tags(cur_item);
                 if !homog_tags.is_empty() {
-                    raw_refs = filter_homogenising_pool_with_pool(&raw_refs, &homog_tags, Some(pool));
+                    raw_refs =
+                        filter_homogenising_pool_with_pool(&raw_refs, &homog_tags, Some(pool));
                 }
             }
             let retained_ids: HashSet<&str> =
@@ -2604,8 +2720,7 @@ pub(super) fn concrete_step0_transitions(
                     if (ns.target_mask & (1u8 << i)) == 0
                         && !m.group.is_empty()
                         && m.group.eq_ignore_ascii_case(&target.group)
-                        && (target.affix_type == AffixSlot::Unknown
-                            || slot == target.affix_type)
+                        && (target.affix_type == AffixSlot::Unknown || slot == target.affix_type)
                     {
                         ns.blocked_target_mask |= 1u8 << i;
                     }
@@ -2744,7 +2859,9 @@ pub(super) fn concrete_step0_transitions(
             normalize_transitions(out)
         }
 
-        CraftPlanAction::Annul | CraftPlanAction::AnnulSinistral | CraftPlanAction::AnnulDextral => {
+        CraftPlanAction::Annul
+        | CraftPlanAction::AnnulSinistral
+        | CraftPlanAction::AnnulDextral => {
             if !matches!(item.rarity, ItemRarity::Magic | ItemRarity::Rare) {
                 return Vec::new();
             }

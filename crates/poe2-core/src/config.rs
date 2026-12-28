@@ -31,10 +31,18 @@ impl fmt::Display for ConfigError {
         match self {
             Self::NotFound(path) => write!(f, "config file not found: {}", path.display()),
             Self::Io { path, source } => {
-                write!(f, "failed to access config file {}: {source}", path.display())
+                write!(
+                    f,
+                    "failed to access config file {}: {source}",
+                    path.display()
+                )
             }
             Self::Parse { path, source } => {
-                write!(f, "failed to parse config file {}: {source}", path.display())
+                write!(
+                    f,
+                    "failed to parse config file {}: {source}",
+                    path.display()
+                )
             }
             Self::Serialize(source) => write!(f, "failed to serialize config: {source}"),
             Self::Invalid { detail } => f.write_str(detail),
@@ -923,8 +931,7 @@ impl AppConfig {
                 if m.len() == build_name.len() && m.eq_ignore_ascii_case(build_name) {
                     return Some(idx);
                 }
-                if best_sub.is_none_or(|(len, _)| m.len() > len)
-                    && contains_ascii_ci(build_name, m)
+                if best_sub.is_none_or(|(len, _)| m.len() > len) && contains_ascii_ci(build_name, m)
                 {
                     best_sub = Some((m.len(), idx));
                 }
@@ -1136,7 +1143,12 @@ impl AppConfig {
         if let Some(v) = non_empty_env("POB_MCP_INSTALL_DIR") {
             return absolutize_path(expand_tilde(&v));
         }
-        if let Some(v) = self.paths.pob_install_dir.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(v) = self
+            .paths
+            .pob_install_dir
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
             return absolutize_path(expand_tilde(v));
         }
         let home = home_dir();
@@ -1159,7 +1171,12 @@ impl AppConfig {
         if let Some(v) = non_empty_env("POB_MCP_BUILDS_DIR") {
             return absolutize_path(expand_tilde(&v));
         }
-        if let Some(v) = self.paths.pob_builds_dir.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(v) = self
+            .paths
+            .pob_builds_dir
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
             return absolutize_path(expand_tilde(v));
         }
         let pob_dir = self.resolve_pob_dir();
@@ -1176,7 +1193,12 @@ impl AppConfig {
     }
 
     pub fn resolve_settings_xml(&self) -> PathBuf {
-        if let Some(v) = self.paths.pob_settings_xml.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(v) = self
+            .paths
+            .pob_settings_xml
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
             return absolutize_path(expand_tilde(v));
         }
         let pob_dir = self.resolve_pob_dir();
@@ -1321,8 +1343,9 @@ fn resolve_bridge_lua_from_candidates(
     {
         return found;
     }
-    if let Some(found) = check_file(PathBuf::from("/usr/share/poe2-pob-overlay/lua/pob_bridge.lua"))
-    {
+    if let Some(found) = check_file(PathBuf::from(
+        "/usr/share/poe2-pob-overlay/lua/pob_bridge.lua",
+    )) {
         return found;
     }
     if let Some(c) = cwd
@@ -1439,10 +1462,8 @@ mod tests {
     #[test]
     fn corrupt_config_is_not_overwritten() {
         let _lock = test_env_lock();
-        let tmp = env::temp_dir().join(format!(
-            "poe2_overlay_test_cfg_{}.toml",
-            std::process::id()
-        ));
+        let tmp =
+            env::temp_dir().join(format!("poe2_overlay_test_cfg_{}.toml", std::process::id()));
         let bad = "this is [not valid toml ===\n";
         fs::write(&tmp, bad).unwrap();
         let _env = ConfigEnvGuard::new(tmp.clone());
@@ -1820,8 +1841,14 @@ match_corrupted_default = false
         let _lock = test_env_lock();
         {
             let _home = EnvVarGuard::set("HOME", "/tmp/poe2_tilde_test_home");
-            assert_eq!(expand_tilde("~"), PathBuf::from("/tmp/poe2_tilde_test_home"));
-            assert_eq!(expand_tilde("~/"), PathBuf::from("/tmp/poe2_tilde_test_home"));
+            assert_eq!(
+                expand_tilde("~"),
+                PathBuf::from("/tmp/poe2_tilde_test_home")
+            );
+            assert_eq!(
+                expand_tilde("~/"),
+                PathBuf::from("/tmp/poe2_tilde_test_home")
+            );
             assert_eq!(
                 expand_tilde("~/pob2"),
                 PathBuf::from("/tmp/poe2_tilde_test_home/pob2")
@@ -2249,8 +2276,7 @@ exit_when_game_closes = false
         assert_eq!(r5.default_profile.preset, "balanced");
 
         // 5. clear_guide_source clears the active profile cleanly.
-        let cleared_label =
-            AppConfig::persist_guide_source(None, None, Some("The Wall")).unwrap();
+        let cleared_label = AppConfig::persist_guide_source(None, None, Some("The Wall")).unwrap();
         assert_eq!(cleared_label, "The Wall");
         let (r6, _) = AppConfig::try_load().unwrap();
         assert!(r6.profile_for_build("The Wall").guide_source.is_none());
@@ -2268,7 +2294,10 @@ exit_when_game_closes = false
             "Spark Stormweaver"
         );
         assert_eq!(
-            multi.profile_for_build("Spark Stormweaver").guide_source.as_deref(),
+            multi
+                .profile_for_build("Spark Stormweaver")
+                .guide_source
+                .as_deref(),
             Some("https://pobb.in/spark")
         );
         assert!(multi.profile_for_build("The Wall").guide_source.is_none());
@@ -2282,15 +2311,14 @@ exit_when_game_closes = false
             ..Default::default()
         });
         assert_eq!(
-            single_prof.set_guide_source(
-                "https://pobb.in/spark",
-                None,
-                Some("Spark Stormweaver")
-            ),
+            single_prof.set_guide_source("https://pobb.in/spark", None, Some("Spark Stormweaver")),
             "*"
         );
         assert_eq!(
-            single_prof.profile_for_build("The Wall").guide_source.as_deref(),
+            single_prof
+                .profile_for_build("The Wall")
+                .guide_source
+                .as_deref(),
             Some("https://maxroll.gg/wall")
         );
         assert_eq!(
@@ -2420,10 +2448,8 @@ exit_when_game_closes = false
         use std::error::Error as _;
 
         let _lock = test_env_lock();
-        let missing = std::env::temp_dir().join(format!(
-            "poe2_cfg_nonexistent_{}.toml",
-            std::process::id()
-        ));
+        let missing =
+            std::env::temp_dir().join(format!("poe2_cfg_nonexistent_{}.toml", std::process::id()));
         let _ = fs::remove_file(&missing);
         let _g_cfg = EnvVarGuard::set("POE2_OVERLAY_CONFIG", &missing);
 

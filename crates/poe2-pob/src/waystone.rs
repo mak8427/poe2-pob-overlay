@@ -263,7 +263,8 @@ fn classify_waystone_mod(
         return WaystoneModRisk {
             text: clean,
             severity: WaystoneSeverity::Brick,
-            reason: "Marked for Death severely amplifies damage taken after killing Rares".to_string(),
+            reason: "Marked for Death severely amplifies damage taken after killing Rares"
+                .to_string(),
         };
     }
 
@@ -352,9 +353,8 @@ fn classify_waystone_mod(
                 && m.contains("energy shield")
                 && (m.contains("less ") || m.contains("reduced "))));
     if is_all_defences_mod {
-        let armour_heavy = has_stats
-            && armour > 0.0
-            && (armour >= 1500.0 || pdr >= 15.0 || armour / pool >= 0.45);
+        let armour_heavy =
+            has_stats && armour > 0.0 && (armour >= 1500.0 || pdr >= 15.0 || armour / pool >= 0.45);
         let evasion_heavy =
             has_stats && evasion > 0.0 && (evasion >= 1500.0 || evasion / pool >= 0.6);
         let es_heavy = has_stats && es > 0.0 && (es >= 1500.0 || es / pool >= 0.25);
@@ -383,9 +383,8 @@ fn classify_waystone_mod(
     }
 
     if m.contains("less armour") && !m.contains("monster") {
-        let armour_heavy = has_stats
-            && armour > 0.0
-            && (armour >= 1500.0 || pdr >= 15.0 || armour / pool >= 0.45);
+        let armour_heavy =
+            has_stats && armour > 0.0 && (armour >= 1500.0 || pdr >= 15.0 || armour / pool >= 0.45);
         if armour_heavy {
             return WaystoneModRisk {
                 text: clean,
@@ -618,7 +617,9 @@ fn classify_waystone_mod(
             return WaystoneModRisk {
                 text: clean,
                 severity: WaystoneSeverity::Brick,
-                reason: format!("Desecrated Ground Chaos DoT vs negative Chaos Res ({chaos_res:.0}%)"),
+                reason: format!(
+                    "Desecrated Ground Chaos DoT vs negative Chaos Res ({chaos_res:.0}%)"
+                ),
             };
         }
         return WaystoneModRisk {
@@ -843,7 +844,10 @@ pub fn evaluate_waystone(
             continue;
         }
         let starts_lower = l.chars().next().is_some_and(|c| c.is_ascii_lowercase());
-        if can_continue && starts_lower && let Some(prev) = joined_lines.last_mut() {
+        if can_continue
+            && starts_lower
+            && let Some(prev) = joined_lines.last_mut()
+        {
             prev.push(' ');
             prev.push_str(l);
         } else {
@@ -854,7 +858,12 @@ pub fn evaluate_waystone(
 
     let mut mods = Vec::with_capacity(joined_lines.len());
     for line in &joined_lines {
-        mods.push(classify_waystone_mod(line, &bs, &danger_prepared, &mut m_buf));
+        mods.push(classify_waystone_mod(
+            line,
+            &bs,
+            &danger_prepared,
+            &mut m_buf,
+        ));
     }
 
     if tier == 0 {
@@ -975,7 +984,14 @@ pub(crate) fn build_waystone_comparison(
     let mut advice = vec![report.summary.clone()];
     for m in &report.mods {
         if m.severity == WaystoneSeverity::Brick {
-            blockers.push(format!("!{}", if m.reason.is_empty() { &m.text } else { &m.reason }));
+            blockers.push(format!(
+                "!{}",
+                if m.reason.is_empty() {
+                    &m.text
+                } else {
+                    &m.reason
+                }
+            ));
         } else if m.severity == WaystoneSeverity::Warn {
             blockers.push(if m.reason.is_empty() {
                 m.text.clone()
@@ -1098,7 +1114,11 @@ Item Level: 79
         assert_eq!(rep.waystone_drop_pct, 180);
         assert_eq!(rep.decision, SlotDecision::Good);
         assert_eq!(rep.verdict, WaystoneVerdict::SafeToRun);
-        assert!(rep.mods.iter().all(|m| m.severity == WaystoneSeverity::Safe));
+        assert!(
+            rep.mods
+                .iter()
+                .all(|m| m.severity == WaystoneSeverity::Safe)
+        );
     }
 
     #[test]
@@ -1118,7 +1138,13 @@ Monsters have 20% increased Attack and Cast Speed"#;
         let rep = evaluate_waystone(raw, &hdr, &armour_build_stats(), &[]);
         assert_eq!(rep.decision, SlotDecision::Analyze);
         assert_eq!(rep.verdict, WaystoneVerdict::Caution);
-        assert_eq!(rep.mods.iter().filter(|m| m.severity == WaystoneSeverity::Warn).count(), 3);
+        assert_eq!(
+            rep.mods
+                .iter()
+                .filter(|m| m.severity == WaystoneSeverity::Warn)
+                .count(),
+            3
+        );
     }
 
     #[test]
@@ -1138,14 +1164,25 @@ Monsters Penetrate 25% Elemental Resistances"#;
         let rep = evaluate_waystone(raw, &hdr, &armour_build_stats(), &[]);
         assert_eq!(rep.decision, SlotDecision::Unusable);
         assert_eq!(rep.verdict, WaystoneVerdict::BrickReroll);
-        assert_eq!(rep.mods.iter().filter(|m| m.severity == WaystoneSeverity::Brick).count(), 3);
+        assert_eq!(
+            rep.mods
+                .iter()
+                .filter(|m| m.severity == WaystoneSeverity::Brick)
+                .count(),
+            3
+        );
 
         // On a pure Evasion build (Armour = 0), "Players have 40% less Armour" is safe!
         let mut eva_stats = HashMap::new();
         eva_stats.insert("Armour".into(), 0.0);
         eva_stats.insert("Evasion".into(), 10000.0);
         let armour_only = "Item Class: Waystones\nRarity: Magic\nWaystone (Tier 15)\n--------\nPlayers have 40% less Armour";
-        let rep_eva = evaluate_waystone(armour_only, &parse_item_header(armour_only), &eva_stats, &[]);
+        let rep_eva = evaluate_waystone(
+            armour_only,
+            &parse_item_header(armour_only),
+            &eva_stats,
+            &[],
+        );
         assert_eq!(rep_eva.decision, SlotDecision::Good);
 
         // User-configured danger_mods overrides even safe mods into brick
@@ -1192,7 +1229,12 @@ Monsters Penetrate 25% Elemental Resistances"#;
         let ws = "Item Class: Waystones\nRarity: Rare\nWaystone (Tier 15)\n--------\nPlayers have 40% less Armour\nPlayers have 40% less Energy Shield";
         let rep_hybrid = evaluate_waystone(ws, &parse_item_header(ws), &hybrid, &[]);
         assert_eq!(rep_hybrid.decision, SlotDecision::Analyze);
-        assert!(rep_hybrid.mods.iter().all(|m| m.severity == WaystoneSeverity::Warn));
+        assert!(
+            rep_hybrid
+                .mods
+                .iter()
+                .all(|m| m.severity == WaystoneSeverity::Warn)
+        );
 
         // Leveling Lv 22 Warrior (400 Life, 300 Armour -> 0.75 ratio) still bricks on less Armour
         let mut low_war = HashMap::new();
@@ -1252,14 +1294,27 @@ Monsters have +30(25-35)% to Maximum Elemental Resistances (mutated)
 (Monster Damage and Life are scaled by Waystone Tier)"#;
         let hdr = parse_item_header(raw);
         let rep = evaluate_waystone(raw, &hdr, &armour_build_stats(), &[]);
-        assert_eq!(rep.decision, SlotDecision::Good, "defensive crit and monster max res should not brick");
-        assert_eq!(rep.mods.len(), 2, "reminder line in parens should be skipped");
+        assert_eq!(
+            rep.decision,
+            SlotDecision::Good,
+            "defensive crit and monster max res should not brick"
+        );
+        assert_eq!(
+            rep.mods.len(),
+            2,
+            "reminder line in parens should be skipped"
+        );
         assert!(!rep.mods[0].text.contains("(desecrated)"));
         assert!(!rep.mods[1].text.contains("(mutated)"));
 
         // Offensive monster crit still bricks when Crit DR < 50%
         let crit_ws = "Item Class: Waystones\nRarity: Rare\nWaystone (Tier 15)\n--------\nMonsters have 300% increased Critical Hit Chance";
-        let rep_crit = evaluate_waystone(crit_ws, &parse_item_header(crit_ws), &armour_build_stats(), &[]);
+        let rep_crit = evaluate_waystone(
+            crit_ws,
+            &parse_item_header(crit_ws),
+            &armour_build_stats(),
+            &[],
+        );
         assert_eq!(rep_crit.decision, SlotDecision::Unusable);
         assert_eq!(rep_crit.mods[0].severity, WaystoneSeverity::Brick);
 
@@ -1270,11 +1325,19 @@ Monsters have +30(25-35)% to Maximum Elemental Resistances (mutated)
         let es_ws = "Item Class: Waystones\nRarity: Rare\nWaystone (Tier 15)\n--------\nPlayers have 40% less Maximum Energy Shield\nPlayers have 30% less Defences";
         let rep_es = evaluate_waystone(es_ws, &parse_item_header(es_ws), &es_stats, &[]);
         assert_eq!(rep_es.decision, SlotDecision::Unusable);
-        assert_eq!(rep_es.mods.iter().filter(|m| m.severity == WaystoneSeverity::Brick).count(), 2);
+        assert_eq!(
+            rep_es
+                .mods
+                .iter()
+                .filter(|m| m.severity == WaystoneSeverity::Brick)
+                .count(),
+            2
+        );
 
         // Less block warns even when base_stats is empty
         let block_ws = "Item Class: Waystones\nRarity: Magic\nWaystone (Tier 15)\n--------\nPlayers have 40% less Block Chance";
-        let rep_block = evaluate_waystone(block_ws, &parse_item_header(block_ws), &HashMap::new(), &[]);
+        let rep_block =
+            evaluate_waystone(block_ws, &parse_item_header(block_ws), &HashMap::new(), &[]);
         assert_eq!(rep_block.decision, SlotDecision::Analyze);
         assert_eq!(rep_block.mods[0].severity, WaystoneSeverity::Warn);
     }
@@ -1330,18 +1393,49 @@ Area has chained altars";
         // R08-14: header metadata lines skipped (only 9 real mods, with 2 wrapped lines joined!)
         assert_eq!(rep.mods.len(), 9, "got mods: {:?}", rep.mods);
         // R08-01: less Armour, Evasion and Energy Shield bricks pure ES build
-        assert!(rep.mods.iter().any(|m| m.text.contains("less Armour, Evasion and Energy Shield") && m.severity == WaystoneSeverity::Brick));
+        assert!(rep.mods.iter().any(
+            |m| m.text.contains("less Armour, Evasion and Energy Shield")
+                && m.severity == WaystoneSeverity::Brick
+        ));
         // R08-05: wrapped "Marked for Death ... after killing ..." joined & bricked
-        assert!(rep.mods.iter().any(|m| m.text.contains("Marked for Death") && m.text.contains("after killing") && m.severity == WaystoneSeverity::Brick));
+        assert!(rep.mods.iter().any(|m| m.text.contains("Marked for Death")
+            && m.text.contains("after killing")
+            && m.severity == WaystoneSeverity::Brick));
         // R08-05: no damage for 3 bricks, slower ES recharge bricks ES build
-        assert!(rep.mods.iter().any(|m| m.text.contains("no Damage for 3") && m.severity == WaystoneSeverity::Brick));
-        assert!(rep.mods.iter().any(|m| m.text.contains("slower start of Energy Shield Recharge") && m.severity == WaystoneSeverity::Brick));
+        assert!(
+            rep.mods.iter().any(
+                |m| m.text.contains("no Damage for 3") && m.severity == WaystoneSeverity::Brick
+            )
+        );
+        assert!(rep.mods.iter().any(
+            |m| m.text.contains("slower start of Energy Shield Recharge")
+                && m.severity == WaystoneSeverity::Brick
+        ));
         // R08-05: CI (chaos_res >= 99.5) safely ignores Chaos Pen, Desecrated Ground, Poison on Hit
-        assert!(rep.mods.iter().any(|m| m.text.contains("Penetrate 25% Chaos") && m.severity == WaystoneSeverity::Safe));
-        assert!(rep.mods.iter().any(|m| m.text.contains("Desecrated Ground") && m.severity == WaystoneSeverity::Safe));
-        assert!(rep.mods.iter().any(|m| m.text.contains("Poison on Hit") && m.severity == WaystoneSeverity::Safe));
+        assert!(rep.mods.iter().any(
+            |m| m.text.contains("Penetrate 25% Chaos") && m.severity == WaystoneSeverity::Safe
+        ));
+        assert!(
+            rep.mods
+                .iter()
+                .any(|m| m.text.contains("Desecrated Ground")
+                    && m.severity == WaystoneSeverity::Safe)
+        );
+        assert!(
+            rep.mods
+                .iter()
+                .any(|m| m.text.contains("Poison on Hit") && m.severity == WaystoneSeverity::Safe)
+        );
         // R08-05: positive +5% max res and unrelated "chained" are safe
-        assert!(rep.mods.iter().any(|m| m.text.contains("+5% maximum") && m.severity == WaystoneSeverity::Safe));
-        assert!(rep.mods.iter().any(|m| m.text.contains("chained altars") && m.severity == WaystoneSeverity::Safe));
+        assert!(
+            rep.mods
+                .iter()
+                .any(|m| m.text.contains("+5% maximum") && m.severity == WaystoneSeverity::Safe)
+        );
+        assert!(
+            rep.mods
+                .iter()
+                .any(|m| m.text.contains("chained altars") && m.severity == WaystoneSeverity::Safe)
+        );
     }
 }

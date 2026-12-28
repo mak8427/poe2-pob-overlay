@@ -22,9 +22,7 @@ use crate::ui::tooltip_content::{
 use gtk4::glib;
 use gtk4::pango::{EllipsizeMode, WrapMode};
 use gtk4::prelude::*;
-use gtk4::{
-    Align, Box as GtkBox, Button, FlowBox, Label, Orientation, ProgressBar, SelectionMode,
-};
+use gtk4::{Align, Box as GtkBox, Button, FlowBox, Label, Orientation, ProgressBar, SelectionMode};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -221,7 +219,10 @@ pub(crate) fn build_tablet_relic_scanner_card(
     let kind_hdr = match rep.kind {
         TabletRelicKind::PrecursorTablet => {
             if let Some(maps) = rep.maps_in_range {
-                format!("{} TABLET · {maps} MAPS", rep.mechanic.label().to_uppercase())
+                format!(
+                    "{} TABLET · {maps} MAPS",
+                    rep.mechanic.label().to_uppercase()
+                )
             } else {
                 format!("{} TABLET", rep.mechanic.label().to_uppercase())
             }
@@ -357,7 +358,12 @@ impl SessionListsSig {
             recent_len: s.recent_maps.len(),
             drops_len: s.notable_drops.len(),
             recent_head: s.recent_maps.first().map(|r| {
-                (r.zone.clone(), r.duration_secs, r.deaths, r.loot_ex.to_bits())
+                (
+                    r.zone.clone(),
+                    r.duration_secs,
+                    r.deaths,
+                    r.loot_ex.to_bits(),
+                )
             }),
             drop_head: s
                 .notable_drops
@@ -562,7 +568,11 @@ impl MapsDrawerHandles {
             &self.kpi_mhr,
             &mhr_val,
             &format!("{} done", sess.maps_completed),
-            if sess.maps_per_hour >= 10.0 { "pos" } else { "" },
+            if sess.maps_per_hour >= 10.0 {
+                "pos"
+            } else {
+                ""
+            },
         );
 
         let avg_val = if sess.avg_map_secs >= 1.0 {
@@ -593,7 +603,11 @@ impl MapsDrawerHandles {
         update_kpi_labels(
             &self.kpi_rip,
             &format!("{}", sess.deaths),
-            if sess.deaths == 0 { "deathless" } else { "total" },
+            if sess.deaths == 0 {
+                "deathless"
+            } else {
+                "total"
+            },
             if sess.deaths == 0 { "pos" } else { "neg" },
         );
 
@@ -1009,7 +1023,10 @@ pub(crate) fn build_maps_drawer(
     let copy_reset_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
     let active_mode = snap_state.mode;
     let empty_set = HashSet::new();
-    let selected_set = snap_state.selected_ids.get(&active_mode).unwrap_or(&empty_set);
+    let selected_set = snap_state
+        .selected_ids
+        .get(&active_mode)
+        .unwrap_or(&empty_set);
     let dropped_set: HashSet<&'static str> = compiled.dropped_ids.iter().copied().collect();
     let sess = &snap_state.session;
     let div_rate = effective_div_rate(sess.divine_exalt_rate);
@@ -1159,12 +1176,16 @@ pub(crate) fn build_maps_drawer(
     let excl_rules: Vec<&'static RegexRule> = mode_rules
         .iter()
         .copied()
-        .filter(|r| r.exclude || matches!(r.category, RegexCategory::Brick | RegexCategory::Caution))
+        .filter(|r| {
+            r.exclude || matches!(r.category, RegexCategory::Brick | RegexCategory::Caution)
+        })
         .collect();
     let incl_rules: Vec<&'static RegexRule> = mode_rules
         .iter()
         .copied()
-        .filter(|r| !r.exclude && !matches!(r.category, RegexCategory::Brick | RegexCategory::Caution))
+        .filter(|r| {
+            !r.exclude && !matches!(r.category, RegexCategory::Brick | RegexCategory::Caution)
+        })
         .collect();
 
     let make_reset_build_btn = || {
@@ -1287,7 +1308,10 @@ pub(crate) fn build_maps_drawer(
     let is_over = compiled.byte_len > MAX_POE2_REGEX_LEN || has_dropped;
     let is_warn = !is_over && compiled.byte_len >= 210;
 
-    let count_l = Label::new(Some(&format!("{} / {} ch", compiled.byte_len, compiled.max_len)));
+    let count_l = Label::new(Some(&format!(
+        "{} / {} ch",
+        compiled.byte_len, compiled.max_len
+    )));
     count_l.add_css_class("maps-char-count");
     if is_over {
         count_l.add_css_class("over");
@@ -1486,13 +1510,20 @@ pub(crate) fn build_maps_drawer(
         "MAPS/HR",
         &mhr_val,
         &format!("{} done", sess.maps_completed),
-        if sess.maps_per_hour >= 10.0 { "pos" } else { "" },
+        if sess.maps_per_hour >= 10.0 {
+            "pos"
+        } else {
+            ""
+        },
         true,
     );
     {
         let st_c = Rc::clone(&state);
         tips.attach_dynamic(&mhr_k, move || {
-            Some(explain_maps_session_kpi("MAPS/HR", &st_c.try_borrow().ok()?.session))
+            Some(explain_maps_session_kpi(
+                "MAPS/HR",
+                &st_c.try_borrow().ok()?.session,
+            ))
         });
     }
     kpi_strip.append(&mhr_k);
@@ -1512,7 +1543,10 @@ pub(crate) fn build_maps_drawer(
     {
         let st_c = Rc::clone(&state);
         tips.attach_dynamic(&avg_k, move || {
-            Some(explain_maps_session_kpi("AVG TIME", &st_c.try_borrow().ok()?.session))
+            Some(explain_maps_session_kpi(
+                "AVG TIME",
+                &st_c.try_borrow().ok()?.session,
+            ))
         });
     }
     kpi_strip.append(&avg_k);
@@ -1533,7 +1567,10 @@ pub(crate) fn build_maps_drawer(
     {
         let st_c = Rc::clone(&state);
         tips.attach_dynamic(&dhr_k, move || {
-            Some(explain_maps_session_kpi("DIV/HR", &st_c.try_borrow().ok()?.session))
+            Some(explain_maps_session_kpi(
+                "DIV/HR",
+                &st_c.try_borrow().ok()?.session,
+            ))
         });
     }
     kpi_strip.append(&dhr_k);
@@ -1541,14 +1578,21 @@ pub(crate) fn build_maps_drawer(
     let (rip_k, rip_v, rip_s) = make_maps_kpi(
         "DEATHS",
         &format!("{}", sess.deaths),
-        if sess.deaths == 0 { "deathless" } else { "total" },
+        if sess.deaths == 0 {
+            "deathless"
+        } else {
+            "total"
+        },
         if sess.deaths == 0 { "pos" } else { "neg" },
         false,
     );
     {
         let st_c = Rc::clone(&state);
         tips.attach_dynamic(&rip_k, move || {
-            Some(explain_maps_session_kpi("DEATHS", &st_c.try_borrow().ok()?.session))
+            Some(explain_maps_session_kpi(
+                "DEATHS",
+                &st_c.try_borrow().ok()?.session,
+            ))
         });
     }
     kpi_strip.append(&rip_k);

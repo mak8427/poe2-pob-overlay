@@ -111,10 +111,7 @@ impl FocusTracker {
 
     /// Returns the latest known focused window + active workspace snapshot (instant lock, zero IPC).
     pub fn current_snapshot(&self) -> FocusSnapshot {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Returns the latest known focused window snapshot (instant lock, zero IPC).
@@ -405,7 +402,10 @@ impl NiriState {
             && let Some(arr) = wsc.get("workspaces").and_then(|w| w.as_array())
         {
             for ws in arr {
-                if ws.get("is_focused").and_then(|x| x.as_bool()).unwrap_or(false)
+                if ws
+                    .get("is_focused")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false)
                     && let Some(id) = ws.get("id").and_then(|x| x.as_u64())
                 {
                     self.active_workspace_id = Some(id);
@@ -744,17 +744,17 @@ impl HyprState {
     }
 
     fn snapshot(&self) -> FocusSnapshot {
-        let window =
-            if self.window_id.is_empty() && self.app_id.is_empty() && self.title.is_empty() {
-                None
-            } else {
-                Some(FocusContext {
-                    window_id: self.window_id.clone(),
-                    app_id: self.app_id.clone(),
-                    title: self.title.clone(),
-                    workspace_id: self.workspace_id.clone(),
-                })
-            };
+        let window = if self.window_id.is_empty() && self.app_id.is_empty() && self.title.is_empty()
+        {
+            None
+        } else {
+            Some(FocusContext {
+                window_id: self.window_id.clone(),
+                app_id: self.app_id.clone(),
+                title: self.title.clone(),
+                workspace_id: self.workspace_id.clone(),
+            })
+        };
         FocusSnapshot {
             window,
             active_workspace_id: self.workspace_id.clone(),
@@ -962,7 +962,10 @@ fn extract_sway_snapshot(root: &Value) -> FocusSnapshot {
 
 fn find_sway_focused_workspace(node: &Value) -> Option<String> {
     if node.get("type").and_then(|t| t.as_str()) == Some("workspace")
-        && node.get("focused").and_then(|f| f.as_bool()).unwrap_or(false)
+        && node
+            .get("focused")
+            .and_then(|f| f.as_bool())
+            .unwrap_or(false)
         && let Some(name) = node.get("name").and_then(|n| n.as_str())
         && !name.is_empty()
     {
@@ -978,7 +981,10 @@ fn find_sway_focused_workspace(node: &Value) -> Option<String> {
         }
     }
     if node.get("type").and_then(|t| t.as_str()) == Some("output")
-        && node.get("focused").and_then(|f| f.as_bool()).unwrap_or(false)
+        && node
+            .get("focused")
+            .and_then(|f| f.as_bool())
+            .unwrap_or(false)
         && let Some(cur) = node.get("current_workspace").and_then(|n| n.as_str())
         && !cur.is_empty()
     {
@@ -995,7 +1001,10 @@ fn find_sway_focused(node: &Value, current_ws: &str) -> Option<FocusContext> {
     } else {
         current_ws
     };
-    if node.get("focused").and_then(|f| f.as_bool()).unwrap_or(false)
+    if node
+        .get("focused")
+        .and_then(|f| f.as_bool())
+        .unwrap_or(false)
         && matches!(
             node.get("type").and_then(|t| t.as_str()),
             Some("con" | "floating_con")
@@ -1109,7 +1118,12 @@ fn query_x11_window_app_id(wid: &str, own_pid: u32) -> String {
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<u32>()
+                .ok()
+        })
         .is_some_and(|pid| pid == own_pid);
     if pid_matches_self {
         return "poe2-pob-overlay".to_string();
@@ -1139,9 +1153,7 @@ where
             .stderr(Stdio::null())
             .output()
         {
-            Ok(o) if o.status.success() => {
-                String::from_utf8_lossy(&o.stdout).trim().to_string()
-            }
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
             Ok(_) => String::new(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 eprintln!("Info: xdotool not found; disabling X11 focus watcher");
@@ -1237,7 +1249,10 @@ mod tests {
 
         // Switching back to PoE 2 matches owner again!
         assert!(st.apply_event(&json!({"WindowFocusChanged": {"id": 8}})));
-        assert!(FocusContext::matches_owner(&poe, st.snapshot().window.as_ref()));
+        assert!(FocusContext::matches_owner(
+            &poe,
+            st.snapshot().window.as_ref()
+        ));
 
         // Switching to an empty virtual desktop clears focused window & changes active workspace!
         assert!(st.apply_event(&json!({"WorkspaceActivated": {"id": 4, "focused": true}})));
@@ -1332,7 +1347,10 @@ mod tests {
         assert!(st.apply_line("workspacev2>>2,main"));
         assert!(!st.apply_line("activewindowv2>>0X55a"));
         assert!(st.apply_line("activewindow>>steam_app_2694490,Path of Exile 2"));
-        assert!(FocusContext::matches_owner(&poe, st.snapshot().window.as_ref()));
+        assert!(FocusContext::matches_owner(
+            &poe,
+            st.snapshot().window.as_ref()
+        ));
 
         let self_ctx = FocusContext {
             window_id: "999".into(),
@@ -1350,9 +1368,18 @@ mod tests {
         let t_new = UNIX_EPOCH + Duration::from_secs(300);
 
         let mut cands = vec![
-            (PathBuf::from("/run/user/1000/niri.wayland-2.999.sock"), Some(t_new)),
-            (PathBuf::from("/run/user/1000/niri.wayland-1.100.sock"), Some(t_old)),
-            (PathBuf::from("/run/user/1000/niri.wayland-1.200.sock"), Some(t_mid)),
+            (
+                PathBuf::from("/run/user/1000/niri.wayland-2.999.sock"),
+                Some(t_new),
+            ),
+            (
+                PathBuf::from("/run/user/1000/niri.wayland-1.100.sock"),
+                Some(t_old),
+            ),
+            (
+                PathBuf::from("/run/user/1000/niri.wayland-1.200.sock"),
+                Some(t_mid),
+            ),
         ];
         sort_niri_socket_candidates(&mut cands, Some("wayland-1"));
         assert_eq!(
@@ -1397,7 +1424,10 @@ mod tests {
             r#"{"WindowsChanged":{"windows":[{"id":8,"title":"Path of Exile 2","app_id":"steam_app_2694490","workspace_id":2,"is_focused":true}]}}"#
         ));
         assert!(!st.apply_line(r#"{"WindowLayoutsChanged":{"changes":[]}}"#));
-        assert_eq!(st.snapshot().window.as_ref().map(|w| w.window_id.as_str()), Some("8"));
+        assert_eq!(
+            st.snapshot().window.as_ref().map(|w| w.window_id.as_str()),
+            Some("8")
+        );
     }
 
     #[test]
@@ -1467,7 +1497,9 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|s| s.window.as_ref().is_some_and(|w| w.app_id == "steam_app_2694490" && w.title.contains('\u{FFFD}'))),
+                .any(|s| s.window.as_ref().is_some_and(
+                    |w| w.app_id == "steam_app_2694490" && w.title.contains('\u{FFFD}')
+                )),
             "non-UTF-8 title should be lossy-decoded instead of aborting stream"
         );
         assert!(
@@ -1486,7 +1518,10 @@ mod tests {
 
         // Real Hyprland ordering: `activewindow` precedes `activewindowv2`
         assert!(!st.apply_line("activewindow>>steam_app_2694490,Path of Exile 2"));
-        assert!(st.snapshot().window.is_none(), "must not emit torn state before activewindowv2");
+        assert!(
+            st.snapshot().window.is_none(),
+            "must not emit torn state before activewindowv2"
+        );
         assert!(st.apply_line("activewindowv2>>0x111"));
         let poe = st.snapshot().window.expect("poe committed");
         assert_eq!(poe.window_id, "111");
@@ -1545,7 +1580,10 @@ mod tests {
         //    torn `(new_id, "", "")` snapshot; paired `activewindow>>` commits both atomically,
         //    and subsequent normal `activewindow>>` / `activewindowv2>>` stays cleanly in phase.
         assert!(!st.apply_line("activewindowv2>>0x333"));
-        let before_kitty_v1 = st.snapshot().window.expect("firefox intact until paired v1");
+        let before_kitty_v1 = st
+            .snapshot()
+            .window
+            .expect("firefox intact until paired v1");
         assert_eq!(before_kitty_v1.window_id, "222");
         assert_eq!(before_kitty_v1.app_id, "firefox");
 
@@ -1556,7 +1594,10 @@ mod tests {
         assert_eq!(kitty.title, "Terminal");
 
         assert!(!st.apply_line("activewindow>>steam_app_2694490,Path of Exile 2"));
-        assert_eq!(st.snapshot().window.as_ref().map(|w| w.window_id.as_str()), Some("333"));
+        assert_eq!(
+            st.snapshot().window.as_ref().map(|w| w.window_id.as_str()),
+            Some("333")
+        );
         assert!(st.apply_line("activewindowv2>>0x111"));
         let poe = st.snapshot().window.expect("poe committed atomically");
         assert_eq!(poe.window_id, "111");

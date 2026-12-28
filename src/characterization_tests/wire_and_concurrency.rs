@@ -14,7 +14,6 @@ use crate::config::{
     AppConfig, BuildProfile, CURRENT_CONFIG_VERSION, PathsConfig, PriceConfig, ScoringWeights,
     SyncConfig, TradeConfig, UiConfig, WaystoneConfig,
 };
-use crate::test_env_lock;
 use crate::craft::data::{
     AffixSlot, CraftBase, CraftEssence, CraftLiquidEmotion, CraftMod, CraftPool, CraftPoolExport,
     CraftRune, CraftRuneSlot, EssenceTier, ModPoolKind,
@@ -33,6 +32,7 @@ use crate::runtime::{
     DaemonGenerations, Generation, GenerationCounter, InFlightFlag, PermitCounter, ShutdownSignal,
     UiDispatcher,
 };
+use crate::test_env_lock;
 use crate::trade_http::{
     BOOKMARKLET_VER, DEFAULT_CHAOS_EXALT_RATE, DEFAULT_DIVINE_EXALT_RATE, DEFAULT_TRADE_HTTP_PORT,
     TradeHttpState, TradeTier, parse_age_hours, parse_price_exalt_with_rates,
@@ -51,7 +51,9 @@ use crate::types::{
     WaystoneReport, WaystoneSeverity, WaystoneVerdict,
 };
 use crate::ui::css_cache_key;
-use crate::ui::theme::{base_css_cache_key, build_css, build_css_scaled, is_poe2_theme, is_t3_theme};
+use crate::ui::theme::{
+    base_css_cache_key, build_css, build_css_scaled, is_poe2_theme, is_t3_theme,
+};
 use crate::workers::{
     ActivePriceState, PriceDispatcher, PriceJob, check_price_superseded, drain_latest_price_job,
     panic_payload_message,
@@ -110,10 +112,8 @@ struct ScopedTempConfig {
 
 impl ScopedTempConfig {
     fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "poe2_char_1a_{tag}_{}.toml",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("poe2_char_1a_{tag}_{}.toml", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let env = ScopedEnvVar::set("POE2_OVERLAY_CONFIG", &path);
         Self { path, _env: env }
@@ -255,11 +255,7 @@ fn wire_slot_evaluation_verdicts_decisions_skip_empty_and_partial_defaults() {
             ev.slot_base_stats.insert("TotalDPS".to_string(), 100_000.0);
             let v_with_base = serde_json::to_value(&ev).expect("serialize with slot_base_stats");
             assert!(
-                (v_with_base["slot_base_stats"]["TotalDPS"]
-                    .as_f64()
-                    .unwrap()
-                    - 100_000.0)
-                    .abs()
+                (v_with_base["slot_base_stats"]["TotalDPS"].as_f64().unwrap() - 100_000.0).abs()
                     < 1e-6
             );
 
@@ -353,7 +349,10 @@ fn wire_upgrade_tier_report_all_codes_and_partial_defaults() {
         let rt: UpgradeTierReport =
             serde_json::from_value(v).expect("deserialize UpgradeTierReport");
         assert_eq!(rt.tier_code, code);
-        assert_eq!(rt.potential_tier_label.as_deref(), Some("→ MAJOR w/ Q20+Runes"));
+        assert_eq!(
+            rt.potential_tier_label.as_deref(),
+            Some("→ MAJOR w/ Q20+Runes")
+        );
         assert!(rt.mana_warning);
     }
 
@@ -385,9 +384,24 @@ fn wire_upgrade_tier_report_all_codes_and_partial_defaults() {
 fn wire_waystone_breakage_and_doctor_reports_roundtrip() {
     // WaystoneReport & WaystoneModRisk
     for (decision, wire_decision, verdict, wire_verdict) in [
-        (SlotDecision::Good, "good", WaystoneVerdict::SafeToRun, "SAFE TO RUN"),
-        (SlotDecision::Analyze, "analyze", WaystoneVerdict::Caution, "CAUTION"),
-        (SlotDecision::Unusable, "unusable", WaystoneVerdict::BrickReroll, "BRICK / REROLL"),
+        (
+            SlotDecision::Good,
+            "good",
+            WaystoneVerdict::SafeToRun,
+            "SAFE TO RUN",
+        ),
+        (
+            SlotDecision::Analyze,
+            "analyze",
+            WaystoneVerdict::Caution,
+            "CAUTION",
+        ),
+        (
+            SlotDecision::Unusable,
+            "unusable",
+            WaystoneVerdict::BrickReroll,
+            "BRICK / REROLL",
+        ),
     ] {
         let ws = WaystoneReport {
             name: "Waystone (Tier 15)".to_string(),
@@ -566,8 +580,7 @@ fn wire_waystone_breakage_and_doctor_reports_roundtrip() {
     assert_eq!(dv["findings"][0]["category"], "resists");
     assert_eq!(dv["upgrade_roi"][0]["category"], "slot");
     assert_eq!(dv["upgrade_roi"][1]["category"], "anoint");
-    let drt: BuildDoctorReport =
-        serde_json::from_value(dv).expect("deserialize BuildDoctorReport");
+    let drt: BuildDoctorReport = serde_json::from_value(dv).expect("deserialize BuildDoctorReport");
     assert_eq!(drt.findings.len(), 3);
     assert_eq!(drt.upgrade_roi.len(), 2);
 
@@ -762,7 +775,10 @@ fn wire_price_estimate_contract_listing_url_and_is_live_market_price() {
         "listing_url must be omitted when None"
     );
     let rt: PriceEstimate = serde_json::from_value(v).expect("deserialize PriceEstimate");
-    assert_eq!(rt.comps[0].listing_url.as_deref(), est.comps[0].listing_url.as_deref());
+    assert_eq!(
+        rt.comps[0].listing_url.as_deref(),
+        est.comps[0].listing_url.as_deref()
+    );
     assert!(rt.comps[1].listing_url.is_none());
     assert!((rt.options.min_roll_ratio - 0.85).abs() < 1e-9);
 
@@ -1213,7 +1229,10 @@ fn wire_all_domain_enums_exact_roundtrip_aliases_and_unknown_fallback() {
                 "serialize mismatch for {variant:?}"
             );
             let rt: T = serde_json::from_value(v).expect("deserialize enum variant");
-            assert_eq!(rt, variant, "round-trip mismatch for wire {expected_wire:?}");
+            assert_eq!(
+                rt, variant,
+                "round-trip mismatch for wire {expected_wire:?}"
+            );
         }
         let unknown: T = serde_json::from_value(Value::String("__future_wire_variant__".into()))
             .expect("unknown future wire string must fall back via #[serde(other)]");
@@ -1496,7 +1515,10 @@ fn wire_craft_data_json_contracts_camel_case_and_variants() {
     }))
     .expect("deserialize partial CraftMod Suffix");
     assert_eq!(mod_suffix.slot(), AffixSlot::Suffix);
-    assert_eq!(mod_suffix.level, 1, "omitted CraftMod.level must default to 1");
+    assert_eq!(
+        mod_suffix.level, 1,
+        "omitted CraftMod.level must default to 1"
+    );
 
     let mod_json = serde_json::to_value(&mod_prefix).expect("serialize CraftMod");
     assert!(mod_json.get("weightKeys").is_some());
@@ -1806,7 +1828,8 @@ fn trade_http_price_and_freshness_wire_parsers_cover_all_tokens() {
 fn trade_ranker_js_and_setup_html_wire_schema_contract() {
     // Exact tier and freshness validation regexes in assets/trade_ranker.js
     assert!(
-        TRADE_RANKER_JS.contains("const safeTier = t => /^(?:GOD|[SABC]|SKIP)$/.test(t) ? t : 'C';"),
+        TRADE_RANKER_JS
+            .contains("const safeTier = t => /^(?:GOD|[SABC]|SKIP)$/.test(t) ? t : 'C';"),
         "trade_ranker.js must lock safeTier regex to GOD/S/A/B/C/SKIP"
     );
     assert!(
@@ -2086,7 +2109,10 @@ nested = [1, 2, 3]
 "#;
     let parsed: AppConfig =
         toml::from_str(partial_with_unknown).expect("partial TOML with unknown fields");
-    assert_eq!(parsed.config_version, 0, "omitted config_version marks legacy v0");
+    assert_eq!(
+        parsed.config_version, 0,
+        "omitted config_version marks legacy v0"
+    );
     assert_eq!(parsed.ui.theme, "obsidian");
     assert_eq!(parsed.ui.anchor, "top-right");
     assert_eq!(parsed.ui.renderer, "auto");
@@ -2101,7 +2127,10 @@ nested = [1, 2, 3]
     assert!(legacy_cairo.migrate_legacy());
     assert_eq!(legacy_cairo.config_version, CURRENT_CONFIG_VERSION);
     assert_eq!(legacy_cairo.ui.renderer, "auto");
-    assert!(!legacy_cairo.migrate_legacy(), "second migration must be a no-op");
+    assert!(
+        !legacy_cairo.migrate_legacy(),
+        "second migration must be a no-op"
+    );
 
     let mut opt_in_cairo: AppConfig =
         toml::from_str("config_version = 1\n[ui]\nrenderer = \"cairo\"\n").expect("v1 cairo");
@@ -2195,7 +2224,9 @@ fn config_aliases_and_clamping_contracts() {
     let w_dps = ScoringWeights::for_preset("boss");
     let w_speed = ScoringWeights::for_preset("mapper");
     let w_bal = ScoringWeights::for_preset("balanced");
-    assert!(w_tank.ehp > w_bal.ehp && w_dps.dps > w_bal.dps && w_speed.move_speed > w_bal.move_speed);
+    assert!(
+        w_tank.ehp > w_bal.ehp && w_dps.dps > w_bal.dps && w_speed.move_speed > w_bal.move_speed
+    );
 
     let custom_prof = BuildProfile {
         preset: "balanced".to_string(),
@@ -2222,11 +2253,16 @@ fn config_aliases_and_clamping_contracts() {
     ] {
         let s = SellStrictness::from_config(preset, None);
         assert_eq!(s.preset_key(), expected_key, "preset={preset}");
-        assert!((s.multiplier() - expected_mult).abs() < 1e-9, "preset={preset}");
+        assert!(
+            (s.multiplier() - expected_mult).abs() < 1e-9,
+            "preset={preset}"
+        );
     }
     assert!((SellStrictness::from_config("balanced", Some(0.01)).multiplier() - 0.15).abs() < 1e-9);
     assert!((SellStrictness::from_config("balanced", Some(99.0)).multiplier() - 20.0).abs() < 1e-9);
-    assert!((SellStrictness::from_config("strict", Some(f64::NAN)).multiplier() - 2.20).abs() < 1e-9);
+    assert!(
+        (SellStrictness::from_config("strict", Some(f64::NAN)).multiplier() - 2.20).abs() < 1e-9
+    );
     assert!((SellStrictness::from_config("strict", Some(-3.0)).multiplier() - 2.20).abs() < 1e-9);
 
     // 6. Clamping contracts: `default_min_roll_ratio`, `scale`, `opacity`, `width`
@@ -2265,7 +2301,10 @@ fn config_aliases_and_clamping_contracts() {
 
     op_cfg.opacity = 2.5;
     assert_eq!(base_css_cache_key(&op_cfg).1, 100);
-    assert_eq!(css_cache_key(&op_cfg, f64::NAN), ("poe2".to_string(), 100, 100));
+    assert_eq!(
+        css_cache_key(&op_cfg, f64::NAN),
+        ("poe2".to_string(), 100, 100)
+    );
     assert!(build_css(&op_cfg).contains("rgba(6, 6, 8, 1.00)"));
 
     op_cfg.opacity = f64::NAN;
@@ -2274,7 +2313,10 @@ fn config_aliases_and_clamping_contracts() {
 
     // Scaled CSS preserves balanced braces across scale bounds
     let scaled_css = build_css_scaled(&op_cfg, 1.25);
-    assert_eq!(scaled_css.matches('{').count(), scaled_css.matches('}').count());
+    assert_eq!(
+        scaled_css.matches('{').count(),
+        scaled_css.matches('}').count()
+    );
 
     // Atomic config persistence round-trip in an isolated temp file (anchor, position, scale,
     // width preservation, price prefs, and sell_strictness alias/bound normalization)
@@ -2300,10 +2342,16 @@ fn config_aliases_and_clamping_contracts() {
         .unwrap();
 
         let (reloaded, _) = AppConfig::try_load().expect("reload persisted config");
-        assert_eq!(reloaded.ui.width, 575, "unrelated ui.width must be preserved");
+        assert_eq!(
+            reloaded.ui.width, 575,
+            "unrelated ui.width must be preserved"
+        );
         assert_eq!(reloaded.ui.pos_x, Some(0), "negative pos_x clamped to 0");
         assert_eq!(reloaded.ui.pos_y, Some(95));
-        assert!((reloaded.ui.scale - 2.25).abs() < 1e-6, "scale clamped to 2.25");
+        assert!(
+            (reloaded.ui.scale - 2.25).abs() < 1e-6,
+            "scale clamped to 2.25"
+        );
         assert!(
             (reloaded.price.default_min_roll_ratio - 0.50).abs() < 1e-6,
             "default_min_roll_ratio clamped to 0.50"
@@ -2369,7 +2417,10 @@ fn control_socket_drawer_name_exact_allowlist() {
 fn cli_parse_daemon_args_flags_precedence_subcommands_and_errors() {
     let mk = |parts: &[&str]| parts.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
 
-    assert_eq!(parse_daemon_args(&[]).unwrap(), Some(DaemonLaunchOpts::default()));
+    assert_eq!(
+        parse_daemon_args(&[]).unwrap(),
+        Some(DaemonLaunchOpts::default())
+    );
     assert_eq!(
         parse_daemon_args(&mk(&["poe2-pob-overlay"])).unwrap(),
         Some(DaemonLaunchOpts {
@@ -2467,8 +2518,14 @@ fn cli_url_allowlists_stateless_base64_padding_and_exact_query_urls() {
         "https://www.pathofexile.com/trade2/search/poe2/Standard/H4sIAAAAAAAAA6tWKg==",
         "https://www.pathofexile.com/trade2/search/poe2/Standard/abc-123_XYZ=",
     ] {
-        assert!(is_safe_trade_url(good_trade), "must allow trade URL: {good_trade}");
-        assert!(is_safe_open_url(good_trade), "must allow open URL: {good_trade}");
+        assert!(
+            is_safe_trade_url(good_trade),
+            "must allow trade URL: {good_trade}"
+        );
+        assert!(
+            is_safe_open_url(good_trade),
+            "must allow open URL: {good_trade}"
+        );
     }
 
     // `=` base64 padding is ONLY permitted at path segment index >= 3 (after search/poe2/<league>/)
@@ -2526,8 +2583,12 @@ fn cli_url_allowlists_stateless_base64_padding_and_exact_query_urls() {
     assert!(is_safe_open_url(
         "https://www.pathofexile.com/forum/view-thread/3650000"
     ));
-    assert!(!is_safe_open_url("http://www.pathofexile.com/trade2/search/poe2/Standard/abc"));
-    assert!(!is_safe_open_url("https://evil.example/trade2/search/poe2/Standard/abc"));
+    assert!(!is_safe_open_url(
+        "http://www.pathofexile.com/trade2/search/poe2/Standard/abc"
+    ));
+    assert!(!is_safe_open_url(
+        "https://evil.example/trade2/search/poe2/Standard/abc"
+    ));
     assert!(!is_safe_open_url("javascript:alert(1)"));
     assert!(!is_safe_open_url("file:///etc/passwd"));
 
@@ -2553,7 +2614,10 @@ fn cli_url_allowlists_stateless_base64_padding_and_exact_query_urls() {
         "<PathOfBuilding>\n  <Build/>\n</PathOfBuilding>"
     );
     let unset_cfg = PriceConfig::default();
-    assert_eq!(resolve_league_with_hint(&unset_cfg, "  Standard  "), "Standard");
+    assert_eq!(
+        resolve_league_with_hint(&unset_cfg, "  Standard  "),
+        "Standard"
+    );
     assert_eq!(
         resolve_cli_price_league(&unset_cfg, || Ok(" Dawn of the Hunt ".to_string())),
         "Dawn of the Hunt"

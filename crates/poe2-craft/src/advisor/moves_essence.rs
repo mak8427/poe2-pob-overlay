@@ -103,9 +103,7 @@ pub(super) fn evaluate_magic_essences(
                     ResolvedEssenceOutcome::AttributeChoice(_) => {
                         format!("{target_slot:?}:attribute_choice")
                     }
-                    ResolvedEssenceOutcome::MarkOfTheAbyssalLord => {
-                        ess.name.to_ascii_lowercase()
-                    }
+                    ResolvedEssenceOutcome::MarkOfTheAbyssalLord => ess.name.to_ascii_lowercase(),
                 }
             };
             let replace = match best_per_family.get(&fam_key) {

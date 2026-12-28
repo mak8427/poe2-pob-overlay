@@ -296,8 +296,7 @@ pub(crate) fn explain_price_kpi(kpi_label: &str, p: &PriceEstimate) -> RichToolt
 pub(crate) fn explain_price_error(err: &str) -> RichTooltip {
     let low = err.to_ascii_lowercase();
     let is_rate_limit = low.contains("rate") || low.contains("429") || low.contains("limit");
-    let is_unsupported =
-        low.contains("not supported") || low.contains("without an item name");
+    let is_unsupported = low.contains("not supported") || low.contains("without an item name");
     let summary = if err.trim().is_empty() {
         "No live PoE 2 Trade listings matched your active filters."
     } else {
@@ -355,7 +354,10 @@ pub(crate) fn explain_waystone_mod(m: &WaystoneModRisk) -> RichTooltip {
     tip
 }
 
-pub(crate) fn explain_price_filter_row(spec: &PriceFilterSpec, slot_hint: Option<&str>) -> RichTooltip {
+pub(crate) fn explain_price_filter_row(
+    spec: &PriceFilterSpec,
+    slot_hint: Option<&str>,
+) -> RichTooltip {
     if spec.id == "req.lvl_max" {
         let cap_txt = spec
             .min_value
@@ -479,7 +481,12 @@ pub(crate) fn explain_comp_listing(comp: &ComparableListing, rate: f64) -> RichT
         trade_type,
     )
     .badge(badge_txt)
-    .keywords(&["comp_similarity", "instant_buyout", "price_fixer", "fair_value"]);
+    .keywords(&[
+        "comp_similarity",
+        "instant_buyout",
+        "price_fixer",
+        "fair_value",
+    ]);
 
     let matched_line = match (comp.base_type.trim(), comp.summary.trim()) {
         ("", "") => None,
@@ -490,8 +497,14 @@ pub(crate) fn explain_comp_listing(comp: &ComparableListing, rate: f64) -> RichT
     if let Some(line) = matched_line {
         tip = tip.section("Matched Stats", line);
     }
-    if let Some(reason) = comp.rejected_reason.as_deref().filter(|s| !s.trim().is_empty()) {
-        tip = tip.note(format!("✕ Excluded from [[fair_value|Fair Value]]: {reason}"));
+    if let Some(reason) = comp
+        .rejected_reason
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        tip = tip.note(format!(
+            "✕ Excluded from [[fair_value|Fair Value]]: {reason}"
+        ));
     } else {
         tip = tip.note(format!(
             "◈ Weighted at **{}%** [[comp_similarity|similarity]] toward [[fair_value|Fair Value]].",
@@ -794,7 +807,9 @@ pub(crate) fn explain_price_pill(res: &ComparisonResult, is_sell: bool) -> RichT
                 ),
             );
         }
-        return tip.note("⏳ Avoid rapid Ctrl+C spam for a few seconds, then click **Retry** on the Price tab.");
+        return tip.note(
+            "⏳ Avoid rapid Ctrl+C spam for a few seconds, then click **Retry** on the Price tab.",
+        );
     }
 
     if !p.ok {
@@ -829,19 +844,19 @@ pub(crate) fn explain_price_pill(res: &ComparisonResult, is_sell: bool) -> RichT
         format!("Estimated Value: {tilde}{fair}")
     };
 
-    let badge = if let Some(s) = sell_info.filter(|s| s.below_trade_friction || s.sell_prob_24h < 0.25)
-    {
-        let p24 = (s.sell_prob_24h * 100.0).round() as u32;
-        if p24 < 1 {
-            format!("{} · <1% / 24h", cert.badge_label)
+    let badge =
+        if let Some(s) = sell_info.filter(|s| s.below_trade_friction || s.sell_prob_24h < 0.25) {
+            let p24 = (s.sell_prob_24h * 100.0).round() as u32;
+            if p24 < 1 {
+                format!("{} · <1% / 24h", cert.badge_label)
+            } else {
+                format!("{} · ~{p24}% / 24h", cert.badge_label)
+            }
+        } else if p.confidence_pct > 0 && cert.liquidity != MarketLiquidity::LeagueIndex {
+            format!("{} · {}%", cert.badge_label, p.confidence_pct)
         } else {
-            format!("{} · ~{p24}% / 24h", cert.badge_label)
-        }
-    } else if p.confidence_pct > 0 && cert.liquidity != MarketLiquidity::LeagueIndex {
-        format!("{} · {}%", cert.badge_label, p.confidence_pct)
-    } else {
-        cert.badge_label.to_string()
-    };
+            cert.badge_label.to_string()
+        };
 
     let summary = if is_sell {
         "Downgrade for your build, yet its market value clears your [[sell_callout|SELL! threshold]]: list it instead of vendoring."
@@ -936,14 +951,18 @@ pub(crate) fn explain_price_pill(res: &ComparisonResult, is_sell: bool) -> RichT
         tip = tip.section("Your Sell Threshold", format!("◈ {h}"));
     }
 
-    let note = if is_offline && let Some(err) = p.error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let note = if is_offline
+        && let Some(err) = p.error.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
         format!("⚠ {err}")
     } else if let Some(s) = sell_info.filter(|s| s.below_trade_friction) {
         let clear_str = format_price_ex(s.clear_price_ex, p.divine_ex_rate);
         format!(
             "✕ Realistic clearing value (~{clear_str}) sits below trade friction: vendor or disenchant instead of wasting a stash slot."
         )
-    } else if let Some(s) = sell_info.filter(|s| s.sell_prob_24h < 0.20 && s.clear_price_ex < p.fair_ex * 0.88) {
+    } else if let Some(s) =
+        sell_info.filter(|s| s.sell_prob_24h < 0.20 && s.clear_price_ex < p.fair_ex * 0.88)
+    {
         let clear_str = format_price_ex(s.clear_price_ex, p.divine_ex_rate);
         format!(
             "⚠ Asking pool is stalled. List near ~{clear_str} as a fast-clear steal, or expect a multi-day wait."
@@ -1340,18 +1359,16 @@ pub(crate) fn explain_maps_regex_chip(
     };
 
     let (mode_kw, wiki_url) = match rule.mode {
-        crate::maps::RegexMode::Waystones => (
-            "waystone",
-            Some("https://www.poe2wiki.net/wiki/Waystone"),
-        ),
+        crate::maps::RegexMode::Waystones => {
+            ("waystone", Some("https://www.poe2wiki.net/wiki/Waystone"))
+        }
         crate::maps::RegexMode::PrecursorTablets => (
             "precursor_tablet",
             Some("https://www.poe2wiki.net/wiki/Precursor_Tablet"),
         ),
-        crate::maps::RegexMode::SekhemaRelics => (
-            "sekhema_relic",
-            Some("https://www.poe2wiki.net/wiki/Relic"),
-        ),
+        crate::maps::RegexMode::SekhemaRelics => {
+            ("sekhema_relic", Some("https://www.poe2wiki.net/wiki/Relic"))
+        }
         crate::maps::RegexMode::VendorGear => ("move_speed", None),
     };
 
@@ -1376,7 +1393,8 @@ pub(crate) fn explain_maps_regex_chip(
     } else if rule.exclude {
         tip = tip.note("✕ Items matching this fragment stay dimmed out in your stash tab.");
     } else {
-        tip = tip.note("✦ Items matching this fragment glow bright in your stash or vendor window.");
+        tip =
+            tip.note("✦ Items matching this fragment glow bright in your stash or vendor window.");
     }
     tip
 }
@@ -1619,7 +1637,9 @@ pub(crate) fn explain_tablet_relic_mod(m: &crate::maps::TabletRelicModScore) -> 
                 "★ High-value multiplier: keep for juiced [[precursor_tablet|Towers]] or [[sekhema_relic|Trial runs]]."
             }
             TabletTier::B => "✓ Solid filler roll: usable alongside a stronger second modifier.",
-            TabletTier::C => "⚒ Low-impact roll: strong candidate for the [[reforge_3to1|3-to-1 Reforging Bench]].",
+            TabletTier::C => {
+                "⚒ Low-impact roll: strong candidate for the [[reforge_3to1|3-to-1 Reforging Bench]]."
+            }
         }
     };
     RichTooltip::new(title, "waystone", summary)

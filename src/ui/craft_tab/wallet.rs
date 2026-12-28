@@ -203,7 +203,9 @@ pub(super) fn build_wallet_subtab(
         tips,
     ));
 
-    let cap_sub = Label::new(Some(&format!("{policy_prefix} · {owned_count} tracked stacks")));
+    let cap_sub = Label::new(Some(&format!(
+        "{policy_prefix} · {owned_count} tracked stacks"
+    )));
     cap_sub.set_xalign(0.0);
     cap_sub.add_css_class("subtitle");
     left.append(&cap_sub);
@@ -307,9 +309,7 @@ pub(super) fn build_wallet_subtab(
         left.append(&bgrid);
     }
 
-    let sync_hint = Label::new(Some(
-        "Auto-syncs stacks on Ctrl+C from your PoE 2 stash.",
-    ));
+    let sync_hint = Label::new(Some("Auto-syncs stacks on Ctrl+C from your PoE 2 stash."));
     sync_hint.set_xalign(0.0);
     sync_hint.set_wrap(true);
     sync_hint.set_max_width_chars(34);

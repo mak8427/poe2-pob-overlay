@@ -590,8 +590,7 @@ fn scale_px_tokens_in_value(val: &str, scale: f64, is_font_size: bool, out: &mut
                 && bytes[i - 1] != b'_'
                 && bytes[i - 1] != b'-');
         let is_num_start = prev_ok
-            && (b.is_ascii_digit()
-                || (b == b'-' && i + 1 < len && bytes[i + 1].is_ascii_digit()));
+            && (b.is_ascii_digit() || (b == b'-' && i + 1 < len && bytes[i + 1].is_ascii_digit()));
         if is_num_start {
             let start = i;
             let neg = b == b'-';
@@ -671,7 +670,10 @@ mod tests {
             height: 1440,
         });
         assert!(s1440 > 1.20 && s1440 < 1.35, "1440p got {s1440}");
-        assert!((s1440 - s_uw).abs() < 1e-6, "ultrawide should match 1440p height scale");
+        assert!(
+            (s1440 - s_uw).abs() < 1e-6,
+            "ultrawide should match 1440p height scale"
+        );
 
         // 4K 1x logical -> ~1.85x
         let s4k = compute_monitor_auto_scale(MonitorMetrics {
@@ -685,7 +687,10 @@ mod tests {
             width: 1280,
             height: 800,
         });
-        assert!((AUTO_SCALE_MIN..0.85).contains(&s_deck), "deck got {s_deck}");
+        assert!(
+            (AUTO_SCALE_MIN..0.85).contains(&s_deck),
+            "deck got {s_deck}"
+        );
     }
 
     #[test]
@@ -716,10 +721,19 @@ mod tests {
             width: 1920,
             height: 1080,
         };
-        assert_eq!(docked_top_left("top-right", 18, 42, 510, 400, mon), (1392, 42));
+        assert_eq!(
+            docked_top_left("top-right", 18, 42, 510, 400, mon),
+            (1392, 42)
+        );
         assert_eq!(docked_top_left("top-left", 18, 42, 510, 400, mon), (18, 42));
-        assert_eq!(docked_top_left("bottom-left", 18, 42, 510, 400, mon), (18, 638));
-        assert_eq!(docked_top_left("bottom-right", 18, 42, 510, 400, mon), (1392, 638));
+        assert_eq!(
+            docked_top_left("bottom-left", 18, 42, 510, 400, mon),
+            (18, 638)
+        );
+        assert_eq!(
+            docked_top_left("bottom-right", 18, 42, 510, 400, mon),
+            (1392, 638)
+        );
 
         // Saved 4K coordinates clamp cleanly when moved onto a 1080p laptop display
         let cfg = UiConfig {
@@ -1054,8 +1068,15 @@ mod tests {
     fn resize_drag_scales_smoothly_and_clamps() {
         let zoom = |start, dx, dy, auto| {
             compute_corner_resize_preview(
-                ResizeCorner::BottomRight, start, auto, (500, 400), dx, dy, MonitorMetrics::default(),
-            ).0
+                ResizeCorner::BottomRight,
+                start,
+                auto,
+                (500, 400),
+                dx,
+                dy,
+                MonitorMetrics::default(),
+            )
+            .0
         };
         let up = zoom(1.0, 100.0, 0.0, 1.0);
         assert!((up - 1.20).abs() < 0.02, "expected ~1.20 got {up}");

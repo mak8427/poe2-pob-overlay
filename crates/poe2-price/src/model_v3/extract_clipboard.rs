@@ -77,7 +77,10 @@ pub fn extract_v3_from_clipboard(
             .collect();
         let mut merged_lines: Vec<String> = Vec::with_capacity(raw_lines.len());
         for rl in raw_lines {
-            let starts_lower = rl.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase());
+            let starts_lower = rl
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_lowercase());
             if let Some(prev) = merged_lines.last_mut() {
                 if prev.starts_with('(') && !prev.ends_with(')') {
                     if !rl.starts_with('{') && !rl.starts_with('(') {
@@ -85,10 +88,7 @@ pub fn extract_v3_from_clipboard(
                         prev.push_str(rl);
                         continue;
                     }
-                } else if !prev.ends_with(':')
-                    && !prev.starts_with('{')
-                    && !prev.starts_with('(')
-                {
+                } else if !prev.ends_with(':') && !prev.starts_with('{') && !prev.starts_with('(') {
                     let prev_is_bonded = prev
                         .get(..7)
                         .is_some_and(|h| h.eq_ignore_ascii_case("bonded:"));
@@ -96,7 +96,9 @@ pub fn extract_v3_from_clipboard(
                         .as_bytes()
                         .first()
                         .is_some_and(|&b| b == b'+' || b == b'-' || b.is_ascii_digit())
-                        || rl.get(..7).is_some_and(|h| h.eq_ignore_ascii_case("bonded:"))
+                        || rl
+                            .get(..7)
+                            .is_some_and(|h| h.eq_ignore_ascii_case("bonded:"))
                         || rl
                             .get(..13)
                             .is_some_and(|h| h.eq_ignore_ascii_case("grants skill:"));
@@ -479,9 +481,7 @@ fn extract_numeric_spans(s: &str) -> Vec<(usize, usize, f64, bool, bool)> {
     while i < bytes.len() {
         let b = bytes[i];
         let is_num_start = b.is_ascii_digit()
-            || ((b == b'+' || b == b'-')
-                && i + 1 < bytes.len()
-                && bytes[i + 1].is_ascii_digit());
+            || ((b == b'+' || b == b'-') && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit());
         if is_num_start {
             let start = i;
             let had_plus = b == b'+';

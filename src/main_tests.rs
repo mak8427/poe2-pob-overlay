@@ -145,8 +145,14 @@ fn safe_wiki_and_open_url_allowlist_validates_strictly() {
         "javascript:alert(1)",
     ];
     for url in bad {
-        assert!(!is_safe_wiki_url(url), "wiki URL should be rejected: {url:?}");
-        assert!(!is_safe_open_url(url), "open URL should be rejected: {url:?}");
+        assert!(
+            !is_safe_wiki_url(url),
+            "wiki URL should be rejected: {url:?}"
+        );
+        assert!(
+            !is_safe_open_url(url),
+            "open URL should be rejected: {url:?}"
+        );
     }
 }
 
@@ -158,7 +164,10 @@ fn resolve_league_with_hint_leaves_empty_for_live_autodetection() {
     };
     assert_eq!(resolve_league_with_hint(&cfg, ""), "");
     assert_eq!(resolve_league_with_hint(&cfg, "   "), "");
-    assert_eq!(resolve_league_with_hint(&cfg, "  Dawn of the Hunt  "), "Dawn of the Hunt");
+    assert_eq!(
+        resolve_league_with_hint(&cfg, "  Dawn of the Hunt  "),
+        "Dawn of the Hunt"
+    );
 
     cfg.league = Some("  Fate of the Vaal ".to_string());
     assert_eq!(
@@ -223,7 +232,11 @@ fn attach_sell_policy_marks_manual_fixed_threshold_as_custom() {
     attach_sell_policy(&mut res, &svc, &cfg, "__test_uncached_sell_policy__");
     assert_eq!(res.sell_threshold_ex, Some(75.0));
     assert_eq!(res.sell_strictness.as_deref(), Some("custom"));
-    assert!(res.sell_hint.as_deref().is_some_and(|h| h.contains("75 Ex")));
+    assert!(
+        res.sell_hint
+            .as_deref()
+            .is_some_and(|h| h.contains("75 Ex"))
+    );
 }
 
 #[test]
@@ -237,7 +250,10 @@ fn resolve_cli_price_league_uses_live_detection_when_config_unset() {
         called = true;
         Ok("  Dawn of the Hunt ".to_string())
     });
-    assert!(called, "CLI price must invoke live league detection when unset");
+    assert!(
+        called,
+        "CLI price must invoke live league detection when unset"
+    );
     assert_eq!(detected, "Dawn of the Hunt");
 
     // Explicit config league bypasses network detection cleanly.
@@ -251,8 +267,7 @@ fn resolve_cli_price_league_uses_live_detection_when_config_unset() {
     assert_eq!(pinned, "Fate of the Vaal");
 
     // Network detection failure falls back cleanly to empty string.
-    let fallback =
-        resolve_cli_price_league(&cfg_unset, || Err(anyhow::anyhow!("offline")));
+    let fallback = resolve_cli_price_league(&cfg_unset, || Err(anyhow::anyhow!("offline")));
     assert_eq!(fallback, "");
 }
 
@@ -278,7 +293,10 @@ fn price_dispatcher_generation_reservation_and_stale_rejection() {
         PriceQueryOptions::default(),
         0,
     );
-    assert!(rx.try_recv().is_err(), "superseded reserved job must not enqueue");
+    assert!(
+        rx.try_recv().is_err(),
+        "superseded reserved job must not enqueue"
+    );
     assert_eq!(
         cancel,
         Some(("item_a".to_string(), g1)),
@@ -340,7 +358,10 @@ fn price_dispatcher_generation_reservation_and_stale_rejection() {
         ),
         Some(("item_stale".to_string(), g1))
     );
-    assert!(rx.try_recv().is_err(), "stale UI generation must not enqueue");
+    assert!(
+        rx.try_recv().is_err(),
+        "stale UI generation must not enqueue"
+    );
 
     // Closed receiver must surface PriceCancelled rather than stranding UI spinner forever.
     drop(rx);
@@ -487,7 +508,10 @@ fn resolve_effective_gsk_renderer_honors_overlay_env_config_and_ambient_fallback
         resolve_effective_gsk_renderer(None, &cairo_ui).as_deref(),
         Some("cairo")
     );
-    assert_eq!(resolve_effective_gsk_renderer(Some("auto"), &cairo_ui), None);
+    assert_eq!(
+        resolve_effective_gsk_renderer(Some("auto"), &cairo_ui),
+        None
+    );
 
     // Config explicit GPU renderer overrides ambient `GSK_RENDERER`, while overlay env overrides config
     let vk_ui = UiConfig {
@@ -630,7 +654,10 @@ fn clipboard_copy_rejects_oversized_payload_and_worker_helpers_handle_panics() {
     assert!(err.to_string().contains("too large"));
 
     assert_eq!(panic_payload_message(&"boom str"), "boom str");
-    assert_eq!(panic_payload_message(&"boom owned".to_string()), "boom owned");
+    assert_eq!(
+        panic_payload_message(&"boom owned".to_string()),
+        "boom owned"
+    );
     assert_eq!(panic_payload_message(&42usize), "unexpected worker panic");
 
     // InFlightFlag always clears flag even when unwinding from a panic
@@ -716,11 +743,7 @@ fn ensure_map_session_loaded_saves_previous_league_and_preserves_client_log_tail
             .append(true)
             .open(&log_path)
             .expect("open log");
-        writeln!(
-            f,
-            "[INFO Client 1] : You have entered Crimson Temple."
-        )
-        .expect("write log");
+        writeln!(f, "[INFO Client 1] : You have entered Crimson Temple.").expect("write log");
     }
 
     // Switch leagues via a non-poller call (`client_log = None`)
@@ -740,16 +763,15 @@ fn ensure_map_session_loaded_saves_previous_league_and_preserves_client_log_tail
             .append(true)
             .open(&log_path)
             .expect("open log");
-        writeln!(
-            f,
-            "[INFO Client 1] : You have entered Vaal Foundry."
-        )
-        .expect("write log");
+        writeln!(f, "[INFO Client 1] : You have entered Vaal Foundry.").expect("write log");
     }
 
     // Poller runs with `Some(&log_path)` — must NOT re-seek to EOF and drop Vaal Foundry!
     ensure_map_session_loaded(&mut ms, &league_b, &price_svc, Some(&log_path));
     let events = ms.tracker.poll_client_log(&log_path);
-    assert_eq!(events, 1, "event written right after league switch must not be dropped");
+    assert_eq!(
+        events, 1,
+        "event written right after league switch must not be dropped"
+    );
     assert_eq!(ms.tracker.active_zone, "Vaal Foundry");
 }

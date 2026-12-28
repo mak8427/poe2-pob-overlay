@@ -9,7 +9,9 @@ use crate::scoring::evaluate_slot_with_rotation;
 use crate::tiering;
 use crate::waystone::{build_waystone_comparison, evaluate_waystone};
 use crate::{PobEngine, PobError};
-use poe2_core::affix::{contains_ascii_ci, count_open_affixes, is_property_line, rank_item_affixes};
+use poe2_core::affix::{
+    contains_ascii_ci, count_open_affixes, is_property_line, rank_item_affixes,
+};
 use poe2_core::config::{BuildProfile, ScoringWeights};
 use poe2_core::types::{
     CharacterInfo, ComparisonResult, GuideItemMatch, ItemMeta, ItemProps, ItemRarity, ModKind,
@@ -101,10 +103,7 @@ impl PobEngine {
         }
 
         // Instant pure-Rust Waystone Risk Scanner (< 1 ms, zero LuaJIT calls)
-        if let Some(first_line) = item_text
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
+        if let Some(first_line) = item_text.lines().map(str::trim).find(|l| !l.is_empty())
             && first_line.starts_with("Item Class:")
             && contains_ascii_ci(first_line, "waystone")
         {
@@ -150,9 +149,7 @@ impl PobEngine {
 
         // O(1) zero-allocation LRU cache check (skipped when `!persist_state` so readonly
         // Virtual Bench diffs never read/mutate `compare_cache` or advance LRU ticks).
-        if persist_state
-            && let (Some(lp), Some(mt)) = (self.loaded_path.as_deref(), loaded_mtime)
-        {
+        if persist_state && let (Some(lp), Some(mt)) = (self.loaded_path.as_deref(), loaded_mtime) {
             let stamp_ok = self.cache_stamp_matches(lp, mt);
             if stamp_ok {
                 self.cache_tick = self.cache_tick.wrapping_add(1);
@@ -185,11 +182,8 @@ impl PobEngine {
                     {
                         mutated = true;
                     }
-                    self.last_active_comparison =
-                        Some((item_text.to_string(), cached.clone()));
-                    if mutated
-                        && let Some(xml_path) = self.loaded_path.clone()
-                    {
+                    self.last_active_comparison = Some((item_text.to_string(), cached.clone()));
+                    if mutated && let Some(xml_path) = self.loaded_path.clone() {
                         self.cache_insert(&xml_path, mt, item_text.to_string(), &cached);
                     }
                     self.persist_comparison(Arc::new(cached.clone()));
@@ -337,7 +331,9 @@ impl PobEngine {
                         .unwrap_or("")
                         .to_string();
                     let kind = ModKind::from_wire_str(
-                        obj.get("kind").and_then(|v| v.as_str()).unwrap_or("explicit"),
+                        obj.get("kind")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("explicit"),
                     );
                     if kind == ModKind::Rune {
                         rune_mod_count += 1;
@@ -353,9 +349,18 @@ impl PobEngine {
         let clip = parse_clipboard_item_extras(item_text);
         let lua_sockets = ip.get("sockets").and_then(|v| v.as_i64()).unwrap_or(0);
         let total_sockets = lua_sockets.max(clip.sockets);
-        let lua_corrupted = ip.get("corrupted").and_then(|v| v.as_bool()).unwrap_or(false)
-            || ip.get("mirrored").and_then(|v| v.as_bool()).unwrap_or(false)
-            || ip.get("sanctified").and_then(|v| v.as_bool()).unwrap_or(false);
+        let lua_corrupted = ip
+            .get("corrupted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || ip
+                .get("mirrored")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            || ip
+                .get("sanctified")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
         let corrupted = lua_corrupted || clip.corrupted;
         let item_level = ip
             .get("itemLevel")

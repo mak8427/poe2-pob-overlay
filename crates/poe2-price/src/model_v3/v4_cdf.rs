@@ -156,7 +156,12 @@ impl Poe2M3Model {
                 let mut mu_d = [[0.0f32; 8]; MAX_V4_EXP];
                 let mut b_raw = [[0.0f32; 8]; MAX_V4_EXP];
 
-                self.eval_be_layer8(*gate, &buf[..trunk.h2], &mut xr[..trunk.h2], &mut g_log[..*n_exp]);
+                self.eval_be_layer8(
+                    *gate,
+                    &buf[..trunk.h2],
+                    &mut xr[..trunk.h2],
+                    &mut g_log[..*n_exp],
+                );
                 self.eval_be_layer8(
                     *exp_mu,
                     &buf[..trunk.h2],
@@ -194,9 +199,10 @@ impl Poe2M3Model {
                             continue;
                         }
                         let off_ke = (k * *n_exp + e) * 4;
-                        let mu_e = (read_f32(b, *anchors_off + off_ke) as f64) + (mu_d[e][k] as f64);
-                        let rb = (b_raw[e][k] as f64)
-                            + (read_f32(b, *exp_b_bias_off + off_ke) as f64);
+                        let mu_e =
+                            (read_f32(b, *anchors_off + off_ke) as f64) + (mu_d[e][k] as f64);
+                        let rb =
+                            (b_raw[e][k] as f64) + (read_f32(b, *exp_b_bias_off + off_ke) as f64);
                         let sp = if rb > 20.0 {
                             rb
                         } else {
@@ -206,7 +212,16 @@ impl Poe2M3Model {
                         if !mu_e.is_finite() || !inv_be.is_finite() {
                             continue;
                         }
-                        accumulate_laplace_cdf(&v4.grid, g_lo, dg, inv_dg, mu_e, inv_be, w_ke, &mut cdf_acc);
+                        accumulate_laplace_cdf(
+                            &v4.grid,
+                            g_lo,
+                            dg,
+                            inv_dg,
+                            mu_e,
+                            inv_be,
+                            w_ke,
+                            &mut cdf_acc,
+                        );
                     }
                 }
                 for g in 0..n_grid {
@@ -238,8 +253,8 @@ impl Poe2M3Model {
                             }
                         }
                         let lo = (t * stride + idx) * 2;
-                        acc += f16_to_f32(u16::from_le_bytes([lv_slice[lo], lv_slice[lo + 1]]))
-                            as f64;
+                        acc +=
+                            f16_to_f32(u16::from_le_bytes([lv_slice[lo], lv_slice[lo + 1]])) as f64;
                     }
                     let logit = ((sub.bias as f64) + (sub.scale as f64) * acc).clamp(-30.0, 30.0);
                     surv[j] = 1.0 / (1.0 + (-logit).exp());
@@ -264,12 +279,12 @@ impl Poe2M3Model {
                     let meta_slice = &b[sub.meta_off..sub.meta_off + sub.n_trees * 12];
                     let mut acc = sub.init_score as f64;
                     for m_chunk in meta_slice.as_chunks::<12>().0 {
-                        let sp_base = u32::from_le_bytes([
-                            m_chunk[0], m_chunk[1], m_chunk[2], m_chunk[3],
-                        ]) as usize;
-                        let lv_base = u32::from_le_bytes([
-                            m_chunk[4], m_chunk[5], m_chunk[6], m_chunk[7],
-                        ]) as usize;
+                        let sp_base =
+                            u32::from_le_bytes([m_chunk[0], m_chunk[1], m_chunk[2], m_chunk[3]])
+                                as usize;
+                        let lv_base =
+                            u32::from_le_bytes([m_chunk[4], m_chunk[5], m_chunk[6], m_chunk[7]])
+                                as usize;
                         let n_sp = u16::from_le_bytes([m_chunk[8], m_chunk[9]]);
                         if n_sp == 0 {
                             acc += read_f16(b, sub.leaves_off + lv_base * 2) as f64;
@@ -291,8 +306,10 @@ impl Poe2M3Model {
                                     let wi = (iv as usize) >> 5;
                                     let bi = (iv as usize) & 31;
                                     wi < cw
-                                        && ((read_u32(b, sub.bitmasks_off + (thr_u32 as usize + wi) * 4)
-                                            >> bi)
+                                        && ((read_u32(
+                                            b,
+                                            sub.bitmasks_off + (thr_u32 as usize + wi) * 4,
+                                        ) >> bi)
                                             & 1)
                                             != 0
                                 } else {
@@ -442,11 +459,7 @@ impl Poe2M3Model {
         let family_sigma = if n_meds >= 2 {
             let w_sum: f64 = m_meds[..n_meds].iter().map(|(w, _)| *w).sum();
             if w_sum > 0.0 {
-                let mean = m_meds[..n_meds]
-                    .iter()
-                    .map(|(w, q)| w * q)
-                    .sum::<f64>()
-                    / w_sum;
+                let mean = m_meds[..n_meds].iter().map(|(w, q)| w * q).sum::<f64>() / w_sum;
                 let var = m_meds[..n_meds]
                     .iter()
                     .map(|(w, q)| {
@@ -562,7 +575,10 @@ pub(super) fn accumulate_laplace_cdf(
         mid_f as usize
     };
     if mid > 0 {
-        let mut val = 0.5 * (((grid[mid - 1] as f64) - mu_e) * inv_be).clamp(-25.0, 0.0).exp();
+        let mut val = 0.5
+            * (((grid[mid - 1] as f64) - mu_e) * inv_be)
+                .clamp(-25.0, 0.0)
+                .exp();
         for g in (0..mid).rev() {
             cdf_acc[g] += w_ke * val;
             val *= step;
@@ -572,7 +588,10 @@ pub(super) fn accumulate_laplace_cdf(
         }
     }
     if mid < n_grid {
-        let mut val = 0.5 * (-(((grid[mid] as f64) - mu_e) * inv_be)).clamp(-25.0, 0.0).exp();
+        let mut val = 0.5
+            * (-(((grid[mid] as f64) - mu_e) * inv_be))
+                .clamp(-25.0, 0.0)
+                .exp();
         let mut g = mid;
         while g < n_grid {
             cdf_acc[g] += w_ke * (1.0 - val);
@@ -692,8 +711,7 @@ fn pava_nonincreasing_inplace(surv: &mut [f64]) {
         cnts[len] = 1;
         len += 1;
         while len >= 2
-            && (sums[len - 2] / (cnts[len - 2] as f64))
-                < (sums[len - 1] / (cnts[len - 1] as f64))
+            && (sums[len - 2] / (cnts[len - 2] as f64)) < (sums[len - 1] / (cnts[len - 1] as f64))
         {
             sums[len - 2] += sums[len - 1];
             cnts[len - 2] += cnts[len - 1];

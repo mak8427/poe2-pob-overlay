@@ -5,7 +5,9 @@
 //! and Trial of the Sekhemas Relics (Urn, Amphora, Vase, Seal, Coffer, Tapestry, Incense).
 
 use poe2_core::item_text::parse_item_header;
-use poe2_core::text::{contains_ascii_ci, ends_with_ascii_ci, lowercase_into, starts_with_ascii_ci};
+use poe2_core::text::{
+    contains_ascii_ci, ends_with_ascii_ci, lowercase_into, starts_with_ascii_ci,
+};
 use poe2_core::types::ItemRarity;
 pub use poe2_core::types::{
     RelicShape, TabletMechanic, TabletRelicKind, TabletRelicModScore, TabletRelicReport,
@@ -186,8 +188,8 @@ pub fn evaluate_tablet_or_relic(
                 }
                 continue;
             }
-            if let Some(rest) = strip_prefix_ci(l, "Uses Remaining:")
-                .or_else(|| strip_prefix_ci(l, "Uses:"))
+            if let Some(rest) =
+                strip_prefix_ci(l, "Uses Remaining:").or_else(|| strip_prefix_ci(l, "Uses:"))
             {
                 if let Some(v) = parse_first_positive_f64(rest) {
                     maps_in_range = Some(v.round() as u32);
@@ -270,8 +272,7 @@ pub fn evaluate_tablet_or_relic(
             verdict: TabletVerdict::Solid,
             juice_score: 50,
             synergies: Vec::new(),
-            plain_summary: "Unidentified · Identify before running or 3:1 reforging."
-                .to_string(),
+            plain_summary: "Unidentified · Identify before running or 3:1 reforging.".to_string(),
             mods: Vec::new(),
             economy_price_ex,
         });
@@ -363,13 +364,8 @@ pub fn evaluate_tablet_or_relic(
             mods.sort_by_key(|m| std::cmp::Reverse(m.points));
 
             let shape = relic_shape.unwrap_or(RelicShape::Unknown);
-            let (juice_score, synergies, tier, verdict, plain_summary) = finalize_relic_score(
-                &header.name,
-                shape,
-                is_unique,
-                &mods,
-                economy_price_ex,
-            );
+            let (juice_score, synergies, tier, verdict, plain_summary) =
+                finalize_relic_score(&header.name, shape, is_unique, &mods, economy_price_ex);
 
             Some(TabletRelicReport {
                 kind,
@@ -451,19 +447,25 @@ fn score_tablet_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
             tier: TabletTier::C,
             rolled_value: val,
             points: 0,
-            note: "Adds annoying ground hazards across Tower range (-12 score penalty).".to_string(),
+            note: "Adds annoying ground hazards across Tower range (-12 score penalty)."
+                .to_string(),
         };
     }
 
     // S-tier: Additional mechanic encounters / high-value mechanic reward rolls
     // Checked BEFORE global `quantity of items` / `rarity of items` so Map Boss or Runic
     // Monster drop rolls don't masquerade as global map-wide Item Quantity.
-    if (m.contains("map boss") && (m.contains("drop") || m.contains("quantity") || m.contains("rarity")))
+    if (m.contains("map boss")
+        && (m.contains("drop") || m.contains("quantity") || m.contains("rarity")))
         || m.contains("runic monster")
         || (m.contains("additional breach")
-            || (m.contains("breach") && (m.contains("splinter") || m.contains("monster density") || m.contains("hands"))))
+            || (m.contains("breach")
+                && (m.contains("splinter")
+                    || m.contains("monster density")
+                    || m.contains("hands"))))
         || (m.contains("additional ritual")
-            || (m.contains("ritual") && (m.contains("defer") || m.contains("omen") || m.contains("reroll"))))
+            || (m.contains("ritual")
+                && (m.contains("defer") || m.contains("omen") || m.contains("reroll"))))
         || (m.contains("additional delirium")
             || (m.contains("delirium") && (m.contains("splinter") || m.contains("reward"))))
         || (m.contains("expedition")
@@ -532,10 +534,15 @@ fn score_tablet_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Rare Monsters".to_string(),
-            tier: if roll >= 15.0 { TabletTier::A } else { TabletTier::B },
+            tier: if roll >= 15.0 {
+                TabletTier::A
+            } else {
+                TabletTier::B
+            },
             rolled_value: val,
             points: pts,
-            note: "Extra Rare monsters drive raw Exalt/Divine and high-tier rare drops.".to_string(),
+            note: "Extra Rare monsters drive raw Exalt/Divine and high-tier rare drops."
+                .to_string(),
         };
     }
 
@@ -652,7 +659,9 @@ fn finalize_tablet_score(
     }
 
     let is_chase_unique = is_unique
-        && (CHASE_UNIQUE_NAMES.iter().any(|&u| contains_ascii_ci(name, u))
+        && (CHASE_UNIQUE_NAMES
+            .iter()
+            .any(|&u| contains_ascii_ci(name, u))
             || economy_price_ex.is_some_and(|ex| ex >= 50.0));
     if is_chase_unique {
         score = score.max(85.0);
@@ -932,7 +941,9 @@ fn finalize_relic_score(
     } else if has("Honour Resistance") && has("Maximum Honour") {
         score += 15.0;
         synergies.push("Combo: Honour Res + Max Honour (core survival relic)".to_string());
-    } else if has("Relic Quantity") && (has("Boss Damage") || has("Movement Speed") || has("Merchant Choices")) {
+    } else if has("Relic Quantity")
+        && (has("Boss Damage") || has("Movement Speed") || has("Merchant Choices"))
+    {
         score += 18.0;
         synergies.push("Combo: Relic Quantity + Speed/Boss/Merchant (Zarokh farm BiS)".to_string());
     } else if has("Boss Damage") && (has("Movement Speed") || has("Honour Resistance")) {
@@ -949,7 +960,9 @@ fn finalize_relic_score(
     }
 
     let is_chase_unique = is_unique
-        && (CHASE_UNIQUE_NAMES.iter().any(|&u| contains_ascii_ci(name, u))
+        && (CHASE_UNIQUE_NAMES
+            .iter()
+            .any(|&u| contains_ascii_ci(name, u))
             || economy_price_ex.is_some_and(|ex| ex >= 50.0));
     if is_chase_unique {
         score = score.max(92.0);
@@ -1198,7 +1211,11 @@ Can be used in a completed Tower on your Atlas to influence surrounding Maps.";
         assert_eq!(rep.tier, TabletTier::S);
         assert_eq!(rep.verdict, TabletVerdict::KeepJuice);
         assert!(rep.juice_score >= 85);
-        assert!(rep.synergies.iter().any(|s| s == "Combo: Quantity + Rare Monsters"));
+        assert!(
+            rep.synergies
+                .iter()
+                .any(|s| s == "Combo: Quantity + Rare Monsters")
+        );
         assert!(rep.synergies.iter().any(|s| s == "High Tower reach"));
         assert!(
             !rep.synergies.iter().any(|s| s.contains("9 maps")),
@@ -1284,7 +1301,11 @@ Place this item on the Relic Altar at the start of the Trial of the Sekhemas";
         assert_eq!(rep.relic_shape, Some(RelicShape::Urn));
         assert_eq!(rep.tier, TabletTier::S);
         assert_eq!(rep.verdict, TabletVerdict::KeepJuice);
-        assert!(rep.synergies.iter().any(|s| s.contains("Honour Res + Merchant Choices")));
+        assert!(
+            rep.synergies
+                .iter()
+                .any(|s| s.contains("Honour Res + Merchant Choices"))
+        );
 
         // S-tier Vase Relic for Zarokh Relic Quantity + Boss Damage farming
         let vase = "\
@@ -1437,8 +1458,16 @@ Maps in Range have 15% increased Quantity of Items found in your Maps
         let rep = evaluate_tablet_or_relic(trade_tab, None).expect("valid tablet");
         assert_eq!(rep.maps_in_range, None);
         assert_eq!(rep.mods.len(), 2);
-        assert!(rep.mods.iter().any(|m| m.tag == "Item Quantity" && m.tier == TabletTier::S));
-        assert!(rep.mods.iter().any(|m| m.tag == "Pack Size" && m.tier == TabletTier::A));
+        assert!(
+            rep.mods
+                .iter()
+                .any(|m| m.tag == "Item Quantity" && m.tier == TabletTier::S)
+        );
+        assert!(
+            rep.mods
+                .iter()
+                .any(|m| m.tag == "Pack Size" && m.tier == TabletTier::A)
+        );
         assert_eq!(rep.tier, TabletTier::S);
 
         // 2. Unique Relic & Unique Tablet with multi-line prose flavor text + trailing Corrupted:
@@ -1460,7 +1489,12 @@ Only those who risk everything can bend time itself.
 Corrupted";
         let ur = evaluate_tablet_or_relic(unique_relic_with_flavor, None).expect("unique relic");
         assert!(ur.corrupted);
-        assert_eq!(ur.mods.len(), 2, "flavor text lines must not leak into mods: {:?}", ur.mods);
+        assert_eq!(
+            ur.mods.len(),
+            2,
+            "flavor text lines must not leak into mods: {:?}",
+            ur.mods
+        );
         assert!(
             !ur.mods.iter().any(|m| m.text.contains("burns brightest")),
             "flavor text must be skipped"
@@ -1479,7 +1513,12 @@ Maps in Range can be run twice
 A fleeting mirage of a world untouched by corruption.";
         let ut = evaluate_tablet_or_relic(unique_tablet_with_flavor, None).expect("unique tablet");
         assert_eq!(ut.maps_in_range, Some(8));
-        assert_eq!(ut.mods.len(), 1, "unique tablet flavor must not leak: {:?}", ut.mods);
+        assert_eq!(
+            ut.mods.len(),
+            1,
+            "unique tablet flavor must not leak: {:?}",
+            ut.mods
+        );
         assert!(ut.mods[0].text.contains("run twice"));
 
         // 3. Deduplicated "8 maps" subtitle: synergies never repeat "8 maps" when header shows it
@@ -1496,7 +1535,10 @@ Breach Precursor Tablet
         assert_eq!(r8.maps_in_range, Some(8));
         assert_eq!(
             r8.synergies,
-            vec!["Combo: Quantity + Pack Size".to_string(), "High Tower reach".to_string()]
+            vec![
+                "Combo: Quantity + Pack Size".to_string(),
+                "High Tower reach".to_string()
+            ]
         );
     }
 
@@ -1614,7 +1656,12 @@ The Boss drops Temporalis";
         let lf = evaluate_tablet_or_relic(last_flame_full, None).unwrap();
         assert_eq!(lf.tier, TabletTier::S);
         assert_eq!(lf.verdict, TabletVerdict::KeepJuice);
-        assert_eq!(lf.mods.len(), 5, "metadata & multi-line reminder must be filtered: {:?}", lf.mods);
+        assert_eq!(
+            lf.mods.len(),
+            5,
+            "metadata & multi-line reminder must be filtered: {:?}",
+            lf.mods
+        );
         for text_needle in [
             "Maximum Honour is 1",
             "-20% to Honour Resistance",
@@ -1626,7 +1673,11 @@ The Boss drops Temporalis";
                 .iter()
                 .find(|m| m.text == text_needle)
                 .expect("expected downside mod present");
-            assert_eq!(m.tier, TabletTier::C, "downside mod {text_needle} must be C-tier");
+            assert_eq!(
+                m.tier,
+                TabletTier::C,
+                "downside mod {text_needle} must be C-tier"
+            );
             assert_eq!(m.points, 0, "downside mod {text_needle} must score 0 pts");
         }
     }

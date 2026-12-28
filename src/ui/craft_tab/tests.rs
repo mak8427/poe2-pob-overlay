@@ -166,10 +166,7 @@ fn mk_mod(
     }
 }
 
-fn mk_report(
-    mods: Vec<ResolvedCraftMod>,
-    risks: Vec<ModRemovalDelta>,
-) -> DeterministicCraftReport {
+fn mk_report(mods: Vec<ResolvedCraftMod>, risks: Vec<ModRemovalDelta>) -> DeterministicCraftReport {
     let item = CraftItemState {
         item_class: "Boots".to_string(),
         item_type: "Boots".to_string(),
@@ -573,7 +570,11 @@ fn has_editable_entries_gating_keeps_compact_plan_bench_and_wallet_keyboard_none
         CraftSubTab::PoolAndEssences,
         true
     ));
-    assert!(!craft_has_editable_entries(false, CraftSubTab::Wallet, true));
+    assert!(!craft_has_editable_entries(
+        false,
+        CraftSubTab::Wallet,
+        true
+    ));
 
     assert!(craft_has_editable_entries(
         true,
@@ -834,11 +835,7 @@ fn plan_report_keyed_by_candidate_raw_never_bleeds_across_items() {
     let gen_inflight = st.begin_plan_solve();
     st.reset_pool_search();
     assert!(st.plan_report_for("item_a").is_none());
-    assert!(!st.apply_plan_ready(
-        "item_a".to_string(),
-        gen_inflight,
-        mk_dummy_plan(200.0)
-    ));
+    assert!(!st.apply_plan_ready("item_a".to_string(), gen_inflight, mk_dummy_plan(200.0)));
 }
 
 #[test]
@@ -872,7 +869,13 @@ fn update_pinned_plan_diff_ignores_unique_and_unrelated_corrupted_drops() {
 
     // 1. Unique item on the exact same base must be ignored completely.
     let mut unique_rep = mk_report(
-        vec![mk_mod(0, AffixSlot::Prefix, "+50 to Spirit", Some(50), false)],
+        vec![mk_mod(
+            0,
+            AffixSlot::Prefix,
+            "+50 to Spirit",
+            Some(50),
+            false,
+        )],
         Vec::new(),
     );
     unique_rep.item.rarity = ItemRarity::Unique;
@@ -1299,7 +1302,10 @@ fn r14_state_cancellation_pinned_matching_eligibility_bloodmarked_and_wallet_fix
     let mut w = WalletState::new("Standard");
     w.mode = BudgetMode::SsfOwnedOnly;
     w.budget_ex = Some(200.0);
-    assert_eq!(format_wallet_policy_prefix(&w, 100.0), "Mode: SSF Owned Only");
+    assert_eq!(
+        format_wallet_policy_prefix(&w, 100.0),
+        "Mode: SSF Owned Only"
+    );
     w.mode = BudgetMode::TradeLiquid;
     assert!(format_wallet_policy_prefix(&w, 100.0).starts_with("Cap: "));
     assert!(budget_preset_matches(Some(0.0), None));
@@ -1323,7 +1329,10 @@ fn eval07_wallet_dirty_solve_mode_cancel_and_jewel_flask_charm_pools() {
     st.solve_mode = SolveMode::MinExpectedCost;
     let g1 = st.begin_plan_solve();
     assert!(st.plan_loading);
-    assert_eq!(st.set_solve_mode(SolveMode::MinExpectedCost), (false, false));
+    assert_eq!(
+        st.set_solve_mode(SolveMode::MinExpectedCost),
+        (false, false)
+    );
     assert!(st.plan_loading);
     assert_eq!(st.set_solve_mode(SolveMode::SsfOwnedOnly), (true, true));
     assert!(!st.plan_loading);

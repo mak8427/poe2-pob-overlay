@@ -428,8 +428,9 @@ impl WeightTable {
             // 2. Exact group name curve override or built-in clean-room family curve
             if !em.mod_entry.group.is_empty() {
                 if self.has_group_overrides {
-                    let exact_group_curve =
-                        with_ascii_lower(&em.mod_entry.group, |g_low| self.lookup_curve(g_low, bucket));
+                    let exact_group_curve = with_ascii_lower(&em.mod_entry.group, |g_low| {
+                        self.lookup_curve(g_low, bucket)
+                    });
                     if let Some(curve) = exact_group_curve {
                         return (
                             curve.weight_for_tier(em.tier_rank, em.total_tiers_for_base),
@@ -572,7 +573,8 @@ pub fn hit_prob_with_range(
 
     // UnweightedRange: pure alpha sweep over [0.15, 0.35, 0.55] on the whole eligible pool
     // so both low and high bounds are consistent and guaranteed low <= mid <= high.
-    let (s_lo, s_mid, s_hi) = sweep_alpha_probabilities(eligible, &target_flags, weights, base_bucket);
+    let (s_lo, s_mid, s_hi) =
+        sweep_alpha_probabilities(eligible, &target_flags, weights, base_bucket);
     let mut low = s_lo.min(s_mid).min(s_hi);
     let mut high = s_lo.max(s_mid).max(s_hi);
 
@@ -672,7 +674,11 @@ fn sweep_alpha_probabilities(
                 tw += eff_w;
             }
         }
-        if tot <= 0.0 { 0.0 } else { clamp_prob(tw / tot) }
+        if tot <= 0.0 {
+            0.0
+        } else {
+            clamp_prob(tw / tot)
+        }
     };
     (eval(ALPHA_LO), eval(ALPHA_MID), eval(ALPHA_HI))
 }
@@ -884,7 +890,12 @@ mod tests {
         let m_life = mk_mod("IncreasedLife13", ModPoolKind::Item, "IncreasedLife", 80);
         let m_res = mk_mod("FireResist8", ModPoolKind::Item, "FireResistance", 82);
         let m_stun = mk_mod("StunThresh8", ModPoolKind::Item, "StunThreshold", 80);
-        let m_ms = mk_mod("MovementVelocity6", ModPoolKind::Item, "MovementVelocity", 82);
+        let m_ms = mk_mod(
+            "MovementVelocity6",
+            ModPoolKind::Item,
+            "MovementVelocity",
+            82,
+        );
         let m_skills = mk_mod(
             "GlobalFireSpellGemsLevelWeaponPrefix4",
             ModPoolKind::Item,
@@ -936,9 +947,21 @@ mod tests {
         let m2 = mk_mod("IncreasedMana10", ModPoolKind::Item, "IncreasedMana", 65);
         let m3 = mk_mod("StunThresh5", ModPoolKind::Item, "StunThreshold", 50);
         let cal_pool = vec![
-            EligibleMod { mod_entry: &m1, tier_rank: 1, total_tiers_for_base: 8 },
-            EligibleMod { mod_entry: &m2, tier_rank: 2, total_tiers_for_base: 8 },
-            EligibleMod { mod_entry: &m3, tier_rank: 4, total_tiers_for_base: 8 },
+            EligibleMod {
+                mod_entry: &m1,
+                tier_rank: 1,
+                total_tiers_for_base: 8,
+            },
+            EligibleMod {
+                mod_entry: &m2,
+                tier_rank: 2,
+                total_tiers_for_base: 8,
+            },
+            EligibleMod {
+                mod_entry: &m3,
+                tier_rank: 4,
+                total_tiers_for_base: 8,
+            },
         ];
         let est = hit_prob_with_range(
             &cal_pool,
@@ -955,17 +978,31 @@ mod tests {
         let u2 = mk_mod("VeiledA5", ModPoolKind::Veiled, "NewAbyssModA", 20);
         let u3 = mk_mod("VeiledB5", ModPoolKind::Veiled, "NewAbyssModB", 20);
         let uncal_pool = vec![
-            EligibleMod { mod_entry: &u1, tier_rank: 1, total_tiers_for_base: 6 },
-            EligibleMod { mod_entry: &u2, tier_rank: 6, total_tiers_for_base: 6 },
-            EligibleMod { mod_entry: &u3, tier_rank: 6, total_tiers_for_base: 6 },
+            EligibleMod {
+                mod_entry: &u1,
+                tier_rank: 1,
+                total_tiers_for_base: 6,
+            },
+            EligibleMod {
+                mod_entry: &u2,
+                tier_rank: 6,
+                total_tiers_for_base: 6,
+            },
+            EligibleMod {
+                mod_entry: &u3,
+                tier_rank: 6,
+                total_tiers_for_base: 6,
+            },
         ];
-        let range_t1 = hit_prob_with_range(&uncal_pool, |em| em.mod_entry.id == "VeiledA1", &wt, "ring");
+        let range_t1 =
+            hit_prob_with_range(&uncal_pool, |em| em.mod_entry.id == "VeiledA1", &wt, "ring");
         assert_eq!(range_t1.provenance, WeightProvenance::UnweightedRange);
         assert!(range_t1.low < range_t1.mid && range_t1.mid < range_t1.high);
         assert!(range_t1.format_label().contains('–'));
 
         // Also test targeting bottom tier (flipped alpha direction still stays low <= mid <= high!)
-        let range_low = hit_prob_with_range(&uncal_pool, |em| em.mod_entry.id == "VeiledB5", &wt, "ring");
+        let range_low =
+            hit_prob_with_range(&uncal_pool, |em| em.mod_entry.id == "VeiledB5", &wt, "ring");
         assert_eq!(range_low.provenance, WeightProvenance::UnweightedRange);
         assert!(range_low.low <= range_low.mid && range_low.mid <= range_low.high);
 
@@ -995,9 +1032,18 @@ mod tests {
         assert_eq!(count, 3);
         assert_eq!(wt.override_count(), 3);
 
-        let m_ms = mk_mod("MovementVelocity6", ModPoolKind::Item, "MovementVelocity", 82);
+        let m_ms = mk_mod(
+            "MovementVelocity6",
+            ModPoolKind::Item,
+            "MovementVelocity",
+            82,
+        );
         let (w_ms, prov) = wt.mod_weight(
-            &EligibleMod { mod_entry: &m_ms, tier_rank: 1, total_tiers_for_base: 6 },
+            &EligibleMod {
+                mod_entry: &m_ms,
+                tier_rank: 1,
+                total_tiers_for_base: 6,
+            },
             "boots",
             ALPHA_MID,
         );
@@ -1006,7 +1052,11 @@ mod tests {
 
         let m_blood = mk_mod("CustomBloodMod1", ModPoolKind::Bloodmarked, "BloodX", 65);
         let (w_b, p_b) = wt.mod_weight(
-            &EligibleMod { mod_entry: &m_blood, tier_rank: 1, total_tiers_for_base: 1 },
+            &EligibleMod {
+                mod_entry: &m_blood,
+                tier_rank: 1,
+                total_tiers_for_base: 1,
+            },
             "ring",
             ALPHA_MID,
         );
@@ -1016,10 +1066,8 @@ mod tests {
         // Invalid JSON fails cleanly on apply_override_json and falls back via load_with_override_path.
         assert!(wt.apply_override_json("{not valid json").is_err());
 
-        let tmp = std::env::temp_dir().join(format!(
-            "poe2_weights_test_{}.json",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("poe2_weights_test_{}.json", std::process::id()));
         fs::write(&tmp, "{broken").unwrap();
         let safe_loaded = WeightTable::load_with_override_path(&tmp);
         assert_eq!(safe_loaded.override_count(), 0);
@@ -1033,8 +1081,16 @@ mod tests {
 
     #[test]
     fn never_claims_exact_weights_for_random_odds() {
-        assert!(!WeightProvenance::CalibratedEst.badge_label().contains("Exact"));
-        assert!(!WeightProvenance::UnweightedRange.badge_label().contains("Exact"));
+        assert!(
+            !WeightProvenance::CalibratedEst
+                .badge_label()
+                .contains("Exact")
+        );
+        assert!(
+            !WeightProvenance::UnweightedRange
+                .badge_label()
+                .contains("Exact")
+        );
     }
 
     #[test]
@@ -1045,25 +1101,68 @@ mod tests {
         let j3 = mk_mod("JewelArmour1", ModPoolKind::Jewel, "JewelArmour", 1);
         let j4 = mk_mod("JewelMana1", ModPoolKind::Jewel, "JewelMana", 1);
         let jewel_pool = vec![
-            EligibleMod { mod_entry: &j1, tier_rank: 1, total_tiers_for_base: 1 },
-            EligibleMod { mod_entry: &j2, tier_rank: 1, total_tiers_for_base: 1 },
-            EligibleMod { mod_entry: &j3, tier_rank: 1, total_tiers_for_base: 1 },
-            EligibleMod { mod_entry: &j4, tier_rank: 1, total_tiers_for_base: 1 },
+            EligibleMod {
+                mod_entry: &j1,
+                tier_rank: 1,
+                total_tiers_for_base: 1,
+            },
+            EligibleMod {
+                mod_entry: &j2,
+                tier_rank: 1,
+                total_tiers_for_base: 1,
+            },
+            EligibleMod {
+                mod_entry: &j3,
+                tier_rank: 1,
+                total_tiers_for_base: 1,
+            },
+            EligibleMod {
+                mod_entry: &j4,
+                tier_rank: 1,
+                total_tiers_for_base: 1,
+            },
         ];
-        let est = hit_prob_with_range(&jewel_pool, |em| em.mod_entry.id == "JewelCrit1", &wt, "jewel");
+        let est = hit_prob_with_range(
+            &jewel_pool,
+            |em| em.mod_entry.id == "JewelCrit1",
+            &wt,
+            "jewel",
+        );
         assert_eq!(est.provenance, WeightProvenance::UnweightedRange);
         assert!((est.mid - 0.25).abs() < 1e-9);
-        assert!((est.low - (1.0 / 7.0)).abs() < 1e-9, "0.5x target weight on 1/4 = 1/7");
-        assert!((est.high - 0.40).abs() < 1e-9, "2.0x target weight on 1/4 = 2/5");
-        assert!(est.format_label().contains('–'), "must render honest range, got {}", est.format_label());
+        assert!(
+            (est.low - (1.0 / 7.0)).abs() < 1e-9,
+            "0.5x target weight on 1/4 = 1/7"
+        );
+        assert!(
+            (est.high - 0.40).abs() < 1e-9,
+            "2.0x target weight on 1/4 = 2/5"
+        );
+        assert!(
+            est.format_label().contains('–'),
+            "must render honest range, got {}",
+            est.format_label()
+        );
     }
 
     #[test]
     fn additional_ammo_and_essence_skill_level_classify_to_chase_buckets() {
-        assert_eq!(classify_group_family("AdditionalAmmo"), Some("additional_proj"));
-        assert_eq!(classify_group_family("EssenceAttackSkillLevel"), Some("skill_levels"));
-        assert_eq!(classify_group_family("EssenceSpellSkillLevel"), Some("skill_levels"));
-        assert_eq!(classify_group_family("LocalIncreasedArmourAndLife"), Some("local_defence"));
+        assert_eq!(
+            classify_group_family("AdditionalAmmo"),
+            Some("additional_proj")
+        );
+        assert_eq!(
+            classify_group_family("EssenceAttackSkillLevel"),
+            Some("skill_levels")
+        );
+        assert_eq!(
+            classify_group_family("EssenceSpellSkillLevel"),
+            Some("skill_levels")
+        );
+        assert_eq!(
+            classify_group_family("LocalIncreasedArmourAndLife"),
+            Some("local_defence")
+        );
         assert_eq!(normalize_base_bucket("Warstaff"), "weapon");
         assert_eq!(normalize_base_bucket("Trap"), "weapon");
         assert_eq!(normalize_base_bucket("Trap Tool"), "weapon");

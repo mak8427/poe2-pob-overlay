@@ -32,10 +32,17 @@ use std::time::{Duration, SystemTime};
 /// and local guide file parsing.
 #[derive(Debug)]
 pub enum HttpClientError {
-    BlockedUrl { reason: String },
-    TooManyRedirects { max: usize },
+    BlockedUrl {
+        reason: String,
+    },
+    TooManyRedirects {
+        max: usize,
+    },
     Spawn(std::io::Error),
-    CurlFailed { status: Option<i32>, stderr: String },
+    CurlFailed {
+        status: Option<i32>,
+        stderr: String,
+    },
     MalformedResponse(&'static str),
     HttpStatus {
         #[allow(dead_code)]
@@ -239,8 +246,7 @@ fn read_local_guide_file(local_path: &Path) -> Result<Option<String>, HttpClient
         )));
     }
     let mut raw = String::new();
-    f.take(MAX_LOCAL_GUIDE_BYTES + 1)
-        .read_to_string(&mut raw)?;
+    f.take(MAX_LOCAL_GUIDE_BYTES + 1).read_to_string(&mut raw)?;
     if raw.len() as u64 > MAX_LOCAL_GUIDE_BYTES {
         return Err(HttpClientError::Parse(format!(
             "Guide file exceeds 20 MiB limit: {}",
@@ -421,7 +427,10 @@ where
     // Check local files/directories first (no HTTP caching needed; expands leading ~/, rejects special files & >20 MiB)
     let local_path = expand_tilde(src);
     if !src.contains("://") && local_path.is_dir() {
-        return Ok(FetchedGuide::Parsed(parse_poe2_build_dir(&local_path, src)?));
+        return Ok(FetchedGuide::Parsed(parse_poe2_build_dir(
+            &local_path,
+            src,
+        )?));
     }
     if !src.contains("://")
         && let Some(raw) = read_local_guide_file(&local_path)?
@@ -441,63 +450,60 @@ where
 
     // Check disk cache for remote URLs / cached codes (24h TTL, fallback to stale on offline error)
     let mut stale_fallback: Option<ParsedGuide> = None;
-    if !force_refresh
-        && let Some((parsed, fresh)) = read_cached_guide_in(base_cache_dir, src)
-    {
+    if !force_refresh && let Some((parsed, fresh)) = read_cached_guide_in(base_cache_dir, src) {
         if fresh {
             return Ok(FetchedGuide::Parsed(parsed));
         }
         stale_fallback = Some(parsed);
     }
 
-    let fetch_res: Result<FetchedGuide, HttpClientError> =
-        if let Some(parsed_url) = parse_allowed_url(src) {
-            if parsed_url.host == "maxroll.gg"
-                && (parsed_url.path.starts_with("/poe2/planner/")
-                    || parsed_url.path.starts_with("/poe2/build-guides/"))
-            {
-                fetch_maxroll_guide(&parsed_url, src).map(FetchedGuide::Parsed)
-            } else if let Some((provider, raw_url)) = resolve_pob_site_raw_url_parsed(&parsed_url) {
-                http_fetch(&raw_url)
-                    .and_then(|(code, body)| parse_pob_site_response(src, &provider, code, &body))
-            } else if let Some(char_ref) = parse_poe_ninja_character_url(&parsed_url) {
-                fetch_poe_ninja_character_with(&char_ref, src, &mut http_fetch)
-            } else if parsed_url.host == "mobalytics.gg" {
-                let safe_url = format!("https://mobalytics.gg{}", parsed_url.path);
-                http_fetch(&safe_url).and_then(|(code, body)| {
-                    if code == 200 {
-                        try_parse_mobalytics_html(&body, src)
-                            .map(FetchedGuide::Parsed)
-                            .ok_or_else(|| {
-                                HttpClientError::Parse(MOBALYTICS_BLOCKED_ERR.to_string())
-                            })
-                    } else {
-                        Err(HttpClientError::HttpStatus {
-                            status: code,
-                            detail: MOBALYTICS_BLOCKED_ERR.to_string(),
-                        })
-                    }
-                })
-            } else {
-                Err(HttpClientError::BlockedUrl {
-                    reason: format!("Unsupported guide source URL: {src}"),
-                })
-            }
-        } else if is_raw_pob_share_code(src) {
-            Ok(FetchedGuide::PobCode {
-                source_url: "pob-code".to_string(),
-                code: src.to_string(),
+    let fetch_res: Result<FetchedGuide, HttpClientError> = if let Some(parsed_url) =
+        parse_allowed_url(src)
+    {
+        if parsed_url.host == "maxroll.gg"
+            && (parsed_url.path.starts_with("/poe2/planner/")
+                || parsed_url.path.starts_with("/poe2/build-guides/"))
+        {
+            fetch_maxroll_guide(&parsed_url, src).map(FetchedGuide::Parsed)
+        } else if let Some((provider, raw_url)) = resolve_pob_site_raw_url_parsed(&parsed_url) {
+            http_fetch(&raw_url)
+                .and_then(|(code, body)| parse_pob_site_response(src, &provider, code, &body))
+        } else if let Some(char_ref) = parse_poe_ninja_character_url(&parsed_url) {
+            fetch_poe_ninja_character_with(&char_ref, src, &mut http_fetch)
+        } else if parsed_url.host == "mobalytics.gg" {
+            let safe_url = format!("https://mobalytics.gg{}", parsed_url.path);
+            http_fetch(&safe_url).and_then(|(code, body)| {
+                if code == 200 {
+                    try_parse_mobalytics_html(&body, src)
+                        .map(FetchedGuide::Parsed)
+                        .ok_or_else(|| HttpClientError::Parse(MOBALYTICS_BLOCKED_ERR.to_string()))
+                } else {
+                    Err(HttpClientError::HttpStatus {
+                        status: code,
+                        detail: MOBALYTICS_BLOCKED_ERR.to_string(),
+                    })
+                }
             })
-        } else if src.starts_with("~/") || src.starts_with('/') {
-            Err(HttpClientError::Parse(format!(
-                "Guide file not found: {}",
-                local_path.display()
-            )))
         } else {
             Err(HttpClientError::BlockedUrl {
                 reason: format!("Unsupported guide source URL: {src}"),
             })
-        };
+        }
+    } else if is_raw_pob_share_code(src) {
+        Ok(FetchedGuide::PobCode {
+            source_url: "pob-code".to_string(),
+            code: src.to_string(),
+        })
+    } else if src.starts_with("~/") || src.starts_with('/') {
+        Err(HttpClientError::Parse(format!(
+            "Guide file not found: {}",
+            local_path.display()
+        )))
+    } else {
+        Err(HttpClientError::BlockedUrl {
+            reason: format!("Unsupported guide source URL: {src}"),
+        })
+    };
 
     let fetched = match fetch_res {
         Ok(f) => f,
@@ -525,7 +531,9 @@ pub fn fetch_guide_unlocked(
     source: &str,
     force_refresh: bool,
 ) -> Result<FetchedGuide, HttpClientError> {
-    fetch_guide_unlocked_with(&cache_dir(), source, force_refresh, |url| http_get(url, &[]))
+    fetch_guide_unlocked_with(&cache_dir(), source, force_refresh, |url| {
+        http_get(url, &[])
+    })
 }
 
 #[allow(dead_code)]
@@ -539,8 +547,7 @@ where
     F: FnMut(&str) -> Result<String, HttpClientError>,
 {
     let src = source.trim();
-    match fetch_guide_unlocked_with(base_cache_dir, src, force_refresh, |url| http_get(url, &[]))?
-    {
+    match fetch_guide_unlocked_with(base_cache_dir, src, force_refresh, |url| http_get(url, &[]))? {
         FetchedGuide::Parsed(parsed) => Ok(parsed),
         FetchedGuide::PobCode { source_url, code } => {
             let provider = provider_for_pob_source(&source_url);

@@ -127,7 +127,8 @@ fn trade_http_request_cancellable(
         let _ = stdin.write_all(payload.as_bytes());
     }
 
-    let (status_res, stdout_bytes, stderr_bytes, cancelled) = if let Some(cancel_fn) = is_cancelled {
+    let (status_res, stdout_bytes, stderr_bytes, cancelled) = if let Some(cancel_fn) = is_cancelled
+    {
         let mut child_out = child.stdout.take();
         let mut child_err = child.stderr.take();
         std::thread::scope(|s| {
@@ -194,13 +195,7 @@ fn trade_http_request_cancellable(
         let mut lim = limiter.lock().unwrap_or_else(|e| e.into_inner());
         lim.finish_in_flight(bucket);
         in_flight_guard.disarm();
-        lim.update_from_headers_with_start(
-            bucket,
-            parsed.status,
-            &parsed.headers,
-            started_at,
-            now,
-        );
+        lim.update_from_headers_with_start(bucket, parsed.status, &parsed.headers, started_at, now);
         if parsed.status == 429 {
             Some(lim.remaining_cooldown_secs_at(bucket, now).unwrap_or(15))
         } else {
@@ -545,7 +540,12 @@ pub(crate) fn fetch_live_comps_with_prefilters(
     let fetch_urls: Vec<String> = batches
         .iter()
         .filter(|b| !b.is_empty())
-        .map(|b| format!("{TRADE_API_BASE}/fetch/{}?query={query_id}&realm=poe2", b.join(",")))
+        .map(|b| {
+            format!(
+                "{TRADE_API_BASE}/fetch/{}?query={query_id}&realm=poe2",
+                b.join(",")
+            )
+        })
         .collect();
 
     let can_parallel_fetch = fetch_urls.len() == 2 && {
@@ -632,9 +632,7 @@ pub(crate) fn fetch_live_comps_with_prefilters(
             }
         }
     }
-    if !any_ok
-        && let Some(err) = first_err
-    {
+    if !any_ok && let Some(err) = first_err {
         return Err(err);
     }
 

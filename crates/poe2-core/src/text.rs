@@ -139,10 +139,19 @@ mod tests {
     #[test]
     fn ascii_ci_and_numeric_helpers_handle_edge_cases() {
         assert!(starts_with_ascii_ci("Item Class: Rings", "item class:"));
-        assert!(ends_with_ascii_ci("Fire Resistance (implicit)", "(IMPLICIT)"));
+        assert!(ends_with_ascii_ci(
+            "Fire Resistance (implicit)",
+            "(IMPLICIT)"
+        ));
         assert!(contains_ascii_ci("Expert Body Armour", "BODY ARMOUR"));
-        assert_eq!(strip_ascii_prefix_ci("Note: ~price 5 ex", "note:"), Some(" ~price 5 ex"));
-        assert_eq!(strip_ascii_suffix_ci("Life (Fractured)", "(fractured)"), Some("Life "));
+        assert_eq!(
+            strip_ascii_prefix_ci("Note: ~price 5 ex", "note:"),
+            Some(" ~price 5 ex")
+        );
+        assert_eq!(
+            strip_ascii_suffix_ci("Life (Fractured)", "(fractured)"),
+            Some("Life ")
+        );
         let mut buf = String::new();
         lowercase_into("Fire RES", &mut buf);
         assert_eq!(buf, "fire res");

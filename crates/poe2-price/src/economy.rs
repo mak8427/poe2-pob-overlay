@@ -13,9 +13,9 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime};
 #[cfg(test)]
 use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime};
 
 /// Structured error type for economy API fetches, league detection, and offline price benchmarks.
 #[derive(Debug)]
@@ -295,7 +295,10 @@ impl std::ops::Index<&str> for UniqueMap {
 }
 
 impl Serialize for UniqueMap {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(Some(self.0.len()))?;
         for (k, bucket) in &self.0 {
@@ -582,8 +585,8 @@ impl EconomySnapshot {
 
         // 2. Direct lookup by item name or base name in exchange items
         let name_t = item_name.trim();
-        let entry = with_lowercase(name_t, |name_low| self.exchange_items.get(name_low))
-            .or_else(|| {
+        let entry =
+            with_lowercase(name_t, |name_low| self.exchange_items.get(name_low)).or_else(|| {
                 let base_t = base_name.trim();
                 if !base_t.is_empty() {
                     with_lowercase(base_t, |base_low| self.exchange_items.get(base_low))
@@ -708,10 +711,7 @@ impl EconomySnapshot {
         })
     }
 
-    fn resolve_reforge_pair(
-        &self,
-        low: &str,
-    ) -> Option<(&ExchangeItemEntry, &ExchangeItemEntry)> {
+    fn resolve_reforge_pair(&self, low: &str) -> Option<(&ExchangeItemEntry, &ExchangeItemEntry)> {
         // 1. Liquid Emotions (PoE 2 1.0 live keys + legacy Distilled Emotion aliases)
         const LIQUID_LADDER: &[(&str, &str)] = &[
             ("diluted liquid ire", "distilled ire"),
@@ -758,7 +758,10 @@ impl EconomySnapshot {
         //    - PoE 2 1.0: `Lesser Rune of <Name> -> Rune of <Name> -> Greater Rune of <Name>`
         // (Greater -> Perfect is intentionally excluded in PoE 2 1.0;
         // Essences and Ancient Liquid Emotions are NOT deterministic same-type 3:1 upgrades.)
-        if low.ends_with(" rune") || low.starts_with("rune of ") || low.starts_with("lesser rune of ") {
+        if low.ends_with(" rune")
+            || low.starts_with("rune of ")
+            || low.starts_with("lesser rune of ")
+        {
             if let Some(rest) = low.strip_prefix("lesser ") {
                 if !rest.is_empty() && rest != "rune" {
                     return Some((
@@ -934,7 +937,10 @@ fn parse_gem_level(raw_text: &str) -> Option<u32> {
             for b in rest.trim().bytes() {
                 if b.is_ascii_digit() {
                     any_digit = true;
-                    match acc.checked_mul(10).and_then(|v| v.checked_add((b - b'0') as u32)) {
+                    match acc
+                        .checked_mul(10)
+                        .and_then(|v| v.checked_add((b - b'0') as u32))
+                    {
                         Some(next) => acc = next,
                         None => {
                             overflow = true;
@@ -1049,8 +1055,11 @@ fn load_cached_economy_from_path_for_league(
         .entry("chaos".to_string())
         .or_insert(snap.chaos_ex_rate);
     // Keep only the 4 core currency icons in memory.
-    snap.currency_icons
-        .retain(|k, _| KNOWN_CURRENCY_ICONS.iter().any(|(known, _)| known.eq_ignore_ascii_case(k)));
+    snap.currency_icons.retain(|k, _| {
+        KNOWN_CURRENCY_ICONS
+            .iter()
+            .any(|(known, _)| known.eq_ignore_ascii_case(k))
+    });
     snap.shrink_to_fit();
     let is_fresh = snap.is_fresh() && fresh_by_mtime;
     Some((snap, is_fresh))
@@ -1243,11 +1252,7 @@ pub fn pick_current_league_from_json(val: &Value) -> Option<String> {
 /// Parses a single `poe.ninja` PoE 2 exchange overview payload, handling `core.primary` being
 /// `"exalted"`, `"divine"`, or `"chaos"`.
 #[allow(dead_code)]
-pub fn parse_poe_ninja_overview(
-    val: &Value,
-    category: &str,
-    snap: &mut EconomySnapshot,
-) -> usize {
+pub fn parse_poe_ninja_overview(val: &Value, category: &str, snap: &mut EconomySnapshot) -> usize {
     let core = val.get("core");
     let primary = core
         .and_then(|c| c.get("primary"))
@@ -1286,8 +1291,7 @@ pub fn parse_poe_ninja_overview(
             "divine" => {
                 let div_ex = rate_of("exalted")
                     .or_else(|| valid_pos(snap.divine_ex_rate).then_some(snap.divine_ex_rate));
-                let ch_ex = div_ex
-                    .and_then(|d| rate_of("chaos").and_then(|c| safe_div(d, c)));
+                let ch_ex = div_ex.and_then(|d| rate_of("chaos").and_then(|c| safe_div(d, c)));
                 // Never fabricate a 100 Ex/Div rate when Currency failed to load — return 0.0
                 // so caller skips poisoned ingestion instead of introducing 3.5x price errors!
                 (div_ex, ch_ex, div_ex.unwrap_or(0.0))
@@ -1295,8 +1299,7 @@ pub fn parse_poe_ninja_overview(
             "chaos" => {
                 let ch_ex = rate_of("exalted")
                     .or_else(|| valid_pos(snap.chaos_ex_rate).then_some(snap.chaos_ex_rate));
-                let div_ex = ch_ex
-                    .and_then(|c| rate_of("divine").and_then(|d| safe_div(c, d)));
+                let div_ex = ch_ex.and_then(|c| rate_of("divine").and_then(|d| safe_div(c, d)));
                 (div_ex, ch_ex, ch_ex.unwrap_or(0.0))
             }
             _ => (None, None, 1.0),
@@ -1819,7 +1822,11 @@ fn ingest_scout_dto(dto: &ScoutUniquesDto, snap: &mut EconomySnapshot) -> (usize
         let base_type = item
             .item_type
             .as_deref()
-            .or_else(|| item.item_metadata.as_ref().and_then(|m| m.base_type.as_deref()))
+            .or_else(|| {
+                item.item_metadata
+                    .as_ref()
+                    .and_then(|m| m.base_type.as_deref())
+            })
             .unwrap_or("")
             .to_string();
         let quantity = item.current_quantity.unwrap_or(0);
@@ -2315,7 +2322,10 @@ mod tests {
         assert_eq!(hit.trend_7d_pct, Some(20.0));
 
         // Rare belt should NOT hit currency or unique economy tables
-        assert!(snap.lookup_item("Storm Coil", "Heavy Belt", "Rare", "Belts").is_none());
+        assert!(
+            snap.lookup_item("Storm Coil", "Heavy Belt", "Rare", "Belts")
+                .is_none()
+        );
     }
 
     #[test]
@@ -2358,7 +2368,10 @@ mod tests {
         let mut snap = EconomySnapshot::default();
         parse_poe_ninja_overview(&payload, "Currency", &mut snap);
 
-        let mirror = snap.exchange_items.get("mirror of kalandra").expect("mirror");
+        let mirror = snap
+            .exchange_items
+            .get("mirror of kalandra")
+            .expect("mirror");
         // Unused per-item `image_url` is intentionally omitted to cut snapshot RAM & disk JSON.
         assert!(mirror.image_url.is_none());
         // Non-HTTPS images are dropped, never stored.
@@ -2371,7 +2384,9 @@ mod tests {
         );
         assert_eq!(
             snap.currency_icon_url("Divine").as_deref(),
-            Some("https://assets.poe.ninja/poe2/items/stackablecurrency/currencymodvalues-new.webp")
+            Some(
+                "https://assets.poe.ninja/poe2/items/stackablecurrency/currencymodvalues-new.webp"
+            )
         );
         assert_eq!(
             snap.currency_icon_url("chaos").as_deref(),
@@ -2438,7 +2453,10 @@ mod tests {
             }
         }"#;
         let snap: EconomySnapshot = serde_json::from_str(legacy).expect("legacy cache");
-        assert!(snap.currency_rates_live, "legacy snapshots default currency_rates_live=true");
+        assert!(
+            snap.currency_rates_live,
+            "legacy snapshots default currency_rates_live=true"
+        );
         assert!(snap.currency_icons.is_empty());
         assert!(snap.exchange_items["divine orb"].image_url.is_none());
         assert!(snap.uniques["headhunter"][0].image_url.is_none());
@@ -2453,7 +2471,10 @@ mod tests {
             .insert("divine".into(), "https://assets.poe.ninja/x.webp".into());
         let back: EconomySnapshot =
             serde_json::from_str(&serde_json::to_string(&snap).expect("ser")).expect("de");
-        assert_eq!(back.currency_icons["divine"], "https://assets.poe.ninja/x.webp");
+        assert_eq!(
+            back.currency_icons["divine"],
+            "https://assets.poe.ninja/x.webp"
+        );
     }
 
     #[test]
@@ -2461,7 +2482,8 @@ mod tests {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!("poe2-econ-test-{}-{nanos}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("poe2-econ-test-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).expect("mkdir");
         assert!(newest_cached_economy(&dir).is_none());
         let mut snap = EconomySnapshot {
@@ -2470,8 +2492,11 @@ mod tests {
         };
         snap.currency_icons
             .insert("exalted".into(), "https://assets.poe.ninja/ex.webp".into());
-        fs::write(dir.join("economy_test.json"), serde_json::to_string(&snap).expect("ser"))
-            .expect("write");
+        fs::write(
+            dir.join("economy_test.json"),
+            serde_json::to_string(&snap).expect("ser"),
+        )
+        .expect("write");
         fs::write(dir.join("economy_current_league.txt"), "Test").expect("write");
         let got = newest_cached_economy(&dir).expect("snapshot");
         assert_eq!(got.league, "Test");
@@ -2812,8 +2837,14 @@ mod tests {
         assert!(greed_legacy.profitable);
 
         // Top-tier Isolation has no next rung
-        assert!(snap.compute_reforge_3to1_ev("Concentrated Liquid Isolation").is_none());
-        assert!(snap.compute_reforge_3to1_ev("Distilled Isolation").is_none());
+        assert!(
+            snap.compute_reforge_3to1_ev("Concentrated Liquid Isolation")
+                .is_none()
+        );
+        assert!(
+            snap.compute_reforge_3to1_ev("Distilled Isolation")
+                .is_none()
+        );
 
         // Ancient Liquid Emotions & Essences are NOT deterministic same-type 3:1 upgrades
         assert!(
@@ -2861,7 +2892,10 @@ mod tests {
             .expect("Lesser Mind Rune -> Mind Rune");
         assert!((tiny_profit.profit_ex - 0.15).abs() < 1e-6);
         assert!(tiny_profit.roi_pct > 15.0);
-        assert!(!tiny_profit.profitable, "sub-0.2 Ex profit must be filtered");
+        assert!(
+            !tiny_profit.profitable,
+            "sub-0.2 Ex profit must be filtered"
+        );
 
         let tiny_roi = snap
             .compute_reforge_3to1_ev("Lesser Stone Rune")
@@ -3084,7 +3118,10 @@ mod tests {
             },
         );
         save_cached_economy(&non_live);
-        assert!(!cache_p.exists(), "non-live snapshot must not be written to disk");
+        assert!(
+            !cache_p.exists(),
+            "non-live snapshot must not be written to disk"
+        );
 
         let empty_live = EconomySnapshot {
             league: uniq_league,

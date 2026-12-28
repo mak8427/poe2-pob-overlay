@@ -6,9 +6,7 @@ use crate::craft_export::{
 };
 use crate::guide::{FetchedGuide, ParsedGuideStage};
 use crate::guide_sync::write_cached_guide_in;
-use poe2_core::types::{
-    ItemRarity, SlotDecision, SlotEvaluation, StatDeltas, UpgradeTierCode,
-};
+use poe2_core::types::{ItemRarity, SlotDecision, SlotEvaluation, StatDeltas, UpgradeTierCode};
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -163,10 +161,7 @@ Armour: 153
 #[test]
 fn apply_fetched_guide_pob_code_falls_back_to_cached_guide_on_decode_error() {
     let sandbox_cache = unique_test_dir("guide-cache");
-    let test_src = format!(
-        "https://pobb.in/test-stale-fallback-{}",
-        std::process::id()
-    );
+    let test_src = format!("https://pobb.in/test-stale-fallback-{}", std::process::id());
 
     let cached_guide = ParsedGuide {
         title: "The Wall Warbringer".to_string(),
@@ -261,7 +256,8 @@ fn sync_local_or_cached_guide_clears_old_guide_on_broken_raw_pob_code() {
     assert!(eng.parsed_guide.is_some());
 
     // Switch profile guide_source to a malformed raw PoB code (>64 base64-like chars, no URL/file)
-    let broken_pob_code = "eNrtBrokenNotValidZlibPayloadAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let broken_pob_code =
+        "eNrtBrokenNotValidZlibPayloadAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     eng.config.default_profile.guide_source = Some(broken_pob_code.to_string());
     eng.sync_local_or_cached_guide();
 
@@ -427,7 +423,12 @@ fn snapshot_detects_archetype_and_comparison_attaches_demand_and_focus() {
     let primary = rep.primary.as_ref().expect("primary archetype detected");
     assert_eq!(primary.id, "eviscerate_master_at_arms");
     assert!(primary.matched_uniques.iter().any(|u| u == "Headhunter"));
-    assert!(primary.matched_keystones.iter().any(|k| k == "Giant's Blood"));
+    assert!(
+        primary
+            .matched_keystones
+            .iter()
+            .any(|k| k == "Giant's Blood")
+    );
     assert!(!rep.weapon_set_audit.as_ref().unwrap().swap_configured);
     assert!(
         rep.combos
@@ -523,10 +524,8 @@ Item Level: 82
         .expect("upgrade_focus attached");
     assert_eq!(focus.primary_axis, "Boss / Single-Target");
     assert!(focus.matched_boss_keys.iter().any(|k| k == "Physical DPS"));
-    let pill = tiering::format_axis_focus_pill(
-        res.slots[0].tier_report.as_ref().unwrap(),
-        Some(focus),
-    );
+    let pill =
+        tiering::format_axis_focus_pill(res.slots[0].tier_report.as_ref().unwrap(), Some(focus));
     assert!(
         pill.as_deref().is_some_and(|p| p.starts_with("Boss / ST")),
         "expected Boss / ST focus pill, got {pill:?}"
@@ -543,7 +542,10 @@ Evasion Rating: 95
 Enemies in your Presence are Ignited as though dealt 100 Base Fire Damage"#;
     let err_res = eng.make_error_result(radiant_grief, "no compatible slot".to_string());
     assert!(err_res.archetype_report.is_some());
-    let err_demand = err_res.item_demand.as_ref().expect("demand attached on error fallback");
+    let err_demand = err_res
+        .item_demand
+        .as_ref()
+        .expect("demand attached on error fallback");
     assert!(err_demand.features.combo_enabler_score >= 0.90);
     assert!(
         err_demand
@@ -604,7 +606,10 @@ fn snapshot_reads_weapon_set2_swap_items_and_backwards_compat_deserializes() {
     });
     eng.update_archetype_from_snapshot(&snap);
     let rep = eng.current_archetype_report().unwrap();
-    assert_eq!(rep.primary.as_ref().unwrap().id, "eviscerate_master_at_arms");
+    assert_eq!(
+        rep.primary.as_ref().unwrap().id,
+        "eviscerate_master_at_arms"
+    );
     assert!(rep.weapon_set_audit.as_ref().unwrap().swap_configured);
     assert!(
         rep.combos
@@ -733,7 +738,8 @@ Item Level: 27
         "simulated socket notice must be a soft warning, not a '!' hard blocker"
     );
     assert_ne!(
-        sim_eval.decision, SlotDecision::Unusable,
+        sim_eval.decision,
+        SlotDecision::Unusable,
         "good simulated jewel must retain its real upgrade verdict, got: {}",
         sim_eval.decision
     );
@@ -964,7 +970,12 @@ Armour: 240
         .unwrap()
         .priority;
     assert_eq!(res.slots[0].guide_match.as_ref().unwrap().match_pct, 100);
-    assert!(res.slots[0].advice.iter().any(|t| t.contains("Campaign Life")));
+    assert!(
+        res.slots[0]
+            .advice
+            .iter()
+            .any(|t| t.contains("Campaign Life"))
+    );
 
     // Switch to Stage 1 (0% match!) and re-evaluate cleanly without LuaJIT!
     eng.set_stage_override(Some(1));
@@ -987,7 +998,10 @@ Armour: 240
         "ranked_affixes priority must drop when Life is no longer a stage goal: s0={life_prio_s0}, s1={life_prio_s1}"
     );
     assert!(
-        res.slots[0].advice.iter().any(|t| t.contains("Endgame CI ES")),
+        res.slots[0]
+            .advice
+            .iter()
+            .any(|t| t.contains("Endgame CI ES")),
         "advice must reflect new stage name, got {:?}",
         res.slots[0].advice
     );
@@ -1298,7 +1312,10 @@ fn craft_pool_hash_invalidates_on_data_change_and_warm_cache_skips_rpc() {
     // Changing any tracked PoB Data Lua file alters the hash
     fs::write(data_dir.join("Essence.lua"), "-- Essence.lua v2 updated!\n").unwrap();
     let h2 = pob_craft_pool_hash(&pob_root);
-    assert_ne!(h1, h2, "craft pool hash must change when Essence.lua changes");
+    assert_ne!(
+        h1, h2,
+        "craft pool hash must change when Essence.lua changes"
+    );
 
     let _ = fs::remove_dir_all(&pob_root);
     let _ = fs::remove_dir_all(&cache_root);
@@ -1539,7 +1556,10 @@ fn compare_item_readonly_leaves_compare_cache_lru_and_last_base_stats_untouched(
         assert!(res2.ok, "second readonly compare failed: {:?}", res2.error);
         assert_eq!(eng.compare_cache.len(), 1);
         assert_eq!(eng.cache_tick, tick_before);
-        assert_eq!(eng.compare_cache.get(cached_item).map(|(t, _)| *t), Some(tick_before));
+        assert_eq!(
+            eng.compare_cache.get(cached_item).map(|(t, _)| *t),
+            Some(tick_before)
+        );
         assert_eq!(eng.last_base_stats.get("Life"), Some(&2500.0));
 
         eng.kill_bridge();
@@ -1594,7 +1614,9 @@ fn compare_cache_strips_dedups_trims_and_caps_at_128_and_shared_economy_and_inli
         ..Default::default()
     });
     eng.set_shared_economy("Conquerors of Wraeclast".into(), Arc::clone(&shared));
-    let got_econ = eng.breakage_economy_snapshot().expect("shared economy returned");
+    let got_econ = eng
+        .breakage_economy_snapshot()
+        .expect("shared economy returned");
     assert!(Arc::ptr_eq(&got_econ, &shared));
 
     // 3. compare_cache strips base_stats / archetype_report / guide_progress, trims new_stats,
@@ -1637,11 +1659,17 @@ fn compare_cache_strips_dedups_trims_and_caps_at_128_and_shared_economy_and_inli
     assert!(!eng.compare_cache.contains_key("item-0"));
     let last_key = format!("item-{COMPARE_CACHE_CAP}");
     let stored = eng.compare_cache.get(&last_key).unwrap().1.clone();
-    assert!(stored.base_stats.is_empty(), "cached entry must strip base_stats");
+    assert!(
+        stored.base_stats.is_empty(),
+        "cached entry must strip base_stats"
+    );
     assert!(stored.archetype_report.is_none());
     assert!(stored.guide_progress.is_none());
     let ns = &stored.slots[0].new_stats;
-    assert!(!ns.contains_key("Life"), "non-essential new_stats key must be trimmed");
+    assert!(
+        !ns.contains_key("Life"),
+        "non-essential new_stats key must be trimmed"
+    );
     assert_eq!(ns.get("ManaOnHitRate"), Some(&14.0));
     assert_eq!(ns.get("EnergyShieldProtectsMana"), Some(&1.0));
     assert_eq!(ns.get("Cooldown"), Some(&2.0));
@@ -1725,8 +1753,14 @@ Item Level: 78
             1.0,
         )
         .expect("comparison succeeds");
-    assert_eq!(res.item_meta.req_str, 112, "reduced Str req must not be clobbered to 160");
-    assert_eq!(res.item_meta.req_dex, 0, "Jarngreipr converted Dex req must stay 0");
+    assert_eq!(
+        res.item_meta.req_str, 112,
+        "reduced Str req must not be clobbered to 160"
+    );
+    assert_eq!(
+        res.item_meta.req_dex, 0,
+        "Jarngreipr converted Dex req must stay 0"
+    );
     assert_ne!(res.slots[0].decision, SlotDecision::Unusable);
     assert!(res.slots[0].breakage.is_none());
 
@@ -1738,14 +1772,20 @@ Item Level: 78
     let mut from_cache = (*eng.compare_cache.get(axe_text).unwrap().1).clone();
     assert!(!from_cache.slots[0].new_stats.contains_key("TotalEHP"));
     eng.hydrate_cached_comparison(&mut from_cache);
-    assert_eq!(from_cache.slots[0].new_stats.get("TotalEHP"), Some(&20000.0));
+    assert_eq!(
+        from_cache.slots[0].new_stats.get("TotalEHP"),
+        Some(&20000.0)
+    );
     assert_eq!(from_cache.slots[0].new_stats.get("Str"), Some(&130.0));
 
     // Direct reevaluate on a still-trimmed comparison also rehydrates and keeps reqs un-clobbered
     let mut trimmed_direct = (*eng.compare_cache.get(axe_text).unwrap().1).clone();
     trimmed_direct.base_stats = eng.last_base_stats.clone();
     eng.reevaluate_comparison_for_stage(&mut trimmed_direct);
-    assert_eq!(trimmed_direct.slots[0].new_stats.get("TotalEHP"), Some(&20000.0));
+    assert_eq!(
+        trimmed_direct.slots[0].new_stats.get("TotalEHP"),
+        Some(&20000.0)
+    );
     assert_ne!(trimmed_direct.slots[0].decision, SlotDecision::Unusable);
 
     // R07-02: clear_compare_cache wipes cache_stamp and last_active_comparison
@@ -1767,11 +1807,17 @@ Item Level: 78
     let h_a = pob_craft_pool_hash(&pob_root);
     fs::write(pob_root.join("Data/Bases/spear.lua"), "-- v2 longer").unwrap();
     let h_b = pob_craft_pool_hash(&pob_root);
-    assert_ne!(h_a, h_b, "modifying Data/Bases/spear.lua must invalidate hash");
+    assert_ne!(
+        h_a, h_b,
+        "modifying Data/Bases/spear.lua must invalidate hash"
+    );
     fs::create_dir_all(pob_root.join("TreeData/1_1")).unwrap();
     fs::write(pob_root.join("TreeData/1_1/tree.lua"), "-- newest").unwrap();
     let h_c = pob_craft_pool_hash(&pob_root);
-    assert_ne!(h_b, h_c, "adding newer TreeData/1_1/tree.lua must invalidate hash");
+    assert_ne!(
+        h_b, h_c,
+        "adding newer TreeData/1_1/tree.lua must invalidate hash"
+    );
     let _ = fs::remove_dir_all(&pob_root);
 }
 
@@ -1829,12 +1875,15 @@ fn active_character_name_and_export_craft_pool_rpc_only_bytes() {
             }
         })
         .to_string()))
-        .unwrap();
+            .unwrap();
         eng.child = Some(child);
         eng.stdin_tx = stdin.map(spawn_stdin_writer);
         eng.stdout_rx = Some(rx);
 
-        assert!(eng.export_craft_pool_rpc_only_bytes_in(&cache_root).is_err());
+        assert!(
+            eng.export_craft_pool_rpc_only_bytes_in(&cache_root)
+                .is_err()
+        );
         let expected_cache = cache_root.join(format!(
             "craft_pool_{}.json",
             pob_craft_pool_hash(&pob_root)

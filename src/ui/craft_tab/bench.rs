@@ -423,10 +423,8 @@ pub(super) fn build_virtual_bench_subtab(
     };
 
     // Wire Omen toggles in-place (< 0.1 ms: flips .active + updates 12 orb labels/costs!)
-    let weak_omens: Vec<(OmenCheckFn, glib::WeakRef<Button>)> = omen_btns
-        .iter()
-        .map(|(f, b)| (*f, b.downgrade()))
-        .collect();
+    let weak_omens: Vec<(OmenCheckFn, glib::WeakRef<Button>)> =
+        omen_btns.iter().map(|(f, b)| (*f, b.downgrade())).collect();
     for ((_, btn), (_, _, _, _, toggle_fn)) in omen_btns.into_iter().zip(omen_specs) {
         let st_c = Rc::clone(&craft_state);
         let om_w = weak_omens.clone();

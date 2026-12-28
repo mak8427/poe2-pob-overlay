@@ -143,7 +143,11 @@ fn draw_mc_distribution_bar(
     let _ = cr.stroke();
 
     // 7. Crisp in-canvas 8.5px labels (`Cap`, `p50`, and `p10`/`p90` when wide enough)
-    cr.select_font_face("sans-serif", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.select_font_face(
+        "sans-serif",
+        cairo::FontSlant::Normal,
+        cairo::FontWeight::Bold,
+    );
     cr.set_font_size(8.5);
     let draw_centered_lbl = |cr: &cairo::Context, x: f64, y: f64, txt: &str| {
         if let Ok(ext) = cr.text_extents(txt) {

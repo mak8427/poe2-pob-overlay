@@ -51,9 +51,17 @@ pub(super) fn evaluate_whittling_and_erasure_profit(
     let plain_w = item.whittling_target();
     let modes: [(bool, Option<SideOmen>, &str); 5] = [
         (true, None, "Omen of Whittling"),
-        (true, Some(SideOmen::Sinistral), "Whittling + Sinistral Erasure"),
+        (
+            true,
+            Some(SideOmen::Sinistral),
+            "Whittling + Sinistral Erasure",
+        ),
         (true, Some(SideOmen::Dextral), "Whittling + Dextral Erasure"),
-        (false, Some(SideOmen::Sinistral), "Omen of Sinistral Erasure"),
+        (
+            false,
+            Some(SideOmen::Sinistral),
+            "Omen of Sinistral Erasure",
+        ),
         (false, Some(SideOmen::Dextral), "Omen of Dextral Erasure"),
     ];
 
@@ -140,9 +148,13 @@ pub(super) fn evaluate_whittling_and_erasure_profit(
                     &[ModPoolKind::Item]
                 };
                 let post_tag_refs: HashSet<&str> = post_tags.iter().map(String::as_str).collect();
-                owned_eligs.push(Some(
-                    pool.eligible_mods_for_item(&post_tag_refs, ilvl, pools, None, !is_jewel),
-                ));
+                owned_eligs.push(Some(pool.eligible_mods_for_item(
+                    &post_tag_refs,
+                    ilvl,
+                    pools,
+                    None,
+                    !is_jewel,
+                )));
             }
         }
 
@@ -217,8 +229,16 @@ pub(super) fn evaluate_whittling_and_erasure_profit(
 
         for (orb, orb_mat, orb_short) in [
             (CurrencyOrb::Chaos, "Chaos Orb", "Chaos"),
-            (CurrencyOrb::GreaterChaos, "Greater Chaos Orb", "Greater Chaos"),
-            (CurrencyOrb::PerfectChaos, "Perfect Chaos Orb", "Perfect Chaos"),
+            (
+                CurrencyOrb::GreaterChaos,
+                "Greater Chaos Orb",
+                "Greater Chaos",
+            ),
+            (
+                CurrencyOrb::PerfectChaos,
+                "Perfect Chaos Orb",
+                "Perfect Chaos",
+            ),
         ] {
             let act = CraftAction::Chaos { orb, omens };
             if !validate_action(item, &act, *rules_cfg).legal {
@@ -412,10 +432,7 @@ pub(super) fn evaluate_fracturing_orb_profit(
         .map(|(p, _)| *p / p_sum)
         .sum::<f64>()
         .clamp(0.0, 1.0);
-    let upside = outcomes
-        .iter()
-        .map(|(_, px)| *px)
-        .fold(exp_post, f64::max);
+    let upside = outcomes.iter().map(|(_, px)| *px).fold(exp_post, f64::max);
     let gain = exp_post - current_price_ex;
     let net_profit = gain - cost_ex;
     let verdict = classify_profit_verdict(net_profit, profit_prob, current_price_ex, cost_ex);
@@ -524,14 +541,8 @@ pub(super) fn evaluate_annul_profit(
                 let rm = item.explicit_mods.get(idx)?;
                 let sim = remove_mod_from_v3_extract(base_ext, rm);
                 let pred = evaluate_v3_raw_mode(&sim, V3EvalMode::RawPointOnly)?;
-                let (fair, _, fam_sig, iqr) = v3_pred_post_lcb(
-                    pred,
-                    base_pred,
-                    live_div,
-                    base_cal_ln,
-                    price_cap,
-                    item.ilvl,
-                );
+                let (fair, _, fam_sig, iqr) =
+                    v3_pred_post_lcb(pred, base_pred, live_div, base_cal_ln, price_cap, item.ilvl);
                 (fair.is_finite() && fair > 0.0).then_some((fair, fam_sig, iqr))
             });
             if let Some((fair, fam_sig, iqr)) = cached {
@@ -557,10 +568,7 @@ pub(super) fn evaluate_annul_profit(
             .map(|(p, _)| *p / p_sum)
             .sum::<f64>()
             .clamp(0.0, 1.0);
-        let upside = outcomes
-            .iter()
-            .map(|(_, px)| *px)
-            .fold(exp_post, f64::max);
+        let upside = outcomes.iter().map(|(_, px)| *px).fold(exp_post, f64::max);
         let verdict = classify_profit_verdict(net_profit, profit_prob, current_price_ex, cost_ex);
         let summary = format!(
             "Now {} · After {} ({} val, -{} cost, {} net, {}% win)",
@@ -652,18 +660,13 @@ pub(super) fn evaluate_quality_and_socket_value_add_profit(
                 sim.phys_avg *= ratio;
             }
             if let Some(pred) = evaluate_v3_raw_mode(&sim, V3EvalMode::RawPointOnly) {
-                let (fair, q75, fam_sig, iqr) = v3_pred_post_lcb(
-                    pred,
-                    base_pred,
-                    live_div,
-                    base_cal_ln,
-                    price_cap,
-                    item.ilvl,
-                );
+                let (fair, q75, fam_sig, iqr) =
+                    v3_pred_post_lcb(pred, base_pred, live_div, base_cal_ln, price_cap, item.ilvl);
                 let gain = fair - current_price_ex;
                 let net_profit = gain - cost_ex;
                 if net_profit > 0.50 {
-                    let verdict = classify_profit_verdict(net_profit, 1.0, current_price_ex, cost_ex);
+                    let verdict =
+                        classify_profit_verdict(net_profit, 1.0, current_price_ex, cost_ex);
                     out.push(ProfitMoveRecommendation {
                         action_label: format!("Quality to {}% ({missing_q}× {q_mat})", item.max_quality),
                         expected_post_price_ex: fair,
@@ -711,18 +714,13 @@ pub(super) fn evaluate_quality_and_socket_value_add_profit(
             let mut sim = base_ext.clone();
             sim.sockets = item.max_sockets as i64;
             if let Some(pred) = evaluate_v3_raw_mode(&sim, V3EvalMode::RawPointOnly) {
-                let (fair, q75, fam_sig, iqr) = v3_pred_post_lcb(
-                    pred,
-                    base_pred,
-                    live_div,
-                    base_cal_ln,
-                    price_cap,
-                    item.ilvl,
-                );
+                let (fair, q75, fam_sig, iqr) =
+                    v3_pred_post_lcb(pred, base_pred, live_div, base_cal_ln, price_cap, item.ilvl);
                 let gain = fair - current_price_ex;
                 let net_profit = gain - cost_ex;
                 if net_profit > 0.50 {
-                    let verdict = classify_profit_verdict(net_profit, 1.0, current_price_ex, cost_ex);
+                    let verdict =
+                        classify_profit_verdict(net_profit, 1.0, current_price_ex, cost_ex);
                     out.push(ProfitMoveRecommendation {
                         action_label: format!("Add {} Socket(s) (Artificer's Orb)", missing_s),
                         expected_post_price_ex: fair,
@@ -761,4 +759,3 @@ pub(super) fn evaluate_quality_and_socket_value_add_profit(
         }
     }
 }
-

@@ -1,8 +1,8 @@
 use crate::scoring::INF_SENTINEL;
 use poe2_core::text::{contains_ascii_ci, round1};
 use poe2_core::types::{
-    AxisGrade, CharacterInfo, EncounterBench, ItemMeta, PotentialSummary, SkillDelta,
-    SlotLeverage, StatDeltas, UpgradeTierCode, UpgradeTierReport,
+    AxisGrade, CharacterInfo, EncounterBench, ItemMeta, PotentialSummary, SkillDelta, SlotLeverage,
+    StatDeltas, UpgradeTierCode, UpgradeTierReport,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -271,7 +271,10 @@ fn collect_damage_vectors(d: &StatDeltas, is_new: bool) -> ([(&'static str, f64)
     (vecs, len)
 }
 
-fn worst_and_second_max_hit(d: &StatDeltas, is_new: bool) -> (Option<(&'static str, f64)>, f64, f64) {
+fn worst_and_second_max_hit(
+    d: &StatDeltas,
+    is_new: bool,
+) -> (Option<(&'static str, f64)>, f64, f64) {
     let (vecs, len) = collect_damage_vectors(d, is_new);
     if len > 0 {
         let worst = vecs[0];
@@ -535,7 +538,8 @@ fn compute_slot_leverage_factor(
         let med = if n <= 24 {
             let mut stack_vals = [0.0f64; 24];
             for (dst, l) in stack_vals.iter_mut().zip(slot_leverage_map.values()) {
-                *dst = (0.6 * l.dps_share + 0.4 * l.max_hit_share.max(l.ehp_share)).clamp(0.18, 1.0);
+                *dst =
+                    (0.6 * l.dps_share + 0.4 * l.max_hit_share.max(l.ehp_share)).clamp(0.18, 1.0);
             }
             let slice = &mut stack_vals[..n];
             slice.sort_by(|a, b| a.total_cmp(b));
@@ -548,7 +552,9 @@ fn compute_slot_leverage_factor(
         } else {
             let mut vals: Vec<f64> = slot_leverage_map
                 .values()
-                .map(|l| (0.6 * l.dps_share + 0.4 * l.max_hit_share.max(l.ehp_share)).clamp(0.18, 1.0))
+                .map(|l| {
+                    (0.6 * l.dps_share + 0.4 * l.max_hit_share.max(l.ehp_share)).clamp(0.18, 1.0)
+                })
                 .collect();
             vals.sort_by(|a, b| a.total_cmp(b));
             let mid = vals.len() / 2;
@@ -745,11 +751,7 @@ fn build_tradeoff_note(
     let is_upgrade = raw_tier_code.is_upgrade();
 
     // Check strong axis divergence first (e.g. Boss ▲▲ vs Tank ▼▼)
-    let axes = [
-        ("Map", mapping),
-        ("Boss", bossing),
-        ("Tank", tankiness),
-    ];
+    let axes = [("Map", mapping), ("Boss", bossing), ("Tank", tankiness)];
     let best = axes.iter().max_by(|a, b| a.1.score.total_cmp(&b.1.score));
     let worst = axes.iter().min_by(|a, b| a.1.score.total_cmp(&b.1.score));
     if let (Some((b_name, b_ax)), Some((w_name, w_ax))) = (best, worst)
@@ -925,7 +927,8 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
     // Dampen raw DPS weight in mapping once build is deep in overkill territory so MS/AoE/EHP shine.
     let peak_dps = d.old_dps.max(d.new_dps).max(0.0);
     let overkill_ratio = peak_dps / (white_hp * 4.0);
-    let overkill_damp = (1.0 / (1.0 + (overkill_ratio / 6.0).max(0.0).powf(0.65))).clamp(0.22, 0.85);
+    let overkill_damp =
+        (1.0 / (1.0 + (overkill_ratio / 6.0).max(0.0).powf(0.65))).clamp(0.22, 0.85);
     let map_dps_pts = dps_log * (0.62 * overkill_damp) + htk_delta;
 
     // Movement speed (symmetric log-delta on `100 + ms_pct`), AoE, attack/cast speed, action speed.
@@ -972,10 +975,18 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
             Cow::Owned(format!("⚠ Mana deficit ({:+.0}/s)", mana_diag.new_net)),
         );
     } else if mana_diag.fixed_loop {
-        push_note(&mut map_notes, &mut map_n, Cow::Borrowed("✓ Fixes mana sustain"));
+        push_note(
+            &mut map_notes,
+            &mut map_n,
+            Cow::Borrowed("✓ Fixes mana sustain"),
+        );
     }
     if crossed_one_shot {
-        push_note(&mut map_notes, &mut map_n, Cow::Borrowed("✦ 1-shot breakpoint"));
+        push_note(
+            &mut map_notes,
+            &mut map_n,
+            Cow::Borrowed("✦ 1-shot breakpoint"),
+        );
     }
     if d.move_speed_pct.abs() >= 4.0 {
         push_note(
@@ -1276,22 +1287,23 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
     let mut net_score = round1(raw_net * norm_factor);
     let (raw_tier_code, raw_label) = score_to_tier(net_score);
 
-    let (tier_code, label) =
-        if let Some((incompatible, reason)) = hard_requirement_blocker(character, item_meta, d, blockers) {
-            if incompatible {
-                net_score = net_score.min(-50.0);
-                (UpgradeTierCode::Blocked, "✕ UNUSABLE".to_string())
-            } else if matches!(raw_tier_code, UpgradeTierCode::U4 | UpgradeTierCode::U3) {
-                (
-                    UpgradeTierCode::Blocked,
-                    format!("🔒 {} · {reason}", short_tier_name(raw_tier_code)),
-                )
-            } else {
-                (UpgradeTierCode::Blocked, "✕ UNUSABLE".to_string())
-            }
+    let (tier_code, label) = if let Some((incompatible, reason)) =
+        hard_requirement_blocker(character, item_meta, d, blockers)
+    {
+        if incompatible {
+            net_score = net_score.min(-50.0);
+            (UpgradeTierCode::Blocked, "✕ UNUSABLE".to_string())
+        } else if matches!(raw_tier_code, UpgradeTierCode::U4 | UpgradeTierCode::U3) {
+            (
+                UpgradeTierCode::Blocked,
+                format!("🔒 {} · {reason}", short_tier_name(raw_tier_code)),
+            )
         } else {
-            (raw_tier_code, raw_label.to_string())
-        };
+            (UpgradeTierCode::Blocked, "✕ UNUSABLE".to_string())
+        }
+    } else {
+        (raw_tier_code, raw_label.to_string())
+    };
 
     let tradeoff_note = build_tradeoff_note(
         &mapping,
@@ -1376,7 +1388,8 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
             old_stats,
             new_stats,
         );
-        report.potential_tier_label = compute_potential_tier_label(&report, &pot_report, &pot.label);
+        report.potential_tier_label =
+            compute_potential_tier_label(&report, &pot_report, &pot.label);
     }
 
     report
@@ -1506,7 +1519,10 @@ mod tests {
     fn symmetric_log_ratio_property() {
         let up = log_delta_pct(1000.0, 2000.0);
         let down = log_delta_pct(1000.0, 500.0);
-        assert!((up + down).abs() < 1e-9, "expected exact symmetry: {up} vs {down}");
+        assert!(
+            (up + down).abs() < 1e-9,
+            "expected exact symmetry: {up} vs {down}"
+        );
         assert!((up - 69.314718).abs() < 1e-4);
 
         // Safe against <= 0, NaN, inf
@@ -1545,10 +1561,28 @@ mod tests {
         overtank.ehp_pct = 16.7;
 
         let rep_fragile = evaluate_upgrade_tier(
-            &ch, &meta, "Body Armour", &fragile, &[], &[], None, "balanced", Some(&bench), &lev,
+            &ch,
+            &meta,
+            "Body Armour",
+            &fragile,
+            &[],
+            &[],
+            None,
+            "balanced",
+            Some(&bench),
+            &lev,
         );
         let rep_overtank = evaluate_upgrade_tier(
-            &ch, &meta, "Body Armour", &overtank, &[], &[], None, "balanced", Some(&bench), &lev,
+            &ch,
+            &meta,
+            "Body Armour",
+            &overtank,
+            &[],
+            &[],
+            None,
+            "balanced",
+            Some(&bench),
+            &lev,
         );
 
         assert!(
@@ -1602,10 +1636,28 @@ mod tests {
         );
 
         let shield_rep = evaluate_upgrade_tier(
-            &ch, &meta, "Weapon 2", &d, &[], &[], None, "balanced", Some(&bench), &warbringer_lev,
+            &ch,
+            &meta,
+            "Weapon 2",
+            &d,
+            &[],
+            &[],
+            None,
+            "balanced",
+            Some(&bench),
+            &warbringer_lev,
         );
         let ring_rep = evaluate_upgrade_tier(
-            &ch, &meta, "Ring 1", &d, &[], &[], None, "balanced", Some(&bench), &caster_lev,
+            &ch,
+            &meta,
+            "Ring 1",
+            &d,
+            &[],
+            &[],
+            None,
+            "balanced",
+            Some(&bench),
+            &caster_lev,
         );
 
         assert!(
@@ -1710,13 +1762,34 @@ mod tests {
         clean.new_mana_cost = 20.0;
 
         let rep_broken = evaluate_upgrade_tier(
-            &ch, &meta, "Amulet", &broken, &[], &[], None, "balanced", Some(&bench), &lev,
+            &ch,
+            &meta,
+            "Amulet",
+            &broken,
+            &[],
+            &[],
+            None,
+            "balanced",
+            Some(&bench),
+            &lev,
         );
         let rep_clean = evaluate_upgrade_tier(
-            &ch, &meta, "Amulet", &clean, &[], &[], None, "balanced", Some(&bench), &lev,
+            &ch,
+            &meta,
+            "Amulet",
+            &clean,
+            &[],
+            &[],
+            None,
+            "balanced",
+            Some(&bench),
+            &lev,
         );
 
-        assert!(rep_broken.mana_warning, "expected mana_warning=true on loop break");
+        assert!(
+            rep_broken.mana_warning,
+            "expected mana_warning=true on loop break"
+        );
         assert!(!rep_clean.mana_warning);
         assert!(
             rep_broken.mapping.score < rep_clean.mapping.score - 5.0,
@@ -1751,13 +1824,40 @@ mod tests {
         mixed.ehp_pct = -15.0;
 
         let rep_map = evaluate_upgrade_tier(
-            &ch, &meta, "Boots", &mixed, &[], &[], None, "mapper", Some(&bench), &lev,
+            &ch,
+            &meta,
+            "Boots",
+            &mixed,
+            &[],
+            &[],
+            None,
+            "mapper",
+            Some(&bench),
+            &lev,
         );
         let rep_boss = evaluate_upgrade_tier(
-            &ch, &meta, "Boots", &mixed, &[], &[], None, "boss", Some(&bench), &lev,
+            &ch,
+            &meta,
+            "Boots",
+            &mixed,
+            &[],
+            &[],
+            None,
+            "boss",
+            Some(&bench),
+            &lev,
         );
         let rep_tank = evaluate_upgrade_tier(
-            &ch, &meta, "Boots", &mixed, &[], &[], None, "tank", Some(&bench), &lev,
+            &ch,
+            &meta,
+            "Boots",
+            &mixed,
+            &[],
+            &[],
+            None,
+            "tank",
+            Some(&bench),
+            &lev,
         );
 
         assert!(
@@ -1845,17 +1945,36 @@ mod tests {
         cross.dps_pct = (cross.new_dps - cross.old_dps) / cross.old_dps * 100.0;
 
         // Same relative ratio? Test extreme overkill 0.15 hits -> 0.12 hits (+25% hit, deep overkill)
-        let mut overkill = baseline_deltas(mob_hp / 0.15 * 1.5, 20_000.0, bench.boss_slam_dmg * 1.4);
+        let mut overkill =
+            baseline_deltas(mob_hp / 0.15 * 1.5, 20_000.0, bench.boss_slam_dmg * 1.4);
         overkill.old_avg_hit = mob_hp / 0.15;
         overkill.new_avg_hit = mob_hp / 0.12;
         overkill.new_dps = overkill.new_avg_hit * 1.5;
         overkill.dps_pct = 25.0;
 
         let rep_cross = evaluate_upgrade_tier(
-            &ch, &meta, "Weapon 1", &cross, &[], &[], None, "mapper", Some(&bench), &lev,
+            &ch,
+            &meta,
+            "Weapon 1",
+            &cross,
+            &[],
+            &[],
+            None,
+            "mapper",
+            Some(&bench),
+            &lev,
         );
         let rep_over = evaluate_upgrade_tier(
-            &ch, &meta, "Weapon 1", &overkill, &[], &[], None, "mapper", Some(&bench), &lev,
+            &ch,
+            &meta,
+            "Weapon 1",
+            &overkill,
+            &[],
+            &[],
+            None,
+            "mapper",
+            Some(&bench),
+            &lev,
         );
 
         assert!(
@@ -1899,7 +2018,16 @@ mod tests {
         d.new_spirit_unreserved = -20.0; // Overflows Spirit!
 
         let rep = evaluate_upgrade_tier(
-            &ch, &meta, "Body Armour", &d, &[], &[], None, "balanced", Some(&bench), &lev,
+            &ch,
+            &meta,
+            "Body Armour",
+            &d,
+            &[],
+            &[],
+            None,
+            "balanced",
+            Some(&bench),
+            &lev,
         );
         assert_eq!(rep.archetype, "Pure ES / CI");
         assert!(
@@ -1936,10 +2064,28 @@ mod tests {
         down.new_stun_buildup = 25.0;
 
         let rep_up = evaluate_upgrade_tier(
-            &ch, &meta, "Weapon 1", &up, &[], &[], None, "boss", Some(&bench), &lev,
+            &ch,
+            &meta,
+            "Weapon 1",
+            &up,
+            &[],
+            &[],
+            None,
+            "boss",
+            Some(&bench),
+            &lev,
         );
         let rep_down = evaluate_upgrade_tier(
-            &ch, &meta, "Weapon 1", &down, &[], &[], None, "boss", Some(&bench), &lev,
+            &ch,
+            &meta,
+            "Weapon 1",
+            &down,
+            &[],
+            &[],
+            None,
+            "boss",
+            Some(&bench),
+            &lev,
         );
 
         assert!(
@@ -2034,7 +2180,16 @@ mod tests {
         drop_inf.new_ehp = 25_000.0;
         drop_inf.ehp_pct = -50.0;
         let rep_inf = evaluate_upgrade_tier(
-            &ch, &meta, "Body Armour", &drop_inf, &[], &[], None, "tank", Some(&bench), &lev,
+            &ch,
+            &meta,
+            "Body Armour",
+            &drop_inf,
+            &[],
+            &[],
+            None,
+            "tank",
+            Some(&bench),
+            &lev,
         );
         assert!(
             rep_inf.tankiness.summary.contains("EHP ∞ → finite"),
@@ -2254,19 +2409,45 @@ mod tests {
         let mut eb_stats = HashMap::new();
         eb_stats.insert("EnergyShieldProtectsMana".into(), 1.0);
         let rep_eb = evaluate_upgrade_tier_with_stats(
-            &ch, &meta, "Wand", &d, &[], &[], None, "balanced", Some(&bench), &lev,
-            Some(&eb_stats), Some(&eb_stats),
+            &ch,
+            &meta,
+            "Wand",
+            &d,
+            &[],
+            &[],
+            None,
+            "balanced",
+            Some(&bench),
+            &lev,
+            Some(&eb_stats),
+            Some(&eb_stats),
         );
-        assert!(!rep_eb.mana_warning, "EnergyShieldProtectsMana must not trigger mana_warning");
+        assert!(
+            !rep_eb.mana_warning,
+            "EnergyShieldProtectsMana must not trigger mana_warning"
+        );
 
         // 2. Cooldown skill without ManaPerSecondCost returns neutral (no false mana_warning)
         let mut cd_stats = HashMap::new();
         cd_stats.insert("Cooldown".into(), 6.0);
         let rep_cd = evaluate_upgrade_tier_with_stats(
-            &ch, &meta, "Wand", &d, &[], &[], None, "balanced", Some(&bench), &lev,
-            Some(&cd_stats), Some(&cd_stats),
+            &ch,
+            &meta,
+            "Wand",
+            &d,
+            &[],
+            &[],
+            None,
+            "balanced",
+            Some(&bench),
+            &lev,
+            Some(&cd_stats),
+            Some(&cd_stats),
         );
-        assert!(!rep_cd.mana_warning, "Cooldown skill without ManaPerSecondCost must not trigger mana_warning");
+        assert!(
+            !rep_cd.mana_warning,
+            "Cooldown skill without ManaPerSecondCost must not trigger mana_warning"
+        );
 
         // 3. Compact axis labels in tradeoff_note use "Map" / "Boss" / "Tank"
         let mut mixed = baseline_deltas(120_000.0, 30_000.0, bench.pinnacle_slam_dmg * 1.25);
@@ -2282,9 +2463,20 @@ mod tests {
         mixed.new_ehp = 23_000.0;
         mixed.ehp_pct = -23.3;
         let rep_mixed = evaluate_upgrade_tier(
-            &ch, &meta, "Boots", &mixed, &[], &[], None, "mapper", Some(&bench), &lev,
+            &ch,
+            &meta,
+            "Boots",
+            &mixed,
+            &[],
+            &[],
+            None,
+            "mapper",
+            Some(&bench),
+            &lev,
         );
-        let note = rep_mixed.tradeoff_note.expect("mixed boots should emit tradeoff_note");
+        let note = rep_mixed
+            .tradeoff_note
+            .expect("mixed boots should emit tradeoff_note");
         assert!(
             note.contains("Map ") && !note.contains("Mapping") && !note.contains("Bossing"),
             "expected compact Map/Boss/Tank labels, got: {note}"
@@ -2294,8 +2486,14 @@ mod tests {
     #[test]
     fn r07_locked_future_upgrade_emits_tradeoff_note_and_inf_proj_sanitizes() {
         let bench = encounter_bench_for_level(78);
-        let ch = CharacterInfo { level: 70, ..Default::default() };
-        let meta = ItemMeta { req_level: 78, ..Default::default() };
+        let ch = CharacterInfo {
+            level: 70,
+            ..Default::default()
+        };
+        let meta = ItemMeta {
+            req_level: 78,
+            ..Default::default()
+        };
         let mut d = baseline_deltas(40_000.0, 25_000.0, bench.boss_slam_dmg * 1.4);
         d.new_dps = 60_000.0;
         d.dps_pct = 50.0;
@@ -2322,9 +2520,15 @@ mod tests {
             Some(&bench),
             &HashMap::new(),
         );
-        assert!(rep.label.starts_with('🔒'), "expected locked upgrade, got {}", rep.label);
         assert!(
-            rep.tradeoff_note.as_deref().is_some_and(|n| n.contains("Spirit") || n.contains("vs")),
+            rep.label.starts_with('🔒'),
+            "expected locked upgrade, got {}",
+            rep.label
+        );
+        assert!(
+            rep.tradeoff_note
+                .as_deref()
+                .is_some_and(|n| n.contains("Spirit") || n.contains("vs")),
             "locked future upgrade must emit upgrade tradeoff_note, got {:?}",
             rep.tradeoff_note
         );

@@ -108,10 +108,21 @@ impl ItemFeatures {
             "weapon.wand" | "weapon.staff" | "weapon.sceptre" => {
                 return ItemArchetype::CasterWeapon;
             }
-            "weapon.onemace" | "weapon.twomace" | "weapon.oneaxe" | "weapon.twoaxe"
-            | "weapon.onesword" | "weapon.twosword" | "weapon.bow" | "weapon.crossbow"
-            | "weapon.warstaff" | "weapon.quarterstaff" | "weapon.spear" | "weapon.flail"
-            | "weapon.dagger" | "weapon.claw" | "weapon.talisman" => {
+            "weapon.onemace"
+            | "weapon.twomace"
+            | "weapon.oneaxe"
+            | "weapon.twoaxe"
+            | "weapon.onesword"
+            | "weapon.twosword"
+            | "weapon.bow"
+            | "weapon.crossbow"
+            | "weapon.warstaff"
+            | "weapon.quarterstaff"
+            | "weapon.spear"
+            | "weapon.flail"
+            | "weapon.dagger"
+            | "weapon.claw"
+            | "weapon.talisman" => {
                 return ItemArchetype::MartialWeapon;
             }
             "accessory.amulet" => return ItemArchetype::Amulet,
@@ -173,7 +184,12 @@ impl ItemFeatures {
 
         macro_rules! p {
             ($field:ident, $scale:expr, $weight:expr) => {
-                emit(self.$field, other.map_or(0.0, |o| o.$field), $scale, $weight);
+                emit(
+                    self.$field,
+                    other.map_or(0.0, |o| o.$field),
+                    $scale,
+                    $weight,
+                );
             };
         }
 

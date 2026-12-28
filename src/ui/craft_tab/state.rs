@@ -367,12 +367,7 @@ impl CraftUiState {
         if !pinned.matches_item(curr) {
             return;
         }
-        let diff = diff_craft_progress(
-            &pinned.item_state,
-            curr,
-            &pinned.plan,
-            &pinned.targets,
-        );
+        let diff = diff_craft_progress(&pinned.item_state, curr, &pinned.plan, &pinned.targets);
         pinned.last_diff = Some(diff);
         pinned.item_raw = candidate_raw.to_string();
         pinned.item_state = curr.clone();
@@ -423,9 +418,11 @@ impl CraftUiState {
     /// Adds a target mod to `selected_targets` (up to `MAX_TARGETS = 4`, deduped by group+slot).
     /// Returns `Ok(true)` if added, `Ok(false)` if already present, or `Err` if cap reached.
     pub(crate) fn add_plan_target(&mut self, spec: CraftTargetSpec) -> Result<bool, String> {
-        if self.selected_targets.iter().any(|t| {
-            t.group.eq_ignore_ascii_case(&spec.group) && t.affix_type == spec.affix_type
-        }) {
+        if self
+            .selected_targets
+            .iter()
+            .any(|t| t.group.eq_ignore_ascii_case(&spec.group) && t.affix_type == spec.affix_type)
+        {
             return Ok(false);
         }
         if self.selected_targets.len() >= crate::craft::MAX_TARGETS {
@@ -452,11 +449,7 @@ impl CraftUiState {
         }
     }
 
-    pub(crate) fn cycle_plan_target_tier(
-        &mut self,
-        idx: usize,
-        report: &DeterministicCraftReport,
-    ) {
+    pub(crate) fn cycle_plan_target_tier(&mut self, idx: usize, report: &DeterministicCraftReport) {
         let Some(spec) = self.selected_targets.get_mut(idx) else {
             return;
         };
@@ -465,7 +458,8 @@ impl CraftUiState {
             2 => 3,
             _ => 1,
         };
-        spec.min_ilvl = resolve_target_min_ilvl(report, &spec.group, spec.affix_type, spec.min_tier);
+        spec.min_ilvl =
+            resolve_target_min_ilvl(report, &spec.group, spec.affix_type, spec.min_tier);
         self.plan_generation = self.gens.craft_plan.invalidate();
         self.plan_loading = false;
         self.plan_report = None;

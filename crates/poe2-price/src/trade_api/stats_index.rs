@@ -59,10 +59,7 @@ fn de_opt_cow_str<'de, D: serde::Deserializer<'de>>(
             Ok(None)
         }
 
-        fn visit_some<D2: serde::Deserializer<'de>>(
-            self,
-            d: D2,
-        ) -> Result<Self::Value, D2::Error> {
+        fn visit_some<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
             d.deserialize_str(CowStrVisitor).map(Some)
         }
 
@@ -141,7 +138,10 @@ const BUILTIN_EXPLICIT_STATS: &[(&str, &str)] = &[
     ("explicit.stat_3299347043", "+# to maximum Life"),
     ("explicit.stat_1050105434", "+# to maximum Mana"),
     ("explicit.stat_3981240776", "+# to Spirit"),
-    ("explicit.stat_2901986750", "+#% to all Elemental Resistances"),
+    (
+        "explicit.stat_2901986750",
+        "+#% to all Elemental Resistances",
+    ),
     ("explicit.stat_3372524247", "+#% to Fire Resistance"),
     ("explicit.stat_4220027924", "+#% to Cold Resistance"),
     ("explicit.stat_1671376347", "+#% to Lightning Resistance"),
@@ -150,23 +150,56 @@ const BUILTIN_EXPLICIT_STATS: &[(&str, &str)] = &[
     ("explicit.stat_3261801346", "+# to Dexterity"),
     ("explicit.stat_328541901", "+# to Intelligence"),
     ("explicit.stat_1379411836", "+# to all Attributes"),
-    ("explicit.stat_3917489142", "#% increased Rarity of Items found"),
+    (
+        "explicit.stat_3917489142",
+        "#% increased Rarity of Items found",
+    ),
     ("explicit.stat_681332047", "#% increased Attack Speed"),
     ("explicit.stat_2891184298", "#% increased Cast Speed"),
-    ("explicit.stat_587431675", "#% increased Critical Hit Chance"),
-    ("explicit.stat_3556824919", "#% increased Critical Damage Bonus"),
+    (
+        "explicit.stat_587431675",
+        "#% increased Critical Hit Chance",
+    ),
+    (
+        "explicit.stat_3556824919",
+        "#% increased Critical Damage Bonus",
+    ),
     ("explicit.stat_124131830", "+# to Level of all Spell Skills"),
     ("explicit.stat_9187492", "+# to Level of all Melee Skills"),
-    ("explicit.stat_1202301673", "+# to Level of all Projectile Skills"),
-    ("explicit.stat_2162097452", "+# to Level of all Minion Skills"),
-    ("explicit.stat_591105508", "+# to Level of all Fire Spell Skills"),
-    ("explicit.stat_2254480358", "+# to Level of all Cold Spell Skills"),
-    ("explicit.stat_1545858329", "+# to Level of all Lightning Spell Skills"),
-    ("explicit.stat_4226189338", "+# to Level of all Chaos Spell Skills"),
-    ("explicit.stat_1600707273", "+# to Level of all Physical Spell Skills"),
+    (
+        "explicit.stat_1202301673",
+        "+# to Level of all Projectile Skills",
+    ),
+    (
+        "explicit.stat_2162097452",
+        "+# to Level of all Minion Skills",
+    ),
+    (
+        "explicit.stat_591105508",
+        "+# to Level of all Fire Spell Skills",
+    ),
+    (
+        "explicit.stat_2254480358",
+        "+# to Level of all Cold Spell Skills",
+    ),
+    (
+        "explicit.stat_1545858329",
+        "+# to Level of all Lightning Spell Skills",
+    ),
+    (
+        "explicit.stat_4226189338",
+        "+# to Level of all Chaos Spell Skills",
+    ),
+    (
+        "explicit.stat_1600707273",
+        "+# to Level of all Physical Spell Skills",
+    ),
     ("explicit.stat_2974417149", "#% increased Spell Damage"),
     ("explicit.stat_1509134228", "#% increased Physical Damage"),
-    ("explicit.stat_387439868", "#% increased Elemental Damage with Attacks"),
+    (
+        "explicit.stat_387439868",
+        "#% increased Elemental Damage with Attacks",
+    ),
     ("explicit.stat_809229260", "+# to Armour"),
     ("explicit.stat_2866361420", "#% increased Armour"),
     ("explicit.stat_2144192055", "+# to Evasion Rating"),
@@ -178,7 +211,10 @@ const BUILTIN_EXPLICIT_STATS: &[(&str, &str)] = &[
     ("explicit.stat_1702195217", "+#% to Block chance"),
     ("explicit.stat_803737631", "+# to Accuracy Rating"),
     ("explicit.stat_2582079000", "Has # Charm Slot"),
-    ("explicit.stat_1030153674", "Recover #% of maximum Mana on Kill"),
+    (
+        "explicit.stat_1030153674",
+        "Recover #% of maximum Mana on Kill",
+    ),
     ("explicit.stat_3984865854", "#% increased Spirit"),
 ];
 
@@ -186,10 +222,22 @@ const BUILTIN_LOCAL_EXPLICIT_STATS: &[(&str, &str)] = &[
     ("explicit.stat_3484657501", "+# to Armour (Local)"),
     ("explicit.stat_1062208444", "#% increased Armour (Local)"),
     ("explicit.stat_53045048", "+# to Evasion Rating (Local)"),
-    ("explicit.stat_124859000", "#% increased Evasion Rating (Local)"),
-    ("explicit.stat_4052037485", "+# to maximum Energy Shield (Local)"),
-    ("explicit.stat_2481353198", "#% increased Block chance (Local)"),
-    ("explicit.stat_210067635", "#% increased Attack Speed (Local)"),
+    (
+        "explicit.stat_124859000",
+        "#% increased Evasion Rating (Local)",
+    ),
+    (
+        "explicit.stat_4052037485",
+        "+# to maximum Energy Shield (Local)",
+    ),
+    (
+        "explicit.stat_2481353198",
+        "#% increased Block chance (Local)",
+    ),
+    (
+        "explicit.stat_210067635",
+        "#% increased Attack Speed (Local)",
+    ),
     ("explicit.stat_691932474", "+# to Accuracy Rating (Local)"),
 ];
 
@@ -263,12 +311,19 @@ fn should_prefer_local_explicit(norm: &str, category: &str) -> bool {
 fn fill_missing_builtin_stats(builder: &mut TradeStatsBuilder) {
     for &(id, text) in BUILTIN_EXPLICIT_STATS {
         strip_bracket_markup_into(text, &mut builder.disp_buf);
-        normalize_mod_template_into(&builder.disp_buf, &mut builder.clean_buf, &mut builder.norm_buf);
+        normalize_mod_template_into(
+            &builder.disp_buf,
+            &mut builder.clean_buf,
+            &mut builder.norm_buf,
+        );
         if builder.norm_buf.is_empty() {
             continue;
         }
         write_unsigned_norm_into(&builder.norm_buf, &mut builder.uns_buf);
-        if builder.by_norm.get(&builder.key_arena, &builder.norm_buf).is_none()
+        if builder
+            .by_norm
+            .get(&builder.key_arena, &builder.norm_buf)
+            .is_none()
             && builder
                 .by_unsigned
                 .get(&builder.key_arena, &builder.uns_buf)
@@ -642,7 +697,10 @@ impl TradeStatsIndex {
             && !cat.eq_ignore_ascii_case("weapon.staff")
             && !cat.eq_ignore_ascii_case("weapon.sceptre")
         {
-            return Some(("explicit.stat_2375316951", "#% increased Critical Hit Chance"));
+            return Some((
+                "explicit.stat_2375316951",
+                "#% increased Critical Hit Chance",
+            ));
         }
         if unsigned == "#% more spell damage" {
             if cat.eq_ignore_ascii_case("weapon.wand") {
@@ -673,8 +731,11 @@ impl TradeStatsIndex {
         {
             return Some(local_hit);
         }
-        self.tables
-            .lookup_pair(&self.tables.by_norm, &self.tables.by_unsigned_fallback, norm)
+        self.tables.lookup_pair(
+            &self.tables.by_norm,
+            &self.tables.by_unsigned_fallback,
+            norm,
+        )
     }
 
     #[inline]
@@ -780,9 +841,7 @@ pub(super) fn normalize_cleaned_into(cleaned: &str, out: &mut String) {
         if b.is_ascii_digit() {
             while i < bytes.len()
                 && (bytes[i].is_ascii_digit()
-                    || (bytes[i] == b'.'
-                        && i + 1 < bytes.len()
-                        && bytes[i + 1].is_ascii_digit()))
+                    || (bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit()))
             {
                 i += 1;
             }
@@ -893,7 +952,8 @@ fn extract_numeric_to_range_midpoint(low: &str) -> Option<f64> {
             let right_boundary_ok = rend == rb.len() || rb[rend].is_ascii_whitespace();
             if left_boundary_ok
                 && right_boundary_ok
-                && let (Ok(a), Ok(b)) = (left[lstart..].parse::<f64>(), right[..rend].parse::<f64>())
+                && let (Ok(a), Ok(b)) =
+                    (left[lstart..].parse::<f64>(), right[..rend].parse::<f64>())
                 && a.is_finite()
                 && b.is_finite()
             {

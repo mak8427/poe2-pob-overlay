@@ -5,7 +5,9 @@ use super::render::{
     record_price_generation, result_supports_drawer, should_accept_price_event,
     should_use_on_demand_keyboard, summary_price_signature,
 };
-use super::window::{css_cache_key, dock_flip_glyph, estimate_layout_height, flip_anchor_horizontal};
+use super::window::{
+    css_cache_key, dock_flip_glyph, estimate_layout_height, flip_anchor_horizontal,
+};
 use crate::config::UiConfig;
 use crate::craft::WalletState;
 use crate::runtime::Generation;
@@ -135,7 +137,10 @@ fn apply_guide_update_clears_and_syncs_across_history_and_removes_stale_matches(
         &[("Helmet".to_string(), Some(new_match))],
         "item_b",
     ));
-    assert_eq!(history[1].slots[0].guide_match.as_ref().unwrap().match_pct, 95);
+    assert_eq!(
+        history[1].slots[0].guide_match.as_ref().unwrap().match_pct,
+        95
+    );
     assert_eq!(
         current.as_ref().unwrap().slots[0]
             .guide_match
@@ -145,7 +150,11 @@ fn apply_guide_update_clears_and_syncs_across_history_and_removes_stale_matches(
         95
     );
     assert_eq!(
-        history[0].guide_progress.as_ref().unwrap().active_stage_index,
+        history[0]
+            .guide_progress
+            .as_ref()
+            .unwrap()
+            .active_stage_index,
         1
     );
     assert!(
@@ -176,14 +185,24 @@ fn cancel_loading_for_candidate_updates_matching_history_and_current() {
     history.push_back(make_hist_item("item_b", false, true, 0.0));
     let mut current = Some(Rc::clone(&history[0]));
 
-    assert!(cancel_loading_for_candidate(&mut history, 0, &mut current, "item_a"));
+    assert!(cancel_loading_for_candidate(
+        &mut history,
+        0,
+        &mut current,
+        "item_a"
+    ));
     assert!(!history[0].price.as_ref().unwrap().loading);
     assert!(!current.as_ref().unwrap().price.as_ref().unwrap().loading);
     // Unrelated item_b remains untouched
     assert!(history[1].price.as_ref().unwrap().loading);
 
     // Cancelling a non-current item clears history without marking current changed
-    assert!(!cancel_loading_for_candidate(&mut history, 0, &mut current, "item_b"));
+    assert!(!cancel_loading_for_candidate(
+        &mut history,
+        0,
+        &mut current,
+        "item_b"
+    ));
     assert!(!history[1].price.as_ref().unwrap().loading);
 }
 
@@ -266,11 +285,22 @@ fn apply_guide_update_detects_gem_equipped_flips_and_passive_node_swaps() {
         "",
     ));
     assert!(
-        current.as_ref().unwrap().guide_progress.as_ref().unwrap().skill_groups[0].supports[0]
+        current
+            .as_ref()
+            .unwrap()
+            .guide_progress
+            .as_ref()
+            .unwrap()
+            .skill_groups[0]
+            .supports[0]
             .equipped
     );
     assert_eq!(
-        current.as_ref().unwrap().slots[0].guide_match.as_ref().unwrap().match_pct,
+        current.as_ref().unwrap().slots[0]
+            .guide_match
+            .as_ref()
+            .unwrap()
+            .match_pct,
         75,
         "same-stage gem update must preserve existing slot guide_match"
     );
@@ -289,7 +319,14 @@ fn apply_guide_update_detects_gem_equipped_flips_and_passive_node_swaps() {
         "",
     ));
     assert_eq!(
-        current.as_ref().unwrap().guide_progress.as_ref().unwrap().next_nodes[0].id,
+        current
+            .as_ref()
+            .unwrap()
+            .guide_progress
+            .as_ref()
+            .unwrap()
+            .next_nodes[0]
+            .id,
         2002
     );
 }
@@ -363,22 +400,88 @@ fn apply_archetype_update_shares_rc_skips_unchanged_and_tracks_primary_toggle() 
 
 #[test]
 fn unified_drawer_expansion_requires_matching_active_tab() {
-    assert!(!any_drawer_expanded_for(ActiveTab::Summary, true, true, true, false));
-    assert!(!any_drawer_expanded_for(ActiveTab::Breakdown, true, true, true, false));
-    assert!(!any_drawer_expanded_for(ActiveTab::FullPob, true, true, true, false));
+    assert!(!any_drawer_expanded_for(
+        ActiveTab::Summary,
+        true,
+        true,
+        true,
+        false
+    ));
+    assert!(!any_drawer_expanded_for(
+        ActiveTab::Breakdown,
+        true,
+        true,
+        true,
+        false
+    ));
+    assert!(!any_drawer_expanded_for(
+        ActiveTab::FullPob,
+        true,
+        true,
+        true,
+        false
+    ));
 
-    assert!(any_drawer_expanded_for(ActiveTab::Craft, true, false, false, false));
-    assert!(!any_drawer_expanded_for(ActiveTab::Craft, false, true, true, false));
+    assert!(any_drawer_expanded_for(
+        ActiveTab::Craft,
+        true,
+        false,
+        false,
+        false
+    ));
+    assert!(!any_drawer_expanded_for(
+        ActiveTab::Craft,
+        false,
+        true,
+        true,
+        false
+    ));
 
-    assert!(any_drawer_expanded_for(ActiveTab::Guide, false, true, false, false));
-    assert!(!any_drawer_expanded_for(ActiveTab::Guide, true, false, true, false));
+    assert!(any_drawer_expanded_for(
+        ActiveTab::Guide,
+        false,
+        true,
+        false,
+        false
+    ));
+    assert!(!any_drawer_expanded_for(
+        ActiveTab::Guide,
+        true,
+        false,
+        true,
+        false
+    ));
 
-    assert!(any_drawer_expanded_for(ActiveTab::Price, false, false, true, false));
-    assert!(!any_drawer_expanded_for(ActiveTab::Price, true, true, false, false));
+    assert!(any_drawer_expanded_for(
+        ActiveTab::Price,
+        false,
+        false,
+        true,
+        false
+    ));
+    assert!(!any_drawer_expanded_for(
+        ActiveTab::Price,
+        true,
+        true,
+        false,
+        false
+    ));
 
     // Maps header drawer expands regardless of which item tab was last active
-    assert!(any_drawer_expanded_for(ActiveTab::Summary, false, false, false, true));
-    assert!(any_drawer_expanded_for(ActiveTab::Breakdown, false, false, false, true));
+    assert!(any_drawer_expanded_for(
+        ActiveTab::Summary,
+        false,
+        false,
+        false,
+        true
+    ));
+    assert!(any_drawer_expanded_for(
+        ActiveTab::Breakdown,
+        false,
+        false,
+        false,
+        true
+    ));
 }
 
 #[test]
@@ -434,7 +537,10 @@ fn reconcile_wallet_update_prevents_flicker_and_skips_unchanged_rebuilds() {
     let mut reply1 = WalletState::new("Standard");
     reply1.add_to_stack("Exalted Orb", 11);
     reply1.updated_epoch = 1;
-    assert_eq!(reconcile_wallet_update(&mut local, reply1, &pending), (false, false));
+    assert_eq!(
+        reconcile_wallet_update(&mut local, reply1, &pending),
+        (false, false)
+    );
     assert_eq!(pending.get(), 1);
     assert_eq!(local.owned.get("exalted orb"), Some(&12));
 
@@ -442,7 +548,10 @@ fn reconcile_wallet_update_prevents_flicker_and_skips_unchanged_rebuilds() {
     let mut reply2 = WalletState::new("Standard");
     reply2.add_to_stack("Exalted Orb", 12);
     reply2.updated_epoch = 2;
-    assert_eq!(reconcile_wallet_update(&mut local, reply2, &pending), (true, false));
+    assert_eq!(
+        reconcile_wallet_update(&mut local, reply2, &pending),
+        (true, false)
+    );
     assert_eq!(pending.get(), 0);
     assert_eq!(local.updated_epoch, 2);
 
@@ -450,7 +559,10 @@ fn reconcile_wallet_update_prevents_flicker_and_skips_unchanged_rebuilds() {
     let mut passive = local.clone();
     passive.add_to_stack("Divine Orb", 3);
     passive.updated_epoch = 3;
-    assert_eq!(reconcile_wallet_update(&mut local, passive, &pending), (true, true));
+    assert_eq!(
+        reconcile_wallet_update(&mut local, passive, &pending),
+        (true, true)
+    );
     assert_eq!(local.owned.get("divine orb"), Some(&3));
 }
 
@@ -916,7 +1028,9 @@ Item Level: 82
             let now = Instant::now();
             let i = idx.get();
             if let Some(p) = prev.borrow_mut().replace(now) {
-                dts_c.borrow_mut().push(now.duration_since(p).as_secs_f64() * 1000.0);
+                dts_c
+                    .borrow_mut()
+                    .push(now.duration_since(p).as_secs_f64() * 1000.0);
             }
             if i >= n_frames {
                 stop.quit();
@@ -1010,7 +1124,10 @@ Item Level: 82
 
     eprintln!(
         "GUI_BENCH | env_GSK={:?} | actual_renderer={} | win={}x{}@sf={} | build={:.1}ms show={:.1}ms | repaint_fps={:.1} (p50={:.2}ms p95={:.2}ms p99={:.2}ms) | tab_switch p50={:.2}ms max={:.2}ms | resize_fps={:.1} (p50={:.2}ms p95={:.2}ms) | RSS={:.1}MB PSS={:.1}MB PrivDirty={:.1}MB",
-        std::env::var("GSK_RENDERER").ok().as_deref().unwrap_or("<unset>"),
+        std::env::var("GSK_RENDERER")
+            .ok()
+            .as_deref()
+            .unwrap_or("<unset>"),
         renderer_name,
         win_w,
         win_h,

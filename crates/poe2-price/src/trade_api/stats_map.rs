@@ -280,7 +280,10 @@ impl BuildMap {
     }
 
     fn iter_occupied(&self) -> impl Iterator<Item = MapSlot> + '_ {
-        self.slots.iter().copied().filter(|s| s.rec_idx != EMPTY_REC)
+        self.slots
+            .iter()
+            .copied()
+            .filter(|s| s.rec_idx != EMPTY_REC)
     }
 }
 
@@ -503,8 +506,13 @@ impl TradeStatsBuilder {
             return;
         };
         if need_norm {
-            self.by_norm
-                .insert_with_hash(&mut self.key_arena, &self.norm_buf, h_norm, rec_idx, overwrite);
+            self.by_norm.insert_with_hash(
+                &mut self.key_arena,
+                &self.norm_buf,
+                h_norm,
+                rec_idx,
+                overwrite,
+            );
         }
         if need_uns {
             self.by_unsigned.insert_with_hash(
@@ -516,8 +524,13 @@ impl TradeStatsBuilder {
             );
         }
         if need_imp_norm {
-            self.implicit_norm
-                .insert_with_hash(&mut self.key_arena, &self.norm_buf, h_norm, rec_idx, false);
+            self.implicit_norm.insert_with_hash(
+                &mut self.key_arena,
+                &self.norm_buf,
+                h_norm,
+                rec_idx,
+                false,
+            );
         }
         if need_imp_uns {
             self.implicit_unsigned.insert_with_hash(
@@ -584,17 +597,17 @@ impl TradeStatsBuilder {
             return;
         };
         if replace_norm {
-            self.by_norm
-                .insert_with_hash(&mut self.key_arena, &self.norm_buf, h_norm, rec_idx, true);
-        }
-        if replace_uns_in_norm {
             self.by_norm.insert_with_hash(
                 &mut self.key_arena,
-                &self.uns_buf,
-                h_uns,
+                &self.norm_buf,
+                h_norm,
                 rec_idx,
                 true,
             );
+        }
+        if replace_uns_in_norm {
+            self.by_norm
+                .insert_with_hash(&mut self.key_arena, &self.uns_buf, h_uns, rec_idx, true);
         }
         if replace_signed_in_norm {
             self.by_norm.insert_with_hash(
@@ -655,8 +668,13 @@ impl TradeStatsBuilder {
             return;
         };
         if need_norm {
-            self.local_norm
-                .insert_with_hash(&mut self.key_arena, &self.norm_buf, h_norm, rec_idx, false);
+            self.local_norm.insert_with_hash(
+                &mut self.key_arena,
+                &self.norm_buf,
+                h_norm,
+                rec_idx,
+                false,
+            );
         }
         if need_uns {
             self.local_unsigned.insert_with_hash(
@@ -708,8 +726,13 @@ impl TradeStatsBuilder {
             return;
         };
         if need_norm {
-            self.jewel_norm
-                .insert_with_hash(&mut self.key_arena, &self.norm_buf, h_norm, rec_idx, false);
+            self.jewel_norm.insert_with_hash(
+                &mut self.key_arena,
+                &self.norm_buf,
+                h_norm,
+                rec_idx,
+                false,
+            );
         }
         if need_uns {
             self.jewel_unsigned.insert_with_hash(
@@ -747,8 +770,11 @@ impl TradeStatsBuilder {
         let jewel_uns_slots =
             collect_filtered_uns(&self.jewel_norm, &self.jewel_unsigned, &self.key_arena);
         let imp_norm_slots: Vec<MapSlot> = self.implicit_norm.iter_occupied().collect();
-        let imp_uns_slots =
-            collect_filtered_uns(&self.implicit_norm, &self.implicit_unsigned, &self.key_arena);
+        let imp_uns_slots = collect_filtered_uns(
+            &self.implicit_norm,
+            &self.implicit_unsigned,
+            &self.key_arena,
+        );
 
         // Compute exact reachable records & exact final arena byte count for zero slack!
         let mut remap = vec![EMPTY_REC; self.records.len()];

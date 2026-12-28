@@ -111,12 +111,10 @@ pub(crate) fn rank_mod_risks(report: &DeterministicCraftReport) -> Vec<RankedMod
         .map(|(i, _)| i);
 
     for (idx, r) in rows.iter_mut().enumerate() {
-        let high_loss = r.dps_delta_pct <= -8.0
-            || r.ehp_delta_pct <= -8.0
-            || r.max_hit_delta <= -500.0;
-        let med_loss = r.dps_delta_pct <= -2.0
-            || r.ehp_delta_pct <= -2.0
-            || r.max_hit_delta <= -150.0;
+        let high_loss =
+            r.dps_delta_pct <= -8.0 || r.ehp_delta_pct <= -8.0 || r.max_hit_delta <= -500.0;
+        let med_loss =
+            r.dps_delta_pct <= -2.0 || r.ehp_delta_pct <= -2.0 || r.max_hit_delta <= -150.0;
 
         let (lbl, flag_css, row_css) = if r.is_fractured {
             ("Locked", "locked", "risk-locked")
@@ -156,13 +154,10 @@ fn find_mod_removal_delta<'a>(
     risks: &'a [ModRemovalDelta],
     m: &ResolvedCraftMod,
 ) -> Option<&'a ModRemovalDelta> {
-    risks
-        .iter()
-        .find(|d| d.mod_index == m.index)
-        .or_else(|| {
-            let trimmed = m.line.trim();
-            (!trimmed.is_empty()).then(|| risks.iter().find(|d| d.mod_line.trim() == trimmed))?
-        })
+    risks.iter().find(|d| d.mod_index == m.index).or_else(|| {
+        let trimmed = m.line.trim();
+        (!trimmed.is_empty()).then(|| risks.iter().find(|d| d.mod_line.trim() == trimmed))?
+    })
 }
 
 pub(super) fn essence_tier_label(tier: EssenceTier) -> &'static str {
@@ -317,7 +312,9 @@ pub(super) fn short_prelock_pill_text(item: &PreLockCheckItem) -> String {
 
 /// Concise compact status string dropping redundant `1/3P · 1/3S open` and `iLv N` already shown
 /// in `.item-props` right above; preserves asymmetric base caps (e.g. `Craftable · 4P/2S Dusk`).
-pub(crate) fn format_compact_craft_status(report: &DeterministicCraftReport) -> (String, &'static str) {
+pub(crate) fn format_compact_craft_status(
+    report: &DeterministicCraftReport,
+) -> (String, &'static str) {
     if !report.craftable {
         return (report.status_label.clone(), "locked");
     }

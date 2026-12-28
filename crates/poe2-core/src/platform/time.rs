@@ -129,12 +129,7 @@ pub fn local_civil_to_utc_epoch(
         if days < 0 {
             return None;
         }
-        Some(
-            (days as u64) * 86_400
-                + u64::from(hour) * 3600
-                + u64::from(min) * 60
-                + u64::from(sec),
-        )
+        Some((days as u64) * 86_400 + u64::from(hour) * 3600 + u64::from(min) * 60 + u64::from(sec))
     }
 }
 

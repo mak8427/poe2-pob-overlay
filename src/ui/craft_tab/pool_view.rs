@@ -322,7 +322,11 @@ pub(super) fn build_pool_and_essences_subtab(
     controls.set_margin_bottom(2);
 
     let filter_specs = [
-        (CraftPoolFilter::All, format!("All ({})", counts.all), counts.all),
+        (
+            CraftPoolFilter::All,
+            format!("All ({})", counts.all),
+            counts.all,
+        ),
         (
             CraftPoolFilter::Prefix,
             format!("Prefix ({})", counts.prefix),
@@ -361,12 +365,24 @@ pub(super) fn build_pool_and_essences_subtab(
             btn.add_css_class("empty");
         }
         let tip_summary = match fid {
-            CraftPoolFilter::All => "Shows all legal [[prefix|Prefix]], [[suffix|Suffix]], [[desecrated_mods|Desecrated]], and [[bloodmarked|Bloodmarked]] mod groups.",
-            CraftPoolFilter::Prefix => "Filters the mod pool to rollable [[prefix|Prefix]] groups on this base.",
-            CraftPoolFilter::Suffix => "Filters the mod pool to rollable [[suffix|Suffix]] groups on this base.",
-            CraftPoolFilter::Bloodmarked => "Filters to PoE 2 1.0 [[bloodmarked|Bloodmarked]] suffix modifiers.",
-            CraftPoolFilter::Desecrated => "Filters to [[desecrated_mods|Desecrated]] Well of Souls unveil modifiers.",
-            CraftPoolFilter::Essences => "Lists guaranteed Essences for this base split by usable rarity.",
+            CraftPoolFilter::All => {
+                "Shows all legal [[prefix|Prefix]], [[suffix|Suffix]], [[desecrated_mods|Desecrated]], and [[bloodmarked|Bloodmarked]] mod groups."
+            }
+            CraftPoolFilter::Prefix => {
+                "Filters the mod pool to rollable [[prefix|Prefix]] groups on this base."
+            }
+            CraftPoolFilter::Suffix => {
+                "Filters the mod pool to rollable [[suffix|Suffix]] groups on this base."
+            }
+            CraftPoolFilter::Bloodmarked => {
+                "Filters to PoE 2 1.0 [[bloodmarked|Bloodmarked]] suffix modifiers."
+            }
+            CraftPoolFilter::Desecrated => {
+                "Filters to [[desecrated_mods|Desecrated]] Well of Souls unveil modifiers."
+            }
+            CraftPoolFilter::Essences => {
+                "Lists guaranteed Essences for this base split by usable rarity."
+            }
         };
         tips.attach(
             &btn,
@@ -548,9 +564,8 @@ pub(super) fn build_pool_and_essences_subtab(
             let ess_t = ess_w.clone();
             let cnt_t = cnt_w.clone();
             let deb_clear = Rc::clone(&deb_c);
-            let id = glib::timeout_add_local_once(
-                std::time::Duration::from_millis(120),
-                move || {
+            let id =
+                glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || {
                     *deb_clear.borrow_mut() = None;
                     let (live_filter, live_query) = {
                         let st = st_t.borrow();
@@ -578,8 +593,7 @@ pub(super) fn build_pool_and_essences_subtab(
                             &tips_t,
                         );
                     }
-                },
-            );
+                });
             *deb_c.borrow_mut() = Some(id);
         });
     }
@@ -828,25 +842,24 @@ fn populate_essences_rows(
                         let wt_c = st.weights.clone();
                         let econ_c = st.economy.clone();
                         if let (Some(b), Some(p)) = (st.bench.as_mut(), pool_c.as_deref()) {
-                            let matched_action =
-                                if etier.is_rare_only() && b.item.rarity == ItemRarity::Rare {
-                                    let crystallisation =
-                                        resolve_essence_crystallisation_side(omens, eslot);
-                                    Some(CraftPlanAction::PerfectEssence {
-                                        essence_id: ename.clone(),
-                                        target_idx: 0,
-                                        crystallisation,
-                                    })
-                                } else if etier.is_magic_only()
-                                    && b.item.rarity == ItemRarity::Magic
-                                {
-                                    Some(CraftPlanAction::EssenceMagic {
-                                        essence_id: ename.clone(),
-                                        target_idx: 0,
-                                    })
-                                } else {
-                                    None
-                                };
+                            let matched_action = if etier.is_rare_only()
+                                && b.item.rarity == ItemRarity::Rare
+                            {
+                                let crystallisation =
+                                    resolve_essence_crystallisation_side(omens, eslot);
+                                Some(CraftPlanAction::PerfectEssence {
+                                    essence_id: ename.clone(),
+                                    target_idx: 0,
+                                    crystallisation,
+                                })
+                            } else if etier.is_magic_only() && b.item.rarity == ItemRarity::Magic {
+                                Some(CraftPlanAction::EssenceMagic {
+                                    essence_id: ename.clone(),
+                                    target_idx: 0,
+                                })
+                            } else {
+                                None
+                            };
 
                             if let Some(action) = matched_action {
                                 let fallback_wt;

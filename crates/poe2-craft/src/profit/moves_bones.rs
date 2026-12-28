@@ -116,8 +116,13 @@ pub(super) fn evaluate_unveil_bone_profit(
                 rs.top_probe.or(rp.top_probe)
             };
             if let Some(ref mut pr) = best_probe {
-                pr.probe_stratum_prob =
-                    (0.5 * if max_p_px >= max_s_px { p_top_m } else { s_top_m }).clamp(0.02, 1.0);
+                pr.probe_stratum_prob = (0.5
+                    * if max_p_px >= max_s_px {
+                        p_top_m
+                    } else {
+                        s_top_m
+                    })
+                .clamp(0.02, 1.0);
             }
             (
                 blended,
@@ -164,7 +169,12 @@ pub(super) fn evaluate_unveil_bone_profit(
     let verdict = classify_profit_verdict(net_profit, profit_prob, current_price_ex, cost_ex);
 
     let upside_hint = top_sample
-        .map(|s| format!(" · best of {choices} (e.g. {s} ~{})", format_ex_compact(upside, live_div)))
+        .map(|s| {
+            format!(
+                " · best of {choices} (e.g. {s} ~{})",
+                format_ex_compact(upside, live_div)
+            )
+        })
         .unwrap_or_default();
     let summary = format!(
         "Now {} · After {} ({} val, -{} cost, {} net, {}% win{})",
@@ -291,8 +301,16 @@ pub(super) fn evaluate_unveil_echoes_profit(
         })
     };
 
-    let rp = if has_p { eval_side(AffixSlot::Prefix) } else { None };
-    let rs = if has_s { eval_side(AffixSlot::Suffix) } else { None };
+    let rp = if has_p {
+        eval_side(AffixSlot::Prefix)
+    } else {
+        None
+    };
+    let rs = if has_s {
+        eval_side(AffixSlot::Suffix)
+    } else {
+        None
+    };
     let (exp_post, keep_threshold, profit_prob, upside, prov, top_probe, avg_sigma, avg_iqr) =
         match (rp, rs) {
             (Some(a), Some(b)) => (
@@ -302,7 +320,11 @@ pub(super) fn evaluate_unveil_echoes_profit(
                 a.upside.max(b.upside),
                 a.prov.combine(b.prov),
                 match (a.probe, b.probe) {
-                    (Some(pa), Some(pb)) => Some(if pa.ml_probe_price_ex >= pb.ml_probe_price_ex { pa } else { pb }),
+                    (Some(pa), Some(pb)) => Some(if pa.ml_probe_price_ex >= pb.ml_probe_price_ex {
+                        pa
+                    } else {
+                        pb
+                    }),
                     (Some(pa), None) => Some(pa),
                     (None, Some(pb)) => Some(pb),
                     (None, None) => None,
@@ -310,8 +332,26 @@ pub(super) fn evaluate_unveil_echoes_profit(
                 a.avg_sigma.max(b.avg_sigma),
                 a.avg_iqr.max(b.avg_iqr),
             ),
-            (Some(a), None) => (a.ev, a.keep_threshold, a.p_win, a.upside, a.prov, a.probe, a.avg_sigma, a.avg_iqr),
-            (None, Some(b)) => (b.ev, b.keep_threshold, b.p_win, b.upside, b.prov, b.probe, b.avg_sigma, b.avg_iqr),
+            (Some(a), None) => (
+                a.ev,
+                a.keep_threshold,
+                a.p_win,
+                a.upside,
+                a.prov,
+                a.probe,
+                a.avg_sigma,
+                a.avg_iqr,
+            ),
+            (None, Some(b)) => (
+                b.ev,
+                b.keep_threshold,
+                b.p_win,
+                b.upside,
+                b.prov,
+                b.probe,
+                b.avg_sigma,
+                b.avg_iqr,
+            ),
             (None, None) => return None,
         };
     let gain = exp_post - current_price_ex;
@@ -475,7 +515,11 @@ pub(super) fn evaluate_full_rare_bones_profit(
                 continue;
             }
             let n = sub_recs.len() as f64;
-            let avg_post: f64 = sub_recs.iter().map(|r| r.expected_post_price_ex).sum::<f64>() / n;
+            let avg_post: f64 = sub_recs
+                .iter()
+                .map(|r| r.expected_post_price_ex)
+                .sum::<f64>()
+                / n;
             let avg_prob: f64 = sub_recs.iter().map(|r| r.profit_prob).sum::<f64>() / n;
             let avg_sigma: f64 = sub_recs.iter().map(|r| r.post_family_sigma).sum::<f64>() / n;
             let avg_iqr: f64 = sub_recs.iter().map(|r| r.post_iqr_ln).sum::<f64>() / n;
@@ -516,4 +560,3 @@ pub(super) fn evaluate_full_rare_bones_profit(
         }
     }
 }
-

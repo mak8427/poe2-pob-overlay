@@ -37,15 +37,11 @@ pub(super) fn solve_hybrid_pair_ambiguity(
 
     let other_prefixes = mods
         .iter()
-        .filter(|m| {
-            m.slot == AffixSlot::Prefix && m.index != pair.idx_a && m.index != pair.idx_b
-        })
+        .filter(|m| m.slot == AffixSlot::Prefix && m.index != pair.idx_a && m.index != pair.idx_b)
         .count() as u8;
     let other_suffixes = mods
         .iter()
-        .filter(|m| {
-            m.slot == AffixSlot::Suffix && m.index != pair.idx_a && m.index != pair.idx_b
-        })
+        .filter(|m| m.slot == AffixSlot::Suffix && m.index != pair.idx_a && m.index != pair.idx_b)
         .count() as u8;
     let avail_prefixes = rare_max_prefixes.saturating_sub(other_prefixes);
     let avail_suffixes = rare_max_suffixes.saturating_sub(other_suffixes);
@@ -143,9 +139,7 @@ pub(super) fn solve_hybrid_pair_ambiguity(
                             if let Some((ei, &(mi, mslot, _, mval))) = item_sublines
                                 .iter()
                                 .enumerate()
-                                .find(|&(ei, e)| {
-                                    !used_extra.contains(&ei) && e.2 == Some(sib_sid)
-                                })
+                                .find(|&(ei, e)| !used_extra.contains(&ei) && e.2 == Some(sib_sid))
                             {
                                 used_extra.push(ei);
                                 if !extra_sib_slots.contains(&mslot) {
@@ -254,7 +248,11 @@ pub(super) fn solve_hybrid_pair_ambiguity(
         if !distinct_min_ilvls.contains(&min_lv) {
             distinct_min_ilvls.push(min_lv);
         }
-        for &s in slots.iter().chain(extra_sibs.iter()).chain(extra_parsed.iter()) {
+        for &s in slots
+            .iter()
+            .chain(extra_sibs.iter())
+            .chain(extra_parsed.iter())
+        {
             fold_inv(s, &mut involves_prefix, &mut involves_suffix);
         }
     };
@@ -310,12 +308,22 @@ pub(super) fn solve_hybrid_pair_ambiguity(
         }
         let ap = avail_prefixes.saturating_add(h.extra_p);
         let as_ = avail_suffixes.saturating_add(h.extra_s);
-        let parsed = if separate_parsed { &[mod_b_slot][..] } else { &[] };
+        let parsed = if separate_parsed {
+            &[mod_b_slot][..]
+        } else {
+            &[]
+        };
         for &(lo, hi, lv, a_slot) in &sa_list {
             if fits_slots(&[h.slot, a_slot], ap, as_)
                 && range_contains((h.ra.0 + lo, h.ra.1 + hi), val_a)
             {
-                record(2, h.level.min(lv), &[h.slot, a_slot], &h.extra_sib_slots, parsed);
+                record(
+                    2,
+                    h.level.min(lv),
+                    &[h.slot, a_slot],
+                    &h.extra_sib_slots,
+                    parsed,
+                );
                 if h.is_three_plus {
                     used_three_plus = true;
                 }
@@ -333,12 +341,22 @@ pub(super) fn solve_hybrid_pair_ambiguity(
         }
         let ap = avail_prefixes.saturating_add(h.extra_p);
         let as_ = avail_suffixes.saturating_add(h.extra_s);
-        let parsed = if separate_parsed { &[mod_a_slot][..] } else { &[] };
+        let parsed = if separate_parsed {
+            &[mod_a_slot][..]
+        } else {
+            &[]
+        };
         for &(lo, hi, lv, b_slot) in &sb_list {
             if fits_slots(&[h.slot, b_slot], ap, as_)
                 && range_contains((h.rb.0 + lo, h.rb.1 + hi), val_b)
             {
-                record(3, h.level.min(lv), &[h.slot, b_slot], &h.extra_sib_slots, parsed);
+                record(
+                    3,
+                    h.level.min(lv),
+                    &[h.slot, b_slot],
+                    &h.extra_sib_slots,
+                    parsed,
+                );
                 if h.is_three_plus {
                     used_three_plus = true;
                 }
@@ -407,7 +425,13 @@ pub(super) fn solve_hybrid_pair_ambiguity(
                     };
                     let slots = [h.slot, idx_slot[ai], idx_slot[bi]];
                     if fits_slots(&slots, ap, as_) {
-                        record(4, h.level.min(a_min).min(b_min), &slots, &h.extra_sib_slots, &[]);
+                        record(
+                            4,
+                            h.level.min(a_min).min(b_min),
+                            &slots,
+                            &h.extra_sib_slots,
+                            &[],
+                        );
                         let upper_min = h.level.min(a_max).min(b_max);
                         if upper_min != h.level.min(a_min).min(b_min) {
                             record(4, upper_min, &slots, &h.extra_sib_slots, &[]);
@@ -453,9 +477,7 @@ pub(super) fn solve_hybrid_pair_ambiguity(
     }
 
     let has_summed_hybrid = (kinds & 0b11100) != 0;
-    if n_kinds >= 2
-        || has_summed_hybrid
-        || (distinct_min_ilvls.len() >= 2 && (kinds & !0b10) != 0)
+    if n_kinds >= 2 || has_summed_hybrid || (distinct_min_ilvls.len() >= 2 && (kinds & !0b10) != 0)
     {
         let ambig_slot = match (involves_prefix, involves_suffix) {
             (true, false) => Some(AffixSlot::Prefix),

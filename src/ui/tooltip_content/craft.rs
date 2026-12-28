@@ -171,7 +171,11 @@ pub(crate) fn explain_craft_worth_banner(
     badge: &str,
     is_profit_mode: bool,
 ) -> RichTooltip {
-    let cat = if is_profit_mode { "pricing" } else { "mechanic" };
+    let cat = if is_profit_mode {
+        "pricing"
+    } else {
+        "mechanic"
+    };
     let mut tip = RichTooltip::new(title, cat, detail).badge(badge);
     if is_profit_mode {
         tip = tip
@@ -219,10 +223,7 @@ pub(crate) fn extract_profit_move_driver(summary_line: &str) -> Option<String> {
             return Some(head.to_string());
         }
     }
-    if s.starts_with("Now ")
-        || s.starts_with("Live baseline ")
-        || s.starts_with("Cost ")
-    {
+    if s.starts_with("Now ") || s.starts_with("Live baseline ") || s.starts_with("Cost ") {
         return None;
     }
     Some(s.to_string())
@@ -319,11 +320,7 @@ pub(crate) fn explain_profit_craft_move(
         fmt_ex_plain(post_clean),
         fmt_ex_plain(gain_ex.abs()),
         fmt_ex_plain(cost_clean),
-        if owned {
-            " (in stash)"
-        } else {
-            ""
-        },
+        if owned { " (in stash)" } else { "" },
         fmt_ex_plain(upside_ex),
         verification_label,
     );
@@ -386,7 +383,8 @@ pub(crate) fn explain_fracture_odds(
                 format!(
                     "⚠ Extra mods past 4 dilute your odds (**1-in-{denom}** / **{pct:.1}%** vs **25%** at 4 mods).\n⚒ Check if [[whittling]] can strip junk safely before spending a [[fracturing_orb]].\n✓ Once fractured, that mod survives Chaos, Annulment, Essences, and Whittling."
                 ),
-                "Trim low-level junk mods first if your target mod is worth protecting.".to_string(),
+                "Trim low-level junk mods first if your target mod is worth protecting."
+                    .to_string(),
             )
         } else {
             (
@@ -418,7 +416,12 @@ pub(crate) fn explain_fracture_odds(
     let mut tip = RichTooltip::new(title, "mechanic", summary)
         .badge(badge)
         .wiki("https://www.poe2wiki.net/wiki/Fracturing_Orb")
-        .keywords(&["fracturing_orb", "desecrated_mods", "whittling", "rare_item"]);
+        .keywords(&[
+            "fracturing_orb",
+            "desecrated_mods",
+            "whittling",
+            "rare_item",
+        ]);
     if !detail.trim().is_empty() {
         tip = tip.section("On This Item", detail.trim());
     }
@@ -461,8 +464,8 @@ pub(crate) fn explain_mod_risk_row_with_status(
     let dps = if dps_pct.is_finite() { dps_pct } else { 0.0 };
     let ehp = if ehp_pct.is_finite() { ehp_pct } else { 0.0 };
     let mh = if max_hit.is_finite() { max_hit } else { 0.0 };
-    let high_loss = has_pob_delta
-        && (!res_uncapped.is_empty() || dps <= -8.0 || ehp <= -8.0 || mh <= -500.0);
+    let high_loss =
+        has_pob_delta && (!res_uncapped.is_empty() || dps <= -8.0 || ehp <= -8.0 || mh <= -500.0);
     let med_loss = has_pob_delta && (dps <= -2.0 || ehp <= -2.0 || mh <= -150.0);
 
     let (title, badge, summary) = if is_fractured {
@@ -615,7 +618,12 @@ pub(crate) fn explain_safety_warning(title: &str, detail: &str) -> RichTooltip {
             "⚠ An unrevealed [[desecrated_mods|Desecrated mod]] desyncs PoE 2's orange [[whittling]] preview so it can highlight the wrong stat.\n★ Keeping it unrevealed raises [[fracturing_orb]] odds on 4-mod Rares from **25%** to **33.3%** (**1-in-3**).",
             "Unveil at the Well of Souls before whittling. Leave it unrevealed only if your next click is a Fracturing Orb.",
             Some("https://www.poe2wiki.net/wiki/Desecrated_modifier"),
-            &["desecrated_mods", "whittling", "fracturing_orb", "abyssal_echoes"],
+            &[
+                "desecrated_mods",
+                "whittling",
+                "fracturing_orb",
+                "abyssal_echoes",
+            ],
         )
     } else if combined.contains("hybrid") || combined.contains("alt+ctrl+c") {
         (
@@ -686,38 +694,40 @@ pub(crate) fn explain_pre_lock_item(label: &str, done: bool, detail: &str) -> Ri
     let is_socket = low.contains("socket") || low.contains("artificer");
     let is_rune = low.contains("rune") || low.contains("soul core");
 
-    let (summary, wiki, kws): (&'static str, &'static str, &'static [&'static str]) =
-        if low.contains("quality") || low.contains("catalyst") {
-            (
-                "Reach **20%** [[quality|Quality]] before locking: [[sanctification|Omen of Sanctification]] and [[corrupted|Vaal Corruption]] permanently block Whetstones, Scraps, and Catalysts.",
-                "https://www.poe2wiki.net/wiki/Quality",
-                &["quality", "sanctification", "corrupted"],
-            )
-        } else if is_socket {
-            (
-                "Add max Artificer Sockets before locking: Artificer's Orbs cannot modify [[corrupted|Corrupted]] or [[sanctified|Sanctified]] items.",
-                "https://www.poe2wiki.net/wiki/Rune",
-                &["sockets_runes", "sanctification", "corrupted"],
-            )
-        } else if low.contains("anoint") || low.contains("instill") {
-            (
-                "Apply your 3-Emotion [[amulet_anoint|Amulet Anoint]] before locking: [[corrupted|Corrupted]] and [[sanctified|Sanctified]] Amulets can never be instilled.",
-                "https://www.poe2wiki.net/wiki/Liquid_Emotion",
-                &["amulet_anoint", "notable", "sanctification"],
-            )
-        } else if is_rune {
-            (
-                "Socket your final [[sockets_runes|Runes or Soul Cores]] before locking so no socket stays permanently empty or misaligned.",
-                "https://www.poe2wiki.net/wiki/Rune",
-                &["sockets_runes", "sanctification", "bloodmarked"],
-            )
-        } else {
-            (
-                "Finish this reversible step before using a Vaal Orb or [[sanctification|Omen of Sanctification]] to permanently lock the item.",
-                "https://www.poe2wiki.net/wiki/Omen_of_Sanctification",
-                &["sanctification", "corrupted", "quality", "sockets_runes"],
-            )
-        };
+    let (summary, wiki, kws): (&'static str, &'static str, &'static [&'static str]) = if low
+        .contains("quality")
+        || low.contains("catalyst")
+    {
+        (
+            "Reach **20%** [[quality|Quality]] before locking: [[sanctification|Omen of Sanctification]] and [[corrupted|Vaal Corruption]] permanently block Whetstones, Scraps, and Catalysts.",
+            "https://www.poe2wiki.net/wiki/Quality",
+            &["quality", "sanctification", "corrupted"],
+        )
+    } else if is_socket {
+        (
+            "Add max Artificer Sockets before locking: Artificer's Orbs cannot modify [[corrupted|Corrupted]] or [[sanctified|Sanctified]] items.",
+            "https://www.poe2wiki.net/wiki/Rune",
+            &["sockets_runes", "sanctification", "corrupted"],
+        )
+    } else if low.contains("anoint") || low.contains("instill") {
+        (
+            "Apply your 3-Emotion [[amulet_anoint|Amulet Anoint]] before locking: [[corrupted|Corrupted]] and [[sanctified|Sanctified]] Amulets can never be instilled.",
+            "https://www.poe2wiki.net/wiki/Liquid_Emotion",
+            &["amulet_anoint", "notable", "sanctification"],
+        )
+    } else if is_rune {
+        (
+            "Socket your final [[sockets_runes|Runes or Soul Cores]] before locking so no socket stays permanently empty or misaligned.",
+            "https://www.poe2wiki.net/wiki/Rune",
+            &["sockets_runes", "sanctification", "bloodmarked"],
+        )
+    } else {
+        (
+            "Finish this reversible step before using a Vaal Orb or [[sanctification|Omen of Sanctification]] to permanently lock the item.",
+            "https://www.poe2wiki.net/wiki/Omen_of_Sanctification",
+            &["sanctification", "corrupted", "quality", "sockets_runes"],
+        )
+    };
 
     let mut status_lines = Vec::new();
     if !detail.trim().is_empty() {
@@ -736,7 +746,8 @@ pub(crate) fn explain_pre_lock_item(label: &str, done: bool, detail: &str) -> Ri
             "⚒ Max sockets: **1** on 1H/helm/gloves/boots, **2** on 2H/body armour.".to_string(),
         );
     } else if is_rune {
-        status_lines.push("⚠ Check for [[bloodmarked|Bloodmarked]] skills before Runeforging.".to_string());
+        status_lines
+            .push("⚠ Check for [[bloodmarked|Bloodmarked]] skills before Runeforging.".to_string());
     }
 
     RichTooltip::new(title, "mechanic", summary)
@@ -778,37 +789,38 @@ pub(crate) fn explain_pool_entry(
     };
 
     let pk = pool_kind.to_ascii_lowercase();
-    let (pool_line, wiki, mut kws): (&'static str, &'static str, Vec<&'static str>) =
-        if pk.contains("blood") {
-            (
-                "⚒ Pool: PoE 2 1.0 [[bloodmarked|Bloodmarked suffix]] via Bloodvials at Varric's Reforging Bench (max 1 per item).",
-                "https://www.poe2wiki.net/wiki/Reforging_Bench",
-                vec!["bloodmarked", "mod_tier", "ilvl_breakpoints", "whittling"],
-            )
-        } else if pk.contains("desec") || pk.contains("abyss") {
-            (
-                "⚒ Pool: [[desecrated_mods|Desecrated]] Well of Souls unveil pool (max 1 per item; reroll once with [[abyssal_echoes]]).",
-                "https://www.poe2wiki.net/wiki/Desecrated_modifier",
-                vec![
-                    "desecrated_mods",
-                    "abyssal_echoes",
-                    "mod_tier",
-                    "ilvl_breakpoints",
-                ],
-            )
-        } else if pk.contains("essence") {
-            (
-                "⚒ Pool: Guaranteed by a matching Essence (pair Rare Essences with [[crystallisation]] to target Prefix or Suffix).",
-                "https://www.poe2wiki.net/wiki/Essence",
-                vec!["crystallisation", "mod_tier", "ilvl_breakpoints"],
-            )
-        } else {
-            (
-                "⚒ Pool: Standard legal mod pool at this base's [[item_level]] ([[ilvl_breakpoints]]).",
-                "https://www.poe2wiki.net/wiki/Modifier",
-                vec!["mod_tier", "ilvl_breakpoints", "whittling", "item_level"],
-            )
-        };
+    let (pool_line, wiki, mut kws): (&'static str, &'static str, Vec<&'static str>) = if pk
+        .contains("blood")
+    {
+        (
+            "⚒ Pool: PoE 2 1.0 [[bloodmarked|Bloodmarked suffix]] via Bloodvials at Varric's Reforging Bench (max 1 per item).",
+            "https://www.poe2wiki.net/wiki/Reforging_Bench",
+            vec!["bloodmarked", "mod_tier", "ilvl_breakpoints", "whittling"],
+        )
+    } else if pk.contains("desec") || pk.contains("abyss") {
+        (
+            "⚒ Pool: [[desecrated_mods|Desecrated]] Well of Souls unveil pool (max 1 per item; reroll once with [[abyssal_echoes]]).",
+            "https://www.poe2wiki.net/wiki/Desecrated_modifier",
+            vec![
+                "desecrated_mods",
+                "abyssal_echoes",
+                "mod_tier",
+                "ilvl_breakpoints",
+            ],
+        )
+    } else if pk.contains("essence") {
+        (
+            "⚒ Pool: Guaranteed by a matching Essence (pair Rare Essences with [[crystallisation]] to target Prefix or Suffix).",
+            "https://www.poe2wiki.net/wiki/Essence",
+            vec!["crystallisation", "mod_tier", "ilvl_breakpoints"],
+        )
+    } else {
+        (
+            "⚒ Pool: Standard legal mod pool at this base's [[item_level]] ([[ilvl_breakpoints]]).",
+            "https://www.poe2wiki.net/wiki/Modifier",
+            vec!["mod_tier", "ilvl_breakpoints", "whittling", "item_level"],
+        )
+    };
 
     let summary = if tier_rank == 1 && total_tiers > 0 {
         format!("Top bracket (**T1** of {total_tiers}) requiring **iLv {req_ilvl}+** on this base.")
@@ -939,7 +951,13 @@ pub(crate) fn explain_essence_guarantee(
         .section("On This Item", format!("{status_line}\n{mech_line}"))
         .note(footer_note)
         .wiki("https://www.poe2wiki.net/wiki/Essence")
-        .keywords(&["crystallisation", "rare_item", "magic_item", "prefix", "suffix"])
+        .keywords(&[
+            "crystallisation",
+            "rare_item",
+            "magic_item",
+            "prefix",
+            "suffix",
+        ])
 }
 
 pub(crate) fn explain_base_craft_hint(hint: &crate::types::BaseCraftHint) -> RichTooltip {
@@ -1321,7 +1339,8 @@ pub(crate) fn explain_next_craft_move(
         ));
     }
     let odds_source_line = if is_guaranteed {
-        "✓ Guaranteed by PoE 2 crafting rules ([[craft_weights_provenance|how odds work]]).".to_string()
+        "✓ Guaranteed by PoE 2 crafting rules ([[craft_weights_provenance|how odds work]])."
+            .to_string()
     } else if is_det {
         format!(
             "✓ Exact **{clean_hit}** odds from PoE 2 rules ([[craft_weights_provenance|how odds work]])."
@@ -1368,18 +1387,20 @@ pub(crate) fn explain_wallet_mode(
     let mode_low = mode.trim().to_ascii_lowercase();
     let val_low = valuation.trim().to_ascii_lowercase();
 
-    let (mode_title, mode_desc) =
-        if mode_low.contains("own") || mode_low.contains("stash") || mode_low.contains("ssf") {
-            (
-                "SSF Owned Only",
-                "⚒ Mode: **SSF Owned Only** (uses only currency stacks copied via Ctrl+C in stash).",
-            )
-        } else {
-            (
-                "Trade Liquid",
-                "⚒ Mode: **Trade Liquid** (prices orbs, Omens, Essences, and Bones at current market prices).",
-            )
-        };
+    let (mode_title, mode_desc) = if mode_low.contains("own")
+        || mode_low.contains("stash")
+        || mode_low.contains("ssf")
+    {
+        (
+            "SSF Owned Only",
+            "⚒ Mode: **SSF Owned Only** (uses only currency stacks copied via Ctrl+C in stash).",
+        )
+    } else {
+        (
+            "Trade Liquid",
+            "⚒ Mode: **Trade Liquid** (prices orbs, Omens, Essences, and Bones at current market prices).",
+        )
+    };
 
     let val_desc = if val_low.contains("sunk") || val_low.contains("free") {
         "◈ Valuation: **Owned = Free** (treats stash orbs as 0 Ex outlay to show all no-trade steps)."
@@ -1581,7 +1602,10 @@ pub(crate) fn explain_craft_recipe_step(
         "mechanic",
         summary,
     )
-    .badge(format!("{hit_txt} · {}", format_price_ex(step.cost_ex, rate)))
+    .badge(format!(
+        "{hit_txt} · {}",
+        format_price_ex(step.cost_ex, rate)
+    ))
     .section("Branches & Materials", branches)
     .keywords(&[
         "craft_mdp_plan",
@@ -1698,8 +1722,7 @@ pub(crate) fn explain_craft_vs_buy(
             .keywords(&["craft_vs_buy_trade", "mc_percentiles", "instant_buyout"])
         }
         crate::craft::CraftVsBuyVerdict::UnpricedCheckTrade2 {
-            expected_craft_ex,
-            ..
+            expected_craft_ex, ..
         } => {
             if expected_craft_ex.is_finite() && *expected_craft_ex > 0.0 {
                 let craft_str = format_price_ex(*expected_craft_ex, rate);

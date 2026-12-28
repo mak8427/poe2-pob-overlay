@@ -36,7 +36,10 @@ mod tests {
     fn file_lock_acquire_contention_and_drop_release() {
         let dir = test_temp_dir("flock");
         let target = dir.join("config.toml");
-        assert_eq!(FileLock::lock_path_for(&target), dir.join("config.toml.lock"));
+        assert_eq!(
+            FileLock::lock_path_for(&target),
+            dir.join("config.toml.lock")
+        );
 
         let lock1 = FileLock::acquire(&target).expect("acquire initial exclusive lock");
         #[cfg(unix)]
@@ -77,10 +80,17 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let fmode = std_fs::metadata(&private_path).unwrap().permissions().mode() & 0o777;
+            let fmode = std_fs::metadata(&private_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             let dmode = std_fs::metadata(&private_dir).unwrap().permissions().mode() & 0o777;
             assert_eq!(fmode, 0o600, "PRIVATE file must have 0600 permissions");
-            assert_eq!(dmode, 0o700, "PRIVATE parent dir must have 0700 permissions");
+            assert_eq!(
+                dmode, 0o700,
+                "PRIVATE parent dir must have 0700 permissions"
+            );
         }
 
         // 3. CACHE (fast non-fsync overwrite)
@@ -96,7 +106,10 @@ mod tests {
         let blocked_dir = dir.join("target_is_dir");
         std_fs::create_dir_all(&blocked_dir).unwrap();
         let err = atomic_write_file_with(&blocked_dir, b"nope", AtomicWriteOptions::DEFAULT);
-        assert!(err.is_err(), "atomic write onto an existing directory must fail");
+        assert!(
+            err.is_err(),
+            "atomic write onto an existing directory must fail"
+        );
         let stray_tmps: Vec<_> = std_fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -119,7 +132,10 @@ mod tests {
         assert_eq!(time::days_from_civil(2024, 3, 1), 19_783);
 
         // Out-of-range inputs rejected
-        assert_eq!(time::local_civil_to_utc_epoch(1969, 12, 31, 23, 59, 59), None);
+        assert_eq!(
+            time::local_civil_to_utc_epoch(1969, 12, 31, 23, 59, 59),
+            None
+        );
         assert_eq!(time::local_civil_to_utc_epoch(2025, 13, 1, 0, 0, 0), None);
         assert_eq!(time::local_civil_to_utc_epoch(2025, 6, 15, 24, 0, 0), None);
 

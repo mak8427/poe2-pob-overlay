@@ -110,8 +110,7 @@ impl AffixSlot {
             Self::Prefix
         } else if s.eq_ignore_ascii_case("suffix") {
             Self::Suffix
-        } else if s.eq_ignore_ascii_case("corrupted")
-            || s.eq_ignore_ascii_case("specialcorrupted")
+        } else if s.eq_ignore_ascii_case("corrupted") || s.eq_ignore_ascii_case("specialcorrupted")
         {
             Self::Corrupted
         } else {
@@ -581,7 +580,8 @@ impl CraftPool {
             id
         };
 
-        let mut tag_arena: Vec<u16> = Vec::with_capacity(export.bases.len() * 6 + export.mods.len() * 6);
+        let mut tag_arena: Vec<u16> =
+            Vec::with_capacity(export.bases.len() * 6 + export.mods.len() * 6);
         let mut base_tag_ranges: Vec<(u32, u16)> = Vec::with_capacity(export.bases.len());
         for b in &mut export.bases {
             let off = tag_arena.len() as u32;
@@ -613,8 +613,7 @@ impl CraftPool {
         let mut skel_buckets: HashMap<Box<str>, (u32, bool, Vec<u32>)> =
             HashMap::with_capacity(1200);
         let mut next_skel_id: u32 = 1;
-        let mut pool_buckets: [Vec<u32>; ModPoolKind::COUNT] =
-            std::array::from_fn(|_| Vec::new());
+        let mut pool_buckets: [Vec<u32>; ModPoolKind::COUNT] = std::array::from_fn(|_| Vec::new());
 
         for (idx, m) in export.mods.iter_mut().enumerate() {
             let idx_u32 = idx as u32;
@@ -694,7 +693,8 @@ impl CraftPool {
                     } else {
                         let sid = next_skel_id;
                         next_skel_id = next_skel_id.saturating_add(1);
-                        skel_buckets.insert(skel.into_boxed_str(), (sid, is_multiline, vec![idx_u32]));
+                        skel_buckets
+                            .insert(skel.into_boxed_str(), (sid, is_multiline, vec![idx_u32]));
                         sid
                     };
                     stat_skels_arena.push(skel_id);
@@ -773,7 +773,8 @@ impl CraftPool {
                 .cmp(&export.mods[b as usize].id)
                 .then_with(|| b.cmp(&a))
         });
-        mod_by_id_sorted.dedup_by(|a, b| export.mods[*a as usize].id == export.mods[*b as usize].id);
+        mod_by_id_sorted
+            .dedup_by(|a, b| export.mods[*a as usize].id == export.mods[*b as usize].id);
         mod_by_id_sorted.shrink_to_fit();
 
         // 7. Flatten group / affix / skeleton CSR secondary indexes.
@@ -1088,7 +1089,11 @@ impl CraftPool {
         let bucket = self.mods_by_stat_skeleton.get(skel)?;
         let s = bucket.off as usize;
         let e = s + bucket.len as usize;
-        Some((bucket.skel_id, &self.skel_idx_csr[s..e], bucket.has_multiline))
+        Some((
+            bucket.skel_id,
+            &self.skel_idx_csr[s..e],
+            bucket.has_multiline,
+        ))
     }
 
     #[inline]
@@ -1827,9 +1832,9 @@ pub fn normalize_stat_skeleton(line: &str) -> String {
                     && trimmed[i + 2..].find(')').is_some_and(|rel| {
                         let inner = trimmed[i + 2..i + 2 + rel].trim();
                         !inner.is_empty()
-                            && inner
-                                .bytes()
-                                .all(|c| c.is_ascii_digit() || matches!(c, b'-' | b'.' | b'+' | b' '))
+                            && inner.bytes().all(|c| {
+                                c.is_ascii_digit() || matches!(c, b'-' | b'.' | b'+' | b' ')
+                            })
                             && inner.bytes().any(|c| c.is_ascii_digit())
                     })));
         if is_leading_neg_num {
@@ -1927,10 +1932,7 @@ impl EssenceResolver {
         Self::essence_slot_key_with_pool(base, None)
     }
 
-    pub fn essence_slot_key_with_pool(
-        base: &CraftBase,
-        pool: Option<&CraftPool>,
-    ) -> &'static str {
+    pub fn essence_slot_key_with_pool(base: &CraftBase, pool: Option<&CraftPool>) -> &'static str {
         let has_tag = |tag: &str| -> bool {
             pool.map_or_else(|| base.has_tag(tag), |p| p.base_has_tag(base, tag))
         };
@@ -2057,10 +2059,7 @@ impl EssenceResolver {
     }
 
     /// Resolves what applying `essence` to `base` produces in PoE 2 1.0.
-    pub fn resolve(
-        essence: &CraftEssence,
-        base: &CraftBase,
-    ) -> Option<ResolvedEssenceOutcome> {
+    pub fn resolve(essence: &CraftEssence, base: &CraftBase) -> Option<ResolvedEssenceOutcome> {
         Self::resolve_inner(essence, base, None)
     }
 
@@ -2081,7 +2080,9 @@ impl EssenceResolver {
     ) -> Option<ResolvedEssenceOutcome> {
         // Special trap 1: `Essence of the Abyss` has empty `mods = {}` in Data/Essence.lua
         // because it applies Mark of the Abyssal Lord instead of a direct stat mod.
-        if essence.id.eq_ignore_ascii_case("Metadata/Items/Currency/CurrencyCorruptedEssenceAbyss")
+        if essence
+            .id
+            .eq_ignore_ascii_case("Metadata/Items/Currency/CurrencyCorruptedEssenceAbyss")
             || essence.name.eq_ignore_ascii_case("Essence of the Abyss")
         {
             // Applies to Rare equipment (non-jewel, non-flask, non-charm).
@@ -2105,7 +2106,9 @@ impl EssenceResolver {
         // In-game it grants `IncreasedLife7` (`+(100-119) to maximum Life`, matching Amulet/Gloves/Boots).
         if slot_key == "Ring"
             && (essence.id == "Metadata/Items/Currency/CurrencyGreaterEssenceLife"
-                || essence.name.eq_ignore_ascii_case("Greater Essence of the Body"))
+                || essence
+                    .name
+                    .eq_ignore_ascii_case("Greater Essence of the Body"))
         {
             return Some(ResolvedEssenceOutcome::GuaranteedMod(
                 "IncreasedLife7".to_string(),
@@ -2272,7 +2275,11 @@ fn resolve_defence_essence_mod_id_with_pool(
     let (has_str, has_dex, has_int) = if tag_str || tag_dex || tag_int {
         (tag_str, tag_dex, tag_int)
     } else {
-        (base.armour > 0.0, base.evasion > 0.0, base.energy_shield > 0.0)
+        (
+            base.armour > 0.0,
+            base.evasion > 0.0,
+            base.energy_shield > 0.0,
+        )
     };
 
     match (has_str, has_dex, has_int, mod_tier_num) {
@@ -2504,7 +2511,9 @@ mod tests {
         };
         assert_eq!(
             EssenceResolver::resolve(&greater_body, &ring),
-            Some(ResolvedEssenceOutcome::GuaranteedMod("IncreasedLife7".into()))
+            Some(ResolvedEssenceOutcome::GuaranteedMod(
+                "IncreasedLife7".into()
+            ))
         );
 
         let abyss = CraftEssence {
@@ -2552,13 +2561,31 @@ mod tests {
         let pool = CraftPool::from_export(export);
 
         assert_eq!(pool.normalize_base_name("Armoured Vest"), "Adorned Coat");
-        assert_eq!(pool.find_base("Armoured Vest").unwrap().name, "Adorned Coat");
-        assert_eq!(pool.max_affix_caps("Dusk Ring", "Ring", "Rare", &[]), (4, 2));
-        assert_eq!(pool.max_affix_caps("Gloam Ring", "Ring", "Rare", &[]), (2, 4));
+        assert_eq!(
+            pool.find_base("Armoured Vest").unwrap().name,
+            "Adorned Coat"
+        );
+        assert_eq!(
+            pool.max_affix_caps("Dusk Ring", "Ring", "Rare", &[]),
+            (4, 2)
+        );
+        assert_eq!(
+            pool.max_affix_caps("Gloam Ring", "Ring", "Rare", &[]),
+            (2, 4)
+        );
         // Non-3/3 Magic caps apply ±N base deltas to (1, 1) clamped to 0..=2!
-        assert_eq!(pool.max_affix_caps("Dusk Ring", "Ring", "Magic", &[]), (2, 0));
-        assert_eq!(pool.max_affix_caps("Gloam Ring", "Ring", "Magic", &[]), (0, 2));
-        assert_eq!(pool.max_affix_caps("Absent Amulet", "Amulet", "Magic", &[]), (0, 0));
+        assert_eq!(
+            pool.max_affix_caps("Dusk Ring", "Ring", "Magic", &[]),
+            (2, 0)
+        );
+        assert_eq!(
+            pool.max_affix_caps("Gloam Ring", "Ring", "Magic", &[]),
+            (0, 2)
+        );
+        assert_eq!(
+            pool.max_affix_caps("Absent Amulet", "Amulet", "Magic", &[]),
+            (0, 0)
+        );
         // Corrupted Dusk Ring with replaced implicit (no Modifier allowed) stays (3, 3) / (1, 1).
         assert_eq!(
             pool.max_affix_caps_detailed(
@@ -2624,7 +2651,8 @@ mod tests {
             &[1, 0],
             ModPoolKind::Bloodmarked,
         );
-        spend_id.stats = vec!["Spend an Endurance Charge if able when you Slam to Trigger Crater".into()];
+        spend_id.stats =
+            vec!["Spend an Endurance Charge if able when you Slam to Trigger Crater".into()];
         assert!(spend_id.grants_skill());
 
         let mut sand_disks = sample_mod(
@@ -2651,12 +2679,30 @@ mod tests {
 
     #[test]
     fn mod_pool_kind_new_variants_and_special_corrupted_slot() {
-        assert_eq!(AffixSlot::from_lua_str("SpecialCorrupted"), AffixSlot::Corrupted);
-        assert_eq!(serde_json::from_str::<ModPoolKind>("\"flask\"").unwrap(), ModPoolKind::Flask);
-        assert_eq!(serde_json::from_str::<ModPoolKind>("\"charm\"").unwrap(), ModPoolKind::Charm);
-        assert_eq!(serde_json::from_str::<ModPoolKind>("\"assassincoin\"").unwrap(), ModPoolKind::AssassinCoin);
-        assert_eq!(serde_json::from_str::<ModPoolKind>("\"assassin_coin\"").unwrap(), ModPoolKind::AssassinCoin);
-        assert_eq!(serde_json::from_str::<ModPoolKind>("\"future_pool_xyz\"").unwrap(), ModPoolKind::Unknown);
+        assert_eq!(
+            AffixSlot::from_lua_str("SpecialCorrupted"),
+            AffixSlot::Corrupted
+        );
+        assert_eq!(
+            serde_json::from_str::<ModPoolKind>("\"flask\"").unwrap(),
+            ModPoolKind::Flask
+        );
+        assert_eq!(
+            serde_json::from_str::<ModPoolKind>("\"charm\"").unwrap(),
+            ModPoolKind::Charm
+        );
+        assert_eq!(
+            serde_json::from_str::<ModPoolKind>("\"assassincoin\"").unwrap(),
+            ModPoolKind::AssassinCoin
+        );
+        assert_eq!(
+            serde_json::from_str::<ModPoolKind>("\"assassin_coin\"").unwrap(),
+            ModPoolKind::AssassinCoin
+        );
+        assert_eq!(
+            serde_json::from_str::<ModPoolKind>("\"future_pool_xyz\"").unwrap(),
+            ModPoolKind::Unknown
+        );
     }
 
     #[test]
@@ -2665,23 +2711,48 @@ mod tests {
         let vile_robe = CraftBase {
             name: "Vile Robe".into(),
             item_type: "Body Armour".into(),
-            tags: vec!["armour".into(), "body_armour".into(), "int_armour".into(), "default".into()],
+            tags: vec![
+                "armour".into(),
+                "body_armour".into(),
+                "int_armour".into(),
+                "default".into(),
+            ],
             energy_shield: 180.0,
             ..Default::default()
         };
         let runeforged_dex = CraftBase {
             name: "Runeforged Exquisite Vest".into(),
             item_type: "Body Armour".into(),
-            tags: vec!["armour".into(), "body_armour".into(), "dex_armour".into(), "default".into()],
+            tags: vec![
+                "armour".into(),
+                "body_armour".into(),
+                "dex_armour".into(),
+                "default".into(),
+            ],
             evasion: 187.0,
             energy_shield: 58.0,
             ..Default::default()
         };
         export.bases.push(vile_robe.clone());
         export.bases.push(runeforged_dex.clone());
-        export.mods.push(sample_mod("Strength6", &["str_armour", "ring", "default"], &[1, 1, 0], ModPoolKind::Item));
-        export.mods.push(sample_mod("Dexterity6", &["dex_armour", "ring", "default"], &[1, 1, 0], ModPoolKind::Item));
-        export.mods.push(sample_mod("Intelligence6", &["int_armour", "ring", "default"], &[1, 1, 0], ModPoolKind::Item));
+        export.mods.push(sample_mod(
+            "Strength6",
+            &["str_armour", "ring", "default"],
+            &[1, 1, 0],
+            ModPoolKind::Item,
+        ));
+        export.mods.push(sample_mod(
+            "Dexterity6",
+            &["dex_armour", "ring", "default"],
+            &[1, 1, 0],
+            ModPoolKind::Item,
+        ));
+        export.mods.push(sample_mod(
+            "Intelligence6",
+            &["int_armour", "ring", "default"],
+            &[1, 1, 0],
+            ModPoolKind::Item,
+        ));
         let pool = CraftPool::from_export(export);
 
         let greater_inf = CraftEssence {
@@ -2693,11 +2764,15 @@ mod tests {
         };
         assert_eq!(
             EssenceResolver::resolve_with_pool(&greater_inf, &vile_robe, &pool),
-            Some(ResolvedEssenceOutcome::GuaranteedMod("Intelligence6".into()))
+            Some(ResolvedEssenceOutcome::GuaranteedMod(
+                "Intelligence6".into()
+            ))
         );
         assert_eq!(
             EssenceResolver::resolve(&greater_inf, &vile_robe),
-            Some(ResolvedEssenceOutcome::GuaranteedMod("Intelligence6".into()))
+            Some(ResolvedEssenceOutcome::GuaranteedMod(
+                "Intelligence6".into()
+            ))
         );
 
         let greater_enh = CraftEssence {
@@ -2734,18 +2809,45 @@ mod tests {
             ..Default::default()
         });
         // Same group name in ModItem (iLv 40, 80) and ModVeiled (iLv 65): ModItem must keep T1=80, T2=40!
-        let mut m_item_lo = sample_mod("ItemLife1", &["body_armour", "default"], &[1, 0], ModPoolKind::Item);
+        let mut m_item_lo = sample_mod(
+            "ItemLife1",
+            &["body_armour", "default"],
+            &[1, 0],
+            ModPoolKind::Item,
+        );
         m_item_lo.group = "SharedLife".into();
         m_item_lo.level = 40;
-        let mut m_item_hi = sample_mod("ItemLife2", &["body_armour", "default"], &[1, 0], ModPoolKind::Item);
+        let mut m_item_hi = sample_mod(
+            "ItemLife2",
+            &["body_armour", "default"],
+            &[1, 0],
+            ModPoolKind::Item,
+        );
         m_item_hi.group = "SharedLife".into();
         m_item_hi.level = 80;
-        let mut m_veiled = sample_mod("VeiledLife", &["body_armour", "default"], &[1, 0], ModPoolKind::Veiled);
+        let mut m_veiled = sample_mod(
+            "VeiledLife",
+            &["body_armour", "default"],
+            &[1, 0],
+            ModPoolKind::Veiled,
+        );
         m_veiled.group = "SharedLife".into();
         m_veiled.level = 65;
-        let kulemak = sample_mod("UniqueKulemakChaos1", &["kulemak_abyss_special_prefix", "default"], &[1, 0], ModPoolKind::Veiled);
-        let watcher = sample_mod("UniqueWatcherVeiledAoe", &["watcher_abyss_suffix", "default"], &[1, 0], ModPoolKind::Veiled);
-        export.mods.extend([m_item_lo, m_item_hi, m_veiled, kulemak, watcher]);
+        let kulemak = sample_mod(
+            "UniqueKulemakChaos1",
+            &["kulemak_abyss_special_prefix", "default"],
+            &[1, 0],
+            ModPoolKind::Veiled,
+        );
+        let watcher = sample_mod(
+            "UniqueWatcherVeiledAoe",
+            &["watcher_abyss_suffix", "default"],
+            &[1, 0],
+            ModPoolKind::Veiled,
+        );
+        export
+            .mods
+            .extend([m_item_lo, m_item_hi, m_veiled, kulemak, watcher]);
 
         let pool = CraftPool::from_export(export);
         assert_eq!(pool.find_base("Ascetic Garb").unwrap().req_level, 68);
@@ -2760,7 +2862,10 @@ mod tests {
         );
         let item_lo = elig.iter().find(|e| e.mod_entry.id == "ItemLife1").unwrap();
         let item_hi = elig.iter().find(|e| e.mod_entry.id == "ItemLife2").unwrap();
-        let veiled = elig.iter().find(|e| e.mod_entry.id == "VeiledLife").unwrap();
+        let veiled = elig
+            .iter()
+            .find(|e| e.mod_entry.id == "VeiledLife")
+            .unwrap();
         assert_eq!((item_hi.tier_rank, item_hi.total_tiers_for_base), (1, 2));
         assert_eq!((item_lo.tier_rank, item_lo.total_tiers_for_base), (2, 2));
         assert_eq!((veiled.tier_rank, veiled.total_tiers_for_base), (1, 1));
@@ -2820,9 +2925,18 @@ mod tests {
         );
 
         // R02-08: Leading Superior / Exceptional / Socketed stripped in find_base
-        assert_eq!(pool.find_base("Superior Adorned Coat").unwrap().name, "Adorned Coat");
-        assert_eq!(pool.find_base("Exceptional Armoured Vest").unwrap().name, "Adorned Coat");
-        assert_eq!(pool.find_base("Socketed Fists of Stone").unwrap().name, "Fists of Stone");
+        assert_eq!(
+            pool.find_base("Superior Adorned Coat").unwrap().name,
+            "Adorned Coat"
+        );
+        assert_eq!(
+            pool.find_base("Exceptional Armoured Vest").unwrap().name,
+            "Adorned Coat"
+        );
+        assert_eq!(
+            pool.find_base("Socketed Fists of Stone").unwrap().name,
+            "Fists of Stone"
+        );
 
         // R02-10: Right-to-left " of " split & span for "Fists of Stone" and renamed bases
         let magic_fists = "Bully's Fists of Stone of the Lizard";

@@ -76,9 +76,14 @@ Item Level: 81
 +65 to maximum Life
 +35% to Fire Resistance
 +30% to Cold Resistance";
-    let p_plain =
-        evaluate_v3_from_clipboard(ring_plain, "accessory.ring", "Rare", "Test Band", "Gold Ring")
-            .expect("plain ring");
+    let p_plain = evaluate_v3_from_clipboard(
+        ring_plain,
+        "accessory.ring",
+        "Rare",
+        "Test Band",
+        "Gold Ring",
+    )
+    .expect("plain ring");
     let p_cat =
         evaluate_v3_from_clipboard(ring_cat, "accessory.ring", "Rare", "Test Band", "Gold Ring")
             .expect("catalyst ring");
@@ -220,7 +225,10 @@ Bonded: +20% to Cold Resistance
 
     // R06-13: Wrapped multi-line `(reminder ...)` discarded, complete `Bonded:` + `(rune)` kept separate.
     assert!(
-        !ext_alt.pure_exp_mods.iter().any(|m| m.contains("Heavy Stun")),
+        !ext_alt
+            .pure_exp_mods
+            .iter()
+            .any(|m| m.contains("Heavy Stun")),
         "multi-line reminder leaked into mods: {:?}",
         ext_alt.pure_exp_mods
     );
@@ -286,8 +294,9 @@ Item Level: 82
 30% increased Movement Speed
 +92 to maximum Life
 +42% to Fire Resistance";
-    let raw = extract_v3_from_clipboard(clip, "armour.boots", "Rare", "Dusk Stride", "Silk Slippers")
-        .expect("boots extract");
+    let raw =
+        extract_v3_from_clipboard(clip, "armour.boots", "Rare", "Dusk Stride", "Silk Slippers")
+            .expect("boots extract");
     let full = evaluate_v3_raw_mode(&raw, V3EvalMode::Full).unwrap();
     let point = evaluate_v3_raw_mode(&raw, V3EvalMode::PointOnly).unwrap();
     let raw_pt = evaluate_v3_raw_mode(&raw, V3EvalMode::RawPointOnly).unwrap();
@@ -350,9 +359,14 @@ Item Level: 81
 24% increased Cast Speed
 +140 to maximum Mana";
 
-    let raw_c =
-        extract_v3_from_clipboard(with_colon, "weapon.wand", "Rare", "Storm Rod", "Attuned Wand")
-            .expect("with colon");
+    let raw_c = extract_v3_from_clipboard(
+        with_colon,
+        "weapon.wand",
+        "Rare",
+        "Storm Rod",
+        "Attuned Wand",
+    )
+    .expect("with colon");
     let raw_nc = extract_v3_from_clipboard(
         without_colon,
         "weapon.wand",
@@ -466,9 +480,7 @@ Gain 22% of Damage as Extra Lightning Damage
             let raw_pt = evaluate_v3_raw_mode(&raw, V3EvalMode::RawPointOnly).expect("raw_pt");
             let nat = evaluate_v3_raw_mode(&raw, V3EvalMode::NatOnly).expect("nat");
             assert!(
-                full.q50_ln.is_finite()
-                    && full.q25_ln <= full.q50_ln
-                    && full.q50_ln <= full.q75_ln
+                full.q50_ln.is_finite() && full.q25_ln <= full.q50_ln && full.q50_ln <= full.q75_ln
             );
             assert_eq!(raw_pt.q50_ln.to_bits(), full.q50_ln.to_bits());
             assert_eq!(nat.nat_q50_ln.to_bits(), full.nat_q50_ln.to_bits());

@@ -609,11 +609,8 @@ pub(crate) fn spawn_game_watcher<F>(
                     }
                 } else {
                     absent_polls = absent_polls.saturating_add(1);
-                    let wait = next_absent_poll_interval(
-                        follow_game,
-                        state.ever_seen_game,
-                        absent_polls,
-                    );
+                    let wait =
+                        next_absent_poll_interval(follow_game, state.ever_seen_game, absent_polls);
                     if shutdown.wait_timeout(wait) {
                         return;
                     }
@@ -643,9 +640,7 @@ mod tests {
         assert!(cmdline_is_poe2(
             b"/usr/bin/wine64\0/home/user/Games/Path of Exile 2/PathOfExile.exe\0"
         ));
-        assert!(cmdline_is_poe2(
-            b"Z:\\games\\PathOfExile_x64Steam.exe\0"
-        ));
+        assert!(cmdline_is_poe2(b"Z:\\games\\PathOfExile_x64Steam.exe\0"));
         assert!(cmdline_is_poe2(b"Z:\\games\\PathOfExile_KG.exe\0"));
         assert!(cmdline_is_poe2(b"Z:\\games\\PathOfExile_x64_KG.exe\0"));
         // Steam reaper during launch before the game .exe spawns (including via poe2-pob-launch %command%)
@@ -674,13 +669,31 @@ mod tests {
 
     #[test]
     fn absent_poll_backoff_ramps_2s_5s_10s_only_when_idle_absent() {
-        assert_eq!(next_absent_poll_interval(false, false, 1), Duration::from_secs(2));
-        assert_eq!(next_absent_poll_interval(false, false, 2), Duration::from_secs(5));
-        assert_eq!(next_absent_poll_interval(false, false, 3), Duration::from_secs(10));
-        assert_eq!(next_absent_poll_interval(false, false, 99), Duration::from_secs(10));
+        assert_eq!(
+            next_absent_poll_interval(false, false, 1),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            next_absent_poll_interval(false, false, 2),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            next_absent_poll_interval(false, false, 3),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            next_absent_poll_interval(false, false, 99),
+            Duration::from_secs(10)
+        );
         // Active close debounce & --follow-game grace stay at 2s
-        assert_eq!(next_absent_poll_interval(false, true, 5), Duration::from_secs(2));
-        assert_eq!(next_absent_poll_interval(true, false, 5), Duration::from_secs(2));
+        assert_eq!(
+            next_absent_poll_interval(false, true, 5),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            next_absent_poll_interval(true, false, 5),
+            Duration::from_secs(2)
+        );
     }
 
     #[test]
@@ -694,9 +707,7 @@ mod tests {
         assert!(!cmdline_is_poe2(
             b"/usr/bin/luajit\0/home/user/.local/share/poe2-pob-overlay/lua/pob_bridge.lua\0"
         ));
-        assert!(!cmdline_is_poe2(
-            b"luajit\0pob_bridge.lua\0"
-        ));
+        assert!(!cmdline_is_poe2(b"luajit\0pob_bridge.lua\0"));
         assert!(!cmdline_is_poe2(
             b"/usr/lib/firefox/firefox\0https://www.pathofexile.com/trade2\0"
         ));

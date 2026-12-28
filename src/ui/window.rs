@@ -161,7 +161,8 @@ pub(super) fn resolve_active_monitor(
     {
         chosen = display.monitor_at_surface(&surf);
     }
-    if chosen.is_none() && monitors.n_items() > 0
+    if chosen.is_none()
+        && monitors.n_items() > 0
         && let Some(obj) = monitors.item(0)
         && let Ok(mon) = obj.downcast::<gdk::Monitor>()
     {
@@ -194,7 +195,11 @@ pub(crate) fn css_cache_key(cfg: &UiConfig, eff_scale: f64) -> (String, u32, i32
     } else {
         0.94
     };
-    let sc = if eff_scale.is_finite() { eff_scale } else { 1.0 };
+    let sc = if eff_scale.is_finite() {
+        eff_scale
+    } else {
+        1.0
+    };
     (
         cfg.theme.trim().to_ascii_lowercase(),
         (op * 100.0).round() as u32,
@@ -225,7 +230,13 @@ pub(super) fn apply_window_layout(
     } else {
         0
     };
-    let est_h = estimate_layout_height(win.height(), measured_card_h, eff_scale, mon, craft_expanded);
+    let est_h = estimate_layout_height(
+        win.height(),
+        measured_card_h,
+        eff_scale,
+        mon,
+        craft_expanded,
+    );
     let (resolved_x, resolved_y) = resolved_window_top_left(cfg, target_w, est_h, mon);
     hud_origin.set((resolved_x, resolved_y));
 
@@ -611,9 +622,8 @@ impl OverlayUi {
             let want_poe2 = is_poe2_theme(&st.ui_cfg);
             let is_t3 = is_t3_theme(&st.ui_cfg);
             let corner_theme_changed = want_poe2 != st.corner_is_poe2;
-            let layout_scale_changed = mon != st.mon_metrics
-                || (eff - st.eff_scale).abs() >= 0.01
-                || corner_theme_changed;
+            let layout_scale_changed =
+                mon != st.mon_metrics || (eff - st.eff_scale).abs() >= 0.01 || corner_theme_changed;
             let new_base_key = base_css_cache_key(&st.ui_cfg);
             let base_changed = new_base_key != st.base_css_key;
             if base_changed {
@@ -778,9 +788,8 @@ impl OverlayUi {
                 id.remove();
             }
             let ui_r = self.clone();
-            let id = glib::timeout_add_local_once(
-                std::time::Duration::from_millis(150),
-                move || {
+            let id =
+                glib::timeout_add_local_once(std::time::Duration::from_millis(150), move || {
                     let (visible, maps_open, has_res) = {
                         let Ok(mut st2) = ui_r.state.try_borrow_mut() else {
                             return;
@@ -799,8 +808,7 @@ impl OverlayUi {
                             ui_r.render_selected();
                         }
                     }
-                },
-            );
+                });
             st.scale_rerender_timer = Some(id);
             (rounded, need_idle)
         };
@@ -926,12 +934,11 @@ impl OverlayUi {
                     Action::None
                 }
             } else if st.hidden_by_focus_loss && st.current_result.is_some() {
-                let back_on_owner = st
-                    .owner_focus
-                    .as_ref()
-                    .is_some_and(|owner| snap.window.as_ref().is_some_and(|cur| {
+                let back_on_owner = st.owner_focus.as_ref().is_some_and(|owner| {
+                    snap.window.as_ref().is_some_and(|cur| {
                         !cur.is_self_overlay() && FocusContext::matches_owner(owner, Some(cur))
-                    }));
+                    })
+                });
                 if back_on_owner {
                     st.hidden_by_focus_loss = false;
                     Action::Restore {
@@ -948,9 +955,8 @@ impl OverlayUi {
             Action::None => {}
             Action::DeferSameWorkspaceNone => {
                 let ui_c = self.clone();
-                let id = glib::timeout_add_local_once(
-                    std::time::Duration::from_millis(55),
-                    move || {
+                let id =
+                    glib::timeout_add_local_once(std::time::Duration::from_millis(55), move || {
                         let to_hide = {
                             let Ok(mut st) = ui_c.state.try_borrow_mut() else {
                                 return;
@@ -985,8 +991,7 @@ impl OverlayUi {
                             win.set_visible(false);
                             crate::platform::trim_process_heap();
                         }
-                    },
-                );
+                    });
                 if let Ok(mut st) = self.state.try_borrow_mut() {
                     st.focus_hide_timer = Some(id);
                 } else {
@@ -1008,10 +1013,7 @@ impl OverlayUi {
                     .try_borrow()
                     .map(|st| {
                         let has_cur = st.current_result.is_some();
-                        let price_only = st
-                            .current_result
-                            .as_ref()
-                            .is_some_and(|r| r.price_only);
+                        let price_only = st.current_result.as_ref().is_some_and(|r| r.price_only);
                         let need_full =
                             has_cur && (!st.chrome_rendered || !st.title_row.is_visible());
                         let panel_idx = if price_only {
@@ -1019,8 +1021,7 @@ impl OverlayUi {
                         } else {
                             tab_index(st.active_tab)
                         };
-                        let need_body =
-                            has_cur && !need_full && st.tab_panels[panel_idx].is_none();
+                        let need_body = has_cur && !need_full && st.tab_panels[panel_idx].is_none();
                         let on_craft = has_cur
                             && !price_only
                             && st.active_tab == ActiveTab::Craft
@@ -1162,8 +1163,7 @@ impl OverlayUi {
                 return;
             }
             st.compact = !st.compact;
-            st.compact_btn
-                .set_label(if st.compact { "⊞" } else { "⊟" });
+            st.compact_btn.set_label(if st.compact { "⊞" } else { "⊟" });
             let maps_open = st.maps_state.borrow().open;
             let collapsed = if st.compact || maps_open {
                 Self::collapse_all_drawers_in_state(&mut st)
@@ -1201,9 +1201,8 @@ impl OverlayUi {
         }
         let ms = st.auto_hide_ms;
         let ui_c = self.clone();
-        let id = glib::timeout_add_local_once(
-            std::time::Duration::from_millis(ms as u64),
-            move || {
+        let id =
+            glib::timeout_add_local_once(std::time::Duration::from_millis(ms as u64), move || {
                 let to_hide = {
                     let Ok(mut st2) = ui_c.state.try_borrow_mut() else {
                         return;
@@ -1236,8 +1235,7 @@ impl OverlayUi {
                     win.set_visible(false);
                     crate::platform::trim_process_heap();
                 }
-            },
-        );
+            });
         st.hide_timer = Some(id);
     }
 }

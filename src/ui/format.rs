@@ -10,14 +10,16 @@ use crate::ui::tooltip::TooltipManager;
 use crate::ui::tooltip_content::{explain_section_header, explain_table_column};
 use gtk4::pango::EllipsizeMode;
 use gtk4::prelude::*;
-use gtk4::{Align, Box as GtkBox, Label, Orientation, PolicyType, ScrolledWindow, SizeGroup, SizeGroupMode};
+use gtk4::{
+    Align, Box as GtkBox, Label, Orientation, PolicyType, ScrolledWindow, SizeGroup, SizeGroupMode,
+};
 pub(crate) use poe2_core::fmt::{
     format_age_hours, format_price_alt, format_price_ex, format_price_range, format_wait_hours,
     has_price_spread, is_offline_estimate, is_rate_limited_price,
 };
-pub(crate) use poe2_price::is_sell_callout_threshold;
 #[cfg(test)]
 pub(crate) use poe2_price::format_sell_threshold_hint;
+pub(crate) use poe2_price::is_sell_callout_threshold;
 
 /// Body area of every deep tab scrolls inside this height so the HUD never
 /// reaches the skill bar / mana globe.
@@ -350,8 +352,8 @@ pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyRepor
 
     if offline {
         let huge_spread = iqr_ratio.is_some_and(|r| r >= 3.0);
-        let low_conf = p.confidence == PriceConfidence::Low
-            || (p.confidence_pct > 0 && p.confidence_pct < 45);
+        let low_conf =
+            p.confidence == PriceConfidence::Low || (p.confidence_pct > 0 && p.confidence_pct < 45);
         let (level, badge_label) = if huge_spread || low_conf {
             (PriceCertainty::Weak, "Uncertain · Offline")
         } else {
@@ -478,7 +480,10 @@ pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyRepor
     let afk_share = if accepted.is_empty() {
         None
     } else {
-        let afk_cnt = accepted.iter().filter(|c| !c.is_instant && c.is_afk).count();
+        let afk_cnt = accepted
+            .iter()
+            .filter(|c| !c.is_instant && c.is_afk)
+            .count();
         Some((afk_cnt as f64 / accepted.len() as f64).clamp(0.0, 1.0))
     };
 
@@ -668,10 +673,42 @@ pub(crate) fn key_changes(d: &StatDeltas) -> Vec<(String, String, &'static str)>
     let mut v: Vec<(i32, String, String, &'static str)> = Vec::new();
 
     for (lbl, ov, nv, dv, ele, old_max, new_max) in [
-        ("Fire Res", d.old_fire_res, d.new_fire_res, d.fire_res, true, d.fire_res_max_old, d.fire_res_max_new),
-        ("Cold Res", d.old_cold_res, d.new_cold_res, d.cold_res, true, d.cold_res_max_old, d.cold_res_max_new),
-        ("Light Res", d.old_light_res, d.new_light_res, d.light_res, true, d.light_res_max_old, d.light_res_max_new),
-        ("Chaos Res", d.old_chaos_res, d.new_chaos_res, d.chaos_res, false, d.chaos_res_max_old, d.chaos_res_max_new),
+        (
+            "Fire Res",
+            d.old_fire_res,
+            d.new_fire_res,
+            d.fire_res,
+            true,
+            d.fire_res_max_old,
+            d.fire_res_max_new,
+        ),
+        (
+            "Cold Res",
+            d.old_cold_res,
+            d.new_cold_res,
+            d.cold_res,
+            true,
+            d.cold_res_max_old,
+            d.cold_res_max_new,
+        ),
+        (
+            "Light Res",
+            d.old_light_res,
+            d.new_light_res,
+            d.light_res,
+            true,
+            d.light_res_max_old,
+            d.light_res_max_new,
+        ),
+        (
+            "Chaos Res",
+            d.old_chaos_res,
+            d.new_chaos_res,
+            d.chaos_res,
+            false,
+            d.chaos_res_max_old,
+            d.chaos_res_max_new,
+        ),
     ] {
         let dv = clean_zero(dv, 0.5);
         if dv != 0.0 {
@@ -702,13 +739,23 @@ pub(crate) fn key_changes(d: &StatDeltas) -> Vec<(String, String, &'static str)>
         ));
     }
     if d.move_speed_pct.is_finite() && d.move_speed_pct.abs() >= 0.5 {
-        v.push((90, "Move Speed".into(), fmt_diff(d.move_speed_pct, "%", None), tone(d.move_speed_pct)));
+        v.push((
+            90,
+            "Move Speed".into(),
+            fmt_diff(d.move_speed_pct, "%", None),
+            tone(d.move_speed_pct),
+        ));
     }
     if d.life.is_finite() && d.life.abs() >= 1.0 {
         v.push((85, "Life".into(), fmt_diff(d.life, "", None), tone(d.life)));
     }
     if d.es.is_finite() && d.es.abs() >= 1.0 {
-        v.push((84, "Energy Shield".into(), fmt_diff(d.es, "", None), tone(d.es)));
+        v.push((
+            84,
+            "Energy Shield".into(),
+            fmt_diff(d.es, "", None),
+            tone(d.es),
+        ));
     }
     let hit_d = clean_zero(d.new_hit_chance - d.old_hit_chance, 0.5);
     if hit_d != 0.0 {
@@ -731,24 +778,54 @@ pub(crate) fn key_changes(d: &StatDeltas) -> Vec<(String, String, &'static str)>
     }
     let spd_d = d.new_speed - d.old_speed;
     if spd_d.is_finite() && spd_d.abs() >= 0.02 {
-        v.push((70, "Atk/Cast Rate".into(), fmt_signed(spd_d, 2, 0.005, "/s"), tone(spd_d)));
+        v.push((
+            70,
+            "Atk/Cast Rate".into(),
+            fmt_signed(spd_d, 2, 0.005, "/s"),
+            tone(spd_d),
+        ));
     }
     if d.block.is_finite() && d.block.abs() >= 0.5 {
-        v.push((66, "Block".into(), fmt_diff(d.block, "%", None), tone(d.block)));
+        v.push((
+            66,
+            "Block".into(),
+            fmt_diff(d.block, "%", None),
+            tone(d.block),
+        ));
     }
     if d.armour.is_finite() && d.armour.abs() >= 1.0 {
-        v.push((62, "Armour".into(), fmt_diff(d.armour, "", None), tone(d.armour)));
+        v.push((
+            62,
+            "Armour".into(),
+            fmt_diff(d.armour, "", None),
+            tone(d.armour),
+        ));
     }
     if d.evasion.is_finite() && d.evasion.abs() >= 1.0 {
-        v.push((61, "Evasion".into(), fmt_diff(d.evasion, "", None), tone(d.evasion)));
+        v.push((
+            61,
+            "Evasion".into(),
+            fmt_diff(d.evasion, "", None),
+            tone(d.evasion),
+        ));
     }
     let crit_d = d.new_crit - d.old_crit;
     if crit_d.is_finite() && crit_d.abs() >= 0.2 {
-        v.push((52, "Crit Chance".into(), fmt_signed(crit_d, 1, 0.05, "%"), tone(crit_d)));
+        v.push((
+            52,
+            "Crit Chance".into(),
+            fmt_signed(crit_d, 1, 0.05, "%"),
+            tone(crit_d),
+        ));
     }
     let cm_d = d.new_crit_multi - d.old_crit_multi;
     if cm_d.is_finite() && cm_d.abs() >= 1.0 {
-        v.push((48, "Crit Damage".into(), fmt_signed(cm_d, 0, 0.5, "%"), tone(cm_d)));
+        v.push((
+            48,
+            "Crit Damage".into(),
+            fmt_signed(cm_d, 0, 0.5, "%"),
+            tone(cm_d),
+        ));
     }
     for (lbl, nv, dv, breq) in [
         ("Strength", d.new_str, d.str_delta, d.build_req_str),
@@ -769,14 +846,29 @@ pub(crate) fn key_changes(d: &StatDeltas) -> Vec<(String, String, &'static str)>
     }
     let lr_d = d.new_life_regen - d.old_life_regen;
     if lr_d.is_finite() && lr_d.abs() >= 1.0 {
-        v.push((36, "Life Regen".into(), fmt_signed(lr_d, 1, 0.05, "/s"), tone(lr_d)));
+        v.push((
+            36,
+            "Life Regen".into(),
+            fmt_signed(lr_d, 1, 0.05, "/s"),
+            tone(lr_d),
+        ));
     }
     if d.light_radius_pct.is_finite() && d.light_radius_pct.abs() >= 0.5 {
-        v.push((26, "Light Radius".into(), fmt_diff(d.light_radius_pct, "%", None), tone(d.light_radius_pct)));
+        v.push((
+            26,
+            "Light Radius".into(),
+            fmt_diff(d.light_radius_pct, "%", None),
+            tone(d.light_radius_pct),
+        ));
     }
     let rar_d = d.new_rarity_pct - d.old_rarity_pct;
     if rar_d.is_finite() && rar_d.abs() >= 1.0 {
-        v.push((26, "Item Rarity".into(), fmt_diff(rar_d, "%", None), tone(rar_d)));
+        v.push((
+            26,
+            "Item Rarity".into(),
+            fmt_diff(rar_d, "%", None),
+            tone(rar_d),
+        ));
     }
     if d.mana.is_finite() && d.mana.abs() >= 5.0 {
         v.push((20, "Mana".into(), fmt_diff(d.mana, "", None), tone(d.mana)));
@@ -1334,7 +1426,10 @@ mod tests {
     fn title_lines_stack_name_over_base_like_trade_tooltips() {
         assert_eq!(
             item_title_lines(&header_res("Storm Emblem", "Effigial Tower Shield")),
-            ("Storm Emblem".to_string(), Some("Effigial Tower Shield".to_string()))
+            (
+                "Storm Emblem".to_string(),
+                Some("Effigial Tower Shield".to_string())
+            )
         );
         assert_eq!(
             item_title_lines(&header_res("Divine Orb", "Divine Orb")),
@@ -1542,10 +1637,7 @@ mod tests {
             decision: SlotDecision::Good,
             verdict: SlotVerdict::Upgrade,
             badge: "▲ UPGRADE".into(),
-            blockers: vec![
-                "!Needs 100 Str".into(),
-                "Drops Fire Res below cap".into(),
-            ],
+            blockers: vec!["!Needs 100 Str".into(), "Drops Fire Res below cap".into()],
             tier_report: Some(UpgradeTierReport {
                 tier_code: UpgradeTierCode::U2,
                 label: "▲ UPGRADE".into(),
@@ -1554,7 +1646,11 @@ mod tests {
             ..Default::default()
         };
         let diff = diff_eval_vs_baseline(&eval_b, &eval_a, "High-Lv Ring");
-        assert_eq!(diff.decision, SlotDecision::Good, "unusable A cannot beat usable B");
+        assert_eq!(
+            diff.decision,
+            SlotDecision::Good,
+            "unusable A cannot beat usable B"
+        );
         assert_eq!(diff.badge, "▲ B WINS");
         assert!(diff.advice[0].contains("High-Lv Ring is unusable"));
         assert!(diff.tier_report.is_none());
@@ -1753,9 +1849,17 @@ mod tests {
             ..Default::default()
         };
         assert!(is_sell_callout(false, Some(SlotDecision::Bad), &valuable));
-        assert!(is_sell_callout(false, Some(SlotDecision::Unusable), &valuable));
+        assert!(is_sell_callout(
+            false,
+            Some(SlotDecision::Unusable),
+            &valuable
+        ));
         assert!(!is_sell_callout(false, Some(SlotDecision::Good), &valuable));
-        assert!(!is_sell_callout(false, Some(SlotDecision::Analyze), &valuable));
+        assert!(!is_sell_callout(
+            false,
+            Some(SlotDecision::Analyze),
+            &valuable
+        ));
         assert!(!is_sell_callout(true, Some(SlotDecision::Bad), &valuable));
 
         let cheap = PriceEstimate {
@@ -1765,8 +1869,18 @@ mod tests {
             ..Default::default()
         };
         assert!(!is_sell_callout(false, Some(SlotDecision::Bad), &cheap));
-        assert!(is_sell_callout_threshold(false, Some(SlotDecision::Bad), &cheap, 10.0));
-        assert!(!is_sell_callout_threshold(false, Some(SlotDecision::Bad), &cheap, 20.0));
+        assert!(is_sell_callout_threshold(
+            false,
+            Some(SlotDecision::Bad),
+            &cheap,
+            10.0
+        ));
+        assert!(!is_sell_callout_threshold(
+            false,
+            Some(SlotDecision::Bad),
+            &cheap,
+            20.0
+        ));
 
         let hint = format_sell_threshold_hint(
             &SellDecision {
@@ -2103,7 +2217,10 @@ mod tests {
         };
         let diff = diff_eval_vs_baseline(&eval_b, &eval_a, "Item A");
         assert!(diff.skills[0].in_rotation);
-        assert!(!diff.skills[1].in_rotation, "unchecked skill must stay unchecked in VS mode");
+        assert!(
+            !diff.skills[1].in_rotation,
+            "unchecked skill must stay unchecked in VS mode"
+        );
         assert!((diff.deltas.rotation_old_dps - 1000.0).abs() < 1e-6);
         assert!((diff.deltas.rotation_new_dps - 1200.0).abs() < 1e-6);
         assert!((diff.deltas.rotation_dps_delta - 200.0).abs() < 1e-6);

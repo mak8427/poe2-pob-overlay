@@ -37,7 +37,11 @@ impl fmt::Display for MapSessionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { path, source } => {
-                write!(f, "failed to persist map session {}: {source}", path.display())
+                write!(
+                    f,
+                    "failed to persist map session {}: {source}",
+                    path.display()
+                )
             }
             Self::Json(source) => write!(f, "failed to serialize map session JSON: {source}"),
             Self::Invalid(msg) => f.write_str(msg),
@@ -307,9 +311,7 @@ impl SessionTracker {
     /// Sets an optional active character-name filter so party deaths & level-ups in
     /// `Client.txt` do not corrupt local stats when the character name is known.
     pub fn set_character_name(&mut self, name: Option<String>) {
-        self.character_name = name
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        self.character_name = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     }
 
     fn matches_local_character(&self, event_char: Option<&str>) -> bool {
@@ -380,12 +382,20 @@ impl SessionTracker {
     }
 
     fn clear_stale_live_timers_changed(&mut self, now_epoch: u64) -> bool {
-        self.clear_stale_live_timers_with_caps(now_epoch, STALE_LIVE_TIMER_SECS, STALE_ACTIVE_MAP_SECS)
+        self.clear_stale_live_timers_with_caps(
+            now_epoch,
+            STALE_LIVE_TIMER_SECS,
+            STALE_ACTIVE_MAP_SECS,
+        )
     }
 
     fn clear_stale_live_timers_on_load(&mut self, now_epoch: u64) -> bool {
         // On process restart / cross-session reload, cap both hideout and active combat runs at 30 min.
-        self.clear_stale_live_timers_with_caps(now_epoch, STALE_LIVE_TIMER_SECS, STALE_LIVE_TIMER_SECS)
+        self.clear_stale_live_timers_with_caps(
+            now_epoch,
+            STALE_LIVE_TIMER_SECS,
+            STALE_LIVE_TIMER_SECS,
+        )
     }
 
     fn clear_stale_live_timers_with_caps(
@@ -729,9 +739,7 @@ impl SessionTracker {
                 if let Some(paused) = self.paused_map.take() {
                     let away_secs = ts.saturating_sub(paused.paused_at_epoch);
                     let can_resume = match (paused.instance_seed, current_seed) {
-                        (Some(ps), Some(cs)) => {
-                            ps == cs && paused.zone.eq_ignore_ascii_case(&zone)
-                        }
+                        (Some(ps), Some(cs)) => ps == cs && paused.zone.eq_ignore_ascii_case(&zone),
                         (None, None) => {
                             paused.zone.eq_ignore_ascii_case(&zone)
                                 && away_secs <= PORTAL_RESUME_WINDOW_SECS
@@ -1045,7 +1053,10 @@ impl SessionTracker {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
             Err(e) => {
-                eprintln!("Warning: failed opening map session {}: {e}", path.display());
+                eprintln!(
+                    "Warning: failed opening map session {}: {e}",
+                    path.display()
+                );
                 return None;
             }
         };
@@ -1057,14 +1068,21 @@ impl SessionTracker {
         }
 
         let cap = meta_len
-            .map(|len| (len as usize).min(MAX_SESSION_FILE_BYTES as usize).saturating_add(1))
+            .map(|len| {
+                (len as usize)
+                    .min(MAX_SESSION_FILE_BYTES as usize)
+                    .saturating_add(1)
+            })
             .unwrap_or(0);
         let mut raw_bytes = Vec::with_capacity(cap);
         if let Err(e) = file
             .take(MAX_SESSION_FILE_BYTES.saturating_add(1))
             .read_to_end(&mut raw_bytes)
         {
-            eprintln!("Warning: failed reading map session {}: {e}", path.display());
+            eprintln!(
+                "Warning: failed reading map session {}: {e}",
+                path.display()
+            );
             return None;
         }
         if (raw_bytes.len() as u64) > MAX_SESSION_FILE_BYTES {
@@ -1227,10 +1245,7 @@ fn parse_generating_level_seed(payload: &str) -> Option<(String, u64)> {
     if area_id.is_empty() {
         return None;
     }
-    let seed_tok = after_seed
-        .split_whitespace()
-        .next()?
-        .trim_end_matches('.');
+    let seed_tok = after_seed.split_whitespace().next()?.trim_end_matches('.');
     let seed = seed_tok.parse::<u64>().ok()?;
     Some((area_id.to_string(), seed))
 }
@@ -1516,10 +1531,15 @@ mod tests {
 
     #[test]
     fn parses_poe2_client_log_lines_and_blocks_chat_spoofing() {
-        let enter = "2026/04/12 19:42:10 123456 cff [INFO Client 1] : You have entered Blooming Field.\r\n";
+        let enter =
+            "2026/04/12 19:42:10 123456 cff [INFO Client 1] : You have entered Blooming Field.\r\n";
         let ev = parse_client_log_line(enter, 0).unwrap();
         match ev {
-            ClientLogEvent::ZoneEntered { zone, kind, epoch_secs } => {
+            ClientLogEvent::ZoneEntered {
+                zone,
+                kind,
+                epoch_secs,
+            } => {
                 assert_eq!(zone, "Blooming Field");
                 assert_eq!(kind, ZoneKind::CombatMap);
                 assert!(epoch_secs > 1_700_000_000);
@@ -1527,7 +1547,8 @@ mod tests {
             _ => panic!("expected ZoneEntered"),
         }
 
-        let ho = "2026/04/12 19:45:00 123456 cff [INFO Client 1] : You have entered Limestone Hideout.";
+        let ho =
+            "2026/04/12 19:45:00 123456 cff [INFO Client 1] : You have entered Limestone Hideout.";
         assert_eq!(
             parse_client_log_line(ho, 0).map(|e| match e {
                 ClientLogEvent::ZoneEntered { kind, .. } => kind,
@@ -1537,7 +1558,10 @@ mod tests {
         );
         assert_eq!(classify_zone("Ziggurat Refuge"), ZoneKind::HideoutOrTown);
         assert_eq!(classify_zone("The Ardura Caravan"), ZoneKind::HideoutOrTown);
-        assert_eq!(classify_zone("Clearfell Encampment"), ZoneKind::HideoutOrTown);
+        assert_eq!(
+            classify_zone("Clearfell Encampment"),
+            ZoneKind::HideoutOrTown
+        );
         assert_eq!(classify_zone("Trial of the Sekhemas"), ZoneKind::CombatMap);
 
         let death1 = "2026/04/12 19:46:12 123456 cff [INFO Client 1] : ExileTitan has been slain.";
@@ -1549,10 +1573,14 @@ mod tests {
         let death2 = "2026/04/12 19:46:15 123456 cff [INFO Client 1] : You have died.";
         assert!(matches!(
             parse_client_log_line(death2, 0),
-            Some(ClientLogEvent::PlayerDied { character: None, .. })
+            Some(ClientLogEvent::PlayerDied {
+                character: None,
+                ..
+            })
         ));
 
-        let lvl = "2026/04/12 19:47:00 123456 cff [INFO Client 1] : ExileTitan (Titan) is now level 93";
+        let lvl =
+            "2026/04/12 19:47:00 123456 cff [INFO Client 1] : ExileTitan (Titan) is now level 93";
         assert!(matches!(
             parse_client_log_line(lvl, 0),
             Some(ClientLogEvent::LevelUp { ref character, level: 93, .. }) if character == "ExileTitan"
@@ -1560,7 +1588,8 @@ mod tests {
 
         // Chat spoofing MUST be ignored
         let fake_whisper = "2026/04/12 19:48:00 123456 cff [INFO Client 1] @From Troll: You have entered Blooming Field.";
-        let fake_global = "2026/04/12 19:48:01 123456 cff [INFO Client 1] #Troll: ExileTitan has been slain.";
+        let fake_global =
+            "2026/04/12 19:48:01 123456 cff [INFO Client 1] #Troll: ExileTitan has been slain.";
         assert_eq!(parse_client_log_line(fake_whisper, 0), None);
         assert_eq!(parse_client_log_line(fake_global, 0), None);
     }
@@ -2030,8 +2059,7 @@ mod tests {
         // Verify a normal line straddling the cap boundary is NOT skipped or truncated
         let valid_line =
             b"2026/04/12 10:01:00 1 1 [INFO Client 1] : You have entered Limestone Hideout.\n";
-        let valid_line2 =
-            b"2026/04/12 10:02:00 1 1 [INFO Client 1] : Hero has been slain.\n";
+        let valid_line2 = b"2026/04/12 10:02:00 1 1 [INFO Client 1] : Hero has been slain.\n";
         {
             let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
             f.write_all(valid_line).unwrap();
@@ -2097,7 +2125,11 @@ mod tests {
             .filter_map(|e| e.file_name().into_string().ok())
             .filter(|n| n.contains(".corrupt.") && n.ends_with(".bak"))
             .collect();
-        assert_eq!(baks.len(), 3, "expected 3 corrupt backup files, got: {baks:?}");
+        assert_eq!(
+            baks.len(),
+            3,
+            "expected 3 corrupt backup files, got: {baks:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2182,8 +2214,7 @@ mod tests {
         assert_eq!(active.portal_trips, 0);
 
         // [INFO Client] chat cannot spoof Generating level
-        let spoof =
-            "2026/04/12 10:04:00 1 1 [INFO Client 1] Generating level 79 area \"MapX\" with seed 777";
+        let spoof = "2026/04/12 10:04:00 1 1 [INFO Client 1] Generating level 79 area \"MapX\" with seed 777";
         assert_eq!(parse_client_log_line(spoof, 0), None);
 
         let _ = fs::remove_file(&log_path);
@@ -2248,10 +2279,8 @@ mod tests {
         assert_eq!(classify_zone("Trial of Chaos"), ZoneKind::CombatMap);
         assert_eq!(classify_zone("Trial of the Sekhemas"), ZoneKind::CombatMap);
 
-        let sui1 =
-            "2026/04/12 19:46:12 1 1 [INFO Client 1] : ExileTitan has committed suicide.";
-        let sui2 =
-            "2026/04/12 19:46:13 1 1 [INFO Client 1] : ExileTitan has committed suicide";
+        let sui1 = "2026/04/12 19:46:12 1 1 [INFO Client 1] : ExileTitan has committed suicide.";
+        let sui2 = "2026/04/12 19:46:13 1 1 [INFO Client 1] : ExileTitan has committed suicide";
         assert!(matches!(
             parse_client_log_line(sui1, 0),
             Some(ClientLogEvent::PlayerDied { character: Some(ref c), .. }) if c == "ExileTitan"

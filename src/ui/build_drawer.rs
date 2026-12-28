@@ -160,11 +160,7 @@ fn format_doctor_fix_line(fix: &str) -> String {
     format!("↳ Fix: {}", fix.trim())
 }
 
-fn build_finding_card(
-    finding: &DoctorFinding,
-    div_rate: f64,
-    tips: &TooltipManager,
-) -> GtkBox {
+fn build_finding_card(finding: &DoctorFinding, div_rate: f64, tips: &TooltipManager) -> GtkBox {
     let (sev_cls, icon, title_cls) = match finding.severity {
         DoctorSeverity::Critical => ("critical", "✕", "diff-neg"),
         DoctorSeverity::Warn => ("warn", "⚠", "diff-warn"),
@@ -185,10 +181,7 @@ fn build_finding_card(
     title_l.add_css_class(title_cls);
     top.append(&title_l);
 
-    if let Some(cost) = finding
-        .fix_cost_ex
-        .filter(|c| c.is_finite() && *c >= 0.0)
-    {
+    if let Some(cost) = finding.fix_cost_ex.filter(|c| c.is_finite() && *c >= 0.0) {
         let cost_l = Label::new(Some(&format_cost_tag(cost, div_rate)));
         cost_l.add_css_class("craft-risk-tag");
         if cost <= 0.05 {
@@ -298,11 +291,7 @@ fn build_roi_row(
     row
 }
 
-fn build_anoint_row(
-    anoint: &AnointOption,
-    div_rate: f64,
-    tips: &TooltipManager,
-) -> GtkBox {
+fn build_anoint_row(anoint: &AnointOption, div_rate: f64, tips: &TooltipManager) -> GtkBox {
     let row = GtkBox::new(Orientation::Vertical, 1);
     row.add_css_class("drawer-row");
     row.add_css_class("roi-row");
@@ -674,9 +663,7 @@ pub(crate) fn build_doctor_drawer(
     ));
 
     if top_anoints.is_empty() {
-        let empty = Label::new(Some(
-            "No unallocated anoint recipes available yet.",
-        ));
+        let empty = Label::new(Some("No unallocated anoint recipes available yet."));
         empty.set_xalign(0.0);
         empty.set_wrap(true);
         empty.add_css_class("subtitle");

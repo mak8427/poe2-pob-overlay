@@ -111,7 +111,9 @@ fn format_whittling_tip_line(assess: &WhittlingAssessment) -> String {
     }
 }
 
-pub(super) fn build_whittling_unavailable_tooltip(report: &DeterministicCraftReport) -> RichTooltip {
+pub(super) fn build_whittling_unavailable_tooltip(
+    report: &DeterministicCraftReport,
+) -> RichTooltip {
     if !report.craftable && report.item.rarity == ItemRarity::Rare {
         RichTooltip::new(
             "Omen of Whittling (Item Locked)",

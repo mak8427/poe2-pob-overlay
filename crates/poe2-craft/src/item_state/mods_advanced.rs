@@ -147,15 +147,7 @@ pub(super) fn parse_advanced_explicit_mods<'a>(
                     None
                 } else {
                     pool.and_then(|p| {
-                        match_mod_for_advanced(
-                            p,
-                            &h,
-                            lines,
-                            &tag_refs,
-                            ilvl,
-                            catalyst,
-                            tier_cache,
-                        )
+                        match_mod_for_advanced(p, &h, lines, &tag_refs, ilvl, catalyst, tier_cache)
                     })
                 };
                 let clean_low = clean_display.to_ascii_lowercase();

@@ -244,11 +244,7 @@ fn detects_shield_wall_warbringer_and_classifies_tower_shield_upgrade_axis() {
             },
             EquippedSkillGroup {
                 active_skill: "Infernal Cry".into(),
-                supports: vec![
-                    "Tireless".into(),
-                    "Raging Cry".into(),
-                    "Echoing Cry".into(),
-                ],
+                supports: vec!["Tireless".into(), "Raging Cry".into(), "Echoing Cry".into()],
                 enabled: true,
                 weapon_set: Some(1),
                 is_main: false,
@@ -653,7 +649,10 @@ fn normalizes_dynamic_spectre_companion_names_and_detects_stormweaver_mom_sigil_
         ..Default::default()
     };
     let min_rep = atlas.detect_build_archetype(&minion_input);
-    assert_eq!(min_rep.primary.as_ref().unwrap().id, "minion_army_infernalist");
+    assert_eq!(
+        min_rep.primary.as_ref().unwrap().id,
+        "minion_army_infernalist"
+    );
     assert!(min_rep.combos.iter().all(|c| c.state == ComboState::Active));
 
     // 2. Stormweaver with Archmage + Spark + Living Lightning + MoM + EB missing Set 2 Sigil
@@ -939,9 +938,9 @@ fn exact_weapon_matching_serde_defaults_and_non_negative_sqrt() {
     // 2. Exact weapon-type matching: Crossbow must NOT match Bow, Quarterstaff must NOT match Staff
     //    and negative meta_share_pct must never produce NaN.
     let mut mini_atlas = BuildArchetypeAtlas::embedded().clone();
-    mini_atlas.archetypes.retain(|a| {
-        a.id == "poisonburst_acolyte_chayula" || a.id == "spark_arc_comet_stormweaver"
-    });
+    mini_atlas
+        .archetypes
+        .retain(|a| a.id == "poisonburst_acolyte_chayula" || a.id == "spark_arc_comet_stormweaver");
     mini_atlas.archetypes[0].meta_share_pct = -3.0;
 
     let bow_input = BuildDetectionInput {
@@ -1365,7 +1364,9 @@ fn unlinked_cast_on_critical_comet_is_flagged_partial_and_linked_is_active() {
         "unlinked Cast on Critical + Comet must NEVER be Active, got {trig_unlinked:?}"
     );
     assert!(
-        trig_unlinked.mechanics.contains("NO linked triggered skill"),
+        trig_unlinked
+            .mechanics
+            .contains("NO linked triggered skill"),
         "mechanics should explain unlinked socket group: {}",
         trig_unlinked.mechanics
     );
@@ -1605,7 +1606,11 @@ fn standalone_traps_and_self_enabling_ailment_supports_do_not_emit_false_warning
             LiveSkill {
                 name: "Shrapnel Trap".into(),
                 socket_group_index: 2,
-                skill_types: vec!["Trap".into(), "TriggersOtherSkill".into(), "Triggers".into()],
+                skill_types: vec![
+                    "Trap".into(),
+                    "TriggersOtherSkill".into(),
+                    "Triggers".into(),
+                ],
                 dps: 12_000.0,
                 ..Default::default()
             },

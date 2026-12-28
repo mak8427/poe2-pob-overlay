@@ -7,9 +7,7 @@ use super::features_pass1::{
     Pass1State, canonical_cat_id, extract_pass1, ilvl_bin, normal_socket_cap_for_cat,
 };
 use super::format::{fmt_i64_stack, fnv1a_32_parts};
-use super::{
-    N_DENSE_V2, N_ROLL_V3, N_STATIC_V3, V3EvalMode, V3Prediction, V3RawExtract, model_v3,
-};
+use super::{N_DENSE_V2, N_ROLL_V3, N_STATIC_V3, V3EvalMode, V3Prediction, V3RawExtract, model_v3};
 
 pub fn evaluate_v3_raw_mode(raw: &V3RawExtract, mode: V3EvalMode) -> Option<V3Prediction> {
     if raw.is_unique {
@@ -117,7 +115,11 @@ pub fn evaluate_v3_raw_mode(raw: &V3RawExtract, mode: V3EvalMode) -> Option<V3Pr
 
     let ar_ratio = if b_ar > 0.0 { ar / b_ar.max(1.0) } else { 0.0 };
     let ev_ratio = if b_ev > 0.0 { ev / b_ev.max(1.0) } else { 0.0 };
-    let es_ratio = if b_es > 0.0 { es_f / b_es.max(1.0) } else { 0.0 };
+    let es_ratio = if b_es > 0.0 {
+        es_f / b_es.max(1.0)
+    } else {
+        0.0
+    };
     let pdps_ratio = if b_pdps > 0.0 {
         pdps_f / b_pdps.max(1.0)
     } else {

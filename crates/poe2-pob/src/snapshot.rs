@@ -137,9 +137,7 @@ impl PobEngine {
                 got_base_stats = true;
             }
         }
-        if !got_base_stats
-            && let Ok(st) = self.rpc("get_stats", json!({ "fields": STAT_FIELDS }))
-        {
+        if !got_base_stats && let Ok(st) = self.rpc("get_stats", json!({ "fields": STAT_FIELDS })) {
             let parsed = f64_map(st.get("stats").unwrap_or(&Value::Null));
             if !parsed.is_empty() {
                 self.last_base_stats = parsed;
@@ -282,7 +280,11 @@ impl PobEngine {
         self.shared_economy
             .as_ref()
             .map(|(_, s)| s.as_ref())
-            .or_else(|| self.cached_breakage_economy.as_ref().map(|(_, _, s)| s.as_ref()))
+            .or_else(|| {
+                self.cached_breakage_economy
+                    .as_ref()
+                    .map(|(_, _, s)| s.as_ref())
+            })
     }
 
     /// Runs the pure-Rust (`< 5 ms`, zero Lua calls) live PoB 2 Build Doctor, Upgrade ROI
@@ -380,7 +382,10 @@ impl PobEngine {
                         if name.is_empty() {
                             continue;
                         }
-                        if g.get("isSupport").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        if g.get("isSupport")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        {
                             supports.push(name.to_string());
                         } else {
                             active_names.push(name.to_string());
@@ -607,7 +612,8 @@ impl PobEngine {
 
         if let Ok(resp) = self.rpc("build_profile_metrics", json!({})) {
             if let Some(bench_val) = resp.get("encounter_bench")
-                && let Ok(parsed_bench) = serde_json::from_value::<EncounterBench>(bench_val.clone())
+                && let Ok(parsed_bench) =
+                    serde_json::from_value::<EncounterBench>(bench_val.clone())
                 && parsed_bench.map_mob_hp > 0.0
                 && parsed_bench.boss_slam_dmg > 0.0
             {

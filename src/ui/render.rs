@@ -1,7 +1,6 @@
 use super::{
     ActiveTab, ENDCAP_PX_ONE_LINE, ENDCAP_PX_TWO_LINE, HISTORY_CAP, OverlayUi, UiAction, UiState,
 };
-use gtk4_layer_shell::LayerShell;
 use crate::craft::WalletState;
 use crate::focus_watch;
 use crate::maps::{BuildRegexContext, TabletRelicKind, TabletTier};
@@ -32,6 +31,7 @@ use crate::ui::tabs::{
 use crate::ui::tooltip_content::{RichTooltip, explain_prop_chip};
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Button, FlowBox, Label, Orientation, PolicyType};
+use gtk4_layer_shell::LayerShell;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
@@ -65,7 +65,11 @@ pub(super) fn error_has_craft_tab(res: &ComparisonResult) -> bool {
         && !res.item_header.item_class.trim().is_empty()
 }
 
-pub(super) fn result_supports_drawer(res: &ComparisonResult, has_tablet_relic: bool, drawer: &str) -> bool {
+pub(super) fn result_supports_drawer(
+    res: &ComparisonResult,
+    has_tablet_relic: bool,
+    drawer: &str,
+) -> bool {
     let is_waystone = res.waystone.is_some();
     match drawer {
         "craft" => {
@@ -231,8 +235,7 @@ impl OverlayUi {
             {
                 let mut draft = st.price_draft.borrow_mut();
                 let clear_draft = draft.as_ref().is_some_and(|(stored_raw, _)| {
-                    *stored_raw != rc.candidate_raw
-                        || rc.price.as_ref().is_some_and(|p| !p.loading)
+                    *stored_raw != rc.candidate_raw || rc.price.as_ref().is_some_and(|p| !p.loading)
                 });
                 if clear_draft {
                     *draft = None;
@@ -260,10 +263,9 @@ impl OverlayUi {
                     qs.update_price(&raw, &est);
                 }
             }
-            let same_as_latest = st
-                .history
-                .back()
-                .is_some_and(|prev| !rc.candidate_raw.is_empty() && prev.candidate_raw == rc.candidate_raw);
+            let same_as_latest = st.history.back().is_some_and(|prev| {
+                !rc.candidate_raw.is_empty() && prev.candidate_raw == rc.candidate_raw
+            });
             if same_as_latest {
                 if let Some(last) = st.history.back_mut() {
                     *last = Rc::clone(&rc);
@@ -424,7 +426,11 @@ impl OverlayUi {
     }
 
     /// Rarity-colored title + header plate accent (`plate_override` e.g. `waystone`).
-    fn set_rarity_class(st: &mut UiState, rarity: ItemRarity, plate_override: Option<&'static str>) {
+    fn set_rarity_class(
+        st: &mut UiState,
+        rarity: ItemRarity,
+        plate_override: Option<&'static str>,
+    ) {
         Self::set_plate_variant(
             st,
             plate_override.unwrap_or_else(|| plate_variant(rarity.as_str())),
@@ -979,30 +985,29 @@ impl OverlayUi {
             } else {
                 let clamped_idx = idx.min(res.slots.len() - 1);
                 let raw_eval = &res.slots[clamped_idx];
-                let effective_eval: Cow<'_, SlotEvaluation> =
-                    if let Some((ref a_res, a_slot_idx)) = baseline_a
-                        && !res.candidate_raw.is_empty()
-                        && res.candidate_raw != a_res.candidate_raw
-                        && !a_res.slots.is_empty()
-                    {
-                        let pinned_a = &a_res.slots[a_slot_idx.min(a_res.slots.len() - 1)];
-                        let matched_a = a_res
-                            .slots
-                            .iter()
-                            .find(|sa| sa.slot.eq_ignore_ascii_case(&raw_eval.slot))
-                            .or_else(|| {
-                                slots_compatible(&pinned_a.slot, &raw_eval.slot)
-                                    .then_some(pinned_a)
-                            });
-                        if let Some(eval_a) = matched_a {
-                            let a_name = item_display_name(a_res);
-                            Cow::Owned(diff_eval_vs_baseline(raw_eval, eval_a, &a_name))
-                        } else {
-                            Cow::Borrowed(raw_eval)
-                        }
+                let effective_eval: Cow<'_, SlotEvaluation> = if let Some((ref a_res, a_slot_idx)) =
+                    baseline_a
+                    && !res.candidate_raw.is_empty()
+                    && res.candidate_raw != a_res.candidate_raw
+                    && !a_res.slots.is_empty()
+                {
+                    let pinned_a = &a_res.slots[a_slot_idx.min(a_res.slots.len() - 1)];
+                    let matched_a = a_res
+                        .slots
+                        .iter()
+                        .find(|sa| sa.slot.eq_ignore_ascii_case(&raw_eval.slot))
+                        .or_else(|| {
+                            slots_compatible(&pinned_a.slot, &raw_eval.slot).then_some(pinned_a)
+                        });
+                    if let Some(eval_a) = matched_a {
+                        let a_name = item_display_name(a_res);
+                        Cow::Owned(diff_eval_vs_baseline(raw_eval, eval_a, &a_name))
                     } else {
                         Cow::Borrowed(raw_eval)
-                    };
+                    }
+                } else {
+                    Cow::Borrowed(raw_eval)
+                };
                 let eval = effective_eval.as_ref();
                 let raw_decision = canonical_decision(raw_eval);
                 let raw_sell_decision = sell_decision_of(raw_eval);
@@ -1144,7 +1149,12 @@ impl OverlayUi {
                 st.price_pill_btn.add_css_class("price-offline");
             }
             if p.ok && p.fair_ex.is_finite() && p.fair_ex > 0.0 {
-                set_currency_orb(&st.price_pill_icon, p.fair_ex, p.divine_ex_rate, &st.cdn_warm);
+                set_currency_orb(
+                    &st.price_pill_icon,
+                    p.fair_ex,
+                    p.divine_ex_rate,
+                    &st.cdn_warm,
+                );
                 // While refreshing live comps, never keep a stale Green checkmark from a prior
                 // quote: cap the preliminary pill indicator at Yellow/Orange/Red.
                 let cert = classify_price_certainty(p);
@@ -1172,7 +1182,12 @@ impl OverlayUi {
             let cert = classify_price_certainty(p);
             set_icon(&st.price_pill_warn, cert_icon(cert.level));
             st.price_pill_warn.set_visible(true);
-            set_currency_orb(&st.price_pill_icon, p.fair_ex, p.divine_ex_rate, &st.cdn_warm);
+            set_currency_orb(
+                &st.price_pill_icon,
+                p.fair_ex,
+                p.divine_ex_rate,
+                &st.cdn_warm,
+            );
 
             if offline_est {
                 st.price_pill_btn.add_css_class("price-offline");
@@ -1190,55 +1205,55 @@ impl OverlayUi {
         }
     }
 
-/// Detects when the hovered item is already equipped in `eval.slot` (matching item name and zero
-/// combat/stat delta) so we show `✓ EQUIPPED` instead of `⇄ SIDEGRADE` + `replaces <same item>`.
-fn is_already_equipped_item(res: &ComparisonResult, eval: &SlotEvaluation) -> bool {
-    if eval.simulated_socket || eval.unequips_offhand.is_some() {
-        return false;
+    /// Detects when the hovered item is already equipped in `eval.slot` (matching item name and zero
+    /// combat/stat delta) so we show `✓ EQUIPPED` instead of `⇄ SIDEGRADE` + `replaces <same item>`.
+    fn is_already_equipped_item(res: &ComparisonResult, eval: &SlotEvaluation) -> bool {
+        if eval.simulated_socket || eval.unequips_offhand.is_some() {
+            return false;
+        }
+        let eq = eval.equipped_name.trim();
+        if eq.is_empty() || eq == "(empty)" {
+            return false;
+        }
+        let d = &eval.deltas;
+        if d.dps_delta.abs() >= 0.05
+            || d.ehp.abs() >= 0.5
+            || d.life.abs() >= 0.5
+            || d.es.abs() >= 0.5
+            || d.armour.abs() >= 0.5
+            || d.evasion.abs() >= 0.5
+            || d.fire_res.abs() >= 0.5
+            || d.cold_res.abs() >= 0.5
+            || d.light_res.abs() >= 0.5
+            || d.chaos_res.abs() >= 0.5
+            || d.spirit.abs() >= 0.5
+            || d.str_delta.abs() >= 0.5
+            || d.dex_delta.abs() >= 0.5
+            || d.int_delta.abs() >= 0.5
+            || d.move_speed_pct.abs() >= 0.5
+            || (d.new_rarity_pct - d.old_rarity_pct).abs() >= 0.5
+        {
+            return false;
+        }
+        let (name, base) = item_title_lines(res);
+        let expected = match base {
+            Some(ref b) => format!("{name}, {b}"),
+            None => name.clone(),
+        };
+        eq.eq_ignore_ascii_case(&expected) || eq.eq_ignore_ascii_case(&name)
     }
-    let eq = eval.equipped_name.trim();
-    if eq.is_empty() || eq == "(empty)" {
-        return false;
-    }
-    let d = &eval.deltas;
-    if d.dps_delta.abs() >= 0.05
-        || d.ehp.abs() >= 0.5
-        || d.life.abs() >= 0.5
-        || d.es.abs() >= 0.5
-        || d.armour.abs() >= 0.5
-        || d.evasion.abs() >= 0.5
-        || d.fire_res.abs() >= 0.5
-        || d.cold_res.abs() >= 0.5
-        || d.light_res.abs() >= 0.5
-        || d.chaos_res.abs() >= 0.5
-        || d.spirit.abs() >= 0.5
-        || d.str_delta.abs() >= 0.5
-        || d.dex_delta.abs() >= 0.5
-        || d.int_delta.abs() >= 0.5
-        || d.move_speed_pct.abs() >= 0.5
-        || (d.new_rarity_pct - d.old_rarity_pct).abs() >= 0.5
-    {
-        return false;
-    }
-    let (name, base) = item_title_lines(res);
-    let expected = match base {
-        Some(ref b) => format!("{name}, {b}"),
-        None => name.clone(),
-    };
-    eq.eq_ignore_ascii_case(&expected) || eq.eq_ignore_ascii_case(&name)
-}
 
-/// Only surface sync status in the compact bottom footer when it carries actionable info
-/// (errors, un-synced warning, or a recent Equip action), avoiding permanent duplicate character
-/// telemetry like `Synced The_Wall____ (Lv 29) via rpc`.
-fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
-    let s = raw_status.trim();
-    if s.is_empty() || s.starts_with("Synced ") || s == "Synced" {
-        None
-    } else {
-        Some(s)
+    /// Only surface sync status in the compact bottom footer when it carries actionable info
+    /// (errors, un-synced warning, or a recent Equip action), avoiding permanent duplicate character
+    /// telemetry like `Synced The_Wall____ (Lv 29) via rpc`.
+    fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
+        let s = raw_status.trim();
+        if s.is_empty() || s.starts_with("Synced ") || s == "Synced" {
+            None
+        } else {
+            Some(s)
+        }
     }
-}
 
     fn render_footer(
         st: &mut UiState,
@@ -1504,8 +1519,7 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
 
             Self::render_footer(&mut st, &res, status_override);
             st.chrome_rendered = true;
-            let (win, hovered, has_entries) =
-                (st.win.clone(), st.hovered, st.has_editable_entries);
+            let (win, hovered, has_entries) = (st.win.clone(), st.hovered, st.has_editable_entries);
             drop(st);
             Self::apply_layer_keyboard_mode(&win, hovered, has_entries);
             return;
@@ -1523,8 +1537,10 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
                 TabletTier::C => VisualDecision::Bad,
             };
             Self::set_decision_class(&mut st, Some(tr_dec));
-            st.badge_lbl.set_text(&format!("{}-TIER · {}", tr.tier, tr.verdict));
-            st.hint_lbl.set_text(&format!("score {}/100", tr.juice_score));
+            st.badge_lbl
+                .set_text(&format!("{}-TIER · {}", tr.tier, tr.verdict));
+            st.hint_lbl
+                .set_text(&format!("score {}/100", tr.juice_score));
             st.hint_lbl.set_visible(true);
             st.slot_lbl.set_visible(true);
             st.slot_lbl.set_text(match tr.kind {
@@ -1608,8 +1624,7 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
 
             Self::render_footer(&mut st, &res, status_override);
             st.chrome_rendered = true;
-            let (win, hovered, has_entries) =
-                (st.win.clone(), st.hovered, st.has_editable_entries);
+            let (win, hovered, has_entries) = (st.win.clone(), st.hovered, st.has_editable_entries);
             drop(st);
             Self::apply_layer_keyboard_mode(&win, hovered, has_entries);
             return;
@@ -1683,10 +1698,7 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
                 prop_parts.push(rarity_str.to_string());
             }
             if !res.item_header.item_class.is_empty()
-                && !res
-                    .item_header
-                    .item_class
-                    .eq_ignore_ascii_case(rarity_str)
+                && !res.item_header.item_class.eq_ignore_ascii_case(rarity_str)
             {
                 prop_parts.push(res.item_header.item_class.clone());
             }
@@ -1756,8 +1768,7 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
 
             Self::render_footer(&mut st, &res, status_override);
             st.chrome_rendered = true;
-            let (win, hovered, has_entries) =
-                (st.win.clone(), st.hovered, st.has_editable_entries);
+            let (win, hovered, has_entries) = (st.win.clone(), st.hovered, st.has_editable_entries);
             drop(st);
             Self::apply_layer_keyboard_mode(&win, hovered, has_entries);
             return;
@@ -1777,8 +1788,11 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
             Self::set_prop_chips(&st, &[]);
             st.sub_lbl.remove_css_class("vs-diff");
             st.sub_lbl.set_visible(true);
-            st.sub_lbl
-                .set_text(res.error.as_deref().unwrap_or("Unable to evaluate this item"));
+            st.sub_lbl.set_text(
+                res.error
+                    .as_deref()
+                    .unwrap_or("Unable to evaluate this item"),
+            );
             clear_box(&st.kpi_box);
             let has_craft = error_has_craft_tab(&res);
             Self::configure_nav_error(&st, res.price.is_some(), has_craft, active_tab);
@@ -1840,8 +1854,7 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
             Self::mount_tab_panel(&mut st, pidx, panel, has_entries);
             Self::render_footer(&mut st, &res, status_override);
             st.chrome_rendered = true;
-            let (win, hovered, has_entries) =
-                (st.win.clone(), st.hovered, st.has_editable_entries);
+            let (win, hovered, has_entries) = (st.win.clone(), st.hovered, st.has_editable_entries);
             drop(st);
             Self::apply_layer_keyboard_mode(&win, hovered, has_entries);
             return;
@@ -1995,10 +2008,7 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
         if p.quality > 0 {
             prop_parts.push(format!("Q{}", p.quality));
         } else if !p.corrupted
-            && (p.total_dps >= 1.0
-                || p.armour >= 1.0
-                || p.evasion >= 1.0
-                || p.energy_shield >= 1.0)
+            && (p.total_dps >= 1.0 || p.armour >= 1.0 || p.evasion >= 1.0 || p.energy_shield >= 1.0)
         {
             prop_parts.push("Q0".to_string());
         }
@@ -2091,7 +2101,10 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
                     RichTooltip::new(
                         format!("Compare In {}", s.slot),
                         "control",
-                        format!("Equip preview for **{}**. ★ marks the strongest slot for your build.", s.slot),
+                        format!(
+                            "Equip preview for **{}**. ★ marks the strongest slot for your build.",
+                            s.slot
+                        ),
                     ),
                 );
                 let ui_c = self.clone();
@@ -2166,9 +2179,10 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
 
         // ── 6. Tabs + Equip (in-place update on persistent buttons) ──
         let sell_thresh = res.sell_threshold_ex.unwrap_or(30.0);
-        let is_sell = res.price.as_ref().is_some_and(|p| {
-            is_sell_callout_threshold(false, raw_sell_decision, p, sell_thresh)
-        });
+        let is_sell = res
+            .price
+            .as_ref()
+            .is_some_and(|p| is_sell_callout_threshold(false, raw_sell_decision, p, sell_thresh));
         let guide_has_error = guide_state.borrow().error.is_some();
         let guide_tab_label = if guide_has_error {
             "Guide !"
@@ -2371,7 +2385,10 @@ pub(super) fn prune_price_generations(
     });
 }
 
-pub(super) fn guide_progress_differs(old: Option<&GuideProgress>, new: Option<&GuideProgress>) -> bool {
+pub(super) fn guide_progress_differs(
+    old: Option<&GuideProgress>,
+    new: Option<&GuideProgress>,
+) -> bool {
     match (old, new) {
         (None, None) => false,
         (Some(_), None) | (None, Some(_)) => true,
@@ -2497,8 +2514,7 @@ fn wallet_states_equal(a: &WalletState, b: &WalletState) -> bool {
     let budget_eq = match (a.budget_ex, b.budget_ex) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            (x.is_nan() && y.is_nan())
-                || (x.is_finite() && y.is_finite() && (x - y).abs() < 1e-6)
+            (x.is_nan() && y.is_nan()) || (x.is_finite() && y.is_finite() && (x - y).abs() < 1e-6)
         }
         _ => false,
     };

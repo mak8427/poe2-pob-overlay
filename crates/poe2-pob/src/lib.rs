@@ -202,8 +202,7 @@ pub struct PobEngine {
     allocated_notable_names: HashSet<String>,
     main_gem_info: Option<(String, i64, i64)>,
     shared_economy: Option<(String, Arc<poe2_price::economy::EconomySnapshot>)>,
-    cached_breakage_economy:
-        Option<(String, Instant, Arc<poe2_price::economy::EconomySnapshot>)>,
+    cached_breakage_economy: Option<(String, Instant, Arc<poe2_price::economy::EconomySnapshot>)>,
     // Guide state
     loaded_guide_src: Option<String>,
     parsed_guide: Option<ParsedGuide>,
@@ -572,7 +571,9 @@ impl PobEngine {
         }
         self.last_sync_status = format!(
             "Equipped {} in {}",
-            res.get("itemName").and_then(|v| v.as_str()).unwrap_or("item"),
+            res.get("itemName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("item"),
             slot
         );
         Ok(res)

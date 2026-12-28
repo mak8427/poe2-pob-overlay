@@ -48,7 +48,9 @@ pub(crate) fn de_bool_or_null<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_any(BoolVis)
 }
 
-fn de_string_or_null<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+fn de_string_or_null<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
     struct StrVis;
     impl<'de> serde::de::Visitor<'de> for StrVis {
         type Value = String;
@@ -128,10 +130,7 @@ where
             while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
             Ok(None)
         }
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            map: A,
-        ) -> Result<Self::Value, A::Error> {
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
             T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
         }
     }

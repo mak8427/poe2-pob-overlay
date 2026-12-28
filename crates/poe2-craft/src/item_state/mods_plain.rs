@@ -1,6 +1,8 @@
 //! Plain `Ctrl+C` explicit modifier parser, Magic title refinement, desecrated/stamp helpers, and slot heuristics.
 
-use crate::data::{AffixSlot, CraftBase, CraftMod, CraftPool, ModPoolKind, normalize_stat_skeleton};
+use crate::data::{
+    AffixSlot, CraftBase, CraftMod, CraftPool, ModPoolKind, normalize_stat_skeleton,
+};
 use std::collections::HashSet;
 
 use super::ResolvedCraftMod;
@@ -38,8 +40,7 @@ pub(super) fn parse_plain_explicit_mods<'a>(
             .iter()
             .copied()
             .filter(|raw| {
-                !is_balanced_reminder_line(raw)
-                    && !(raw.starts_with('{') && raw.ends_with('}'))
+                !is_balanced_reminder_line(raw) && !(raw.starts_with('{') && raw.ends_with('}'))
             })
             .collect();
         let mut used = vec![false; lines.len()];
@@ -106,7 +107,8 @@ pub(super) fn parse_plain_explicit_mods<'a>(
             //    AND the first line's skeleton bucket contains at least one multi-line `CraftMod`.
             let mut merged_match: Option<(Vec<usize>, BestCandidateMatch<'a>, String)> = None;
             if allow_multiline_merge
-                && let (Some(p), Some((first_skel_id, first_cands_idx, true))) = (pool, first_lookup)
+                && let (Some(p), Some((first_skel_id, first_cands_idx, true))) =
+                    (pool, first_lookup)
             {
                 let max_k = 3usize.min(lines.len() - i);
                 for k in (2..=max_k).rev() {
@@ -121,8 +123,10 @@ pub(super) fn parse_plain_explicit_mods<'a>(
                     }
                     let idxs: Vec<usize> = (i..i + k).collect();
                     let cleans: Vec<&str> = idxs.iter().map(|&idx| line_meta[idx].0).collect();
-                    let skels: Vec<String> = idxs.iter().map(|&idx| line_meta[idx].3.clone()).collect();
-                    let skel_ids: Vec<Option<u32>> = idxs.iter().map(|&idx| line_meta[idx].4).collect();
+                    let skels: Vec<String> =
+                        idxs.iter().map(|&idx| line_meta[idx].3.clone()).collect();
+                    let skel_ids: Vec<Option<u32>> =
+                        idxs.iter().map(|&idx| line_meta[idx].4).collect();
                     let nums: Vec<f64> = cleans
                         .iter()
                         .flat_map(|c| extract_rolled_numbers(c))
@@ -183,7 +187,8 @@ pub(super) fn parse_plain_explicit_mods<'a>(
                 // 2) R02-07: Non-adjacent multi-line hybrid matching when contiguous match misses
                 //    (e.g. another stat line sits between `% increased Physical Damage` and `+Accuracy`).
                 if merged_match.is_none() {
-                    let mut best_nonadj: Option<(Vec<usize>, BestCandidateMatch<'a>, String)> = None;
+                    let mut best_nonadj: Option<(Vec<usize>, BestCandidateMatch<'a>, String)> =
+                        None;
                     for k in [3usize, 2usize] {
                         for &midx in first_cands_idx {
                             let m = &p.mods[midx as usize];
@@ -199,7 +204,8 @@ pub(super) fn parse_plain_explicit_mods<'a>(
                             if m_sids.len() != k {
                                 continue;
                             }
-                            let Some(pos_first) = m_sids.iter().position(|&sid| sid == first_skel_id)
+                            let Some(pos_first) =
+                                m_sids.iter().position(|&sid| sid == first_skel_id)
                             else {
                                 continue;
                             };
@@ -234,7 +240,12 @@ pub(super) fn parse_plain_explicit_mods<'a>(
                                 .flat_map(|c| extract_rolled_numbers(c))
                                 .collect();
                             if !ordered_nums.is_empty()
-                                && !mod_stat_ranges_contain_scaled(Some(p), m, &ordered_nums, catalyst)
+                                && !mod_stat_ranges_contain_scaled(
+                                    Some(p),
+                                    m,
+                                    &ordered_nums,
+                                    catalyst,
+                                )
                             {
                                 continue;
                             }
@@ -242,10 +253,8 @@ pub(super) fn parse_plain_explicit_mods<'a>(
                                 .iter()
                                 .map(|&idx| line_meta[idx].3.clone())
                                 .collect();
-                            let ordered_sids: Vec<Option<u32>> = matched_idxs
-                                .iter()
-                                .map(|&idx| line_meta[idx].4)
-                                .collect();
+                            let ordered_sids: Vec<Option<u32>> =
+                                matched_idxs.iter().map(|&idx| line_meta[idx].4).collect();
                             // Collect all candidates in `first_cands_idx` matching this exact stat tuple
                             // so ties across tiers are detected accurately!
                             multi_buf.clear();
@@ -349,8 +358,10 @@ pub(super) fn parse_plain_explicit_mods<'a>(
             };
 
             let matched = matched_detail.as_ref().map(|d| d.best);
-            let disagrees_on_level =
-                !strip_adv_ranges && matched_detail.as_ref().is_some_and(|d| d.disagrees_on_level);
+            let disagrees_on_level = !strip_adv_ranges
+                && matched_detail
+                    .as_ref()
+                    .is_some_and(|d| d.disagrees_on_level);
             let disagrees_on_slot =
                 !strip_adv_ranges && matched_detail.as_ref().is_some_and(|d| d.disagrees_on_slot);
             if disagrees_on_slot {
@@ -612,7 +623,9 @@ pub(super) fn refine_magic_mods_from_title<'a>(
         let unstamped_singles: Vec<(usize, Option<u32>)> = explicit_mods
             .iter()
             .enumerate()
-            .filter(|&(idx, rm)| !stamped[idx] && !rm.is_unrevealed_desecrated && !rm.line.contains('\n'))
+            .filter(|&(idx, rm)| {
+                !stamped[idx] && !rm.is_unrevealed_desecrated && !rm.line.contains('\n')
+            })
             .map(|(idx, rm)| {
                 let sid = pool.stat_skeleton_id(&normalize_stat_skeleton(&rm.line));
                 (idx, sid)
@@ -677,7 +690,8 @@ pub(super) fn refine_magic_mods_from_title<'a>(
                 .collect::<Vec<_>>()
                 .join("\n");
             let keep_idx = *picked.iter().min().unwrap();
-            let mut to_remove: Vec<usize> = picked.into_iter().filter(|&mi| mi != keep_idx).collect();
+            let mut to_remove: Vec<usize> =
+                picked.into_iter().filter(|&mi| mi != keep_idx).collect();
             to_remove.sort_unstable_by(|a, b| b.cmp(a));
             explicit_mods[keep_idx].line = merged_line;
             stamp_resolved_from_craft_mod(

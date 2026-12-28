@@ -48,11 +48,7 @@ fn attach_stat_row_tooltip(
 }
 
 /// Lazily builds `explain_skill_row` ONLY on hover using 1 motion controller on the row box.
-fn attach_skill_row_tooltip(
-    row: &GtkBox,
-    tips: &TooltipManager,
-    sk: &crate::types::SkillDelta,
-) {
+fn attach_skill_row_tooltip(row: &GtkBox, tips: &TooltipManager, sk: &crate::types::SkillDelta) {
     let data = sk.clone();
     tips.attach_dynamic(row, move || Some(explain_skill_row(&data)));
 }
@@ -131,15 +127,16 @@ fn append_affix_rows(
         }
         let af_owned = af.clone();
         let slot_c = slot_rc.clone();
-        tips.attach_dynamic(&row_w, move || Some(explain_affix(&af_owned, slot_c.as_deref())));
+        tips.attach_dynamic(&row_w, move || {
+            Some(explain_affix(&af_owned, slot_c.as_deref()))
+        });
         abox.append(&row_w);
     }
 }
 
 pub(crate) fn should_show_meta_demand(demand: &ItemDemandReport) -> bool {
     !demand.matches.is_empty()
-        && (demand.features.matching_build_count > 0
-            || demand.features.combo_enabler_score >= 0.50)
+        && (demand.features.matching_build_count > 0 || demand.features.combo_enabler_score >= 0.50)
 }
 
 fn format_meta_share_pct(pct: f64) -> String {
@@ -194,7 +191,9 @@ fn abbreviate_buyer_affix_tag(label: &str) -> Cow<'_, str> {
         "Spell Damage" => Cow::Borrowed("Spell Dmg"),
         "Physical Damage" => Cow::Borrowed("Phys Dmg"),
         "Chaos Resistance" => Cow::Borrowed("Chaos Res"),
-        "Elemental Resistances" | "Fire Resistance" | "Cold Resistance"
+        "Elemental Resistances"
+        | "Fire Resistance"
+        | "Cold Resistance"
         | "Lightning Resistance" => Cow::Borrowed("Res"),
         "Item Rarity" => Cow::Borrowed("Rarity"),
         "+Melee Skill Levels" => Cow::Borrowed("+Melee"),
@@ -402,7 +401,9 @@ pub(crate) fn evaluate_summary_build_craft(
         && open >= 1
         && no_hard_blockers
         && hint.ilvl >= proj_min_ilvl
-        && (guide_fit >= 60 || good_affixes >= 2 || cached_worth == Some(BuildCraftWorth::WorthCrafting))
+        && (guide_fit >= 60
+            || good_affixes >= 2
+            || cached_worth == Some(BuildCraftWorth::WorthCrafting))
     {
         let why = if guide_fit >= 60 {
             format!("{guide_fit}% build fit")
@@ -458,7 +459,8 @@ pub(crate) fn summary_has_craft_callout(
     cached_worth: Option<BuildCraftWorth>,
 ) -> bool {
     profit.is_some()
-        || evaluate_summary_build_craft(eval, hint, char_level, raw_decision, cached_worth).is_some()
+        || evaluate_summary_build_craft(eval, hint, char_level, raw_decision, cached_worth)
+            .is_some()
         || hint.is_some_and(|h| h.worth_crafting)
 }
 
@@ -475,7 +477,8 @@ pub(crate) fn build_summary_craft_callout(
     ui: OverlayUi,
     tips: &TooltipManager,
 ) {
-    let build_sig = evaluate_summary_build_craft(eval, hint, char_level, raw_decision, cached_worth);
+    let build_sig =
+        evaluate_summary_build_craft(eval, hint, char_level, raw_decision, cached_worth);
 
     // If neither Build Craft nor Profit Craft fired, fall back cleanly to the Base Hint strip
     // (suppressing redundant generic `CRAFT BASE!` when the `SELL!` banner is already visible).
@@ -642,11 +645,7 @@ pub(crate) fn should_show_base_craft_hint(hint: &BaseCraftHint) -> bool {
                 .is_some_and(|s| !s.trim().is_empty()))
 }
 
-pub(crate) fn build_base_hint_strip(
-    body: &GtkBox,
-    hint: &BaseCraftHint,
-    tips: &TooltipManager,
-) {
+pub(crate) fn build_base_hint_strip(body: &GtkBox, hint: &BaseCraftHint, tips: &TooltipManager) {
     let headline = if !hint.headline.trim().is_empty() {
         hint.headline.trim()
     } else if let Some(dt) = hint.drop_tier_note.as_deref() {

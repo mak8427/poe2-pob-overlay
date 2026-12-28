@@ -59,15 +59,11 @@ fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<Cow<'a, str>> {
 
     while i < len {
         let prev_i = i;
-        while i < len
-            && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/' || bytes[i] == b'<')
-        {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/' || bytes[i] == b'<') {
             i += 1;
         }
         let name_start = i;
-        while i < len
-            && !bytes[i].is_ascii_whitespace()
-            && !matches!(bytes[i], b'=' | b'>' | b'/')
+        while i < len && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'=' | b'>' | b'/')
         {
             i += 1;
         }
@@ -173,7 +169,10 @@ fn is_pob_xml_meta_line(line: &str) -> bool {
         "levelreq:",
         "implicits:",
     ];
-    if PREFIXES.iter().any(|p| strip_ascii_prefix_ci(line, p).is_some()) {
+    if PREFIXES
+        .iter()
+        .any(|p| strip_ascii_prefix_ci(line, p).is_some())
+    {
         return true;
     }
     line.eq_ignore_ascii_case("fractured item")
@@ -387,7 +386,9 @@ pub(super) fn extract_pob_xml_slot_scope_affixes(
 
         // Fast-path: 99.9% of PoB XML items start directly with `Rarity:` on the first non-empty line.
         let saw_rarity = iter.peek().is_some_and(|l| l.starts_with("Rarity:"))
-            || unescaped.lines().any(|l| l.trim_start().starts_with("Rarity:"));
+            || unescaped
+                .lines()
+                .any(|l| l.trim_start().starts_with("Rarity:"));
         if saw_rarity {
             while let Some(line) = iter.next() {
                 if let Some(r) = line.strip_prefix("Rarity:") {
@@ -417,9 +418,7 @@ pub(super) fn extract_pob_xml_slot_scope_affixes(
                 }
             }
         }
-        if is_unique
-            && let Some(uname) = name_line
-        {
+        if is_unique && let Some(uname) = name_line {
             push_unique_affix(&mut item_affixes, &format!("Unique: {uname}"));
         }
         if let Some(base) = base_line
@@ -524,7 +523,10 @@ pub(super) fn extract_pob_xml_item_sets(xml: &str) -> (Vec<PobItemSetParsed>, us
         if hdr.trim_end().ends_with('/') {
             continue;
         }
-        let body = rest.split_once("</ItemSet>").map(|(a, _)| a).unwrap_or(rest);
+        let body = rest
+            .split_once("</ItemSet>")
+            .map(|(a, _)| a)
+            .unwrap_or(rest);
         let id = extract_xml_attr(hdr, "id")
             .map(Cow::into_owned)
             .unwrap_or_else(|| (sets.len() + 1).to_string());
@@ -577,8 +579,8 @@ fn parse_pob_skill_scope(skill_scope: &str) -> Vec<ParsedGuideSkillGroup> {
             if extract_xml_attr(gtag, "enabled").as_deref() == Some("false") {
                 continue;
             }
-            let Some(gname) = extract_xml_attr(gtag, "nameSpec")
-                .or_else(|| extract_xml_attr(gtag, "gemId"))
+            let Some(gname) =
+                extract_xml_attr(gtag, "nameSpec").or_else(|| extract_xml_attr(gtag, "gemId"))
             else {
                 continue;
             };
@@ -855,26 +857,16 @@ pub fn parse_pob_xml_guide(
                 .unwrap_or_default();
             let (min_l, max_l) = infer_stage_level_range(&sname, idx, total_specs);
 
-            let sg = pick_matching_set_index(
-                &sname,
-                idx,
-                total_specs,
-                &skill_titles,
-                active_skill_idx,
-            )
-            .and_then(|i| skill_sets.get(i))
-            .map(|s| s.skill_groups.clone())
-            .unwrap_or_default();
-            let sa = pick_matching_set_index(
-                &sname,
-                idx,
-                total_specs,
-                &item_titles,
-                active_item_idx,
-            )
-            .and_then(|i| item_sets.get(i))
-            .map(|s| s.slot_affixes.clone())
-            .unwrap_or_default();
+            let sg =
+                pick_matching_set_index(&sname, idx, total_specs, &skill_titles, active_skill_idx)
+                    .and_then(|i| skill_sets.get(i))
+                    .map(|s| s.skill_groups.clone())
+                    .unwrap_or_default();
+            let sa =
+                pick_matching_set_index(&sname, idx, total_specs, &item_titles, active_item_idx)
+                    .and_then(|i| item_sets.get(i))
+                    .map(|s| s.slot_affixes.clone())
+                    .unwrap_or_default();
 
             stages.push(ParsedGuideStage {
                 name: sname,

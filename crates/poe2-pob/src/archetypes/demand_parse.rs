@@ -48,8 +48,8 @@ impl ParsedDemandItem {
         {
             item.base_name = l.to_string();
         }
-        item.is_unique = item.rarity.eq_ignore_ascii_case("unique")
-            || item.rarity.eq_ignore_ascii_case("relic");
+        item.is_unique =
+            item.rarity.eq_ignore_ascii_case("unique") || item.rarity.eq_ignore_ascii_case("relic");
         item.category = map_item_class_to_category(&item.item_class, &item.base_name).to_string();
 
         // 2. Parse properties + positive modifiers
@@ -137,8 +137,8 @@ impl ParsedDemandItem {
                 armour = first_number_opt(rest).unwrap_or(armour);
                 continue;
             }
-            if let Some(rest) = strip_prefix_ci(l, "Evasion Rating:")
-                .or_else(|| strip_prefix_ci(l, "Evasion:"))
+            if let Some(rest) =
+                strip_prefix_ci(l, "Evasion Rating:").or_else(|| strip_prefix_ci(l, "Evasion:"))
             {
                 evasion = first_number_opt(rest).unwrap_or(evasion);
                 continue;
@@ -230,7 +230,8 @@ impl ParsedDemandItem {
                 armour_ele += val.max(20.0);
                 continue;
             }
-            if m.contains("armour break") || m.contains("stun buildup") || m.contains("heavy stun") {
+            if m.contains("armour break") || m.contains("stun buildup") || m.contains("heavy stun")
+            {
                 stun_brk += val.max(15.0);
                 continue;
             }
@@ -274,7 +275,8 @@ impl ParsedDemandItem {
                 atk_spd += val;
             } else if m.contains("cast speed") {
                 cast_spd += val;
-            } else if m.contains("critical damage bonus") || m.contains("critical strike multiplier")
+            } else if m.contains("critical damage bonus")
+                || m.contains("critical strike multiplier")
             {
                 crit_dmg += val;
             } else if m.contains("critical hit chance") || m.contains("critical strike chance") {
@@ -428,7 +430,15 @@ impl ParsedDemandItem {
             42.0
         };
         put("spirit", spirit, spi_scale);
-        put("life", life, if item.category == "jewel" { 20.0 } else { 100.0 });
+        put(
+            "life",
+            life,
+            if item.category == "jewel" {
+                20.0
+            } else {
+                100.0
+            },
+        );
         put("mana", mana, 120.0);
         put(
             "ele_res",
@@ -523,10 +533,7 @@ fn first_number_opt(s: &str) -> Option<f64> {
                 let b = bytes[end];
                 if b.is_ascii_digit() {
                     end += 1;
-                } else if b == b'.'
-                    && !seen_dot
-                    && end + 1 < len
-                    && bytes[end + 1].is_ascii_digit()
+                } else if b == b'.' && !seen_dot && end + 1 < len && bytes[end + 1].is_ascii_digit()
                 {
                     seen_dot = true;
                     end += 1;

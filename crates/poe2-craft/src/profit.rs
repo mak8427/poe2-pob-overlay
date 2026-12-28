@@ -245,11 +245,10 @@ pub fn assess_build_craft_worth(
 
     let ilvl = item.ilvl;
     let is_downgrade = eval_decision.is_some_and(|d| d.eq_ignore_ascii_case("downgrade"));
-    let is_upgrade_or_side = eval_decision.is_some_and(|d| {
-        d.eq_ignore_ascii_case("upgrade") || d.eq_ignore_ascii_case("sidegrade")
-    });
-    let big_loss = eval_dps_pct.is_some_and(|d| d <= -8.0)
-        || eval_ehp_pct.is_some_and(|e| e <= -8.0);
+    let is_upgrade_or_side = eval_decision
+        .is_some_and(|d| d.eq_ignore_ascii_case("upgrade") || d.eq_ignore_ascii_case("sidegrade"));
+    let big_loss =
+        eval_dps_pct.is_some_and(|d| d <= -8.0) || eval_ehp_pct.is_some_and(|e| e <= -8.0);
     let has_high_tier_keeper = item
         .explicit_mods
         .iter()
@@ -285,7 +284,10 @@ pub fn assess_build_craft_worth(
         };
     }
 
-    if base_hint.worth_crafting || ilvl >= 75 || (is_upgrade_or_side && ilvl >= 50) || has_high_tier_keeper
+    if base_hint.worth_crafting
+        || ilvl >= 75
+        || (is_upgrade_or_side && ilvl >= 50)
+        || has_high_tier_keeper
     {
         let headline = if base_hint.worth_crafting {
             format!("Good craft base (iLv {ilvl}) for your build")

@@ -585,8 +585,8 @@ fn handle_connection(
         Ok(h) => h,
         Err((status, reason, msg)) => {
             if status != 0 {
-                let body = serde_json::to_vec(&json!({ "ok": false, "error": msg }))
-                    .unwrap_or_default();
+                let body =
+                    serde_json::to_vec(&json!({ "ok": false, "error": msg })).unwrap_or_default();
                 write_http_response(
                     reader.get_mut(),
                     status,
@@ -891,8 +891,7 @@ fn handle_connection(
                 result: Box::new(res),
                 price_gen: None,
             });
-            let bytes =
-                serde_json::to_vec(&json!({ "ok": ok, "error": err })).unwrap_or_default();
+            let bytes = serde_json::to_vec(&json!({ "ok": ok, "error": err })).unwrap_or_default();
             write_http_response(
                 reader.get_mut(),
                 200,
@@ -957,7 +956,11 @@ fn read_bounded_line_into<R: BufRead>(
         if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
             let take = pos + 1;
             if total + take > max_bytes {
-                return Err((431, "Request Header Fields Too Large", "header line too long"));
+                return Err((
+                    431,
+                    "Request Header Fields Too Large",
+                    "header line too long",
+                ));
             }
             buf.extend_from_slice(&avail[..take]);
             reader.consume(take);
@@ -965,7 +968,11 @@ fn read_bounded_line_into<R: BufRead>(
         }
         let len = avail.len();
         if total + len > max_bytes {
-            return Err((431, "Request Header Fields Too Large", "header line too long"));
+            return Err((
+                431,
+                "Request Header Fields Too Large",
+                "header line too long",
+            ));
         }
         buf.extend_from_slice(avail);
         total += len;
@@ -1101,9 +1108,7 @@ fn read_http_headers_from<R: BufRead>(
             sec_fetch_mode = Some(val.to_string());
         } else if key.eq_ignore_ascii_case("transfer-encoding") {
             has_transfer_encoding = true;
-        } else if key.eq_ignore_ascii_case("expect")
-            && val.eq_ignore_ascii_case("100-continue")
-        {
+        } else if key.eq_ignore_ascii_case("expect") && val.eq_ignore_ascii_case("100-continue") {
             expect_continue = true;
         }
     }
@@ -1367,11 +1372,7 @@ fn handle_rank_batch(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
         .map(str::to_string);
-    let sort_by = req
-        .sort_by
-        .as_deref()
-        .unwrap_or("overall")
-        .to_lowercase();
+    let sort_by = req.sort_by.as_deref().unwrap_or("overall").to_lowercase();
     let normalize_q20 = req.normalize_q20;
 
     let mut total_submitted = 0usize;
@@ -1511,12 +1512,11 @@ fn handle_rank_batch(
                         cur_snap.guide_source.as_deref(),
                         cur_snap.guide_stage,
                     );
-                    let (fallback_char_class, fallback_char_level) =
-                        if comps.iter().any(|c| c.ok) {
-                            (String::new(), 0)
-                        } else {
-                            extract_char_meta_from_ping(&eng.ping())
-                        };
+                    let (fallback_char_class, fallback_char_level) = if comps.iter().any(|c| c.ok) {
+                        (String::new(), 0)
+                    } else {
+                        extract_char_meta_from_ping(&eng.ping())
+                    };
                     captured_meta = Some(CapturedBatchMeta {
                         weights,
                         div_fallback: resolve_divine_exalt_rate(&eng.config),
@@ -1605,7 +1605,8 @@ fn handle_rank_batch(
     {
         latch_build_meta_from_comparison(&mut build_name, &mut char_class, &mut char_level, &cmp);
 
-        if cmp.ok && cmp.slots.is_empty()
+        if cmp.ok
+            && cmp.slots.is_empty()
             && let Some(ref ws) = cmp.waystone
         {
             ranked.push(score_waystone_trade_item(
@@ -1832,9 +1833,7 @@ fn slot_usable_for_focus(ev: &SlotEvaluation, focus_skill: Option<&str>) -> bool
         && !focus.eq_ignore_ascii_case("ehp")
     {
         let (_, _, dps_pct, dps_new) = extract_focus_dps(ev, Some(focus));
-        if dps_new > 0.0
-            && dps_pct >= 0.0
-            && !ev.blockers.iter().any(|b| is_hard_equip_blocker(b))
+        if dps_new > 0.0 && dps_pct >= 0.0 && !ev.blockers.iter().any(|b| is_hard_equip_blocker(b))
         {
             return true;
         }
@@ -1957,10 +1956,34 @@ fn score_slot_candidate(
     let mut res_bonus = 0.0;
     let mut res_summary = String::new();
     for (label, old_r, new_r, old_cap_raw, new_cap_raw) in [
-        ("Fire", d.old_fire_res, d.new_fire_res, d.fire_res_max_old, d.fire_res_max_new),
-        ("Cold", d.old_cold_res, d.new_cold_res, d.cold_res_max_old, d.cold_res_max_new),
-        ("Light", d.old_light_res, d.new_light_res, d.light_res_max_old, d.light_res_max_new),
-        ("Chaos", d.old_chaos_res, d.new_chaos_res, d.chaos_res_max_old, d.chaos_res_max_new),
+        (
+            "Fire",
+            d.old_fire_res,
+            d.new_fire_res,
+            d.fire_res_max_old,
+            d.fire_res_max_new,
+        ),
+        (
+            "Cold",
+            d.old_cold_res,
+            d.new_cold_res,
+            d.cold_res_max_old,
+            d.cold_res_max_new,
+        ),
+        (
+            "Light",
+            d.old_light_res,
+            d.new_light_res,
+            d.light_res_max_old,
+            d.light_res_max_new,
+        ),
+        (
+            "Chaos",
+            d.old_chaos_res,
+            d.new_chaos_res,
+            d.chaos_res_max_old,
+            d.chaos_res_max_new,
+        ),
     ] {
         let old_cap = if old_cap_raw > 1.0 { old_cap_raw } else { 75.0 };
         let new_cap = if new_cap_raw > 1.0 { new_cap_raw } else { 75.0 };
@@ -2055,12 +2078,7 @@ fn score_slot_candidate(
         .is_some_and(|f| f.eq_ignore_ascii_case("ehp"))
         || ctx.sort_by == "ehp"
     {
-        ehp_pct * 1.6
-            + max_hit_pct * 1.1
-            + dps_pct * 0.4
-            + res_bonus
-            + qol_bonus
-            + guide_bonus
+        ehp_pct * 1.6 + max_hit_pct * 1.1 + dps_pct * 0.4 + res_bonus + qol_bonus + guide_bonus
             - blocker_penalty
     } else {
         dps_pct * w_dps
@@ -2273,7 +2291,11 @@ fn score_waystone_trade_item(
         + (ws.pack_size_pct as f64) * 0.55
         + (ws.waystone_drop_pct as f64) * 0.08
         + (ws.tier.max(0) as f64) * 1.2
-        + if ws.decision == SlotDecision::Good { 15.0 } else { 0.0 }
+        + if ws.decision == SlotDecision::Good {
+            15.0
+        } else {
+            0.0
+        }
         - blocker_penalty;
     let score = if unusable {
         -1000.0
@@ -2499,11 +2521,7 @@ fn qualifies_god_tier(
     runner_up_key: Option<f64>,
     sort_by: &str,
 ) -> bool {
-    if power_idx > 2
-        || it.base_score_parts.blocker_penalty > 0.0
-        || it.score <= 0.0
-        || k <= 0.0
-    {
+    if power_idx > 2 || it.base_score_parts.blocker_penalty > 0.0 || it.score <= 0.0 || k <= 0.0 {
         return false;
     }
     if power_idx == 2 && k < top_key * 0.95 {
@@ -2804,7 +2822,10 @@ pub fn parse_price_exalt_with_rates(
     if (mask & B_DIVINE) != 0 {
         let eff_div = val / shard_div;
         let raw_div = (eff_div * 10_000.0).round() / 10_000.0;
-        return (Some((eff_div * d_rate * 100.0).round() / 100.0), Some(raw_div));
+        return (
+            Some((eff_div * d_rate * 100.0).round() / 100.0),
+            Some(raw_div),
+        );
     }
     let mult = if (mask & B_MIRROR) != 0 {
         50000.0
@@ -2828,7 +2849,10 @@ pub fn parse_price_exalt_with_rates(
         // Pure Gold prices (e.g. "50000 Gold") and unknown currencies fall through here.
         return (None, None);
     };
-    (Some((val * (mult / shard_div) * 100.0).round() / 100.0), None)
+    (
+        Some((val * (mult / shard_div) * 100.0).round() / 100.0),
+        None,
+    )
 }
 
 fn parse_age_hours_static(age_text: &str, online_status: &str) -> (Option<f64>, &'static str) {
@@ -3031,12 +3055,34 @@ fn emit_min_sep(
         let keep_nl = match prev_kind {
             PrevTok::AsiKeyword => !matches!(next_first, b';' | b'}'),
             PrevTok::IncDec => !matches!(next_first, b';' | b',' | b')' | b']' | b'}'),
-            PrevTok::Word | PrevTok::CloseExpr | PrevTok::StringLike | PrevTok::Regex | PrevTok::CloseBrace => {
+            PrevTok::Word
+            | PrevTok::CloseExpr
+            | PrevTok::StringLike
+            | PrevTok::Regex
+            | PrevTok::CloseBrace => {
                 !matches!(
                     next_first,
-                    b';' | b',' | b')' | b']' | b'}' | b'.' | b'?' | b':' | b'&' | b'|' | b'='
-                        | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'%'
-                ) && !matches!(next_word, "else" | "catch" | "finally" | "in" | "of" | "instanceof")
+                    b';' | b','
+                        | b')'
+                        | b']'
+                        | b'}'
+                        | b'.'
+                        | b'?'
+                        | b':'
+                        | b'&'
+                        | b'|'
+                        | b'='
+                        | b'<'
+                        | b'>'
+                        | b'+'
+                        | b'-'
+                        | b'*'
+                        | b'/'
+                        | b'%'
+                ) && !matches!(
+                    next_word,
+                    "else" | "catch" | "finally" | "in" | "of" | "instanceof"
+                )
             }
             _ => false,
         };
@@ -3188,7 +3234,14 @@ fn minify_bookmarklet_js(src: &str) -> String {
 
         // Template literal start: `...`
         if b == b'`' {
-            emit_min_sep(&mut out, prev_kind, b'`', "", pending_space, pending_newline);
+            emit_min_sep(
+                &mut out,
+                prev_kind,
+                b'`',
+                "",
+                pending_space,
+                pending_newline,
+            );
             pending_space = false;
             pending_newline = false;
             out.push('`');
@@ -3209,7 +3262,14 @@ fn minify_bookmarklet_js(src: &str) -> String {
                     | PrevTok::CloseBlock
             )
         {
-            emit_min_sep(&mut out, prev_kind, b'/', "", pending_space, pending_newline);
+            emit_min_sep(
+                &mut out,
+                prev_kind,
+                b'/',
+                "",
+                pending_space,
+                pending_newline,
+            );
             pending_space = false;
             pending_newline = false;
             let start = i;
@@ -3647,9 +3707,18 @@ mod tests {
         assert!(js.contains(&format!("const BOOKMARKLET_VER={BOOKMARKLET_VER};")));
         assert!(js.contains("const DEFAULT_DIV_RATE=125;"));
         assert!(js.contains("const esc="));
-        assert!(!js.contains("cloneNode"), "must use zero-clone childNodes walker");
-        assert!(js.contains("MutationObserver"), "must support Auto scroll-watch");
-        assert!(js.contains("normalize_q20"), "must support Q20+R normalization");
+        assert!(
+            !js.contains("cloneNode"),
+            "must use zero-clone childNodes walker"
+        );
+        assert!(
+            js.contains("MutationObserver"),
+            "must support Auto scroll-watch"
+        );
+        assert!(
+            js.contains("normalize_q20"),
+            "must support Q20+R normalization"
+        );
         assert!(!js.lines().any(|l| l.trim_start().starts_with("//")));
         assert!(!js.contains("__PORT__"));
         assert!(!js.contains("__BOOKMARKLET_VER__"));
@@ -3804,7 +3873,8 @@ mod tests {
         assign_tiers(&mut items, "overall");
         assert_eq!(items[0].id, "afk_bis");
         assert_eq!(
-            items[0].tier, TradeTier::God,
+            items[0].tier,
+            TradeTier::God,
             "dominant 80-score BiS outlier earns GOD tier"
         );
 
@@ -3825,7 +3895,8 @@ mod tests {
             "freshness tiebreak puts AFK item after slightly lower INSTANT items in display order"
         );
         assert_eq!(
-            afk_entry.tier, TradeTier::God,
+            afk_entry.tier,
+            TradeTier::God,
             "AFK #1 pure-power item must keep GOD tier even when display rank > 2"
         );
 
@@ -3987,7 +4058,10 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.0, 413);
-        assert!(!sent_continue, "must not send 100 Continue on oversized body");
+        assert!(
+            !sent_continue,
+            "must not send 100 Continue on oversized body"
+        );
 
         // Valid Expect: 100-continue body sends continue and reads body cleanly
         let ok_req = b"POST /inspect HTTP/1.1\r\nHost: 127.0.0.1:47621\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 11\r\n\r\n{\"a\":\"bcd\"}";
@@ -4058,8 +4132,9 @@ mod tests {
         // Line-by-line leech detection excludes "cannot leech" and cross-line false positives
         let (mk, ml, ls) = detect_sustain_mods("+50 to maximum mana\ncannot leech life\n");
         assert!(!mk && !ml && !ls);
-        let (mk2, ml2, ls2) =
-            detect_sustain_mods("leech 4% of physical attack damage as mana\n+20 life per enemy killed\n");
+        let (mk2, ml2, ls2) = detect_sustain_mods(
+            "leech 4% of physical attack damage as mana\n+20 life per enemy killed\n",
+        );
         assert!(!mk2 && ml2 && ls2);
 
         // slot_usable_for_focus excludes "ehp"
@@ -4160,8 +4235,16 @@ mod tests {
             mk_val("unpriced", 40.0, -1000.0, 20.0),
         ];
         assign_tiers(&mut high_div, "value");
-        assert_eq!(high_div[0].tier, TradeTier::S, "5+ Div top_key < 1.0 must earn S tier");
-        assert_eq!(high_div[3].tier, TradeTier::Skip, "unpriced item excluded in Value/Ex");
+        assert_eq!(
+            high_div[0].tier,
+            TradeTier::S,
+            "5+ Div top_key < 1.0 must earn S tier"
+        );
+        assert_eq!(
+            high_div[3].tier,
+            TradeTier::Skip,
+            "unpriced item excluded in Value/Ex"
+        );
 
         // Negative overall score with huge dps_pct must NEVER earn GOD on dps sort
         let mut neg_score_dps = vec![mk_val("glass", -10.0, -10.0, 45.0)];
@@ -4174,7 +4257,11 @@ mod tests {
             mk_val("n2", -3.0, -3.0, -3.0),
         ];
         assign_tiers(&mut all_neg, "overall");
-        assert!(all_neg.iter().all(|it| !matches!(it.tier, TradeTier::God | TradeTier::S | TradeTier::A)));
+        assert!(
+            all_neg
+                .iter()
+                .all(|it| !matches!(it.tier, TradeTier::God | TradeTier::S | TradeTier::A))
+        );
     }
 
     #[test]
@@ -4211,11 +4298,23 @@ mod tests {
     #[test]
     fn bookmarklet_contains_wave3_trade_ranker_parity_fixes() {
         let js = build_bookmarklet_js(47621, 125.0);
-        assert!(js.contains("isRuneSocket"), "must filter jewel sockets out of rune socket count");
+        assert!(
+            js.contains("isRuneSocket"),
+            "must filter jewel sockets out of rune socket count"
+        );
         assert!(js.contains("Sanctified"), "must propagate Sanctified state");
-        assert!(js.contains("Twice Corrupted"), "must propagate doubleCorrupted state");
-        assert!(js.contains("displayMode===3"), "must interpolate displayMode===3 properties");
-        assert!(js.contains("instant_buyout"), "must check listing.instant_buyout");
+        assert!(
+            js.contains("Twice Corrupted"),
+            "must propagate doubleCorrupted state"
+        );
+        assert!(
+            js.contains("displayMode===3"),
+            "must interpolate displayMode===3 properties"
+        );
+        assert!(
+            js.contains("instant_buyout"),
+            "must check listing.instant_buyout"
+        );
         assert!(js.contains("'DND'"), "must map dnd status to DND");
         assert!(
             js.contains("vueOnline===null||vueOnline===false"),
@@ -4226,20 +4325,47 @@ mod tests {
             "must stop Auto observer on network error"
         );
         assert_eq!(BOOKMARKLET_VER, 9);
-        assert!(js.contains("buildRev"), "must track build_rev across batches and Auto deltas");
-        assert!(js.contains("serverDivRate"), "must restore server live rate when clearing 1 Div input");
-        assert!(js.contains("live_divine_exalt_rate"), "must read live_divine_exalt_rate from /rank");
+        assert!(
+            js.contains("buildRev"),
+            "must track build_rev across batches and Auto deltas"
+        );
+        assert!(
+            js.contains("serverDivRate"),
+            "must restore server live rate when clearing 1 Div input"
+        );
+        assert!(
+            js.contains("live_divine_exalt_rate"),
+            "must read live_divine_exalt_rate from /rank"
+        );
         assert!(
             !js.contains("jewel|abyss"),
             "countDomRuneSockets must include Abyssal sockets to match Vue JSON and Rust"
         );
         // Wave 2 v9 breakage badge parity & hardening checks
-        assert!(js.contains(".p2r-brk{display:inline-block;vertical-align:middle;"), "v9 CSS must use inline-block so text-overflow:ellipsis works");
-        assert!(js.contains(".p2r-brk.soft"), "v9 JS must include soft amber breakage badge CSS");
-        assert!(js.contains(".p2r-brk.hard"), "v9 JS must include hard red breakage badge CSS");
-        assert!(js.contains("breakageBadgeHtml"), "v9 JS must render breakage badges on Trade2 cards");
-        assert!(js.contains("breakageTooltip"), "v9 JS must render breakage fix tooltip");
-        assert!(js.contains("has_hard_break"), "v9 JS must distinguish hard vs soft breakages");
+        assert!(
+            js.contains(".p2r-brk{display:inline-block;vertical-align:middle;"),
+            "v9 CSS must use inline-block so text-overflow:ellipsis works"
+        );
+        assert!(
+            js.contains(".p2r-brk.soft"),
+            "v9 JS must include soft amber breakage badge CSS"
+        );
+        assert!(
+            js.contains(".p2r-brk.hard"),
+            "v9 JS must include hard red breakage badge CSS"
+        );
+        assert!(
+            js.contains("breakageBadgeHtml"),
+            "v9 JS must render breakage badges on Trade2 cards"
+        );
+        assert!(
+            js.contains("breakageTooltip"),
+            "v9 JS must render breakage fix tooltip"
+        );
+        assert!(
+            js.contains("has_hard_break"),
+            "v9 JS must distinguish hard vs soft breakages"
+        );
         assert!(
             js.contains("(opt===raw?raw.breakage:opt.breakage)??null"),
             "v9 JS must not leak raw.breakage onto clean alternate slot options"
@@ -4326,7 +4452,10 @@ mod tests {
                 .unwrap()
                 .contains("-24 Int")
         );
-        assert_eq!(serialized["breakage"]["issues"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            serialized["breakage"]["issues"].as_array().unwrap().len(),
+            1
+        );
         assert_eq!(serialized["breakage"]["fixes"].as_array().unwrap().len(), 1);
 
         // Clean item without breakage omits `"breakage"` cleanly
@@ -4429,27 +4558,69 @@ mod tests {
         );
         assert_ne!(
             rev_a,
-            compute_build_rev(Some(&p2), Some(t1), "balanced", &w_bal, Some("https://pobb.in/abc"), Some(1))
+            compute_build_rev(
+                Some(&p2),
+                Some(t1),
+                "balanced",
+                &w_bal,
+                Some("https://pobb.in/abc"),
+                Some(1)
+            )
         );
         assert_ne!(
             rev_a,
-            compute_build_rev(Some(&p1), Some(t2), "balanced", &w_bal, Some("https://pobb.in/abc"), Some(1))
+            compute_build_rev(
+                Some(&p1),
+                Some(t2),
+                "balanced",
+                &w_bal,
+                Some("https://pobb.in/abc"),
+                Some(1)
+            )
         );
         assert_ne!(
             rev_a,
-            compute_build_rev(Some(&p1), Some(t1), "dps", &w_bal, Some("https://pobb.in/abc"), Some(1))
+            compute_build_rev(
+                Some(&p1),
+                Some(t1),
+                "dps",
+                &w_bal,
+                Some("https://pobb.in/abc"),
+                Some(1)
+            )
         );
         assert_ne!(
             rev_a,
-            compute_build_rev(Some(&p1), Some(t1), "balanced", &w_custom, Some("https://pobb.in/abc"), Some(1))
+            compute_build_rev(
+                Some(&p1),
+                Some(t1),
+                "balanced",
+                &w_custom,
+                Some("https://pobb.in/abc"),
+                Some(1)
+            )
         );
         assert_ne!(
             rev_a,
-            compute_build_rev(Some(&p1), Some(t1), "balanced", &w_bal, Some("https://pobb.in/other"), Some(1))
+            compute_build_rev(
+                Some(&p1),
+                Some(t1),
+                "balanced",
+                &w_bal,
+                Some("https://pobb.in/other"),
+                Some(1)
+            )
         );
         assert_ne!(
             rev_a,
-            compute_build_rev(Some(&p1), Some(t1), "balanced", &w_bal, Some("https://pobb.in/abc"), Some(2))
+            compute_build_rev(
+                Some(&p1),
+                Some(t1),
+                "balanced",
+                &w_bal,
+                Some("https://pobb.in/abc"),
+                Some(2)
+            )
         );
 
         // Waystones in Trade Ranker score cleanly instead of returning PARSE ERROR
@@ -4485,7 +4656,11 @@ mod tests {
             online_status: "online".into(),
             raw_text: String::new(),
         };
-        let w_snap = ScoreWeightsSnap { dps: 1.2, ehp: 0.95, max_hit: 0.65 };
+        let w_snap = ScoreWeightsSnap {
+            dps: 1.2,
+            ehp: 0.95,
+            max_hit: 0.65,
+        };
         let rctx = RankContext {
             focus_skill: None,
             sort_by: "overall",
@@ -4510,7 +4685,8 @@ mod tests {
     #[test]
     fn minified_v9_bookmarklet_preserves_asi_roundtrips_and_passes_js_syntax_check() {
         // Statement block closes drop redundant newline & trailing semicolon; object literals keep ASI newline
-        let block_min = minify_bookmarklet_js("function f() { return 1; }\nfunction g() { return 2; }");
+        let block_min =
+            minify_bookmarklet_js("function f() { return 1; }\nfunction g() { return 2; }");
         assert_eq!(block_min, "function f(){return 1}function g(){return 2}");
 
         let obj_min = minify_bookmarklet_js("const a = { x: 1 }\nconst b = 2;");
@@ -4518,7 +4694,11 @@ mod tests {
 
         let js = build_bookmarklet_js(47621, 125.0);
         let href = percent_encode_bookmarklet(&js);
-        assert!(href.len() < 55_000, "v9 href len {} must stay < 55000", href.len());
+        assert!(
+            href.len() < 55_000,
+            "v9 href len {} must stay < 55000",
+            href.len()
+        );
 
         // Round-trip percent-decode must match `js` bit-for-bit
         let encoded_body = href.strip_prefix("javascript:").unwrap();

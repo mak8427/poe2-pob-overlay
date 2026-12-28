@@ -469,11 +469,17 @@ pub(super) fn format_breakage_fix_text(fix: &AutoFixOption, div_rate: f64) -> St
             format!("↳ Fix: {lbl} (Free)")
         }
     } else {
-        format!("↳ Fix: {lbl} (~{})", format_price_ex(fix.estimated_ex, div_rate))
+        format!(
+            "↳ Fix: {lbl} (~{})",
+            format_price_ex(fix.estimated_ex, div_rate)
+        )
     }
 }
 
-pub(super) fn dump_queue_verdict_class(badge: &str, has_signal_badge: bool) -> Option<&'static str> {
+pub(super) fn dump_queue_verdict_class(
+    badge: &str,
+    has_signal_badge: bool,
+) -> Option<&'static str> {
     let up = badge.to_ascii_uppercase();
     let is_locked = badge.starts_with('🔒');
     let is_neg = !is_locked

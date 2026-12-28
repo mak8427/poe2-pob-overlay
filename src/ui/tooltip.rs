@@ -65,12 +65,8 @@ const FOOTER_UNLOCKED: &str = "Hold or Middle-Click to lock";
 const FOOTER_LOCKED: &str = "Hover underlined terms to inspect";
 const FOOTER_MAX_DEPTH: &str = "Max depth";
 
-const DEPTH_CSS_CLASSES: [&str; MAX_DEPTH] = [
-    "eu5-depth-0",
-    "eu5-depth-1",
-    "eu5-depth-2",
-    "eu5-depth-3",
-];
+const DEPTH_CSS_CLASSES: [&str; MAX_DEPTH] =
+    ["eu5-depth-0", "eu5-depth-1", "eu5-depth-2", "eu5-depth-3"];
 
 enum TooltipSource {
     Static(RichTooltip),
@@ -441,11 +437,7 @@ pub(crate) fn root_enter_delay_ms(slot0_visible: bool, slot0_locked: bool) -> u6
 
 /// Close grace delay when leaving a trigger: extended while a depth-0 tooltip is locked so the
 /// pointer can leisurely cross a wide HUD card into the open tooltip window.
-pub(crate) fn trigger_leave_grace_ms(
-    depth: usize,
-    slot_visible: bool,
-    slot_locked: bool,
-) -> u64 {
+pub(crate) fn trigger_leave_grace_ms(depth: usize, slot_visible: bool, slot_locked: bool) -> u64 {
     if depth == 0 && slot_visible && slot_locked {
         LOCKED_TRANSIT_GRACE_MS
     } else {
@@ -953,15 +945,12 @@ impl TooltipManager {
             let old_close = st.close_timer.take();
             let old_show = st.slots[0].show_timer.take();
             let already = st.slots[0].visible && st.slots[0].trigger_id == Some(trigger_id);
-            let old_lock_tick = if !already
-                && st.slots[0].visible
-                && !st.slots[0].locked
-                && !st.slots[0].hovered
-            {
-                st.slots[0].lock_tick.take()
-            } else {
-                None
-            };
+            let old_lock_tick =
+                if !already && st.slots[0].visible && !st.slots[0].locked && !st.slots[0].hovered {
+                    st.slots[0].lock_tick.take()
+                } else {
+                    None
+                };
             let need_lock = already && !st.slots[0].locked && st.slots[0].lock_tick.is_none();
             let slot_gen = st.slots[0].generation;
             let delay_ms = root_enter_delay_ms(st.slots[0].visible, st.slots[0].locked);
@@ -993,47 +982,46 @@ impl TooltipManager {
 
         let mgr_w = Rc::downgrade(&self.inner);
         let w_weak = widget.downgrade();
-        let source_id =
-            glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
-                let Some(mgr) = TooltipManager::from_weak(&mgr_w) else {
+        let source_id = glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
+            let Some(mgr) = TooltipManager::from_weak(&mgr_w) else {
+                return;
+            };
+            let should_open = {
+                let Ok(mut st) = mgr.inner.try_borrow_mut() else {
                     return;
                 };
-                let should_open = {
-                    let Ok(mut st) = mgr.inner.try_borrow_mut() else {
-                        return;
-                    };
-                    st.slots[0].show_timer = None;
-                    !st.suppressed
-                        && st.hovered_triggers[0]
-                            .as_ref()
-                            .is_some_and(|(id, _)| *id == trigger_id)
-                };
-                if !should_open {
-                    return;
+                st.slots[0].show_timer = None;
+                !st.suppressed
+                    && st.hovered_triggers[0]
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == trigger_id)
+            };
+            if !should_open {
+                return;
+            }
+            let Some(w) = w_weak.upgrade() else {
+                return;
+            };
+            if w.root().is_none() || !w.is_mapped() {
+                return;
+            }
+            // Static tooltips pass by reference with zero deep-clone; dynamic builders run
+            // completely outside RefCell borrow!
+            match &trigger.source {
+                TooltipSource::Static(tip) => {
+                    mgr.open_slot(0, trigger_id, None, tip, w, false);
                 }
-                let Some(w) = w_weak.upgrade() else {
-                    return;
-                };
-                if w.root().is_none() || !w.is_mapped() {
-                    return;
-                }
-                // Static tooltips pass by reference with zero deep-clone; dynamic builders run
-                // completely outside RefCell borrow!
-                match &trigger.source {
-                    TooltipSource::Static(tip) => {
-                        mgr.open_slot(0, trigger_id, None, tip, w, false);
-                    }
-                    TooltipSource::Dynamic(builder) => {
-                        if let Some(tip) = builder() {
-                            mgr.open_slot(0, trigger_id, None, &tip, w, false);
-                        } else {
-                            // Dynamic trigger has no tooltip right now: close any stale previous
-                            // trigger's open tooltip cleanly.
-                            mgr.schedule_close_grace(CLOSE_GRACE_MS);
-                        }
+                TooltipSource::Dynamic(builder) => {
+                    if let Some(tip) = builder() {
+                        mgr.open_slot(0, trigger_id, None, &tip, w, false);
+                    } else {
+                        // Dynamic trigger has no tooltip right now: close any stale previous
+                        // trigger's open tooltip cleanly.
+                        mgr.schedule_close_grace(CLOSE_GRACE_MS);
                     }
                 }
-            });
+            }
+        });
 
         let stale = {
             let Ok(mut st) = self.inner.try_borrow_mut() else {
@@ -1276,20 +1264,15 @@ impl TooltipManager {
             let old_show = st.slots[depth].show_timer.take();
             // Cancel lock progress when leaving an unlocked trigger whose card is not hovered so
             // it never flashes gold `Locked` unattended during close grace.
-            let old_lock_tick = if st.slots[depth].visible
-                && !st.slots[depth].locked
-                && !st.slots[depth].hovered
-            {
-                st.slots[depth].lock_tick.take()
-            } else {
-                None
-            };
+            let old_lock_tick =
+                if st.slots[depth].visible && !st.slots[depth].locked && !st.slots[depth].hovered {
+                    st.slots[depth].lock_tick.take()
+                } else {
+                    None
+                };
             let any_visible = st.slots.iter().any(|s| s.visible);
-            let grace_ms = trigger_leave_grace_ms(
-                depth,
-                st.slots[depth].visible,
-                st.slots[depth].locked,
-            );
+            let grace_ms =
+                trigger_leave_grace_ms(depth, st.slots[depth].visible, st.slots[depth].locked);
             // On aborted `<120ms` nested chip hover (`depth > 0`), restore parent chip highlight
             // to whichever keyword is actually open at `depth` (or `None` if closed).
             let restore_chip = if depth > 0 {
@@ -1339,7 +1322,12 @@ impl TooltipManager {
             let need_lock = !st.slots[depth].locked && st.slots[depth].lock_tick.is_none();
             let slot_gen = st.slots[depth].generation;
             let restore_chip = (depth > 0).then_some(st.slots[depth].active_key);
-            (old_close, shows, need_lock.then_some(slot_gen), restore_chip)
+            (
+                old_close,
+                shows,
+                need_lock.then_some(slot_gen),
+                restore_chip,
+            )
         };
 
         if let Some(id) = old_close {
@@ -1407,35 +1395,34 @@ impl TooltipManager {
         }
 
         let mgr_w = Rc::downgrade(&self.inner);
-        let source_id =
-            glib::timeout_add_local_once(Duration::from_millis(grace_ms), move || {
-                let Some(mgr) = TooltipManager::from_weak(&mgr_w) else {
+        let source_id = glib::timeout_add_local_once(Duration::from_millis(grace_ms), move || {
+            let Some(mgr) = TooltipManager::from_weak(&mgr_w) else {
+                return;
+            };
+            let hide_start: Option<usize> = {
+                let Ok(mut st) = mgr.inner.try_borrow_mut() else {
                     return;
                 };
-                let hide_start: Option<usize> = {
-                    let Ok(mut st) = mgr.inner.try_borrow_mut() else {
-                        return;
-                    };
-                    st.close_timer = None;
-                    prune_dead_hovered_triggers(&mut st);
+                st.close_timer = None;
+                prune_dead_hovered_triggers(&mut st);
 
-                    let slot_visible = std::array::from_fn(|d| st.slots[d].visible);
-                    let slot_hovered = std::array::from_fn(|d| st.slots[d].hovered);
-                    let slot_trigger_ids = std::array::from_fn(|d| st.slots[d].trigger_id);
-                    let hovered_trigger_ids =
-                        std::array::from_fn(|d| st.hovered_triggers[d].as_ref().map(|(tid, _)| *tid));
-                    compute_close_grace_hide_start(
-                        &slot_visible,
-                        &slot_hovered,
-                        &slot_trigger_ids,
-                        &hovered_trigger_ids,
-                    )
-                };
+                let slot_visible = std::array::from_fn(|d| st.slots[d].visible);
+                let slot_hovered = std::array::from_fn(|d| st.slots[d].hovered);
+                let slot_trigger_ids = std::array::from_fn(|d| st.slots[d].trigger_id);
+                let hovered_trigger_ids =
+                    std::array::from_fn(|d| st.hovered_triggers[d].as_ref().map(|(tid, _)| *tid));
+                compute_close_grace_hide_start(
+                    &slot_visible,
+                    &slot_hovered,
+                    &slot_trigger_ids,
+                    &hovered_trigger_ids,
+                )
+            };
 
-                if let Some(from_depth) = hide_start {
-                    mgr.hide_from(from_depth, false);
-                }
-            });
+            if let Some(from_depth) = hide_start {
+                mgr.hide_from(from_depth, false);
+            }
+        });
 
         let stale = {
             let Ok(mut st) = self.inner.try_borrow_mut() else {
@@ -1633,7 +1620,8 @@ impl TooltipManager {
                 return;
             };
             let has_close = from_depth == 0 && st.close_timer.is_some();
-            let has_parent_chip = from_depth > 0 && st.slots[from_depth - 1].active_child_kw.is_some();
+            let has_parent_chip =
+                from_depth > 0 && st.slots[from_depth - 1].active_child_kw.is_some();
             let any_active = has_close
                 || has_parent_chip
                 || st.last_reported_hovered
@@ -1725,9 +1713,7 @@ impl TooltipManager {
                 } else if let Some(guard) = slot.anchor_unmap_guard.take() {
                     guards.push(guard);
                 }
-                if was_visible
-                    && let Some(ref win) = slot.layer_win
-                {
+                if was_visible && let Some(ref win) = slot.layer_win {
                     wins.push(win.clone());
                 }
             }
@@ -1905,15 +1891,12 @@ impl TooltipManager {
             let sec_box = GtkBox::new(Orientation::Vertical, 4);
             sec_box.add_css_class("eu5-tip-section");
             if !sec.heading.trim().is_empty() {
-                let sec_hdr_txt: Cow<'_, str> = if sec
-                    .heading
-                    .bytes()
-                    .any(|b| b.is_ascii_lowercase())
-                {
-                    Cow::Owned(sec.heading.to_ascii_uppercase())
-                } else {
-                    Cow::Borrowed(&sec.heading)
-                };
+                let sec_hdr_txt: Cow<'_, str> =
+                    if sec.heading.bytes().any(|b| b.is_ascii_lowercase()) {
+                        Cow::Owned(sec.heading.to_ascii_uppercase())
+                    } else {
+                        Cow::Borrowed(&sec.heading)
+                    };
                 let sec_hdr = Label::new(Some(&sec_hdr_txt));
                 sec_hdr.add_css_class("eu5-tip-sec-hdr");
                 sec_hdr.set_xalign(0.0);
@@ -2608,14 +2591,8 @@ impl TooltipManager {
                     .map(|w| w.height())
                     .filter(|&h| h > 0)
                     .unwrap_or(320);
-                let (hx, _) = resolve_live_hud_origin(
-                    &snap.cfg,
-                    snap.hud_origin,
-                    hw,
-                    hh,
-                    snap.mon,
-                    false,
-                );
+                let (hx, _) =
+                    resolve_live_hud_origin(&snap.cfg, snap.hud_origin, hw, hh, snap.mon, false);
                 hx + hw / 2 >= snap.mon.width.max(1) / 2
             } else {
                 snap.parent_placed_left
@@ -2762,7 +2739,11 @@ fn attach_inline_keyword_hover(
         let last_kw_c = last_kw.clone();
         let last_tid_c = last_tid.clone();
         let mgr_w_c = mgr_w.clone();
-        let last_probe = Cell::new((Instant::now() - Duration::from_secs(1), -1000.0f64, -1000.0f64));
+        let last_probe = Cell::new((
+            Instant::now() - Duration::from_secs(1),
+            -1000.0f64,
+            -1000.0f64,
+        ));
         motion.connect_motion(move |ctrl, x, y| {
             // Coalesce 1000 Hz gaming-mouse motion floods to <= 60 Hz / >= 2px delta so Pango
             // `xy_to_index` layout hit-testing never stalls fast cursor sweeps.
@@ -3018,8 +2999,14 @@ mod tests {
         assert_eq!(filtered.links.len(), 2);
         assert_eq!(filtered.links[0].1, "block");
         assert_eq!(filtered.links[1].1, "life");
-        assert_eq!(&filtered.plain_text[filtered.links[0].0.clone()], "Block Chance");
-        assert_eq!(&filtered.plain_text[filtered.links[1].0.clone()], "Maximum Life");
+        assert_eq!(
+            &filtered.plain_text[filtered.links[0].0.clone()],
+            "Block Chance"
+        );
+        assert_eq!(
+            &filtered.plain_text[filtered.links[1].0.clone()],
+            "Maximum Life"
+        );
         assert!(!filtered.markup.contains(">Armour</span>"));
         assert!(filtered.markup.contains("Pair Armour with <span"));
 
@@ -3057,7 +3044,10 @@ mod tests {
             width: 3840,
             height: 2160,
         };
-        assert_eq!(clamp_tooltip_width(3000, 1.85, uhd), scale_px(370, 1.85, 260));
+        assert_eq!(
+            clamp_tooltip_width(3000, 1.85, uhd),
+            scale_px(370, 1.85, 260)
+        );
 
         // Degenerate narrow display never panics.
         let tiny = MonitorMetrics {
@@ -3079,7 +3069,10 @@ mod tests {
 
         // Locked depth-0 gets extended transit grace and anti-hijack replace delay!
         assert_eq!(root_enter_delay_ms(true, true), LOCKED_REPLACE_DELAY_MS);
-        assert_eq!(trigger_leave_grace_ms(0, true, true), LOCKED_TRANSIT_GRACE_MS);
+        assert_eq!(
+            trigger_leave_grace_ms(0, true, true),
+            LOCKED_TRANSIT_GRACE_MS
+        );
 
         // Deeper slots keep crisp CLOSE_GRACE_MS.
         assert_eq!(trigger_leave_grace_ms(1, true, true), CLOSE_GRACE_MS);
@@ -3088,7 +3081,10 @@ mod tests {
     #[test]
     fn wiki_url_wiring_exposes_verified_poe2wiki_links() {
         let armour = glossary_tooltip("armour").expect("armour tooltip");
-        assert_eq!(armour.wiki_url, Some("https://www.poe2wiki.net/wiki/Armour"));
+        assert_eq!(
+            armour.wiki_url,
+            Some("https://www.poe2wiki.net/wiki/Armour")
+        );
 
         let opened: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let opened_c = Rc::clone(&opened);
@@ -3159,20 +3155,15 @@ mod tests {
                 .chain(tip.sections.iter().map(|s| s.body.as_str()))
                 .chain(tip.note.as_deref())
             {
-                let ref_parsed = parse_rich_text_styled(
-                    field,
-                    "#88b4e6",
-                    "#4a6b94",
-                    Some("#e3cfa0"),
-                    |k| k != "armour",
-                );
-                if let RenderedTooltipText::Markup { markup, links } = render_tooltip_text(
-                    field,
-                    "#88b4e6",
-                    "#4a6b94",
-                    Some("#e3cfa0"),
-                    |k| k != "armour",
-                ) {
+                let ref_parsed =
+                    parse_rich_text_styled(field, "#88b4e6", "#4a6b94", Some("#e3cfa0"), |k| {
+                        k != "armour"
+                    });
+                if let RenderedTooltipText::Markup { markup, links } =
+                    render_tooltip_text(field, "#88b4e6", "#4a6b94", Some("#e3cfa0"), |k| {
+                        k != "armour"
+                    })
+                {
                     assert_eq!(markup, ref_parsed.markup, "{key} field mismatch");
                     assert_eq!(links, ref_parsed.links, "{key} links mismatch");
                 } else {
@@ -3185,19 +3176,84 @@ mod tests {
     #[test]
     fn tooltip_phrase_line_parser_extracts_icons_tones_and_variation_selectors() {
         let cases = [
-            ("🛡\u{fe0f} Uses entropy.", Some(assets::TIP_SHIELD), "row-def", "Uses entropy."),
-            ("🛡 Offsets bleed.", Some(assets::TIP_SHIELD), "row-def", "Offsets bleed."),
-            ("⚔\u{fe0f} Hits harder.", Some(assets::TIP_SWORD), "row-off", "Hits harder."),
-            ("✓ Dodges spells.", Some(assets::TIP_CHECK), "row-pos", "Dodges spells."),
-            ("⚠\u{fe0f} Zero max hit.", Some(assets::TIP_WARN), "row-warn", "Zero max hit."),
-            ("⏳ Trade rate limited.", Some(assets::TIP_CLOCK), "row-warn", "Trade rate limited."),
-            ("✕ Cannot whittle.", Some(assets::TIP_CROSS), "row-neg", "Cannot whittle."),
-            ("⚒\u{fe0f} Rerolls lowest mod.", Some(assets::TIP_CRAFT), "row-craft", "Rerolls lowest mod."),
-            ("✦ Scales from flat.", Some(assets::TIP_SPARK), "row-craft", "Scales from flat."),
-            ("★ High value mod.", Some(assets::TIP_SPARK), "row-craft", "High value mod."),
-            ("◈ Now: ~3.8 Ex.", Some(assets::TIP_VALUE), "row-price", "Now: ~3.8 Ex."),
-            ("• Plain bullet.", Some(assets::TIP_BULLET), "row-neutral", "Plain bullet."),
-            ("Plain text paragraph.", None, "row-neutral", "Plain text paragraph."),
+            (
+                "🛡\u{fe0f} Uses entropy.",
+                Some(assets::TIP_SHIELD),
+                "row-def",
+                "Uses entropy.",
+            ),
+            (
+                "🛡 Offsets bleed.",
+                Some(assets::TIP_SHIELD),
+                "row-def",
+                "Offsets bleed.",
+            ),
+            (
+                "⚔\u{fe0f} Hits harder.",
+                Some(assets::TIP_SWORD),
+                "row-off",
+                "Hits harder.",
+            ),
+            (
+                "✓ Dodges spells.",
+                Some(assets::TIP_CHECK),
+                "row-pos",
+                "Dodges spells.",
+            ),
+            (
+                "⚠\u{fe0f} Zero max hit.",
+                Some(assets::TIP_WARN),
+                "row-warn",
+                "Zero max hit.",
+            ),
+            (
+                "⏳ Trade rate limited.",
+                Some(assets::TIP_CLOCK),
+                "row-warn",
+                "Trade rate limited.",
+            ),
+            (
+                "✕ Cannot whittle.",
+                Some(assets::TIP_CROSS),
+                "row-neg",
+                "Cannot whittle.",
+            ),
+            (
+                "⚒\u{fe0f} Rerolls lowest mod.",
+                Some(assets::TIP_CRAFT),
+                "row-craft",
+                "Rerolls lowest mod.",
+            ),
+            (
+                "✦ Scales from flat.",
+                Some(assets::TIP_SPARK),
+                "row-craft",
+                "Scales from flat.",
+            ),
+            (
+                "★ High value mod.",
+                Some(assets::TIP_SPARK),
+                "row-craft",
+                "High value mod.",
+            ),
+            (
+                "◈ Now: ~3.8 Ex.",
+                Some(assets::TIP_VALUE),
+                "row-price",
+                "Now: ~3.8 Ex.",
+            ),
+            (
+                "• Plain bullet.",
+                Some(assets::TIP_BULLET),
+                "row-neutral",
+                "Plain bullet.",
+            ),
+            (
+                "Plain text paragraph.",
+                None,
+                "row-neutral",
+                "Plain text paragraph.",
+            ),
         ];
         for (raw, want_ico, want_cls, want_body) in cases {
             let parsed = parse_tooltip_phrase_line(raw);
@@ -3293,14 +3349,23 @@ mod tests {
         assert_eq!(compute_lock_bar_fraction(40.0, true), 0.0);
         let step1 = compute_lock_bar_fraction(70.0, true);
         let step1_b = compute_lock_bar_fraction(120.0, true);
-        assert!((step1 - step1_b).abs() < 1e-9, "same 65ms bucket must match");
+        assert!(
+            (step1 - step1_b).abs() < 1e-9,
+            "same 65ms bucket must match"
+        );
         assert!(step1 > 0.1 && step1 < 0.2);
-        assert_eq!(compute_lock_bar_fraction(LOCK_DURATION_MS as f64, true), 1.0);
+        assert_eq!(
+            compute_lock_bar_fraction(LOCK_DURATION_MS as f64, true),
+            1.0
+        );
 
         // GPU mode stays smooth and continuous.
         let gpu_a = compute_lock_bar_fraction(70.0, false);
         let gpu_b = compute_lock_bar_fraction(120.0, false);
         assert!(gpu_b > gpu_a + 0.05);
-        assert_eq!(compute_lock_bar_fraction(LOCK_DURATION_MS as f64, false), 1.0);
+        assert_eq!(
+            compute_lock_bar_fraction(LOCK_DURATION_MS as f64, false),
+            1.0
+        );
     }
 }

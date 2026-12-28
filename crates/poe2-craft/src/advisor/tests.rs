@@ -119,54 +119,406 @@ fn build_rich_test_pool() -> CraftPool {
 
     export.mods = vec![
         // Prefixes on Body Armour / Ring
-        mk_mod("Life1", ModPoolKind::Item, "Prefix", "Hale", "IncreasedLife", 1, "+(10-19) to maximum Life", &["body_armour", "ring", "default"], &[1, 1, 0], &[]),
-        mk_mod("Life4", ModPoolKind::Item, "Prefix", "Stalwart", "IncreasedLife", 28, "+(50-65) to maximum Life", &["body_armour", "ring", "default"], &[1, 1, 0], &[]),
-        mk_mod("Life7", ModPoolKind::Item, "Prefix", "Rotund", "IncreasedLife", 46, "+(100-119) to maximum Life", &["body_armour", "ring", "default"], &[1, 1, 0], &[]),
-        mk_mod("Life10", ModPoolKind::Item, "Prefix", "Vigorous", "IncreasedLife", 68, "+(160-185) to maximum Life", &["body_armour", "ring", "default"], &[1, 1, 0], &[]),
-        mk_mod("Life13", ModPoolKind::Item, "Prefix", "Prime", "IncreasedLife", 80, "+(225-250) to maximum Life", &["body_armour", "default"], &[1, 0], &[]),
-
-        mk_mod("ArmourFlat1", ModPoolKind::Item, "Prefix", "Lacquered", "LocalPhysicalDamageReductionRating", 10, "+(20-35) to Armour", &["str_armour", "default"], &[1, 0], &[]),
-        mk_mod("ArmourFlat5", ModPoolKind::Item, "Prefix", "Plated", "LocalPhysicalDamageReductionRating", 45, "+(120-150) to Armour", &["str_armour", "default"], &[1, 0], &[]),
-        mk_mod("ArmourFlat8", ModPoolKind::Item, "Prefix", "Carapace", "LocalPhysicalDamageReductionRating", 75, "+(250-300) to Armour", &["str_armour", "default"], &[1, 0], &[]),
-
-        mk_mod("ArmourPct2", ModPoolKind::Item, "Prefix", "Reinforced", "LocalPhysicalDamageReductionRatingPercent", 22, "(35-45)% increased Armour", &["str_armour", "default"], &[1, 0], &[]),
-        mk_mod("ArmourPct6", ModPoolKind::Item, "Prefix", "Impregnable", "LocalPhysicalDamageReductionRatingPercent", 65, "(90-105)% increased Armour", &["str_armour", "default"], &[1, 0], &[]),
-
+        mk_mod(
+            "Life1",
+            ModPoolKind::Item,
+            "Prefix",
+            "Hale",
+            "IncreasedLife",
+            1,
+            "+(10-19) to maximum Life",
+            &["body_armour", "ring", "default"],
+            &[1, 1, 0],
+            &[],
+        ),
+        mk_mod(
+            "Life4",
+            ModPoolKind::Item,
+            "Prefix",
+            "Stalwart",
+            "IncreasedLife",
+            28,
+            "+(50-65) to maximum Life",
+            &["body_armour", "ring", "default"],
+            &[1, 1, 0],
+            &[],
+        ),
+        mk_mod(
+            "Life7",
+            ModPoolKind::Item,
+            "Prefix",
+            "Rotund",
+            "IncreasedLife",
+            46,
+            "+(100-119) to maximum Life",
+            &["body_armour", "ring", "default"],
+            &[1, 1, 0],
+            &[],
+        ),
+        mk_mod(
+            "Life10",
+            ModPoolKind::Item,
+            "Prefix",
+            "Vigorous",
+            "IncreasedLife",
+            68,
+            "+(160-185) to maximum Life",
+            &["body_armour", "ring", "default"],
+            &[1, 1, 0],
+            &[],
+        ),
+        mk_mod(
+            "Life13",
+            ModPoolKind::Item,
+            "Prefix",
+            "Prime",
+            "IncreasedLife",
+            80,
+            "+(225-250) to maximum Life",
+            &["body_armour", "default"],
+            &[1, 0],
+            &[],
+        ),
+        mk_mod(
+            "ArmourFlat1",
+            ModPoolKind::Item,
+            "Prefix",
+            "Lacquered",
+            "LocalPhysicalDamageReductionRating",
+            10,
+            "+(20-35) to Armour",
+            &["str_armour", "default"],
+            &[1, 0],
+            &[],
+        ),
+        mk_mod(
+            "ArmourFlat5",
+            ModPoolKind::Item,
+            "Prefix",
+            "Plated",
+            "LocalPhysicalDamageReductionRating",
+            45,
+            "+(120-150) to Armour",
+            &["str_armour", "default"],
+            &[1, 0],
+            &[],
+        ),
+        mk_mod(
+            "ArmourFlat8",
+            ModPoolKind::Item,
+            "Prefix",
+            "Carapace",
+            "LocalPhysicalDamageReductionRating",
+            75,
+            "+(250-300) to Armour",
+            &["str_armour", "default"],
+            &[1, 0],
+            &[],
+        ),
+        mk_mod(
+            "ArmourPct2",
+            ModPoolKind::Item,
+            "Prefix",
+            "Reinforced",
+            "LocalPhysicalDamageReductionRatingPercent",
+            22,
+            "(35-45)% increased Armour",
+            &["str_armour", "default"],
+            &[1, 0],
+            &[],
+        ),
+        mk_mod(
+            "ArmourPct6",
+            ModPoolKind::Item,
+            "Prefix",
+            "Impregnable",
+            "LocalPhysicalDamageReductionRatingPercent",
+            65,
+            "(90-105)% increased Armour",
+            &["str_armour", "default"],
+            &[1, 0],
+            &[],
+        ),
         // Low-cap group whose HIGHEST tier is iLv 24 < floor 35 (tests Max-Tier Retention!)
-        mk_mod("LowLight1", ModPoolKind::Item, "Prefix", "Dim", "LightRadiusAndAccuracy", 8, "+(5-8)% Light Radius", &["body_armour", "ring", "default"], &[1, 1, 0], &[]),
-        mk_mod("LowLight2", ModPoolKind::Item, "Prefix", "Bright", "LightRadiusAndAccuracy", 24, "+(10-15)% Light Radius", &["body_armour", "ring", "default"], &[1, 1, 0], &[]),
-
-        mk_mod("Mana2", ModPoolKind::Item, "Prefix", "Cobalt", "IncreasedMana", 12, "+(25-35) to maximum Mana", &["body_armour", "ring", "wand", "default"], &[1, 1, 1, 0], &[]),
-        mk_mod("Mana8", ModPoolKind::Item, "Prefix", "Mazarine", "IncreasedMana", 65, "+(125-149) to maximum Mana", &["body_armour", "ring", "wand", "default"], &[1, 1, 1, 0], &[]),
-
-        mk_mod("Spirit4", ModPoolKind::Item, "Prefix", "Medium", "BaseSpirit", 55, "+(40-50) to Spirit", &["body_armour", "default"], &[1, 0], &[]),
-
+        mk_mod(
+            "LowLight1",
+            ModPoolKind::Item,
+            "Prefix",
+            "Dim",
+            "LightRadiusAndAccuracy",
+            8,
+            "+(5-8)% Light Radius",
+            &["body_armour", "ring", "default"],
+            &[1, 1, 0],
+            &[],
+        ),
+        mk_mod(
+            "LowLight2",
+            ModPoolKind::Item,
+            "Prefix",
+            "Bright",
+            "LightRadiusAndAccuracy",
+            24,
+            "+(10-15)% Light Radius",
+            &["body_armour", "ring", "default"],
+            &[1, 1, 0],
+            &[],
+        ),
+        mk_mod(
+            "Mana2",
+            ModPoolKind::Item,
+            "Prefix",
+            "Cobalt",
+            "IncreasedMana",
+            12,
+            "+(25-35) to maximum Mana",
+            &["body_armour", "ring", "wand", "default"],
+            &[1, 1, 1, 0],
+            &[],
+        ),
+        mk_mod(
+            "Mana8",
+            ModPoolKind::Item,
+            "Prefix",
+            "Mazarine",
+            "IncreasedMana",
+            65,
+            "+(125-149) to maximum Mana",
+            &["body_armour", "ring", "wand", "default"],
+            &[1, 1, 1, 0],
+            &[],
+        ),
+        mk_mod(
+            "Spirit4",
+            ModPoolKind::Item,
+            "Prefix",
+            "Medium",
+            "BaseSpirit",
+            55,
+            "+(40-50) to Spirit",
+            &["body_armour", "default"],
+            &[1, 0],
+            &[],
+        ),
         // Suffixes
-        mk_mod("FireRes1", ModPoolKind::Item, "Suffix", "of the Whelpling", "FireResistance", 1, "+(6-10)% to Fire Resistance", &["armour", "ring", "default"], &[1, 1, 0], &[]),
-        mk_mod("FireRes6", ModPoolKind::Item, "Suffix", "of the Volcano", "FireResistance", 60, "+(31-35)% to Fire Resistance", &["armour", "ring", "default"], &[1, 1, 0], &[]),
-        mk_mod("FireRes8", ModPoolKind::Item, "Suffix", "of Tzteosh", "FireResistance", 82, "+(41-45)% to Fire Resistance", &["armour", "ring", "default"], &[1, 1, 0], &[]),
-
-        mk_mod("ColdRes4", ModPoolKind::Item, "Suffix", "of the Yeti", "ColdResistance", 38, "+(21-25)% to Cold Resistance", &["armour", "ring", "default"], &[1, 1, 0], &[]),
-        mk_mod("ColdRes8", ModPoolKind::Item, "Suffix", "of Haast", "ColdResistance", 82, "+(41-45)% to Cold Resistance", &["armour", "ring", "default"], &[1, 1, 0], &[]),
-
-        mk_mod("ChaosRes5", ModPoolKind::Item, "Suffix", "of Bameth", "ChaosResistance", 81, "+(24-27)% to Chaos Resistance", &["armour", "ring", "default"], &[1, 1, 0], &[]),
-        mk_mod("ArmourEle6", ModPoolKind::Item, "Suffix", "of Tempering", "ArmourAppliesToElementalDamage", 81, "+(44-50)% of Armour also applies to Elemental Damage", &["str_armour", "default"], &[1, 0], &[]),
-
-        mk_mod("Stun1", ModPoolKind::Item, "Suffix", "of Recovery", "StunThreshold", 14, "+(10-20) to Stun Threshold", &["armour", "ring", "default"], &[1, 1, 0], &[]),
-        mk_mod("Stun5", ModPoolKind::Item, "Suffix", "of Stability", "StunThreshold", 56, "+(80-100) to Stun Threshold", &["armour", "ring", "default"], &[1, 1, 0], &[]),
-        mk_mod("Str2", ModPoolKind::Item, "Suffix", "of the Wrestler", "Strength", 15, "+(10-14) to Strength", &["armour", "ring", "default"], &[1, 1, 0], &[]),
-        mk_mod("Str7", ModPoolKind::Item, "Suffix", "of the Titan", "Strength", 74, "+(30-33) to Strength", &["armour", "ring", "default"], &[1, 1, 0], &[]),
-        mk_mod("AttrReq2", ModPoolKind::Item, "Suffix", "of Ease", "LocalAttributeRequirements", 20, "20% reduced Attribute Requirements", &["armour", "default"], &[1, 0], &[]),
-
+        mk_mod(
+            "FireRes1",
+            ModPoolKind::Item,
+            "Suffix",
+            "of the Whelpling",
+            "FireResistance",
+            1,
+            "+(6-10)% to Fire Resistance",
+            &["armour", "ring", "default"],
+            &[1, 1, 0],
+            &[],
+        ),
+        mk_mod(
+            "FireRes6",
+            ModPoolKind::Item,
+            "Suffix",
+            "of the Volcano",
+            "FireResistance",
+            60,
+            "+(31-35)% to Fire Resistance",
+            &["armour", "ring", "default"],
+            &[1, 1, 0],
+            &[],
+        ),
+        mk_mod(
+            "FireRes8",
+            ModPoolKind::Item,
+            "Suffix",
+            "of Tzteosh",
+            "FireResistance",
+            82,
+            "+(41-45)% to Fire Resistance",
+            &["armour", "ring", "default"],
+            &[1, 1, 0],
+            &[],
+        ),
+        mk_mod(
+            "ColdRes4",
+            ModPoolKind::Item,
+            "Suffix",
+            "of the Yeti",
+            "ColdResistance",
+            38,
+            "+(21-25)% to Cold Resistance",
+            &["armour", "ring", "default"],
+            &[1, 1, 0],
+            &[],
+        ),
+        mk_mod(
+            "ColdRes8",
+            ModPoolKind::Item,
+            "Suffix",
+            "of Haast",
+            "ColdResistance",
+            82,
+            "+(41-45)% to Cold Resistance",
+            &["armour", "ring", "default"],
+            &[1, 1, 0],
+            &[],
+        ),
+        mk_mod(
+            "ChaosRes5",
+            ModPoolKind::Item,
+            "Suffix",
+            "of Bameth",
+            "ChaosResistance",
+            81,
+            "+(24-27)% to Chaos Resistance",
+            &["armour", "ring", "default"],
+            &[1, 1, 0],
+            &[],
+        ),
+        mk_mod(
+            "ArmourEle6",
+            ModPoolKind::Item,
+            "Suffix",
+            "of Tempering",
+            "ArmourAppliesToElementalDamage",
+            81,
+            "+(44-50)% of Armour also applies to Elemental Damage",
+            &["str_armour", "default"],
+            &[1, 0],
+            &[],
+        ),
+        mk_mod(
+            "Stun1",
+            ModPoolKind::Item,
+            "Suffix",
+            "of Recovery",
+            "StunThreshold",
+            14,
+            "+(10-20) to Stun Threshold",
+            &["armour", "ring", "default"],
+            &[1, 1, 0],
+            &[],
+        ),
+        mk_mod(
+            "Stun5",
+            ModPoolKind::Item,
+            "Suffix",
+            "of Stability",
+            "StunThreshold",
+            56,
+            "+(80-100) to Stun Threshold",
+            &["armour", "ring", "default"],
+            &[1, 1, 0],
+            &[],
+        ),
+        mk_mod(
+            "Str2",
+            ModPoolKind::Item,
+            "Suffix",
+            "of the Wrestler",
+            "Strength",
+            15,
+            "+(10-14) to Strength",
+            &["armour", "ring", "default"],
+            &[1, 1, 0],
+            &[],
+        ),
+        mk_mod(
+            "Str7",
+            ModPoolKind::Item,
+            "Suffix",
+            "of the Titan",
+            "Strength",
+            74,
+            "+(30-33) to Strength",
+            &["armour", "ring", "default"],
+            &[1, 1, 0],
+            &[],
+        ),
+        mk_mod(
+            "AttrReq2",
+            ModPoolKind::Item,
+            "Suffix",
+            "of Ease",
+            "LocalAttributeRequirements",
+            20,
+            "20% reduced Attribute Requirements",
+            &["armour", "default"],
+            &[1, 0],
+            &[],
+        ),
         // Veiled mods for Abyssal Bone unveil testing
-        mk_mod("VeiledBodyLife1", ModPoolKind::Veiled, "Prefix", "Ulaman's", "AbyssBodyLife", 65, "+(85-105) to maximum Life", &["body_armour", "default"], &[1, 0], &[]),
-        mk_mod("VeiledBodyEleRes1", ModPoolKind::Veiled, "Suffix", "Kurgal's", "AbyssBodyRes", 65, "+(18-22)% to all Elemental Resistances", &["body_armour", "default"], &[1, 0], &[]),
-        mk_mod("VeiledBodyDur1", ModPoolKind::Veiled, "Prefix", "Amanamu's", "AbyssBodyDuration", 25, "(15-20)% increased Skill Effect Duration", &["body_armour", "default"], &[1, 0], &[]),
-        mk_mod("VeiledBodyAil1", ModPoolKind::Veiled, "Suffix", "Amanamu's", "AbyssBodyAilment", 52, "(20-30)% increased Ailment Threshold", &["body_armour", "default"], &[1, 0], &[]),
-
+        mk_mod(
+            "VeiledBodyLife1",
+            ModPoolKind::Veiled,
+            "Prefix",
+            "Ulaman's",
+            "AbyssBodyLife",
+            65,
+            "+(85-105) to maximum Life",
+            &["body_armour", "default"],
+            &[1, 0],
+            &[],
+        ),
+        mk_mod(
+            "VeiledBodyEleRes1",
+            ModPoolKind::Veiled,
+            "Suffix",
+            "Kurgal's",
+            "AbyssBodyRes",
+            65,
+            "+(18-22)% to all Elemental Resistances",
+            &["body_armour", "default"],
+            &[1, 0],
+            &[],
+        ),
+        mk_mod(
+            "VeiledBodyDur1",
+            ModPoolKind::Veiled,
+            "Prefix",
+            "Amanamu's",
+            "AbyssBodyDuration",
+            25,
+            "(15-20)% increased Skill Effect Duration",
+            &["body_armour", "default"],
+            &[1, 0],
+            &[],
+        ),
+        mk_mod(
+            "VeiledBodyAil1",
+            ModPoolKind::Veiled,
+            "Suffix",
+            "Amanamu's",
+            "AbyssBodyAilment",
+            52,
+            "(20-30)% increased Ailment Threshold",
+            &["body_armour", "default"],
+            &[1, 0],
+            &[],
+        ),
         // Essence-exclusive Perfect Essence target mod
-        mk_mod("PerfectEssLife", ModPoolKind::Item, "Prefix", "Essence", "IncreasedLife", 75, "+(180-200) to maximum Life", &["default"], &[0], &[]),
-        mk_mod("PerfectEssArmourEle", ModPoolKind::Item, "Suffix", "Essence", "ArmourAppliesToElementalDamage", 75, "+(36-42)% of Armour also applies to Elemental Damage", &["default"], &[0], &[]),
+        mk_mod(
+            "PerfectEssLife",
+            ModPoolKind::Item,
+            "Prefix",
+            "Essence",
+            "IncreasedLife",
+            75,
+            "+(180-200) to maximum Life",
+            &["default"],
+            &[0],
+            &[],
+        ),
+        mk_mod(
+            "PerfectEssArmourEle",
+            ModPoolKind::Item,
+            "Suffix",
+            "Essence",
+            "ArmourAppliesToElementalDamage",
+            75,
+            "+(36-42)% of Armour also applies to Elemental Damage",
+            &["default"],
+            &[0],
+            &[],
+        ),
     ];
 
     export.essences = vec![
@@ -296,7 +648,8 @@ fn monte_carlo_100k_cross_check_within_0_3_pct() {
         82,
         None,
     );
-    let ana_exalt_sin = hit_prob_with_range(&p_pool_exalt, is_target_prefix, &weights, "armour").mid;
+    let ana_exalt_sin =
+        hit_prob_with_range(&p_pool_exalt, is_target_prefix, &weights, "armour").mid;
     let w_exalt_sin: Vec<f64> = p_pool_exalt
         .iter()
         .map(|em| weights.mod_weight(em, "armour", ALPHA_MID).0)
@@ -641,13 +994,8 @@ fn monte_carlo_100k_cross_check_within_0_3_pct() {
         ("AncientBone+AbyssalEchoes", AbyssalBoneTier::Ancient, true),
     ] {
         let floor = orb_level_floor(CurrencyOrb::AbyssalBone(bone_tier));
-        let u_pool = filter_eligible_for_roll(
-            &bone_all,
-            &existing_groups,
-            &[AffixSlot::Prefix],
-            82,
-            floor,
-        );
+        let u_pool =
+            filter_eligible_for_roll(&bone_all, &existing_groups, &[AffixSlot::Prefix], 82, floor);
         let is_bone_target = |em: &EligibleMod<'_>| {
             matches!(
                 em.mod_entry.group.as_str(),
@@ -655,14 +1003,8 @@ fn monte_carlo_100k_cross_check_within_0_3_pct() {
             ) && em.tier_rank <= 2
         };
         let tflags: Vec<bool> = u_pool.iter().map(is_bone_target).collect();
-        let ana_bone = eval_bone_unveil_prob_with_range(
-            &u_pool,
-            &tflags,
-            with_echoes,
-            &weights,
-            "armour",
-        )
-        .mid;
+        let ana_bone =
+            eval_bone_unveil_prob_with_range(&u_pool, &tflags, with_echoes, &weights, "armour").mid;
 
         // Concrete Plackett-Luce 3-group unveil + per-group tier draw simulator!
         struct McGroup {
@@ -1166,13 +1508,20 @@ fn advisor_audit_fixes_unveil_provenance_alchemy_whittle_unveil_lord_and_legacy_
         "+Projectiles"
     );
     assert!(
-        (universal_mod_score("additionalammo", "loads 2 additional bolts", "Crossbow", "weapon")
-            - 0.92)
+        (universal_mod_score(
+            "additionalammo",
+            "loads 2 additional bolts",
+            "Crossbow",
+            "weapon"
+        ) - 0.92)
             .abs()
             < 1e-9
     );
     assert_eq!(
-        friendly_group_name("EssenceAttackSkillLevel", "+2 to Level of all Attack Skills"),
+        friendly_group_name(
+            "EssenceAttackSkillLevel",
+            "+2 to Level of all Attack Skills"
+        ),
         "+Skill Levels"
     );
 
@@ -1294,7 +1643,10 @@ fn gui_copy_polish_cost_labels_friendly_names_short_stat_and_compact_exalt() {
         "Life Regen"
     );
     assert_eq!(
-        friendly_group_name("ItemFoundRarityIncrease", "20% increased Rarity of Items found"),
+        friendly_group_name(
+            "ItemFoundRarityIncrease",
+            "20% increased Rarity of Items found"
+        ),
         "Rarity"
     );
     assert_eq!(friendly_group_name("Strength", "+30 to Strength"), "Str");
@@ -1302,7 +1654,10 @@ fn gui_copy_polish_cost_labels_friendly_names_short_stat_and_compact_exalt() {
     // 3. Word-boundary short_stat_line strips leading numeric ranges and never mid-word clips
     let clipped = short_stat_line("+(20-30)% increased Elemental Damage with Attack Skills");
     assert!(clipped.chars().count() <= 24, "clipped={clipped}");
-    assert!(!clipped.starts_with('('), "leading range stripped: {clipped}");
+    assert!(
+        !clipped.starts_with('('),
+        "leading range stripped: {clipped}"
+    );
     assert!(
         !clipped.ends_with(" R…"),
         "no awkward mid-word single-letter clip: {clipped}"
@@ -1328,7 +1683,11 @@ fn gui_copy_polish_cost_labels_friendly_names_short_stat_and_compact_exalt() {
         &["Life".to_string(), "FireRes".to_string()],
         &RulesConfig::default(),
     );
-    assert!(out.next_moves.iter().any(|m| m.action_label == "Exalted Orb"));
+    assert!(
+        out.next_moves
+            .iter()
+            .any(|m| m.action_label == "Exalted Orb")
+    );
     assert!(
         out.next_moves
             .iter()
@@ -1382,13 +1741,90 @@ fn r03_01_r03_07_r03_10_r03_12_r03_17_advisor_p1_regressions() {
         max_suffixes: 1,
         ..Default::default()
     });
-    export.mods.push(mk_mod("Life1", ModPoolKind::Item, "Prefix", "Hale", "IncreasedLife", 1, "+(10-19) to maximum Life", &["body_armour", "amulet", "default"], &[1, 1, 0], &[]));
-    export.mods.push(mk_mod("Life4", ModPoolKind::Item, "Prefix", "Stalwart", "IncreasedLife", 28, "+(50-65) to maximum Life", &["body_armour", "amulet", "default"], &[1, 1, 0], &[]));
-    export.mods.push(mk_mod("Life7", ModPoolKind::Item, "Prefix", "Rotund", "IncreasedLife", 46, "+(100-119) to maximum Life", &["body_armour", "amulet", "default"], &[1, 1, 0], &[]));
-    export.mods.push(mk_mod("Life10", ModPoolKind::Item, "Prefix", "Vigorous", "IncreasedLife", 68, "+(160-185) to maximum Life", &["body_armour", "amulet", "default"], &[1, 1, 0], &[]));
-    export.mods.push(mk_mod("Life13", ModPoolKind::Item, "Prefix", "Prime", "IncreasedLife", 80, "+(225-250) to maximum Life", &["body_armour", "amulet", "default"], &[1, 1, 0], &[]));
-    export.mods.push(mk_mod("FireRes8", ModPoolKind::Item, "Suffix", "of Tzteosh", "FireResistance", 82, "+(41-45)% to Fire Resistance", &["armour", "amulet", "default"], &[1, 1, 0], &[]));
-    export.mods.push(mk_mod("FlaskRec1", ModPoolKind::Flask, "Prefix", "Saturated", "FlaskRecovery", 10, "(40-50)% more Recovery", &["life_flask", "default"], &[1, 0], &[]));
+    export.mods.push(mk_mod(
+        "Life1",
+        ModPoolKind::Item,
+        "Prefix",
+        "Hale",
+        "IncreasedLife",
+        1,
+        "+(10-19) to maximum Life",
+        &["body_armour", "amulet", "default"],
+        &[1, 1, 0],
+        &[],
+    ));
+    export.mods.push(mk_mod(
+        "Life4",
+        ModPoolKind::Item,
+        "Prefix",
+        "Stalwart",
+        "IncreasedLife",
+        28,
+        "+(50-65) to maximum Life",
+        &["body_armour", "amulet", "default"],
+        &[1, 1, 0],
+        &[],
+    ));
+    export.mods.push(mk_mod(
+        "Life7",
+        ModPoolKind::Item,
+        "Prefix",
+        "Rotund",
+        "IncreasedLife",
+        46,
+        "+(100-119) to maximum Life",
+        &["body_armour", "amulet", "default"],
+        &[1, 1, 0],
+        &[],
+    ));
+    export.mods.push(mk_mod(
+        "Life10",
+        ModPoolKind::Item,
+        "Prefix",
+        "Vigorous",
+        "IncreasedLife",
+        68,
+        "+(160-185) to maximum Life",
+        &["body_armour", "amulet", "default"],
+        &[1, 1, 0],
+        &[],
+    ));
+    export.mods.push(mk_mod(
+        "Life13",
+        ModPoolKind::Item,
+        "Prefix",
+        "Prime",
+        "IncreasedLife",
+        80,
+        "+(225-250) to maximum Life",
+        &["body_armour", "amulet", "default"],
+        &[1, 1, 0],
+        &[],
+    ));
+    export.mods.push(mk_mod(
+        "FireRes8",
+        ModPoolKind::Item,
+        "Suffix",
+        "of Tzteosh",
+        "FireResistance",
+        82,
+        "+(41-45)% to Fire Resistance",
+        &["armour", "amulet", "default"],
+        &[1, 1, 0],
+        &[],
+    ));
+    export.mods.push(mk_mod(
+        "FlaskRec1",
+        ModPoolKind::Flask,
+        "Prefix",
+        "Saturated",
+        "FlaskRecovery",
+        10,
+        "(40-50)% more Recovery",
+        &["life_flask", "default"],
+        &[1, 0],
+        &[],
+    ));
     export.essences.push(CraftEssence {
         id: "LesserEssLife".into(),
         name: "Lesser Essence of the Body".into(),
@@ -1516,9 +1952,7 @@ fn r03_01_r03_07_r03_10_r03_12_r03_17_advisor_p1_regressions() {
         )
         .contains(&"phys_dmg")
     );
-    assert!(
-        !check_keys("lifeleech", "leech 5% of physical damage as life").contains(&"phys_dmg")
-    );
+    assert!(!check_keys("lifeleech", "leech 5% of physical damage as life").contains(&"phys_dmg"));
     assert!(
         !check_keys(
             "armourappliestoelementaldamage",
@@ -1535,7 +1969,9 @@ fn r03_01_r03_07_r03_10_r03_12_r03_17_advisor_p1_regressions() {
     );
     assert!(!check_keys("ailmentthreshold", "+100 to ailment threshold").contains(&"dot_dmg"));
     assert!(!check_keys("chaosdamageresistance", "+25% to chaos resistance").contains(&"dot_dmg"));
-    assert!(!check_keys("igniteduration", "30% reduced ignite duration on you").contains(&"dot_dmg"));
+    assert!(
+        !check_keys("igniteduration", "30% reduced ignite duration on you").contains(&"dot_dmg")
+    );
 
     // 5. R03-17: Unambiguous Dextral Erasure must NOT be skipped when plain Whittling is ambiguous!
     let rich = build_rich_test_pool();
@@ -1644,11 +2080,66 @@ fn re_eval_03_magic_essence_deep_tier_floor_and_3tier_rarity_ordering() {
         ));
     }
     // 3-tier Rarity group on Ring (`L=T3/3`, `N=T2/3`, `G=T1/3`)
-    export.mods.push(mk_mod("ItemFoundRarityIncrease1", ModPoolKind::Item, "Suffix", "of Plunder", "ItemFoundRarityIncrease", 3, "(6-10)% increased Rarity of Items found", &["ring", "default"], &[1, 0], &[]));
-    export.mods.push(mk_mod("ItemFoundRarityIncrease2", ModPoolKind::Item, "Suffix", "of Raiding", "ItemFoundRarityIncrease", 24, "(11-18)% increased Rarity of Items found", &["ring", "default"], &[1, 0], &[]));
-    export.mods.push(mk_mod("ItemFoundRarityIncrease3", ModPoolKind::Item, "Suffix", "of Archaeology", "ItemFoundRarityIncrease", 40, "(19-25)% increased Rarity of Items found", &["ring", "default"], &[1, 0], &[]));
-    export.mods.push(mk_mod("FireRes8", ModPoolKind::Item, "Suffix", "of Tzteosh", "FireResistance", 82, "+(41-45)% to Fire Resistance", &["armour", "ring", "default"], &[1, 1, 0], &[]));
-    export.mods.push(mk_mod("RingLife1", ModPoolKind::Item, "Prefix", "Hale", "IncreasedLife", 1, "+(10-19) to maximum Life", &["ring", "default"], &[1, 0], &[]));
+    export.mods.push(mk_mod(
+        "ItemFoundRarityIncrease1",
+        ModPoolKind::Item,
+        "Suffix",
+        "of Plunder",
+        "ItemFoundRarityIncrease",
+        3,
+        "(6-10)% increased Rarity of Items found",
+        &["ring", "default"],
+        &[1, 0],
+        &[],
+    ));
+    export.mods.push(mk_mod(
+        "ItemFoundRarityIncrease2",
+        ModPoolKind::Item,
+        "Suffix",
+        "of Raiding",
+        "ItemFoundRarityIncrease",
+        24,
+        "(11-18)% increased Rarity of Items found",
+        &["ring", "default"],
+        &[1, 0],
+        &[],
+    ));
+    export.mods.push(mk_mod(
+        "ItemFoundRarityIncrease3",
+        ModPoolKind::Item,
+        "Suffix",
+        "of Archaeology",
+        "ItemFoundRarityIncrease",
+        40,
+        "(19-25)% increased Rarity of Items found",
+        &["ring", "default"],
+        &[1, 0],
+        &[],
+    ));
+    export.mods.push(mk_mod(
+        "FireRes8",
+        ModPoolKind::Item,
+        "Suffix",
+        "of Tzteosh",
+        "FireResistance",
+        82,
+        "+(41-45)% to Fire Resistance",
+        &["armour", "ring", "default"],
+        &[1, 1, 0],
+        &[],
+    ));
+    export.mods.push(mk_mod(
+        "RingLife1",
+        ModPoolKind::Item,
+        "Prefix",
+        "Hale",
+        "IncreasedLife",
+        1,
+        "+(10-19) to maximum Life",
+        &["ring", "default"],
+        &[1, 0],
+        &[],
+    ));
 
     export.essences.push(CraftEssence {
         id: "LesserBody".into(),

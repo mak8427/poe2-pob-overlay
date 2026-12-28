@@ -427,7 +427,6 @@ pub(super) struct GlossaryEntry {
     pub(super) wiki: Option<&'static str>,
 }
 
-
 mod craft;
 mod glossary_core;
 mod glossary_systems;
@@ -645,7 +644,11 @@ fn lookup_glossary_index(raw: &str) -> Option<usize> {
         for (i, &b) in trimmed.as_bytes().iter().enumerate() {
             let low = b.to_ascii_lowercase();
             lbl_buf[i] = low;
-            norm_buf[i] = if low == b' ' || low == b'-' { b'_' } else { low };
+            norm_buf[i] = if low == b' ' || low == b'-' {
+                b'_'
+            } else {
+                low
+            };
         }
         if let Ok(norm_s) = std::str::from_utf8(&norm_buf[..trimmed.len()]) {
             if norm_s == "other" {
@@ -681,14 +684,10 @@ pub(crate) fn glossary_short_label(key: &str) -> &'static str {
 }
 
 /// Official live Path of Exile 2 Forum board URLs (`pathofexile.com/forum/view-forum/...`).
-pub(super) const FORUM_POE2_PATCH_NOTES: &str =
-    "https://www.pathofexile.com/forum/view-forum/2212";
-pub(super) const FORUM_POE2_TRADING: &str =
-    "https://www.pathofexile.com/forum/view-forum/2215";
-pub(super) const FORUM_POE2_BUILDS: &str =
-    "https://www.pathofexile.com/forum/view-forum/2216";
-pub(super) const FORUM_POE2_DISCUSSION: &str =
-    "https://www.pathofexile.com/forum/view-forum/2217";
+pub(super) const FORUM_POE2_PATCH_NOTES: &str = "https://www.pathofexile.com/forum/view-forum/2212";
+pub(super) const FORUM_POE2_TRADING: &str = "https://www.pathofexile.com/forum/view-forum/2215";
+pub(super) const FORUM_POE2_BUILDS: &str = "https://www.pathofexile.com/forum/view-forum/2216";
+pub(super) const FORUM_POE2_DISCUSSION: &str = "https://www.pathofexile.com/forum/view-forum/2217";
 
 pub(super) fn default_forum_url_for_category(category: &str) -> Option<&'static str> {
     match category {
@@ -737,7 +736,6 @@ pub(crate) fn glossary_tooltip(key: &str) -> Option<RichTooltip> {
     Some(tip)
 }
 
-
 pub(super) fn fmt_ex_plain(ex: f64) -> String {
     if !ex.is_finite() || ex <= 0.0 {
         return "0 Ex".to_string();
@@ -750,7 +748,6 @@ pub(super) fn fmt_ex_plain(ex: f64) -> String {
         format!("{ex:.1} Ex")
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -796,17 +793,17 @@ mod tests {
             }
             let tip = glossary_tooltip(entry.key).expect("glossary_tooltip must resolve");
             if entry.category != "control" {
-                let w = tip
-                    .resolved_wiki_url()
-                    .unwrap_or_else(|| panic!("non-control glossary '{}' missing wiki URL", entry.key));
+                let w = tip.resolved_wiki_url().unwrap_or_else(|| {
+                    panic!("non-control glossary '{}' missing wiki URL", entry.key)
+                });
                 assert!(
                     crate::cli::is_safe_wiki_url(w),
                     "invalid resolved wiki URL on {}: {w}",
                     entry.key
                 );
-                let f = tip
-                    .resolved_forum_url()
-                    .unwrap_or_else(|| panic!("non-control glossary '{}' missing forum URL", entry.key));
+                let f = tip.resolved_forum_url().unwrap_or_else(|| {
+                    panic!("non-control glossary '{}' missing forum URL", entry.key)
+                });
                 assert!(
                     crate::cli::is_safe_forum_url(f),
                     "invalid resolved forum URL on {}: {f}",
@@ -849,7 +846,10 @@ mod tests {
                 );
                 for raw_key in extract_inline_keys(txt) {
                     let canon = canonical_glossary_key(raw_key).unwrap_or_else(|| {
-                        panic!("broken inline link [[{raw_key}]] inside glossary entry '{}'", entry.key)
+                        panic!(
+                            "broken inline link [[{raw_key}]] inside glossary entry '{}'",
+                            entry.key
+                        )
                     });
                     assert_ne!(
                         canon, entry.key,
@@ -921,7 +921,8 @@ mod tests {
             Some("https://www.poe2wiki.net/wiki/Life")
         );
 
-        let stun = explain_modifier_line("+9 to Stun Threshold", Some("SUF"), None, None, None, None);
+        let stun =
+            explain_modifier_line("+9 to Stun Threshold", Some("SUF"), None, None, None, None);
         assert_eq!(stun.title, "Stun Threshold");
         assert_eq!(stun.wiki_url, Some("https://www.poe2wiki.net/wiki/Stun"));
 
@@ -1074,11 +1075,33 @@ mod tests {
             let t = explain_prop_chip(chip);
             assert_clean_tooltip(chip, &t);
         }
-        for slot in ["HELMET", "BODY ARMOUR", "BOOTS", "GLOVES", "BELT", "RING 1", "AMULET", "WEAPON 1", "WEAPON 2", "T15 WAYSTONE"] {
+        for slot in [
+            "HELMET",
+            "BODY ARMOUR",
+            "BOOTS",
+            "GLOVES",
+            "BELT",
+            "RING 1",
+            "AMULET",
+            "WEAPON 1",
+            "WEAPON 2",
+            "T15 WAYSTONE",
+        ] {
             let t = explain_slot_badge(slot);
             assert_clean_tooltip(slot, &t);
         }
-        for sec in ["KEY CHANGES", "AFFIXES  ·  BY IMPORTANCE", "SKILLS & COMBO DPS", "DEFENSES, RESISTS & KEY STATS", "PRICE DISTRIBUTION", "SEARCH CRITERIA", "TOP COMPARABLE LISTINGS", "DETECTED ARCHETYPE & COMBOS", "SKILL COMBO MATRIX", "WEAPON SET 1 ↔ SET 2"] {
+        for sec in [
+            "KEY CHANGES",
+            "AFFIXES  ·  BY IMPORTANCE",
+            "SKILLS & COMBO DPS",
+            "DEFENSES, RESISTS & KEY STATS",
+            "PRICE DISTRIBUTION",
+            "SEARCH CRITERIA",
+            "TOP COMPARABLE LISTINGS",
+            "DETECTED ARCHETYPE & COMBOS",
+            "SKILL COMBO MATRIX",
+            "WEAPON SET 1 ↔ SET 2",
+        ] {
             let t = explain_section_header(sec);
             assert_clean_tooltip(sec, &t);
         }
@@ -1087,12 +1110,39 @@ mod tests {
             assert_clean_tooltip(col, &t);
         }
         for ctl in [
-            "drag", "scale", "vs", "dock", "pin", "sync", "compact", "close", "hist_prev",
-            "hist_next", "equip", "tab_summary", "tab_breakdown", "tab_full_pob", "tab_guide",
-            "tab_price", "tab_craft", "opt_same_base", "opt_instant", "opt_corrupted", "opt_roll",
-            "act_reprice", "act_open_trade", "act_sell_strict", "guide_toggle_source",
-            "guide_source_entry", "guide_paste_load", "guide_load", "guide_refresh", "guide_clear",
-            "guide_stage_auto", "guide_preset", "guide_notes_toggle",
+            "drag",
+            "scale",
+            "vs",
+            "dock",
+            "pin",
+            "sync",
+            "compact",
+            "close",
+            "hist_prev",
+            "hist_next",
+            "equip",
+            "tab_summary",
+            "tab_breakdown",
+            "tab_full_pob",
+            "tab_guide",
+            "tab_price",
+            "tab_craft",
+            "opt_same_base",
+            "opt_instant",
+            "opt_corrupted",
+            "opt_roll",
+            "act_reprice",
+            "act_open_trade",
+            "act_sell_strict",
+            "guide_toggle_source",
+            "guide_source_entry",
+            "guide_paste_load",
+            "guide_load",
+            "guide_refresh",
+            "guide_clear",
+            "guide_stage_auto",
+            "guide_preset",
+            "guide_notes_toggle",
         ] {
             let t = explain_control(ctl, Some("1920×1080 · Auto 1.00×"));
             assert_clean_tooltip(ctl, &t);
@@ -1135,27 +1185,75 @@ mod tests {
 
         // Modifier shadowing regressions
         assert_eq!(
-            explain_modifier_line("Damage Penetrates 15% Fire Resistance", None, None, None, None, Some("Weapon 1")).title,
+            explain_modifier_line(
+                "Damage Penetrates 15% Fire Resistance",
+                None,
+                None,
+                None,
+                None,
+                Some("Weapon 1")
+            )
+            .title,
             "Resistance Penetration"
         );
         assert_eq!(
-            explain_modifier_line("Inflict Fire Exposure on Hit, lowering Fire Resistance by 20%", None, None, None, None, Some("Gloves")).title,
+            explain_modifier_line(
+                "Inflict Fire Exposure on Hit, lowering Fire Resistance by 20%",
+                None,
+                None,
+                None,
+                None,
+                Some("Gloves")
+            )
+            .title,
             "Elemental Exposure"
         );
         assert_eq!(
-            explain_modifier_line("Regenerate 1.5% of Maximum Life per second", None, None, None, None, Some("Belt")).title,
+            explain_modifier_line(
+                "Regenerate 1.5% of Maximum Life per second",
+                None,
+                None,
+                None,
+                None,
+                Some("Belt")
+            )
+            .title,
             "Life Regeneration"
         );
         assert_eq!(
-            explain_modifier_line("Recover 2% of Maximum Life on Kill", None, None, None, None, Some("Ring 1")).title,
+            explain_modifier_line(
+                "Recover 2% of Maximum Life on Kill",
+                None,
+                None,
+                None,
+                None,
+                Some("Ring 1")
+            )
+            .title,
             "Life / Mana on Hit or Kill"
         );
         assert_eq!(
-            explain_modifier_line("Gain 15 Life per Enemy Killed", None, None, None, None, Some("Ring 1")).title,
+            explain_modifier_line(
+                "Gain 15 Life per Enemy Killed",
+                None,
+                None,
+                None,
+                None,
+                Some("Ring 1")
+            )
+            .title,
             "Life / Mana on Hit or Kill"
         );
         assert_eq!(
-            explain_modifier_line("Break 30% increased Armour", None, None, None, None, Some("Weapon 1")).title,
+            explain_modifier_line(
+                "Break 30% increased Armour",
+                None,
+                None,
+                None,
+                None,
+                Some("Weapon 1")
+            )
+            .title,
             "Armour Break"
         );
 
@@ -1171,7 +1269,10 @@ mod tests {
             "Spirit",
         ] {
             let t = explain_modifier_line(synthetic, None, None, None, None, Some("Body Armour"));
-            assert_ne!(t.title, "Item Modifier", "synthetic filter '{synthetic}' fell back");
+            assert_ne!(
+                t.title, "Item Modifier",
+                "synthetic filter '{synthetic}' fell back"
+            );
         }
 
         // Presence Radius & TARGET AFFIXES shadowing regressions
@@ -1196,7 +1297,10 @@ mod tests {
         let src_tip = explain_price_kpi("SOURCE", &index_quote);
         assert!(!src_tip.title.contains(" 0%"), "{}", src_tip.title);
         assert!(
-            !src_tip.sections.iter().any(|s| s.body.contains("0 unique sellers")),
+            !src_tip
+                .sections
+                .iter()
+                .any(|s| s.body.contains("0 unique sellers")),
             "{:?}",
             src_tip.sections
         );
@@ -1220,9 +1324,12 @@ mod tests {
             ..Default::default()
         };
         let stage0_tip = explain_price_pill(&stage0_res, false);
-        assert!(stage0_tip.title.contains("Checking Live"), "{}", stage0_tip.title);
-        let offline_kpi_tip =
-            explain_price_kpi("CONFIDENCE", stage0_res.price.as_ref().unwrap());
+        assert!(
+            stage0_tip.title.contains("Checking Live"),
+            "{}",
+            stage0_tip.title
+        );
+        let offline_kpi_tip = explain_price_kpi("CONFIDENCE", stage0_res.price.as_ref().unwrap());
         assert!(
             offline_kpi_tip.title.contains("Offline Model Estimate"),
             "{}",
@@ -1259,7 +1366,10 @@ mod tests {
 
         let mut texts: Vec<&str> = vec![tip.title.as_str(), tip.summary.as_str()];
         for sec in &tip.sections {
-            assert!(!sec.heading.trim().is_empty(), "{label}: empty section heading");
+            assert!(
+                !sec.heading.trim().is_empty(),
+                "{label}: empty section heading"
+            );
             assert!(!sec.body.trim().is_empty(), "{label}: empty section body");
             texts.push(sec.heading.as_str());
             texts.push(sec.body.as_str());
@@ -1288,7 +1398,10 @@ mod tests {
         for txt in texts {
             assert!(!txt.contains('`'), "{label}: raw backtick in {txt:?}");
             assert!(!txt.contains('—'), "{label}: em-dash leaked in {txt:?}");
-            assert!(!txt.contains("->"), "{label}: ASCII arrow leaked in {txt:?}");
+            assert!(
+                !txt.contains("->"),
+                "{label}: ASCII arrow leaked in {txt:?}"
+            );
             assert!(!txt.contains("NaN"), "{label}: NaN leaked in {txt:?}");
             assert!(!txt.contains("inf"), "{label}: inf leaked in {txt:?}");
             let low = txt.to_ascii_lowercase();
@@ -1399,10 +1512,7 @@ mod tests {
                     true,
                 ),
             ),
-            (
-                "whittle_both",
-                explain_whittling_target("", "", true, true),
-            ),
+            ("whittle_both", explain_whittling_target("", "", true, true)),
             (
                 "fracture_blocked",
                 explain_fracture_odds(false, 3, false, "Only 3 explicit mods. Needs 4+."),
@@ -1426,7 +1536,15 @@ mod tests {
             ),
             (
                 "mod_risk_fractured",
-                explain_mod_risk_row("+140 to maximum Life", -12.4, -18.0, -900.0, &[], false, true),
+                explain_mod_risk_row(
+                    "+140 to maximum Life",
+                    -12.4,
+                    -18.0,
+                    -900.0,
+                    &[],
+                    false,
+                    true,
+                ),
             ),
             (
                 "mod_risk_whittle_danger",
@@ -1675,8 +1793,16 @@ mod tests {
 
         // Verify Craft tab & expand tooltips reflect 4-section workbench, provenance badges, and Wayland collapse copy
         let craft_tab = explain_craft_tab_button();
-        assert!(!craft_tab.sections[0].body.contains("no guessed spawn weights"));
-        assert!(craft_tab.sections[0].body.contains("craft_weights_provenance"));
+        assert!(
+            !craft_tab.sections[0]
+                .body
+                .contains("no guessed spawn weights")
+        );
+        assert!(
+            craft_tab.sections[0]
+                .body
+                .contains("craft_weights_provenance")
+        );
         let exp_col = explain_craft_expand_button(false);
         let exp_wide = explain_craft_expand_button(true);
         assert!(exp_col.summary.contains("4-section workbench"));
@@ -2041,36 +2167,50 @@ mod tests {
             verdict: TabletVerdict::KeepJuice,
             juice_score: 94,
             synergies: vec!["Combo: Quantity + Rarity across 8 maps".into()],
-            plain_summary: "Breach Tablet (S-tier · 94/100) · Combo: Quantity + Rarity across 8 maps.".into(),
+            plain_summary:
+                "Breach Tablet (S-tier · 94/100) · Combo: Quantity + Rarity across 8 maps.".into(),
             mods: vec![TabletRelicModScore {
                 text: "7% increased Quantity of Items found in your Maps".into(),
                 tag: "Item Quantity".into(),
                 tier: TabletTier::S,
                 rolled_value: Some(7.0),
                 points: 46,
-                note: "Top Tower multiplier that directly scales raw currency and splinter drops.".into(),
+                note: "Top Tower multiplier that directly scales raw currency and splinter drops."
+                    .into(),
             }],
             economy_price_ex: Some(85.0),
         };
 
         let mut cases = vec![
             ("maps_ctl", explain_control("maps", None)),
-            ("maps_hdr_live", explain_maps_header_btn(true, "Steaming Springs", 6.3, 6, 100.0)),
-            ("maps_hdr_idle", explain_maps_header_btn(false, "", 0.0, 0, f64::NAN)),
+            (
+                "maps_hdr_live",
+                explain_maps_header_btn(true, "Steaming Springs", 6.3, 6, 100.0),
+            ),
+            (
+                "maps_hdr_idle",
+                explain_maps_header_btn(false, "", 0.0, 0, f64::NAN),
+            ),
             ("maps_budget_ok", explain_maps_regex_budget(142, 250, 0)),
             ("maps_budget_drop", explain_maps_regex_budget(248, 250, 2)),
             ("maps_kpi_mhr", explain_maps_session_kpi("MAPS/HR", &snap)),
             ("maps_kpi_avg", explain_maps_session_kpi("AVG TIME", &snap)),
             ("maps_kpi_dhr", explain_maps_session_kpi("DIV/HR", &snap)),
             ("maps_kpi_rip", explain_maps_session_kpi("DEATHS", &snap)),
-            ("tablet_report", explain_tablet_relic_report(&tablet_rep, 100.0)),
+            (
+                "tablet_report",
+                explain_tablet_relic_report(&tablet_rep, 100.0),
+            ),
             ("tablet_mod", explain_tablet_relic_mod(&tablet_rep.mods[0])),
         ];
         for &mode in RegexMode::ALL {
             cases.push(("mode", explain_maps_regex_mode(mode)));
             if let Some(first_rule) = rules_for_mode(mode).first() {
                 cases.push(("chip_on", explain_maps_regex_chip(first_rule, true, false)));
-                cases.push(("chip_off", explain_maps_regex_chip(first_rule, false, false)));
+                cases.push((
+                    "chip_off",
+                    explain_maps_regex_chip(first_rule, false, false),
+                ));
                 cases.push(("chip_drop", explain_maps_regex_chip(first_rule, true, true)));
             }
         }
@@ -2138,26 +2278,72 @@ mod tests {
         };
 
         let cases = [
-            ("tgt_on", explain_craft_target_chip("T2+ Life", "PRE", 2, 54, true)),
-            ("tgt_off", explain_craft_target_chip("Fire Res", "SUF", 1, 82, false)),
-            ("mode_ev", explain_craft_solve_mode(crate::craft::SolveMode::MinExpectedCost)),
-            ("mode_bud", explain_craft_solve_mode(crate::craft::SolveMode::MaxBudgetSurvival)),
-            ("mode_ssf", explain_craft_solve_mode(crate::craft::SolveMode::SsfOwnedOnly)),
+            (
+                "tgt_on",
+                explain_craft_target_chip("T2+ Life", "PRE", 2, 54, true),
+            ),
+            (
+                "tgt_off",
+                explain_craft_target_chip("Fire Res", "SUF", 1, 82, false),
+            ),
+            (
+                "mode_ev",
+                explain_craft_solve_mode(crate::craft::SolveMode::MinExpectedCost),
+            ),
+            (
+                "mode_bud",
+                explain_craft_solve_mode(crate::craft::SolveMode::MaxBudgetSurvival),
+            ),
+            (
+                "mode_ssf",
+                explain_craft_solve_mode(crate::craft::SolveMode::SsfOwnedOnly),
+            ),
             ("mc_bar", explain_craft_mc_bar(&mc, 80.0, 100.0)),
             ("step", explain_craft_recipe_step(&step, 100.0)),
             ("verdict", explain_craft_vs_buy(&verdict, 100.0)),
-            ("orb", explain_virtual_bench_orb("Exalted Orb", 1.0, "Adds 1 random affix to a Rare.", 100.0)),
-            ("omen", explain_virtual_bench_omen("Whittling", true, "Removes lowest required mod iLvl on Chaos.")),
-            ("tracker", explain_compact_plan_tracker("Step 1/3: Greater Exalt (6 Ex · 32%)", Some("Hit! +112 Life"))),
+            (
+                "orb",
+                explain_virtual_bench_orb(
+                    "Exalted Orb",
+                    1.0,
+                    "Adds 1 random affix to a Rare.",
+                    100.0,
+                ),
+            ),
+            (
+                "omen",
+                explain_virtual_bench_omen(
+                    "Whittling",
+                    true,
+                    "Removes lowest required mod iLvl on Chaos.",
+                ),
+            ),
+            (
+                "tracker",
+                explain_compact_plan_tracker(
+                    "Step 1/3: Greater Exalt (6 Ex · 32%)",
+                    Some("Hit! +112 Life"),
+                ),
+            ),
             ("goal_build", explain_craft_move_goal(false)),
             ("goal_profit", explain_craft_move_goal(true)),
             (
                 "worth_build",
-                explain_craft_worth_banner("Worth Crafting", "iLv 82 base with T1 Life.", "Worth Crafting", false),
+                explain_craft_worth_banner(
+                    "Worth Crafting",
+                    "iLv 82 base with T1 Life.",
+                    "Worth Crafting",
+                    false,
+                ),
             ),
             (
                 "worth_profit",
-                explain_craft_worth_banner("Market-Profit Crafting Verdict", "Positive EV on Greater Exalt.", "+EV Craft", true),
+                explain_craft_worth_banner(
+                    "Market-Profit Crafting Verdict",
+                    "Positive EV on Greater Exalt.",
+                    "+EV Craft",
+                    true,
+                ),
             ),
             (
                 "profit_move",
@@ -2182,11 +2368,29 @@ mod tests {
             ),
             (
                 "mod_risk_unsim",
-                explain_mod_risk_row_with_status("+80 to maximum Life", 0.0, 0.0, 0.0, &[], false, false, false),
+                explain_mod_risk_row_with_status(
+                    "+80 to maximum Life",
+                    0.0,
+                    0.0,
+                    0.0,
+                    &[],
+                    false,
+                    false,
+                    false,
+                ),
             ),
             (
                 "mod_risk_unsim_whittle",
-                explain_mod_risk_row_with_status("+12% Light Radius", 0.0, 0.0, 0.0, &[], true, false, false),
+                explain_mod_risk_row_with_status(
+                    "+12% Light Radius",
+                    0.0,
+                    0.0,
+                    0.0,
+                    &[],
+                    true,
+                    false,
+                    false,
+                ),
             ),
         ];
         for (lbl, tip) in cases {
@@ -2221,12 +2425,19 @@ mod tests {
             false,
             false,
         );
-        assert_eq!(unsim_wh.badge.as_deref(), Some("UNSIMULATED · WHITTLE TARGET"));
+        assert_eq!(
+            unsim_wh.badge.as_deref(),
+            Some("UNSIMULATED · WHITTLE TARGET")
+        );
 
         // R14-16 & R14-17: Verified PoE 2 0.3+/1.0 tooltip accuracy
         let desec = glossary_tooltip("desecrated_mods").expect("desecrated_mods");
         assert!(desec.sections[0].body.contains("Chaos Orbs"));
-        assert!(desec.sections[0].body.contains("guarantees removing ONLY the Desecrated mod"));
+        assert!(
+            desec.sections[0]
+                .body
+                .contains("guarantees removing ONLY the Desecrated mod")
+        );
 
         let blk = glossary_tooltip("block").expect("block");
         assert!(blk.note.as_deref().unwrap_or("").contains("50%"));
@@ -2236,13 +2447,17 @@ mod tests {
         assert!(dex.summary.contains("+6 Accuracy Rating"));
         let acc = glossary_tooltip("accuracy").expect("accuracy");
         assert!(acc.sections[0].body.contains("+6 Accuracy Rating"));
-        let attr_mod = explain_modifier_line("+35 to Dexterity", Some("SUF"), Some(1), None, None, None);
+        let attr_mod =
+            explain_modifier_line("+35 to Dexterity", Some("SUF"), Some(1), None, None, None);
         assert!(attr_mod.summary.contains("DEX = +6"));
 
         // P05-09: O(1) glossary index resolves every canonical key, label, and alias cleanly
         for e in all_glossary_entries() {
             assert_eq!(canonical_glossary_key(e.key), Some(e.key));
-            assert_eq!(canonical_glossary_key(&e.key.to_ascii_uppercase()), Some(e.key));
+            assert_eq!(
+                canonical_glossary_key(&e.key.to_ascii_uppercase()),
+                Some(e.key)
+            );
             assert_eq!(canonical_glossary_key(e.label), Some(e.key));
             assert_eq!(glossary_short_label(e.key), e.label);
         }
@@ -2300,9 +2515,24 @@ mod tests {
         );
         assert_clean_tooltip("price_pill_green", &green);
         assert!(green.title.contains("1.4 Ex") && !green.title.contains("~1.4 Ex"));
-        assert!(green.sections.iter().any(|s| s.heading == "IQR Price Range"));
-        assert!(green.sections.iter().any(|s| s.body.contains("Deep market")));
-        assert!(green.sections.iter().any(|s| s.body.contains("Close twins")));
+        assert!(
+            green
+                .sections
+                .iter()
+                .any(|s| s.heading == "IQR Price Range")
+        );
+        assert!(
+            green
+                .sections
+                .iter()
+                .any(|s| s.body.contains("Deep market"))
+        );
+        assert!(
+            green
+                .sections
+                .iter()
+                .any(|s| s.body.contains("Close twins"))
+        );
 
         // Yellow: thin + stale market
         let yellow = explain_price_pill(
@@ -2332,9 +2562,24 @@ mod tests {
         );
         assert_clean_tooltip("price_pill_yellow", &yellow);
         assert!(yellow.title.contains("~12 Ex"));
-        assert!(yellow.sections.iter().any(|s| s.body.contains("Thin market")));
-        assert!(yellow.sections.iter().any(|s| s.body.contains("Loose comparables")));
-        assert!(yellow.sections.iter().any(|s| s.body.contains("Slow-moving market")));
+        assert!(
+            yellow
+                .sections
+                .iter()
+                .any(|s| s.body.contains("Thin market"))
+        );
+        assert!(
+            yellow
+                .sections
+                .iter()
+                .any(|s| s.body.contains("Loose comparables"))
+        );
+        assert!(
+            yellow
+                .sections
+                .iter()
+                .any(|s| s.body.contains("Slow-moving market"))
+        );
 
         // Red: barren market (1 offer)
         let red = explain_price_pill(
@@ -2357,7 +2602,11 @@ mod tests {
         );
         assert_clean_tooltip("price_pill_red", &red);
         assert!(red.badge.as_deref().unwrap_or("").contains("Barren Market"));
-        assert!(red.sections.iter().any(|s| s.body.contains("Barren market")));
+        assert!(
+            red.sections
+                .iter()
+                .any(|s| s.body.contains("Barren market"))
+        );
 
         // Orange: stalled asking floor at real mid-tier value (actionable Fast-Clear steal price)
         let stalled_sell = SellabilityInfo {
@@ -2392,7 +2641,12 @@ mod tests {
         );
         assert_clean_tooltip("price_pill_orange_stalled", &orange);
         assert!(orange.badge.as_deref().unwrap_or("").contains("Stalled"));
-        assert!(orange.sections.iter().any(|s| s.body.contains("Fast-Clear")));
+        assert!(
+            orange
+                .sections
+                .iter()
+                .any(|s| s.body.contains("Fast-Clear"))
+        );
         let strip_orange = explain_sellability_strip(&stalled_sell, 20.0, 180, 345.0);
         assert_clean_tooltip("sellability_strip_stalled", &strip_orange);
 
@@ -2428,7 +2682,13 @@ mod tests {
             false,
         );
         assert_clean_tooltip("price_pill_dead_floor", &dead_floor);
-        assert!(dead_floor.badge.as_deref().unwrap_or("").contains("Almost Unsellable"));
+        assert!(
+            dead_floor
+                .badge
+                .as_deref()
+                .unwrap_or("")
+                .contains("Almost Unsellable")
+        );
         assert!(dead_floor.note.as_deref().unwrap_or("").contains("vendor"));
         let strip_dead = explain_sellability_strip(&dead_sell, 1.0, 10_000, 345.0);
         assert_clean_tooltip("sellability_strip_dead", &strip_dead);

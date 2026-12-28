@@ -122,8 +122,8 @@ pub(super) fn prepare_mods_with_threshold<'a>(
             .get(&gkey)
             .copied()
             .unwrap_or(pm.em.mod_entry.level);
-        pm.is_target = pm.score >= threshold
-            && (pm.em.tier_rank <= 3 || pm.em.total_tiers_for_base <= 3);
+        pm.is_target =
+            pm.score >= threshold && (pm.em.tier_rank <= 3 || pm.em.total_tiers_for_base <= 3);
     }
     (out, threshold)
 }

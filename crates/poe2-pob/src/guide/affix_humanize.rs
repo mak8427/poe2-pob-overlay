@@ -21,7 +21,10 @@ fn parse_explicit_level_range(low: &str) -> Option<(i64, i64)> {
         if start_a >= 2 && bytes[start_a - 1] == b'.' && bytes[start_a - 2].is_ascii_digit() {
             continue;
         }
-        if end_a < len && bytes[end_a] == b'.' && end_a + 1 < len && bytes[end_a + 1].is_ascii_digit()
+        if end_a < len
+            && bytes[end_a] == b'.'
+            && end_a + 1 < len
+            && bytes[end_a + 1].is_ascii_digit()
         {
             continue;
         }
@@ -163,8 +166,10 @@ fn parse_explicit_level_range(low: &str) -> Option<(i64, i64)> {
             }
         }
 
-        if let (Ok(a), Ok(b)) = (norm[start_a..end_a].parse::<i64>(), norm[start_b..end_b].parse::<i64>())
-            && (1..=100).contains(&a)
+        if let (Ok(a), Ok(b)) = (
+            norm[start_a..end_a].parse::<i64>(),
+            norm[start_b..end_b].parse::<i64>(),
+        ) && (1..=100).contains(&a)
             && a < b
             && b <= 100
         {
@@ -310,7 +315,6 @@ pub fn normalize_pob_slot(slot: &str) -> String {
     normalize_pob_slot_str(slot).to_string()
 }
 
-
 pub(super) fn has_word(text: &str, word: &str) -> bool {
     text.split(|c: char| !c.is_ascii_alphanumeric())
         .any(|tok| tok == word)
@@ -355,9 +359,7 @@ pub(super) fn extract_resist_mask(m: &str) -> u8 {
             .rsplit_once(',')
             .or_else(|| before.rsplit_once(';'))
             .map_or(before, |(_, tail)| tail);
-        let clause = clause
-            .rsplit_once(" to ")
-            .map_or(clause, |(_, tail)| tail);
+        let clause = clause.rsplit_once(" to ").map_or(clause, |(_, tail)| tail);
         if has_word(clause, "fire") {
             mask |= RES_FIRE;
         }
@@ -435,9 +437,7 @@ pub(super) fn line_is_crit_damage_mod(m: &str) -> bool {
 }
 
 pub(super) fn line_is_stun_mod(m: &str) -> bool {
-    m.contains("stun")
-        && !m.contains("stun and block recovery")
-        && !m.contains("block recovery")
+    m.contains("stun") && !m.contains("stun and block recovery") && !m.contains("block recovery")
 }
 
 pub(super) fn line_is_skill_level_mod(m: &str) -> bool {
@@ -499,7 +499,8 @@ pub(super) fn humanize_pob_mod_lower_stack(m: &str) -> ([&'static str; 6], usize
     // Minion-scoped lines (e.g. "Minions have +20% to all Elemental Resistances") must NEVER
     // pollute player resistances or defenses; map offensive minion lines to Minion Damage.
     if is_minion_mod_line(m) {
-        if m.contains("damage") || m.contains("attack and cast speed") || m.contains("attack speed") {
+        if m.contains("damage") || m.contains("attack and cast speed") || m.contains("attack speed")
+        {
             out[0] = "Minion Damage";
             return (out, 1);
         }
@@ -678,12 +679,8 @@ fn ring_affix_priority(tag: &str) -> i32 {
             | "+Projectile Skill Levels"
             | "Spirit" => 88,
             "Attack Speed" | "Cast Speed" | "Critical Chance" | "Critical Damage" => 82,
-            "Physical Damage"
-            | "Elemental Damage"
-            | "Spell Damage"
-            | "Minion Damage"
-            | "Damage over Time"
-            | "Gain Extra Damage" => 80,
+            "Physical Damage" | "Elemental Damage" | "Spell Damage" | "Minion Damage"
+            | "Damage over Time" | "Gain Extra Damage" => 80,
             "Energy Shield" => 76,
             "Life Leech" | "Mana Leech" | "Life Regen" | "Mana Regen" | "Recoup" => 72,
             "All Attributes" | "Strength" | "Dexterity" | "Intelligence" | "Accuracy" => 68,
@@ -740,7 +737,10 @@ pub(super) fn merge_ring_affixes(
                 if tag == "Armour" && armour_slots == 0 && (evasion_slots >= 2 || es_slots >= 2) {
                     return false;
                 }
-                if tag == "Energy Shield" && es_slots == 0 && (armour_slots >= 2 || evasion_slots >= 2) {
+                if tag == "Energy Shield"
+                    && es_slots == 0
+                    && (armour_slots >= 2 || evasion_slots >= 2)
+                {
                     return false;
                 }
             }
@@ -758,5 +758,8 @@ pub(super) fn merge_ring_affixes(
             .then_with(|| a.3.cmp(&b.3))
     });
     scored.truncate(6);
-    scored.into_iter().map(|(tag, _, _, _)| tag.to_string()).collect()
+    scored
+        .into_iter()
+        .map(|(tag, _, _, _)| tag.to_string())
+        .collect()
 }

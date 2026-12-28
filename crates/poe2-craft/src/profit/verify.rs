@@ -129,13 +129,20 @@ pub(super) fn render_post_craft_clipboard(item: &CraftItemState, ext: &V3RawExtr
 
     let mut props: Vec<String> = Vec::new();
     if ext.quality > 0.5 {
-        if let Some(cat) = item.catalyst_kind.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(cat) = item
+            .catalyst_kind
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
             props.push(format!(
                 "Quality ({cat}): +{}% (augmented)",
                 ext.quality.round() as u32
             ));
         } else {
-            props.push(format!("Quality: +{}% (augmented)", ext.quality.round() as u32));
+            props.push(format!(
+                "Quality: +{}% (augmented)",
+                ext.quality.round() as u32
+            ));
         }
     }
     if ext.armour > 0.5 {
@@ -347,7 +354,11 @@ pub fn sort_and_summarize_profit_report(report: &mut ProfitCraftReport, truncate
     } else {
         352.4
     };
-    let now_prefix = if report.current_price_live { "Now " } else { "Now ~" };
+    let now_prefix = if report.current_price_live {
+        "Now "
+    } else {
+        "Now ~"
+    };
     let now_str = format_ex_compact(report.current_price_ex, live_div);
 
     let (verdict, verdict_summary) = if let Some(best) = report.moves.first() {
@@ -494,12 +505,8 @@ pub fn reanchor_profit_report_to_live_price(
         ) {
             mv.expected_value_gain_ex = mv.expected_post_price_ex - live_fair_ex;
             mv.net_profit_ex = mv.expected_value_gain_ex - mv.cost_ex;
-            mv.verdict = classify_profit_verdict(
-                mv.net_profit_ex,
-                mv.profit_prob,
-                live_fair_ex,
-                mv.cost_ex,
-            );
+            mv.verdict =
+                classify_profit_verdict(mv.net_profit_ex, mv.profit_prob, live_fair_ex, mv.cost_ex);
             continue;
         }
         // Damped multiplicative re-anchor so large live-vs-ML ratios do not explode additive
@@ -531,12 +538,8 @@ pub fn reanchor_profit_report_to_live_price(
             let z = (mv.expected_post_price_ex.ln() - breakeven.ln()) / spread_ln;
             mv.profit_prob = (1.0 / (1.0 + (-1.7 * z).exp())).clamp(0.0, 1.0);
         }
-        mv.verdict = classify_profit_verdict(
-            mv.net_profit_ex,
-            mv.profit_prob,
-            live_fair_ex,
-            mv.cost_ex,
-        );
+        mv.verdict =
+            classify_profit_verdict(mv.net_profit_ex, mv.profit_prob, live_fair_ex, mv.cost_ex);
         mv.summary = format!(
             "Live baseline {} · After {} ({} val, -{} cost, {} net)",
             format_ex_compact(live_fair_ex, eff_div),
@@ -875,7 +878,6 @@ pub(super) fn classify_profit_verdict(
     }
 }
 
-
 /// Runs the Layer-3 iterative `Propose (ML) → Verify (Trade2) → Re-rank/Fallback` loop on
 /// `report` (capped at `max_probes`, rate-limit safe), emitting progressive updates after each
 /// probe and logging `>= 2.5×` OOD discrepancies to `<cache_dir>/ood_craft_disproofs.jsonl`.
@@ -1046,4 +1048,3 @@ fn log_ood_craft_disproof(
         let _ = writeln!(f, "{rec}");
     }
 }
-

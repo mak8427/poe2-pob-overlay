@@ -421,14 +421,9 @@ fn ggg_curl_request(cfg_stdin: &str, op: &str) -> Result<(u16, String), HttpClie
         .ok_or(HttpClientError::MalformedResponse(
             "unexpected curl output from GGG API",
         ))?;
-    let code: u16 = code_str
-        .trim()
-        .parse()
-        .ok()
-        .filter(|&c| c > 0)
-        .ok_or(HttpClientError::MalformedResponse(
-            "invalid HTTP status from GGG API",
-        ))?;
+    let code: u16 = code_str.trim().parse().ok().filter(|&c| c > 0).ok_or(
+        HttpClientError::MalformedResponse("invalid HTTP status from GGG API"),
+    )?;
     Ok((code, body.to_string()))
 }
 
@@ -531,7 +526,10 @@ fn refresh_pob_tokens(
     if code != 200 {
         return Err(HttpClientError::HttpStatus {
             status: code,
-            detail: format!("OAuth refresh failed: {}", sanitize_oauth_error(code, &body)),
+            detail: format!(
+                "OAuth refresh failed: {}",
+                sanitize_oauth_error(code, &body)
+            ),
         });
     }
 
@@ -651,7 +649,9 @@ fn match_character_by_hash(
     expected_league: &str,
 ) -> Result<String, HttpClientError> {
     match_character_name_by_hash(
-        chars.iter().filter_map(|c| c.get("name").and_then(|v| v.as_str())),
+        chars
+            .iter()
+            .filter_map(|c| c.get("name").and_then(|v| v.as_str())),
         expected_hash,
         expected_league,
     )
@@ -679,11 +679,16 @@ fn resolve_character_name_with_token(
         return match_character_name_by_hash(std::iter::empty(), expected_hash, expected_league);
     }
 
-    let (mut code, mut body) =
-        ggg_api_get("https://api.pathofexile.com/character/poe2", &tok.access_token)?;
+    let (mut code, mut body) = ggg_api_get(
+        "https://api.pathofexile.com/character/poe2",
+        &tok.access_token,
+    )?;
     if code == 401 {
         *tok = refresh_pob_tokens(settings_xml, &tok.refresh_token)?;
-        let res = ggg_api_get("https://api.pathofexile.com/character/poe2", &tok.access_token)?;
+        let res = ggg_api_get(
+            "https://api.pathofexile.com/character/poe2",
+            &tok.access_token,
+        )?;
         code = res.0;
         body = res.1;
     }
@@ -753,7 +758,11 @@ pub fn fetch_character_for_sync(
 ) -> Result<FetchedCharacter, HttpClientError> {
     let _sync_guard = sync_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut tok = ensure_valid_token(&req.settings_xml)?;
-    let char_name = match req.char_name_hint.as_deref().filter(|s| !s.trim().is_empty()) {
+    let char_name = match req
+        .char_name_hint
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         Some(name) => name.trim().to_string(),
         None => resolve_character_name_with_token(
             &req.settings_xml,
@@ -828,7 +837,11 @@ pub fn drain_client_log_lines(
         Some((open_ino, _)) => *open_ino != ino || len < *pos,
     };
     if needs_reopen {
-        if open_reader.as_ref().is_some_and(|(open_ino, _)| *open_ino != ino) || len < *pos {
+        if open_reader
+            .as_ref()
+            .is_some_and(|(open_ino, _)| *open_ino != ino)
+            || len < *pos
+        {
             *pos = 0;
         }
         match File::open(log_path) {
@@ -899,45 +912,45 @@ pub fn spawn_client_log_watcher<F>(
         .name("client-log-sync".to_string())
         .stack_size(stack_bytes)
         .spawn(move || {
-        let mut last_sync: Option<Instant> = None;
-        let mut pending_reason: Option<&'static str> = None;
-        let mut pos: u64 = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
-        let mut open_reader: Option<(u64, BufReader<File>)> = None;
-        let mut byte_buf: Vec<u8> = Vec::with_capacity(1024);
+            let mut last_sync: Option<Instant> = None;
+            let mut pending_reason: Option<&'static str> = None;
+            let mut pos: u64 = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+            let mut open_reader: Option<(u64, BufReader<File>)> = None;
+            let mut byte_buf: Vec<u8> = Vec::with_capacity(1024);
 
-        loop {
-            thread::sleep(Duration::from_millis(1500));
-            if let Some(reason) =
-                drain_client_log_lines(&log_path, &mut pos, &mut open_reader, &mut byte_buf)
-                && pending_reason != Some("level up")
-            {
-                pending_reason = Some(reason);
-            }
+            loop {
+                thread::sleep(Duration::from_millis(1500));
+                if let Some(reason) =
+                    drain_client_log_lines(&log_path, &mut pos, &mut open_reader, &mut byte_buf)
+                    && pending_reason != Some("level up")
+                {
+                    pending_reason = Some(reason);
+                }
 
-            if let Some(reason) = pending_reason {
-                let cooldown_ok =
-                    last_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(cooldown_secs));
-                if cooldown_ok {
-                    pending_reason = None;
-                    // Wait briefly for GGG backend to commit the character snapshot
-                    thread::sleep(Duration::from_millis(settle_ms));
-                    // Drain any follow-up zone-load lines emitted during settle_ms so a single
-                    // zone transition does not re-trigger another sync immediately after cooldown.
-                    let effective_reason = match drain_client_log_lines(
-                        &log_path,
-                        &mut pos,
-                        &mut open_reader,
-                        &mut byte_buf,
-                    ) {
-                        Some("level up") => "level up",
-                        _ => reason,
-                    };
-                    on_trigger(effective_reason);
-                    last_sync = Some(Instant::now());
+                if let Some(reason) = pending_reason {
+                    let cooldown_ok =
+                        last_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(cooldown_secs));
+                    if cooldown_ok {
+                        pending_reason = None;
+                        // Wait briefly for GGG backend to commit the character snapshot
+                        thread::sleep(Duration::from_millis(settle_ms));
+                        // Drain any follow-up zone-load lines emitted during settle_ms so a single
+                        // zone transition does not re-trigger another sync immediately after cooldown.
+                        let effective_reason = match drain_client_log_lines(
+                            &log_path,
+                            &mut pos,
+                            &mut open_reader,
+                            &mut byte_buf,
+                        ) {
+                            Some("level up") => "level up",
+                            _ => reason,
+                        };
+                        on_trigger(effective_reason);
+                        last_sync = Some(Instant::now());
+                    }
                 }
             }
-        }
-    });
+        });
 }
 
 #[cfg(test)]
@@ -946,18 +959,12 @@ mod tests {
 
     #[test]
     fn sha1_matches_standard_vector() {
-        assert_eq!(
-            sha1_hex(b"abc"),
-            "a9993e364706816aba3e25717850c26c9cd0d89d"
-        );
+        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
     }
 
     #[test]
     fn url_encodes_oauth_special_chars() {
-        assert_eq!(
-            url_encode_segment("a+b/c=d&e f"),
-            "a%2Bb%2Fc%3Dd%26e%20f"
-        );
+        assert_eq!(url_encode_segment("a+b/c=d&e f"), "a%2Bb%2Fc%3Dd%26e%20f");
     }
 
     #[test]
@@ -965,7 +972,10 @@ mod tests {
         let xml = r#"<Misc lastToken="old" foo="bar"/>"#;
         let xml = set_or_insert_attr(xml, "lastToken", "a&b\"c<d>e", "lastToken");
         assert!(xml.contains(r#"lastToken="a&amp;b&quot;c&lt;d&gt;e""#));
-        assert_eq!(extract_attr(&xml, "lastToken").as_deref(), Some("a&b\"c<d>e"));
+        assert_eq!(
+            extract_attr(&xml, "lastToken").as_deref(),
+            Some("a&b\"c<d>e")
+        );
         assert_eq!(
             extract_attr(r#"<Misc k="x&amp;quot;&apos;y"/>"#, "k").as_deref(),
             Some("x&quot;'y")
@@ -982,19 +992,27 @@ mod tests {
         let line = String::from_utf8_lossy(raw);
         assert_eq!(classify_client_log_line(&line), Some("zone change"));
         assert_eq!(
-            classify_client_log_line("2026/01/01 12:00:00 100 a [INFO Client 1] [SCENE] Set Source [Login]"),
+            classify_client_log_line(
+                "2026/01/01 12:00:00 100 a [INFO Client 1] [SCENE] Set Source [Login]"
+            ),
             None
         );
         assert_eq!(
-            classify_client_log_line("2026/01/01 12:00:00 100 a [INFO Client 1] [SCENE] Set Source [Act2_Town]"),
+            classify_client_log_line(
+                "2026/01/01 12:00:00 100 a [INFO Client 1] [SCENE] Set Source [Act2_Town]"
+            ),
             Some("zone change")
         );
         assert_eq!(
-            classify_client_log_line("2026/01/01 12:00:00 100 a [INFO Client 1] Connecting to instance server at 1.2.3.4:6112"),
+            classify_client_log_line(
+                "2026/01/01 12:00:00 100 a [INFO Client 1] Connecting to instance server at 1.2.3.4:6112"
+            ),
             Some("zone change")
         );
         assert_eq!(
-            classify_client_log_line("2026/01/01 12:00:00 100 a [INFO Client 1] : Hero (Titan) is now level 42"),
+            classify_client_log_line(
+                "2026/01/01 12:00:00 100 a [INFO Client 1] : Hero (Titan) is now level 42"
+            ),
             Some("level up")
         );
         // Chat lines MUST NEVER trigger GGG OAuth syncs!
@@ -1006,7 +1024,11 @@ mod tests {
             "2026/01/01 12:00:00 100 a [INFO Client 1] : SomeTroll: Bob is now level 100",
             "2026/01/01 12:00:00 100 a [INFO Client 1] You have entered Clearfell Encampment.",
         ] {
-            assert_eq!(classify_client_log_line(spoof), None, "spoof must be ignored: {spoof}");
+            assert_eq!(
+                classify_client_log_line(spoof),
+                None,
+                "spoof must be ignored: {spoof}"
+            );
         }
     }
 
@@ -1018,14 +1040,21 @@ mod tests {
   <Misc lastToken='' lastRefreshToken='ref&apos;tok' tokenExpiry='1740000000.5'/>
 </PathOfBuilding>"#;
         assert_eq!(extract_attr(xml, "lastToken").as_deref(), Some(""));
-        assert_eq!(extract_attr(xml, "lastRefreshToken").as_deref(), Some("ref'tok"));
-        assert_eq!(extract_attr(xml, "tokenExpiry").as_deref(), Some("1740000000.5"));
+        assert_eq!(
+            extract_attr(xml, "lastRefreshToken").as_deref(),
+            Some("ref'tok")
+        );
+        assert_eq!(
+            extract_attr(xml, "tokenExpiry").as_deref(),
+            Some("1740000000.5")
+        );
 
         let updated = set_or_insert_attr(xml, "lastToken", "a'b", "lastRefreshToken");
         assert_eq!(extract_attr(&updated, "lastToken").as_deref(), Some("a'b"));
         assert!(updated.contains("lastToken='a&apos;b'"));
 
-        let tmp = std::env::temp_dir().join(format!("poe2_sync_tok_test_{}.xml", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("poe2_sync_tok_test_{}.xml", std::process::id()));
         fs::write(&tmp, xml).unwrap();
         let tok = read_pob_tokens(&tmp).expect("refresh-only Settings.xml should load");
         let _ = fs::remove_file(&tmp);
@@ -1053,8 +1082,9 @@ mod tests {
         assert!(err_empty.to_string().contains("character_name"));
 
         // Unmatched hash must error even when same-league characters exist
-        let err_miss = match_character_by_hash(&chars, "0000000000000000000000000000000000000000", "Dawn")
-            .unwrap_err();
+        let err_miss =
+            match_character_by_hash(&chars, "0000000000000000000000000000000000000000", "Dawn")
+                .unwrap_err();
         assert!(err_miss.to_string().contains("character_name"));
     }
 
@@ -1083,7 +1113,11 @@ mod tests {
 
         assert!(backup_build_xml(&missing_path).unwrap().is_none());
 
-        fs::write(&xml_path, "<PathOfBuilding2><Build level=\"50\"/></PathOfBuilding2>").unwrap();
+        fs::write(
+            &xml_path,
+            "<PathOfBuilding2><Build level=\"50\"/></PathOfBuilding2>",
+        )
+        .unwrap();
         let bak = backup_build_xml(&xml_path).unwrap().unwrap();
         assert_eq!(bak, dir.join("MyBuild.xml.bak"));
         assert_eq!(

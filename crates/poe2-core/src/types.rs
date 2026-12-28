@@ -1024,7 +1024,7 @@ pub struct WaystoneReport {
     pub item_rarity_pct: i64,
     pub pack_size_pct: i64,
     pub waystone_drop_pct: i64,
-    pub decision: SlotDecision, // "good" | "analyze" | "unusable"
+    pub decision: SlotDecision,   // "good" | "analyze" | "unusable"
     pub verdict: WaystoneVerdict, // "SAFE TO RUN" | "CAUTION" | "BRICK / REROLL" | "UNIDENTIFIED"
     pub summary: String,
     pub mods: Vec<WaystoneModRisk>,

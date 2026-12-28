@@ -132,7 +132,10 @@ pub fn build_trade_query(
     // Type filters (category + rarity: unique vs nonunique + optional `type.ilvl`)
     let mut type_f = Map::new();
     if !features.category.is_empty() {
-        type_f.insert("category".to_string(), json!({ "option": features.category }));
+        type_f.insert(
+            "category".to_string(),
+            json!({ "option": features.category }),
+        );
     }
     if is_unique {
         type_f.insert("rarity".to_string(), json!({ "option": "unique" }));
@@ -470,61 +473,60 @@ pub(super) fn build_step2_filters(
 
     let mut next: Vec<PriceFilterSpec> = base_filters.to_vec();
 
-    let (keep_indices, label): (HashSet<usize>, String) =
-        if !enabled_anchors.is_empty() && !enabled_flex.is_empty() {
-            // Never narrow a Step-1 COUNT(min: 1) OR-group down to a single mandatory flex mod:
-            // drop flex mods down to core anchor(s) only!
-            let keep: HashSet<usize> = enabled_anchors.into_iter().collect();
-            (keep, "Auto-relaxed to core item stats".to_string())
-        } else if enabled_anchors.len() >= 2 && enabled_flex.is_empty() {
-            let keep = HashSet::from([enabled_anchors[0]]);
-            (keep, "Auto-relaxed to top item stat".to_string())
-        } else if enabled_anchors.is_empty()
-            && enabled_stat_flex_count == 0
-            && enabled_flex.len() >= 2
-        {
-            // All enabled flex filters are AND-ed non-stat filters (`equip.*`/`type.*`/`misc.*`):
-            // dropping secondary filters down to the primary filter is strictly monotonic.
-            let keep = HashSet::from([enabled_flex[0]]);
-            (keep, "Auto-relaxed to primary stat".to_string())
-        } else {
-            // Either <= 1 filter was enabled, OR `enabled_anchors` is empty and Step 1 was already
-            // a `COUNT(min: 1)` OR-group -> fall through to category + `type.ilvl` while STILL
-            // preserving any campaign `req.lvl_max` cap so leveling gear never leaks Lv 82 endgame!
-            for (idx, spec) in next.iter_mut().enumerate() {
-                if Some(idx) == req_lvl_idx {
-                    spec.enabled = true;
-                    spec.min_value = relax_single_min_value(spec, 0.70);
-                } else {
-                    spec.enabled = false;
-                }
+    let (keep_indices, label): (HashSet<usize>, String) = if !enabled_anchors.is_empty()
+        && !enabled_flex.is_empty()
+    {
+        // Never narrow a Step-1 COUNT(min: 1) OR-group down to a single mandatory flex mod:
+        // drop flex mods down to core anchor(s) only!
+        let keep: HashSet<usize> = enabled_anchors.into_iter().collect();
+        (keep, "Auto-relaxed to core item stats".to_string())
+    } else if enabled_anchors.len() >= 2 && enabled_flex.is_empty() {
+        let keep = HashSet::from([enabled_anchors[0]]);
+        (keep, "Auto-relaxed to top item stat".to_string())
+    } else if enabled_anchors.is_empty() && enabled_stat_flex_count == 0 && enabled_flex.len() >= 2
+    {
+        // All enabled flex filters are AND-ed non-stat filters (`equip.*`/`type.*`/`misc.*`):
+        // dropping secondary filters down to the primary filter is strictly monotonic.
+        let keep = HashSet::from([enabled_flex[0]]);
+        (keep, "Auto-relaxed to primary stat".to_string())
+    } else {
+        // Either <= 1 filter was enabled, OR `enabled_anchors` is empty and Step 1 was already
+        // a `COUNT(min: 1)` OR-group -> fall through to category + `type.ilvl` while STILL
+        // preserving any campaign `req.lvl_max` cap so leveling gear never leaks Lv 82 endgame!
+        for (idx, spec) in next.iter_mut().enumerate() {
+            if Some(idx) == req_lvl_idx {
+                spec.enabled = true;
+                spec.min_value = relax_single_min_value(spec, 0.70);
+            } else {
+                spec.enabled = false;
             }
-            if features.ilvl >= 1 {
-                let min_ilvl = (features.ilvl - 10).max(1) as f64;
-                if let Some(ilvl_spec) = next
-                    .iter_mut()
-                    .find(|f| f.id == "type.ilvl" || f.id == "misc.ilvl")
-                {
-                    ilvl_spec.id = "type.ilvl".to_string();
-                    ilvl_spec.enabled = true;
-                    ilvl_spec.min_value = Some(min_ilvl);
-                } else {
-                    next.push(PriceFilterSpec {
-                        id: "type.ilvl".to_string(),
-                        label: "Item Level".to_string(),
-                        item_value: features.ilvl as f64,
-                        min_value: Some(min_ilvl),
-                        enabled: true,
-                        is_anchor: false,
-                    });
-                }
-                return (
-                    next,
-                    format!("Auto-relaxed to category + iLvl ≥ {:.0}", min_ilvl),
-                );
+        }
+        if features.ilvl >= 1 {
+            let min_ilvl = (features.ilvl - 10).max(1) as f64;
+            if let Some(ilvl_spec) = next
+                .iter_mut()
+                .find(|f| f.id == "type.ilvl" || f.id == "misc.ilvl")
+            {
+                ilvl_spec.id = "type.ilvl".to_string();
+                ilvl_spec.enabled = true;
+                ilvl_spec.min_value = Some(min_ilvl);
+            } else {
+                next.push(PriceFilterSpec {
+                    id: "type.ilvl".to_string(),
+                    label: "Item Level".to_string(),
+                    item_value: features.ilvl as f64,
+                    min_value: Some(min_ilvl),
+                    enabled: true,
+                    is_anchor: false,
+                });
             }
-            return (next, "Auto-relaxed to item category".to_string());
-        };
+            return (
+                next,
+                format!("Auto-relaxed to category + iLvl ≥ {:.0}", min_ilvl),
+            );
+        }
+        return (next, "Auto-relaxed to item category".to_string());
+    };
 
     let mut keep_indices = keep_indices;
     if let Some(ri) = req_lvl_idx {

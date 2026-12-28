@@ -175,9 +175,7 @@ impl DaemonRpcError {
 fn send_daemon_rpc(payload: Value) -> Result<Value, DaemonRpcError> {
     let sock_path = runtime_sock_path();
     let using_tmp_fallback = env::var_os("XDG_RUNTIME_DIR").is_none_or(|v| v.is_empty());
-    if using_tmp_fallback
-        && let Some(parent) = sock_path.parent()
-    {
+    if using_tmp_fallback && let Some(parent) = sock_path.parent() {
         match verify_sock_dir_owned(parent) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -242,22 +240,35 @@ fn send_daemon_rpc(payload: Value) -> Result<Value, DaemonRpcError> {
 fn is_valid_preset(s: &str) -> bool {
     matches!(
         s.to_lowercase().as_str(),
-        "balanced" | "tank" | "hc" | "hardcore" | "dps" | "boss" | "glass" | "speed" | "mapper" | "rf"
+        "balanced"
+            | "tank"
+            | "hc"
+            | "hardcore"
+            | "dps"
+            | "boss"
+            | "glass"
+            | "speed"
+            | "mapper"
+            | "rf"
     )
 }
 
 fn is_valid_theme(s: &str) -> bool {
     matches!(
         s.to_lowercase().as_str(),
-        "t3" | "t3-code" | "mono" | "minimal" | "poe2" | "poe-gold" | "poe" | "noctalia" | "obsidian"
+        "t3" | "t3-code"
+            | "mono"
+            | "minimal"
+            | "poe2"
+            | "poe-gold"
+            | "poe"
+            | "noctalia"
+            | "obsidian"
     )
 }
 
 pub(crate) fn is_valid_anchor(s: &str) -> bool {
-    matches!(
-        s,
-        "top-right" | "top-left" | "bottom-right" | "bottom-left"
-    )
+    matches!(s, "top-right" | "top-left" | "bottom-right" | "bottom-left")
 }
 
 fn scan_build_xmls_recursive(dir: &Path) -> (usize, Option<String>) {
@@ -300,7 +311,10 @@ fn scan_build_xmls_recursive(dir: &Path) -> (usize, Option<String>) {
 
 fn detect_active_build_name_for_cli(cfg: &AppConfig) -> Option<String> {
     if let Ok(v) = send_daemon_rpc(json!({ "action": "ping" }))
-        && let Some(build_path) = v.get("build").and_then(|b| b.as_str()).filter(|s| !s.is_empty())
+        && let Some(build_path) = v
+            .get("build")
+            .and_then(|b| b.as_str())
+            .filter(|s| !s.is_empty())
         && let Some(stem) = Path::new(build_path).file_stem().and_then(|s| s.to_str())
         && !stem.is_empty()
     {
@@ -335,14 +349,15 @@ fn percent_decode_file_uri_path(raw: &str) -> String {
 /// trims surrounding whitespace/quotes and converts `file://` URIs copied from Linux file managers
 /// into plain local filesystem paths.
 pub(crate) fn normalize_pasted_guide_source(raw: &str) -> String {
-    let trimmed = raw
-        .trim()
-        .trim_matches(|c| c == '"' || c == '\'')
-        .trim();
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
     // If the user copied multiple lines (e.g. a file manager URI list), take the first non-empty line
     // unless it looks like a multi-line raw PoB code / XML.
     if trimmed.contains('\n') && !trimmed.starts_with('<') {
-        let first = trimmed.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        let first = trimmed
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
         if first.starts_with("http://")
             || first.starts_with("https://")
             || first.starts_with("file://")
@@ -478,14 +493,12 @@ pub(crate) fn handle_ui_set_guide_source(
 fn load_config_for_cli_mutation() -> Result<AppConfig, String> {
     let p = config_path();
     if p.exists() {
-        AppConfig::try_load()
-            .map(|(c, _)| c)
-            .map_err(|e| {
-                format!(
-                    "Refusing to overwrite {}: {e}\nFix the TOML syntax error first.",
-                    p.display()
-                )
-            })
+        AppConfig::try_load().map(|(c, _)| c).map_err(|e| {
+            format!(
+                "Refusing to overwrite {}: {e}\nFix the TOML syntax error first.",
+                p.display()
+            )
+        })
     } else {
         Ok(AppConfig::default())
     }
@@ -511,7 +524,8 @@ where
     AppConfig::with_file_lock(|| -> Result<String, String> {
         let mut cfg = load_config_for_cli_mutation()?;
         let target = mutate(&mut cfg, explicit_match, active_build.as_deref());
-        cfg.save().map_err(|e| format!("Failed to save config: {e}"))?;
+        cfg.save()
+            .map_err(|e| format!("Failed to save config: {e}"))?;
         Ok(target)
     })
 }
@@ -611,7 +625,10 @@ Usage:\n  \
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
             let renderer_detail = match env_overlay_gsk {
-                Some(ref r) => format!("{r} (via POE2_OVERLAY_GSK_RENDERER; config={})", cfg.ui.normalized_renderer()),
+                Some(ref r) => format!(
+                    "{r} (via POE2_OVERLAY_GSK_RENDERER; config={})",
+                    cfg.ui.normalized_renderer()
+                ),
                 None => match cfg.ui.gsk_renderer_override() {
                     Some(r) => format!("{r} (config [ui] renderer)"),
                     None => match env_gsk {
@@ -891,14 +908,17 @@ Usage:\n  \
                 return Some(2);
             };
             if !is_valid_theme(theme) {
-                eprintln!("Invalid theme '{theme}'. Valid themes: t3 (t3-code), poe2 (poe-gold), noctalia, obsidian.");
+                eprintln!(
+                    "Invalid theme '{theme}'. Valid themes: t3 (t3-code), poe2 (poe-gold), noctalia, obsidian."
+                );
                 return Some(2);
             }
             let norm_theme = theme.to_lowercase();
             if let Err(e) = AppConfig::with_file_lock(|| -> Result<(), String> {
                 let mut cfg = load_config_for_cli_mutation()?;
                 cfg.ui.theme = norm_theme.clone();
-                cfg.save().map_err(|e| format!("Failed to save config: {e}"))
+                cfg.save()
+                    .map_err(|e| format!("Failed to save config: {e}"))
             }) {
                 eprintln!("{e}");
                 return Some(1);
@@ -912,7 +932,9 @@ Usage:\n  \
         }
         "anchor" => {
             let Some(anchor) = args.get(2) else {
-                eprintln!("Usage: poe2-pob-overlay anchor <top-right|top-left|bottom-right|bottom-left>");
+                eprintln!(
+                    "Usage: poe2-pob-overlay anchor <top-right|top-left|bottom-right|bottom-left>"
+                );
                 return Some(2);
             };
             if !is_valid_anchor(anchor) {
@@ -926,7 +948,8 @@ Usage:\n  \
                 cfg.ui.anchor = anchor.clone();
                 cfg.ui.pos_x = None;
                 cfg.ui.pos_y = None;
-                cfg.save().map_err(|e| format!("Failed to save config: {e}"))
+                cfg.save()
+                    .map_err(|e| format!("Failed to save config: {e}"))
             }) {
                 eprintln!("{e}");
                 return Some(1);
@@ -969,10 +992,7 @@ Usage:\n  \
                     let est = svc
                         .try_instant_economy_price(&item_text, &league)
                         .unwrap_or_else(|| svc.price_item_live(&item_text, &league, opts));
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&est).unwrap_or_default()
-                    );
+                    println!("{}", serde_json::to_string_pretty(&est).unwrap_or_default());
                     Some(if est.ok { 0 } else { 1 })
                 }
                 Err(DaemonRpcError::Other(msg)) => {
@@ -1054,15 +1074,10 @@ fn read_price_cli_input(arg: Option<&str>) -> Result<String, String> {
         }
     }
 
-    let out = match Command::new("wl-paste")
-        .args(["--type", "text"])
-        .output()
-    {
+    let out = match Command::new("wl-paste").args(["--type", "text"]).output() {
         Ok(o) if o.status.success() && !o.stdout.is_empty() => o,
         _ => Command::new("wl-paste").output().map_err(|e| {
-            format!(
-                "Failed to run wl-paste ({e}); pass item text, a file path, or pipe via stdin"
-            )
+            format!("Failed to run wl-paste ({e}); pass item text, a file path, or pipe via stdin")
         })?,
     };
     if !out.status.success() {
@@ -1127,11 +1142,8 @@ mod tests {
     impl TempConfigEnvGuard {
         fn new(prefix: &str) -> Self {
             let seq = CLI_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = env::temp_dir().join(format!(
-                "poe2_cli_{prefix}_{}_{}",
-                std::process::id(),
-                seq
-            ));
+            let dir =
+                env::temp_dir().join(format!("poe2_cli_{prefix}_{}_{}", std::process::id(), seq));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).expect("create temp config dir");
             let prev_xdg_config = env::var_os("XDG_CONFIG_HOME");
@@ -1187,7 +1199,8 @@ mod tests {
 
                 // Simulate a concurrent daemon config save happening during the unlocked RPC.
                 AppConfig::with_file_lock(|| {
-                    let mut c = load_config_for_cli_mutation().expect("load inside concurrent edit");
+                    let mut c =
+                        load_config_for_cli_mutation().expect("load inside concurrent edit");
                     c.ui.theme = "obsidian".to_string();
                     c.save().expect("save concurrent edit");
                 });

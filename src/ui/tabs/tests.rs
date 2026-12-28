@@ -46,8 +46,7 @@ fn filter_number_and_roll_suffix_formatting() {
         Some("(153)")
     );
     assert_eq!(
-        format_item_roll_suffix(&spec("+#% to Cold Resistance", 12.0, Some(9.0), false))
-            .as_deref(),
+        format_item_roll_suffix(&spec("+#% to Cold Resistance", 12.0, Some(9.0), false)).as_deref(),
         Some("(12%)")
     );
     assert_eq!(
@@ -113,7 +112,10 @@ fn roll_ratio_recomputes_min_values_without_changing_enabled_state() {
 
     let updates = apply_roll_ratio_to_draft(&mut draft, 0.85);
     assert_eq!(draft.min_roll_ratio, 0.85);
-    assert!(draft.filters_edited, "clicking roll ratio button marks draft dirty");
+    assert!(
+        draft.filters_edited,
+        "clicking roll ratio button marks draft dirty"
+    );
     assert_eq!(
         updates,
         vec![
@@ -174,10 +176,16 @@ fn price_draft_filters_edited_controls_custom_filters_on_reprice() {
 
     // Invalid min_entry edit does NOT dirty filters_edited; valid edit DOES.
     let mut edited = base_draft.clone();
-    assert_eq!(apply_draft_min_entry_edit(&mut edited, 0, "-9"), Some(Err(())));
+    assert_eq!(
+        apply_draft_min_entry_edit(&mut edited, 0, "-9"),
+        Some(Err(()))
+    );
     assert!(!edited.filters_edited);
     assert!(build_reprice_options(&edited).custom_filters.is_none());
-    assert_eq!(apply_draft_min_entry_edit(&mut edited, 0, "160"), Some(Ok(false)));
+    assert_eq!(
+        apply_draft_min_entry_edit(&mut edited, 0, "160"),
+        Some(Ok(false))
+    );
     assert!(edited.filters_edited);
     let edited_opts = build_reprice_options(&edited);
     assert_eq!(
@@ -211,14 +219,44 @@ fn editable_entries_gating_matches_widget_construction() {
 
     // Zero-input Currency / Unique / Loading / Compact cards NEVER request OnDemand keyboard.
     assert!(!price_body_has_editable_entries(None, false, false, 3));
-    assert!(!price_body_has_editable_entries(Some(&loading_price), false, false, 3));
-    assert!(!price_body_has_editable_entries(Some(&ok_price), true, false, 0));
-    assert!(!price_body_has_editable_entries(Some(&ok_price), false, false, 0));
-    assert!(!price_body_has_editable_entries(Some(&ok_price), true, true, 3));
+    assert!(!price_body_has_editable_entries(
+        Some(&loading_price),
+        false,
+        false,
+        3
+    ));
+    assert!(!price_body_has_editable_entries(
+        Some(&ok_price),
+        true,
+        false,
+        0
+    ));
+    assert!(!price_body_has_editable_entries(
+        Some(&ok_price),
+        false,
+        false,
+        0
+    ));
+    assert!(!price_body_has_editable_entries(
+        Some(&ok_price),
+        true,
+        true,
+        3
+    ));
 
     // Both Equipment Price tab and price_only Rare Jewels/Tablets with filters DO build entries.
-    assert!(price_body_has_editable_entries(Some(&ok_price), false, false, 2));
-    assert!(price_body_has_editable_entries(Some(&ok_price), true, false, 2));
+    assert!(price_body_has_editable_entries(
+        Some(&ok_price),
+        false,
+        false,
+        2
+    ));
+    assert!(price_body_has_editable_entries(
+        Some(&ok_price),
+        true,
+        false,
+        2
+    ));
 }
 
 #[test]
@@ -253,7 +291,10 @@ fn price_draft_rehydration_preserves_custom_filters_across_retry_and_toggles() {
     );
     let retry_opts = build_reprice_options(&rehydrated);
     assert_eq!(retry_opts.custom_filters.as_ref().map(Vec::len), Some(2));
-    assert_eq!(retry_opts.custom_filters.as_ref().unwrap()[0].min_value, Some(165.0));
+    assert_eq!(
+        retry_opts.custom_filters.as_ref().unwrap()[0].min_value,
+        Some(165.0)
+    );
 
     // Toggling search options (Instant Only / Corrupted) keeps custom_filters intact!
     rehydrated.instant_only = true;
@@ -278,7 +319,11 @@ fn price_draft_rehydration_preserves_custom_filters_across_retry_and_toggles() {
     };
     let rehydrated_default = PriceDraft::from_estimate(&est_default_err);
     assert!(!rehydrated_default.filters_edited);
-    assert!(build_reprice_options(&rehydrated_default).custom_filters.is_none());
+    assert!(
+        build_reprice_options(&rehydrated_default)
+            .custom_filters
+            .is_none()
+    );
 }
 
 #[test]
@@ -363,7 +408,10 @@ fn visible_filter_indices_prefers_enabled_when_collapsed_and_shows_all_when_expa
     assert_eq!(visible_filter_indices(&one_on, false), vec![2, 0]);
 
     // <= 2 filters always show all even when collapsed.
-    let two = vec![spec("A", 10.0, Some(7.0), false), spec("B", 20.0, Some(15.0), false)];
+    let two = vec![
+        spec("A", 10.0, Some(7.0), false),
+        spec("B", 20.0, Some(15.0), false),
+    ];
     assert_eq!(visible_filter_indices(&two, false), vec![0, 1]);
 }
 
@@ -462,7 +510,11 @@ fn mk_queue_result(
     let mut ev = SlotEvaluation {
         slot: slot.to_string(),
         score,
-        badge: if score >= 5.0 { "UPGRADE".into() } else { "VENDOR".into() },
+        badge: if score >= 5.0 {
+            "UPGRADE".into()
+        } else {
+            "VENDOR".into()
+        },
         ..Default::default()
     };
     ev.tier_report = Some(crate::types::UpgradeTierReport {
@@ -584,17 +636,29 @@ fn dump_queue_dedup_sorting_update_price_and_40_item_cap() {
 
     // 4. Sort by SafePrice: Storm Wand (145) > Gale Stride (78) > Bramble Band (28)
     q.sort = DumpQueueSort::SafePrice;
-    let by_price: Vec<&str> = q.sorted_entries().iter().map(|e| e.item_name.as_str()).collect();
+    let by_price: Vec<&str> = q
+        .sorted_entries()
+        .iter()
+        .map(|e| e.item_name.as_str())
+        .collect();
     assert_eq!(by_price, vec!["Storm Wand", "Gale Stride", "Bramble Band"]);
 
     // 5. Sort by Upgrade: Bramble Band (15) > Gale Stride (4) > Storm Wand (-4)
     q.sort = DumpQueueSort::Upgrade;
-    let by_upg: Vec<&str> = q.sorted_entries().iter().map(|e| e.item_name.as_str()).collect();
+    let by_upg: Vec<&str> = q
+        .sorted_entries()
+        .iter()
+        .map(|e| e.item_name.as_str())
+        .collect();
     assert_eq!(by_upg, vec!["Bramble Band", "Gale Stride", "Storm Wand"]);
 
     // 6. Sort by CraftBase: Gale Stride (craft base) > Storm Wand (sleeper) > Bramble Band
     q.sort = DumpQueueSort::CraftBase;
-    let by_base: Vec<&str> = q.sorted_entries().iter().map(|e| e.item_name.as_str()).collect();
+    let by_base: Vec<&str> = q
+        .sorted_entries()
+        .iter()
+        .map(|e| e.item_name.as_str())
+        .collect();
     assert_eq!(by_base, vec!["Gale Stride", "Storm Wand", "Bramble Band"]);
 
     // 7. 40-item cap evicts oldest entries cleanly
@@ -812,7 +876,10 @@ fn breakage_header_deduplicates_summary_and_omits_redundant_free() {
             detail: String::new(),
         }],
     };
-    assert_eq!(format_breakage_header_text(&soft_brk), "! BREAKS: Cold Res 68%");
+    assert_eq!(
+        format_breakage_header_text(&soft_brk),
+        "! BREAKS: Cold Res 68%"
+    );
     assert_eq!(
         format_breakage_fix_text(&soft_brk.fixes[0], 100.0),
         "↳ Fix: Socket Glacial Rune (~3 Ex)"
@@ -842,17 +909,38 @@ fn breakage_header_deduplicates_summary_and_omits_redundant_free() {
 #[test]
 fn dump_queue_verdict_class_checks_negative_before_major_upgrade() {
     // R13-01: "▼▼ MAJOR DOWNGRADE" must NEVER render green ("safe" / "diff-pos")!
-    assert_eq!(dump_queue_verdict_class("▼▼ MAJOR DOWNGRADE", false), Some("protect"));
-    assert_eq!(dump_queue_verdict_class("▼▼ MAJOR DOWNGRADE", true), Some("diff-neg"));
-    assert_eq!(dump_queue_verdict_class("✕ UNUSABLE", false), Some("protect"));
+    assert_eq!(
+        dump_queue_verdict_class("▼▼ MAJOR DOWNGRADE", false),
+        Some("protect")
+    );
+    assert_eq!(
+        dump_queue_verdict_class("▼▼ MAJOR DOWNGRADE", true),
+        Some("diff-neg")
+    );
+    assert_eq!(
+        dump_queue_verdict_class("✕ UNUSABLE", false),
+        Some("protect")
+    );
     assert_eq!(dump_queue_verdict_class("✕ BRICK", true), Some("diff-neg"));
     assert_eq!(dump_queue_verdict_class("VENDOR", false), Some("protect"));
 
     // Positive & locked upgrades still classify cleanly
-    assert_eq!(dump_queue_verdict_class("▲▲ MAJOR UPGRADE", false), Some("safe"));
-    assert_eq!(dump_queue_verdict_class("▲▲ MAJOR UPGRADE", true), Some("diff-pos"));
-    assert_eq!(dump_queue_verdict_class("★ MASSIVE UPGRADE", false), Some("locked"));
-    assert_eq!(dump_queue_verdict_class("🔒 MAJOR · Req Lv 78", false), Some("locked"));
+    assert_eq!(
+        dump_queue_verdict_class("▲▲ MAJOR UPGRADE", false),
+        Some("safe")
+    );
+    assert_eq!(
+        dump_queue_verdict_class("▲▲ MAJOR UPGRADE", true),
+        Some("diff-pos")
+    );
+    assert_eq!(
+        dump_queue_verdict_class("★ MASSIVE UPGRADE", false),
+        Some("locked")
+    );
+    assert_eq!(
+        dump_queue_verdict_class("🔒 MAJOR · Req Lv 78", false),
+        Some("locked")
+    );
     assert_eq!(dump_queue_verdict_class("◆ SIDEGRADE", false), Some("warn"));
 }
 
@@ -897,10 +985,7 @@ fn dump_queue_upsert_preserves_confirmed_live_safe_ange_during_loading_recheck()
         "confirmed live Safe Ange floor must survive incoming loading=true placeholder"
     );
     assert!(q.entries[0].is_sleeper);
-    assert_eq!(
-        q.entries[0].sleeper_tag.as_deref(),
-        Some("+5 Spell Skills")
-    );
+    assert_eq!(q.entries[0].sleeper_tag.as_deref(), Some("+5 Spell Skills"));
 }
 
 #[test]

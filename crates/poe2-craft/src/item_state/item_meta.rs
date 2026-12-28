@@ -498,7 +498,11 @@ pub(super) fn fallback_tags_for_item_type(item_type: &str, base_name: &str) -> V
     tags
 }
 
-pub(super) fn compute_max_quality(item_type: &str, base_name: &str, implicit_lines: &[String]) -> u8 {
+pub(super) fn compute_max_quality(
+    item_type: &str,
+    base_name: &str,
+    implicit_lines: &[String],
+) -> u8 {
     let lb = base_name.to_ascii_lowercase();
     if item_type.eq_ignore_ascii_case("Quiver") || lb.contains("quiver") {
         return 0;
@@ -537,28 +541,10 @@ pub(super) fn compute_max_artificer_sockets(
         1
     } else {
         match item_type {
-            "Body Armour"
-            | "Bow"
-            | "Crossbow"
-            | "Staff"
-            | "Quarterstaff"
-            | "Two Hand Mace"
-            | "Two Hand Sword"
-            | "Two Hand Axe"
-            | "Talisman" => 2,
-            "Helmet"
-            | "Gloves"
-            | "Boots"
-            | "Shield"
-            | "Focus"
-            | "Wand"
-            | "Sceptre"
-            | "One Hand Mace"
-            | "One Hand Sword"
-            | "One Hand Axe"
-            | "Spear"
-            | "Dagger"
-            | "Claw"
+            "Body Armour" | "Bow" | "Crossbow" | "Staff" | "Quarterstaff" | "Two Hand Mace"
+            | "Two Hand Sword" | "Two Hand Axe" | "Talisman" => 2,
+            "Helmet" | "Gloves" | "Boots" | "Shield" | "Focus" | "Wand" | "Sceptre"
+            | "One Hand Mace" | "One Hand Sword" | "One Hand Axe" | "Spear" | "Dagger" | "Claw"
             | "Flail" => 1,
             _ => 0,
         }

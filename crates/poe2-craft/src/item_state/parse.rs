@@ -292,9 +292,11 @@ impl CraftItemState {
                 && remaining
                     .iter()
                     .any(|l| starts_with_ascii_ci(l, "Grants Skill:"))
-                && remaining
-                    .iter()
-                    .all(|l| starts_with_ascii_ci(l, "Grants Skill:") || is_reminder_line(l) || l.starts_with('{'))
+                && remaining.iter().all(|l| {
+                    starts_with_ascii_ci(l, "Grants Skill:")
+                        || is_reminder_line(l)
+                        || l.starts_with('{')
+                })
             {
                 for &l in &remaining {
                     if starts_with_ascii_ci(l, "Grants Skill:") {
@@ -318,7 +320,9 @@ impl CraftItemState {
             }
 
             // After Item Level (or any mod-bearing section containing explicit/fractured/desecrated lines)
-            if !unidentified && (saw_item_level || is_advanced_copy || has_mod_like_lines(&remaining)) {
+            if !unidentified
+                && (saw_item_level || is_advanced_copy || has_mod_like_lines(&remaining))
+            {
                 raw_explicit_sections.push(remaining);
             }
         }
@@ -380,7 +384,8 @@ impl CraftItemState {
         let mut explicit_mods = Vec::new();
         let mut plain_slot_ambiguous = false;
         let mut tier_cache: TierRankCache<'_> = HashMap::new();
-        let allow_multiline_merge = !(rarity == ItemRarity::Magic && !is_advanced_copy && pool.is_some());
+        let allow_multiline_merge =
+            !(rarity == ItemRarity::Magic && !is_advanced_copy && pool.is_some());
         for sec in &raw_explicit_sections {
             let sec_has_adv_hdr = sec.iter().any(|l| parse_advanced_header(l).is_some());
             if sec_has_adv_hdr {
@@ -528,9 +533,7 @@ impl CraftItemState {
             }
             hybrid_min_possible_ilvl = None;
             hybrid_ambiguous_slot = None;
-        } else if hybrid_ambiguous
-            && let Some(h_min) = hybrid_min_possible_ilvl
-        {
+        } else if hybrid_ambiguous && let Some(h_min) = hybrid_min_possible_ilvl {
             // For mods whose only ambiguity is a bounded hybrid decomposition (all valid splits
             // have level >= h_min), record `h_min` so Whittling can still prove strict dominance
             // when an unrelated mod has `ilvl < h_min` (while `min_lvl >= h_min` stays ambiguous

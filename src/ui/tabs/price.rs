@@ -1,6 +1,4 @@
-use super::price_queue::{
-    PriceQueueUiState, build_ange_safety_strip, build_price_queue_view,
-};
+use super::price_queue::{PriceQueueUiState, build_ange_safety_strip, build_price_queue_view};
 use super::{format_price_meta_demand_line, should_show_meta_demand};
 use crate::types::{
     ComparableListing, ComparisonResult, PriceConfidence, PriceEstimate, PriceFilterSpec,
@@ -255,7 +253,10 @@ pub(super) fn apply_draft_min_entry_edit(
 /// Recomputes each numeric filter's `min_value` proportionally from `item_value * ratio`,
 /// marks `filters_edited = true`, and returns `(filter_index, formatted_entry_text)` pairs
 /// for syncing visible `Entry` widgets.
-pub(super) fn apply_roll_ratio_to_draft(draft: &mut PriceDraft, ratio: f64) -> Vec<(usize, String)> {
+pub(super) fn apply_roll_ratio_to_draft(
+    draft: &mut PriceDraft,
+    ratio: f64,
+) -> Vec<(usize, String)> {
     draft.min_roll_ratio = ratio;
     draft.filters_edited = true;
     let mut updates = Vec::new();
@@ -322,8 +323,16 @@ pub(super) fn fair_histogram_bucket_index(
     }
     let last = buckets.len() - 1;
     buckets.iter().enumerate().find_map(|(i, b)| {
-        let lo = if i == 0 { b.min_ex * (1.0 - 1e-9) } else { b.min_ex };
-        let hi = if i == last { b.max_ex * (1.0 + 1e-9) } else { b.max_ex };
+        let lo = if i == 0 {
+            b.min_ex * (1.0 - 1e-9)
+        } else {
+            b.min_ex
+        };
+        let hi = if i == last {
+            b.max_ex * (1.0 + 1e-9)
+        } else {
+            b.max_ex
+        };
         let in_bucket = if i == last || b.min_ex >= b.max_ex {
             fair_ex >= lo && fair_ex <= hi
         } else {
@@ -375,9 +384,10 @@ pub(super) fn highlight_histogram_bucket_index(
 }
 
 fn has_invalid_filter_entry(entries: &[glib::WeakRef<Entry>]) -> bool {
-    entries
-        .iter()
-        .any(|w| w.upgrade().is_some_and(|e| e.has_css_class("filter-entry-invalid")))
+    entries.iter().any(|w| {
+        w.upgrade()
+            .is_some_and(|e| e.has_css_class("filter-entry-invalid"))
+    })
 }
 
 fn trigger_reprice(
@@ -429,13 +439,7 @@ fn price_alt_or_fallback(ex: f64, rate: f64, fallback: &str) -> String {
 
 /// Turns a `make_kpi` box into the smoky Trade-style price hero: caption on top, then
 /// `[official orb artwork] value` (cached Divine / Exalted art, SVG fallback).
-fn kpi_with_orb(
-    kpi: &GtkBox,
-    ex: f64,
-    divine_ex_rate: f64,
-    scale: f64,
-    cdn_warm: &CdnWarmState,
-) {
+fn kpi_with_orb(kpi: &GtkBox, ex: f64, divine_ex_rate: f64, scale: f64, cdn_warm: &CdnWarmState) {
     kpi.add_css_class("price-plate");
     let Some(caption) = kpi.first_child() else {
         return;
@@ -673,10 +677,14 @@ fn build_comps_section(
     tips: &TooltipManager,
     scale: f64,
 ) {
-    let accepted: Vec<&ComparableListing> =
-        comps.iter().filter(|c| c.rejected_reason.is_none()).collect();
-    let rejected: Vec<&ComparableListing> =
-        comps.iter().filter(|c| c.rejected_reason.is_some()).collect();
+    let accepted: Vec<&ComparableListing> = comps
+        .iter()
+        .filter(|c| c.rejected_reason.is_none())
+        .collect();
+    let rejected: Vec<&ComparableListing> = comps
+        .iter()
+        .filter(|c| c.rejected_reason.is_some())
+        .collect();
 
     let rej_cap = rejected.len().min(2);
     let acc_cap = (8 - rej_cap).min(accepted.len());
@@ -1023,9 +1031,7 @@ pub(crate) fn build_price_body(
             badge.set_valign(Align::Center);
             rbox.append(&badge);
 
-            let txt = Label::new(Some(&format!(
-                "to {output}: +{profit:.1} Ex (+{roi:.0}%)"
-            )));
+            let txt = Label::new(Some(&format!("to {output}: +{profit:.1} Ex (+{roi:.0}%)")));
             txt.set_xalign(0.0);
             txt.set_hexpand(true);
             txt.set_wrap(true);
@@ -1256,11 +1262,9 @@ pub(crate) fn build_price_body(
     }
 
     // 3b. First-principles Sellability & Fast-Clear ("Steal") strip when asking floor is stalled
-    if let Some(s) = p
-        .sellability
-        .as_ref()
-        .filter(|s| s.below_trade_friction || (s.sell_prob_24h < 0.25 && s.clear_price_ex < p.fair_ex * 0.88))
-    {
+    if let Some(s) = p.sellability.as_ref().filter(|s| {
+        s.below_trade_friction || (s.sell_prob_24h < 0.25 && s.clear_price_ex < p.fair_ex * 0.88)
+    }) {
         let sbox = GtkBox::new(Orientation::Horizontal, 6);
         sbox.add_css_class("price-sellability-strip");
         let clear_str = format_price_ex(s.clear_price_ex, rate);
@@ -1360,18 +1364,16 @@ pub(crate) fn build_price_body(
         wl.set_max_width_chars(60);
         wbox.append(&wl);
         if let Some(mut ft) = glossary_tooltip("price_fixer") {
-            ft = ft.section("Detected On This Query", if msg.is_empty() { warn } else { msg });
+            ft = ft.section(
+                "Detected On This Query",
+                if msg.is_empty() { warn } else { msg },
+            );
             tips.attach(&wbox, ft);
         }
         inner.append(&wbox);
     }
 
-    if let Some(err) = p
-        .error
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(err) = p.error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let ebox = GtkBox::new(Orientation::Horizontal, 4);
         ebox.add_css_class(if offline_est {
             "price-warn-banner"
@@ -1461,7 +1463,11 @@ pub(crate) fn build_price_body(
 
             let bucket_owned = bucket.clone();
             tips.attach_dynamic(&row, move || {
-                Some(explain_histogram_bucket(&bucket_owned, is_fair, is_exact_fair))
+                Some(explain_histogram_bucket(
+                    &bucket_owned,
+                    is_fair,
+                    is_exact_fair,
+                ))
             });
             hbox.append(&row);
         }
@@ -1477,11 +1483,7 @@ pub(crate) fn build_price_body(
         if !reuse {
             *store = Some((res.candidate_raw.clone(), PriceDraft::from_estimate(p)));
         }
-        store
-            .as_ref()
-            .expect("draft just initialized")
-            .1
-            .clone()
+        store.as_ref().expect("draft just initialized").1.clone()
     };
 
     let show_editor = !compact && (!draft_snap.filters.is_empty() || !res.price_only);
@@ -1573,7 +1575,9 @@ pub(crate) fn build_price_body(
                             }
                         }
                         btn.set_label(&format_expand_filters_label(
-                            expanded, enabled_cnt, total_cnt,
+                            expanded,
+                            enabled_cnt,
+                            total_cnt,
                         ));
                         if expanded {
                             btn.add_css_class("active");
@@ -1804,14 +1808,7 @@ pub(crate) fn build_price_body(
                     let fallback_snap = draft_snap.clone();
                     let entries_c = Rc::clone(&all_entries);
                     min_entry.connect_activate(move |_| {
-                        trigger_reprice(
-                            &ui_c,
-                            &raw_c,
-                            &draft_c,
-                            &fallback_snap,
-                            &entries_c,
-                            false,
-                        );
+                        trigger_reprice(&ui_c, &raw_c, &draft_c, &fallback_snap, &entries_c, false);
                     });
                 }
 
@@ -1921,9 +1918,7 @@ pub(crate) fn build_price_body(
             .copied()
             .enumerate()
             .min_by(|(_, (a, _)), (_, (b, _))| {
-                (a - init_ratio)
-                    .abs()
-                    .total_cmp(&(b - init_ratio).abs())
+                (a - init_ratio).abs().total_cmp(&(b - init_ratio).abs())
             })
             .map_or(1, |(i, _)| i);
 
@@ -2016,14 +2011,7 @@ pub(crate) fn build_price_body(
         let fallback_snap = draft_snap.clone();
         let entries_c = Rc::clone(&all_entries);
         reprice_btn.connect_clicked(move |_| {
-            trigger_reprice(
-                &ui_c,
-                &raw_c,
-                &draft_c,
-                &fallback_snap,
-                &entries_c,
-                false,
-            );
+            trigger_reprice(&ui_c, &raw_c, &draft_c, &fallback_snap, &entries_c, false);
         });
     }
     act_row.append(&reprice_btn);
@@ -2059,7 +2047,8 @@ pub(crate) fn build_price_body(
                         || d.instant_only != orig_opts.instant_only
                         || d.match_corrupted != orig_opts.match_corrupted)
                 {
-                    let hdr = crate::pob::parse_item_header(raw_open.trim_start_matches('\u{feff}'));
+                    let hdr =
+                        crate::pob::parse_item_header(raw_open.trim_start_matches('\u{feff}'));
                     let feat = crate::price::ItemFeatures::from_clipboard_light(&raw_open);
                     let opts = build_reprice_options(d);
                     crate::price::trade_api::build_trade_item_search_url(
@@ -2090,7 +2079,9 @@ pub(crate) fn build_price_body(
     act_row.append(&queue_btn);
 
     // Wealth-calibrated SELL! strictness quick-cycle toggle (right-aligned, gear only)
-    if !res.price_only && let Some(thresh) = res.sell_threshold_ex {
+    if !res.price_only
+        && let Some(thresh) = res.sell_threshold_ex
+    {
         let sp_act = GtkBox::new(Orientation::Horizontal, 0);
         sp_act.set_hexpand(true);
         act_row.append(&sp_act);

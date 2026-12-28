@@ -810,13 +810,21 @@ Item Level: 70
     let st_unique = CraftItemState::parse(unique_ring, Some(&pool));
     assert_eq!(st_unique.rarity, ItemRarity::Unique);
     assert!(!st_unique.is_craftable());
-    assert!(st_unique.lock_reason().is_some_and(|r| r.contains("Unique")));
+    assert!(
+        st_unique
+            .lock_reason()
+            .is_some_and(|r| r.contains("Unique"))
+    );
 
     let corrupted_ring = format!("{normal_ring}--------\nCorrupted\n");
     let st_corr = CraftItemState::parse(&corrupted_ring, Some(&pool));
     assert!(st_corr.corrupted);
     assert!(!st_corr.is_craftable());
-    assert!(st_corr.lock_reason().is_some_and(|r| r.contains("Corrupted")));
+    assert!(
+        st_corr
+            .lock_reason()
+            .is_some_and(|r| r.contains("Corrupted"))
+    );
 
     let mirrored_ring = format!("{normal_ring}--------\nMirrored\n");
     let st_mirr = CraftItemState::parse(&mirrored_ring, Some(&pool));
@@ -852,7 +860,10 @@ Adds 1 to 3 Physical Damage to Attacks (implicit)
 ";
     let st_quiv = CraftItemState::parse(quiver_raw, Some(&pool));
     assert_eq!(st_quiv.item_type, "Quiver");
-    assert_eq!(st_quiv.max_quality, 0, "Quivers cannot gain Quality in PoE 2");
+    assert_eq!(
+        st_quiv.max_quality, 0,
+        "Quivers cannot gain Quality in PoE 2"
+    );
     assert!(st_quiv.is_craftable());
     let quiv_checks = st_quiv.pre_lock_checklist();
     assert!(
@@ -976,7 +987,11 @@ fn craft_pool_eligibility_ilvl_gates_and_ordered_tag_precedence() {
     assert!(!elig_60.iter().any(|e| e.mod_entry.id == "LifeT1"));
     // Ordered tag gate: `NoQuiverOrderGate` has weight_keys ["quiver", "default"] -> [0, 1],
     // so Ring matches `"default" = 1` while Quiver hits `"quiver" = 0` first and is excluded!
-    assert!(elig_60.iter().any(|e| e.mod_entry.id == "NoQuiverOrderGate"));
+    assert!(
+        elig_60
+            .iter()
+            .any(|e| e.mod_entry.id == "NoQuiverOrderGate")
+    );
 
     let quiver_tags: HashSet<&str> = ["default", "quiver"].into_iter().collect();
     let elig_quiver = pool.eligible_mods_for_item(
@@ -1117,7 +1132,10 @@ Item Level: 82
             checked_sa += 1;
         }
     }
-    assert!(checked_sa > 0, "Solver graph must contain state-action transitions");
+    assert!(
+        checked_sa > 0,
+        "Solver graph must contain state-action transitions"
+    );
 
     // 2. Plan extraction produces a valid finite step sequence
     let report = extract_plan_report(&policy, &pool, &wallet, Some(&econ), None);
@@ -1143,8 +1161,7 @@ Item Level: 82
             budget_ex: Some(b),
             ..Default::default()
         };
-        let b_pol =
-            solve_budget_survival(&pool, &item, &targets, &weights, &w, Some(&econ), &cfg);
+        let b_pol = solve_budget_survival(&pool, &item, &targets, &weights, &w, Some(&econ), &cfg);
         assert!(b_pol.feasible);
         let p = b_pol.dp_budget_success_prob;
         assert!(
@@ -1165,12 +1182,16 @@ Item Level: 82
     );
 
     // 4. Infeasible guard: Corrupted item returns feasible == false without panicking
-    let corr_item = CraftItemState::parse(
-        &format!("{ring_raw}--------\nCorrupted\n"),
-        Some(&pool),
+    let corr_item = CraftItemState::parse(&format!("{ring_raw}--------\nCorrupted\n"), Some(&pool));
+    let corr_pol = solve_craft_policy(
+        &pool,
+        &corr_item,
+        &targets,
+        &weights,
+        &wallet,
+        Some(&econ),
+        &cfg,
     );
-    let corr_pol =
-        solve_craft_policy(&pool, &corr_item, &targets, &weights, &wallet, Some(&econ), &cfg);
     assert!(!corr_pol.feasible);
     assert!(corr_pol.warning.is_some());
 }
@@ -1399,12 +1420,18 @@ Item Level: 82
         .expect("What-if add LifeT1 succeeds");
     assert_eq!(wi.item.explicit_mods.len(), 1);
     let min_line = wi.item.explicit_mods[0].line.clone();
-    assert!(min_line.contains("130"), "Roll 0.0 should yield min roll: {min_line}");
+    assert!(
+        min_line.contains("130"),
+        "Roll 0.0 should yield min roll: {min_line}"
+    );
 
     wi.edit_what_if_roll(0, 1.0, &pool)
         .expect("What-if edit roll to 1.0 succeeds");
     let max_line = wi.item.explicit_mods[0].line.clone();
-    assert!(max_line.contains("149"), "Roll 1.0 should yield max roll: {max_line}");
+    assert!(
+        max_line.contains("149"),
+        "Roll 1.0 should yield max roll: {max_line}"
+    );
     assert_ne!(min_line, max_line);
 
     wi.remove_what_if_mod(0).expect("What-if remove succeeds");
@@ -1549,7 +1576,10 @@ Adds 5(4-7) to 12(10-14) Fire Damage to Attacks
         &["maximum Life".to_string(), "Fire Resistance".to_string()],
         &rules_cfg,
     );
-    assert!(!adv.next_moves.is_empty(), "Full rare should still have legal moves (Whittle/Annul/Bone/Essence)");
+    assert!(
+        !adv.next_moves.is_empty(),
+        "Full rare should still have legal moves (Whittle/Annul/Bone/Essence)"
+    );
     for mv in &adv.next_moves {
         assert!(mv.ev_score.is_finite());
         assert!(mv.cost_ex.is_finite() && mv.cost_ex >= 0.0);
@@ -1577,7 +1607,10 @@ Adds 5(4-7) to 12(10-14) Fire Damage to Attacks
         Some((30.0, 20.0, 45.0)),
     );
     assert_ne!(prof_rep.verdict, ProfitCraftVerdict::Unavailable);
-    assert!(!prof_rep.moves.is_empty(), "Full rare profit report must surface legal moves");
+    assert!(
+        !prof_rep.moves.is_empty(),
+        "Full rare profit report must surface legal moves"
+    );
     for mv in &prof_rep.moves {
         assert!(mv.expected_post_price_ex.is_finite());
         assert!(mv.expected_value_gain_ex.is_finite());
@@ -1622,7 +1655,10 @@ Adds 5(4-7) to 12(10-14) Fire Damage to Attacks
     let s_unveil =
         eval_bone_unveil_prob_with_range(&veiled_suffix, &s_target_flags, false, &weights, "ring");
     assert!(p_unveil.mid > 0.0 && p_unveil.mid <= 1.0);
-    assert!(s_unveil.mid.abs() < 1e-9, "Prefix-only target must have 0% hit odds on Suffix unveil");
+    assert!(
+        s_unveil.mid.abs() < 1e-9,
+        "Prefix-only target must have 0% hit odds on Suffix unveil"
+    );
     let p_echoes =
         eval_bone_unveil_prob_with_range(&veiled_prefix, &p_target_flags, true, &weights, "ring");
     assert!(
@@ -1772,7 +1808,10 @@ Adds 22(20-25) to 46(42-49) Physical Damage
         "Chaos Damage property and rune lines must not leak into explicit_mods: {:?}",
         st.explicit_mods
     );
-    assert_eq!(st.explicit_mods[0].affix_name.as_deref(), Some("Tyrannical"));
+    assert_eq!(
+        st.explicit_mods[0].affix_name.as_deref(),
+        Some("Tyrannical")
+    );
     assert_eq!(st.explicit_mods[0].tier_rank, Some(1));
 
     // Affix ranking recognizes RUNE and explicit PRE/SUF annotations + Alt+Ctrl+C tier/roll_pct
@@ -1806,8 +1845,16 @@ Adds 22(20-25) to 46(42-49) Physical Damage
     };
     let ranked = rank_item_affixes("Weapon 1", &meta, &HashMap::new(), &[], None, raw_weapon);
     assert!(ranked.iter().any(|r| r.affix_type == AffixType::Rune));
-    assert!(ranked.iter().any(|r| r.affix_type == AffixType::Prefix && r.mod_tier == Some(1)));
-    assert!(ranked.iter().any(|r| r.affix_type == AffixType::Suffix && r.mod_tier == Some(1)));
+    assert!(
+        ranked
+            .iter()
+            .any(|r| r.affix_type == AffixType::Prefix && r.mod_tier == Some(1))
+    );
+    assert!(
+        ranked
+            .iter()
+            .any(|r| r.affix_type == AffixType::Suffix && r.mod_tier == Some(1))
+    );
 
     // 3. Potential normalization merges added Iron Rune into existing rune line & scales by level:
     //    existing 20% + 1× Lesser Iron Rune (14% at Lv 12) = 34%; existing 20% + Perfect (20% at Lv 68) = 40%.
@@ -2030,10 +2077,28 @@ fn pob_scoring_presets_tiering_boundaries_and_markdown_contracts() {
     d_trade.new_chaos_max = 6_500.0;
     d_trade.new_worst_max_hit = 6_500.0;
     let rep_dps = evaluate_upgrade_tier(
-        &ch, &meta, "Weapon 1", &d_trade, &[], &[], None, "dps", Some(&bench), &leverage,
+        &ch,
+        &meta,
+        "Weapon 1",
+        &d_trade,
+        &[],
+        &[],
+        None,
+        "dps",
+        Some(&bench),
+        &leverage,
     );
     let rep_tank = evaluate_upgrade_tier(
-        &ch, &meta, "Weapon 1", &d_trade, &[], &[], None, "tank", Some(&bench), &leverage,
+        &ch,
+        &meta,
+        "Weapon 1",
+        &d_trade,
+        &[],
+        &[],
+        None,
+        "tank",
+        Some(&bench),
+        &leverage,
     );
     assert!(
         rep_dps.net_score > rep_tank.net_score,
@@ -2052,10 +2117,28 @@ fn pob_scoring_presets_tiering_boundaries_and_markdown_contracts() {
     d_spd.new_ms_pct = 40.0;
     d_spd.move_speed_pct = 30.0;
     let rep_speed = evaluate_upgrade_tier(
-        &ch, &meta, "Boots", &d_spd, &[], &[], None, "speed", Some(&bench), &leverage,
+        &ch,
+        &meta,
+        "Boots",
+        &d_spd,
+        &[],
+        &[],
+        None,
+        "speed",
+        Some(&bench),
+        &leverage,
     );
     let rep_tank_spd = evaluate_upgrade_tier(
-        &ch, &meta, "Boots", &d_spd, &[], &[], None, "tank", Some(&bench), &leverage,
+        &ch,
+        &meta,
+        "Boots",
+        &d_spd,
+        &[],
+        &[],
+        None,
+        "tank",
+        Some(&bench),
+        &leverage,
     );
     assert!(
         rep_speed.net_score > rep_tank_spd.net_score,
@@ -2123,7 +2206,9 @@ fn pob_scoring_presets_tiering_boundaries_and_markdown_contracts() {
         build_name: "Titan Sunder".into(),
         preset_name: "balanced".into(),
         character: ch,
-        item_header: parse_item_header("Item Class: Two Hand Axes\nRarity: Rare\nTest Axe\nExecutioner Greataxe\n"),
+        item_header: parse_item_header(
+            "Item Class: Two Hand Axes\nRarity: Rare\nTest Axe\nExecutioner Greataxe\n",
+        ),
         item_meta: meta,
         best_slot_index: 0,
         slots: vec![SlotEvaluation {
@@ -2188,7 +2273,12 @@ Area contains 4 additional packs of Monsters
     assert_eq!(safe_rep.waystone_drop_pct, 110);
     assert_eq!(safe_rep.verdict, WaystoneVerdict::SafeToRun);
     assert_eq!(safe_rep.decision, SlotDecision::Good);
-    assert!(safe_rep.mods.iter().all(|m| m.severity == WaystoneSeverity::Safe));
+    assert!(
+        safe_rep
+            .mods
+            .iter()
+            .all(|m| m.severity == WaystoneSeverity::Safe)
+    );
 
     // 2. Caution Waystone (extra elemental damage + burning ground)
     let caution_raw = "\
@@ -2206,7 +2296,12 @@ Area has patches of Burning Ground
     let caution_rep = evaluate_waystone(caution_raw, &caution_hdr, &balanced_stats, &[]);
     assert_eq!(caution_rep.verdict, WaystoneVerdict::Caution);
     assert_eq!(caution_rep.decision, SlotDecision::Analyze);
-    assert!(caution_rep.mods.iter().all(|m| m.severity == WaystoneSeverity::Warn));
+    assert!(
+        caution_rep
+            .mods
+            .iter()
+            .all(|m| m.severity == WaystoneSeverity::Warn)
+    );
 
     // 3. Universal Brick Waystone + severity ordering (brick sorted first)
     let brick_raw = "\
@@ -2273,46 +2368,95 @@ Monsters penetrate 25% Elemental Resistances
 
     // Less Armour: brick on Armour build, safe on pure ES build
     assert_eq!(
-        evaluate_waystone(less_armour_raw, &parse_item_header(less_armour_raw), &armour_profile, &[]).verdict,
+        evaluate_waystone(
+            less_armour_raw,
+            &parse_item_header(less_armour_raw),
+            &armour_profile,
+            &[]
+        )
+        .verdict,
         WaystoneVerdict::BrickReroll
     );
     assert_eq!(
-        evaluate_waystone(less_armour_raw, &parse_item_header(less_armour_raw), &es_ci_profile, &[]).verdict,
+        evaluate_waystone(
+            less_armour_raw,
+            &parse_item_header(less_armour_raw),
+            &es_ci_profile,
+            &[]
+        )
+        .verdict,
         WaystoneVerdict::SafeToRun
     );
 
     // Less Evasion: brick on Evasion build, safe on pure Armour build
     assert_eq!(
-        evaluate_waystone(less_ev_raw, &parse_item_header(less_ev_raw), &evasion_profile, &[]).verdict,
+        evaluate_waystone(
+            less_ev_raw,
+            &parse_item_header(less_ev_raw),
+            &evasion_profile,
+            &[]
+        )
+        .verdict,
         WaystoneVerdict::BrickReroll
     );
     assert_eq!(
-        evaluate_waystone(less_ev_raw, &parse_item_header(less_ev_raw), &armour_profile, &[]).verdict,
+        evaluate_waystone(
+            less_ev_raw,
+            &parse_item_header(less_ev_raw),
+            &armour_profile,
+            &[]
+        )
+        .verdict,
         WaystoneVerdict::SafeToRun
     );
 
     // Less Energy Shield: brick on ES build, safe on pure Armour/Life build
     assert_eq!(
-        evaluate_waystone(less_es_raw, &parse_item_header(less_es_raw), &es_ci_profile, &[]).verdict,
+        evaluate_waystone(
+            less_es_raw,
+            &parse_item_header(less_es_raw),
+            &es_ci_profile,
+            &[]
+        )
+        .verdict,
         WaystoneVerdict::BrickReroll
     );
     assert_eq!(
-        evaluate_waystone(less_es_raw, &parse_item_header(less_es_raw), &armour_profile, &[]).verdict,
+        evaluate_waystone(
+            less_es_raw,
+            &parse_item_header(less_es_raw),
+            &armour_profile,
+            &[]
+        )
+        .verdict,
         WaystoneVerdict::SafeToRun
     );
 
     // Desecrated Ground: brick on negative Chaos Res Life build, safe on CI build
     assert_eq!(
-        evaluate_waystone(desec_ground_raw, &parse_item_header(desec_ground_raw), &armour_profile, &[]).verdict,
+        evaluate_waystone(
+            desec_ground_raw,
+            &parse_item_header(desec_ground_raw),
+            &armour_profile,
+            &[]
+        )
+        .verdict,
         WaystoneVerdict::BrickReroll
     );
     assert_eq!(
-        evaluate_waystone(desec_ground_raw, &parse_item_header(desec_ground_raw), &es_ci_profile, &[]).verdict,
+        evaluate_waystone(
+            desec_ground_raw,
+            &parse_item_header(desec_ground_raw),
+            &es_ci_profile,
+            &[]
+        )
+        .verdict,
         WaystoneVerdict::SafeToRun
     );
 
     // 6. Unidentified Waystone
-    let unid_ws = "Item Class: Waystones\nRarity: Rare\nWaystone (Tier 15)\n--------\nUnidentified\n";
+    let unid_ws =
+        "Item Class: Waystones\nRarity: Rare\nWaystone (Tier 15)\n--------\nUnidentified\n";
     let unid_rep = evaluate_waystone(unid_ws, &parse_item_header(unid_ws), &balanced_stats, &[]);
     assert_eq!(unid_rep.verdict, WaystoneVerdict::Unidentified);
     assert_eq!(unid_rep.decision, SlotDecision::Analyze);
@@ -2382,9 +2526,18 @@ fn pob_build_doctor_findings_severities_categories_and_roi_ordering() {
     );
 
     let equipped_items = HashMap::from([
-        ("Weapon 1".to_string(), ("Rusty Mace".to_string(), "Two Hand Mace".to_string())),
-        ("Ring 1".to_string(), ("Weak Band".to_string(), "Ruby Ring".to_string())),
-        ("Body Armour".to_string(), ("Old Plate".to_string(), "Body Armour".to_string())),
+        (
+            "Weapon 1".to_string(),
+            ("Rusty Mace".to_string(), "Two Hand Mace".to_string()),
+        ),
+        (
+            "Ring 1".to_string(),
+            ("Weak Band".to_string(), "Ruby Ring".to_string()),
+        ),
+        (
+            "Body Armour".to_string(),
+            ("Old Plate".to_string(), "Body Armour".to_string()),
+        ),
     ]);
 
     let arch_input = BuildDetectionInput {
@@ -2453,10 +2606,9 @@ fn pob_build_doctor_findings_severities_categories_and_roi_ordering() {
         );
     }
     assert!(
-        fragile_rep
-            .findings
-            .iter()
-            .any(|f| f.severity == DoctorSeverity::Critical && f.category == DoctorCategory::Resists),
+        fragile_rep.findings.iter().any(
+            |f| f.severity == DoctorSeverity::Critical && f.category == DoctorCategory::Resists
+        ),
         "Uncapped resists must trigger a critical resists finding"
     );
     assert!(
@@ -2467,17 +2619,23 @@ fn pob_build_doctor_findings_severities_categories_and_roi_ordering() {
         "Negative unreserved Spirit must trigger a critical spirit finding"
     );
     assert!(
-        fragile_rep
-            .findings
-            .iter()
-            .any(|f| f.severity == DoctorSeverity::Critical && f.category == DoctorCategory::Defense),
+        fragile_rep.findings.iter().any(
+            |f| f.severity == DoctorSeverity::Critical && f.category == DoctorCategory::Defense
+        ),
         "Low Phys Max Hit must trigger a critical defense finding"
     );
 
     // UpgradeRoiItem ordering contract: sequential 1..=N rank, descending roi_score (tie-break asc cost)
-    assert!(!fragile_rep.upgrade_roi.is_empty(), "ROI advisor must produce upgrade levers");
+    assert!(
+        !fragile_rep.upgrade_roi.is_empty(),
+        "ROI advisor must produce upgrade levers"
+    );
     for (idx, item) in fragile_rep.upgrade_roi.iter().enumerate() {
-        assert_eq!(item.rank, idx + 1, "UpgradeRoiItem ranks must be 1-indexed sequential");
+        assert_eq!(
+            item.rank,
+            idx + 1,
+            "UpgradeRoiItem ranks must be 1-indexed sequential"
+        );
         assert!(item.roi_score.is_finite());
         assert!(item.est_cost_ex.is_finite() && item.est_cost_ex >= 0.0);
         if item.category == RoiCategory::Slot {
@@ -2545,18 +2703,32 @@ fn pob_build_doctor_findings_severities_categories_and_roi_ordering() {
         league: "Conquerors of Wraeclast",
     });
     assert!(
-        healthy_rep.findings.iter().all(|f| f.severity != DoctorSeverity::Critical),
+        healthy_rep
+            .findings
+            .iter()
+            .all(|f| f.severity != DoctorSeverity::Critical),
         "Healthy capped build must have zero critical findings, got {:?}",
         healthy_rep.findings
     );
-    assert!(healthy_rep.findings.iter().any(|f| f.severity == DoctorSeverity::Good));
+    assert!(
+        healthy_rep
+            .findings
+            .iter()
+            .any(|f| f.severity == DoctorSeverity::Good)
+    );
 }
 
 #[test]
 fn pob_archetypes_embedded_atlas_matching_and_meta_demand() {
     let atlas = BuildArchetypeAtlas::embedded();
-    assert!(!atlas.archetypes.is_empty(), "Embedded atlas must contain ladder archetypes");
-    assert!(atlas.total_ladder_chars > 0, "Embedded atlas must record ladder population");
+    assert!(
+        !atlas.archetypes.is_empty(),
+        "Embedded atlas must contain ladder archetypes"
+    );
+    assert!(
+        atlas.total_ladder_chars > 0,
+        "Embedded atlas must record ladder population"
+    );
     for a in &atlas.archetypes {
         assert!(!a.id.is_empty() && !a.name.is_empty() && !a.ascendancy.is_empty());
         assert!(
@@ -2575,7 +2747,11 @@ fn pob_archetypes_embedded_atlas_matching_and_meta_demand() {
         skill_groups: vec![
             EquippedSkillGroup {
                 active_skill: "Eviscerate".into(),
-                supports: vec!["Brutality".into(), "Close Combat".into(), "Rapid Attacks".into()],
+                supports: vec![
+                    "Brutality".into(),
+                    "Close Combat".into(),
+                    "Rapid Attacks".into(),
+                ],
                 enabled: true,
                 weapon_set: Some(1),
                 is_main: true,
@@ -2683,7 +2859,10 @@ Adds 12 to 24 Physical Damage to Attacks
 +42% to Fire Resistance
 ";
     let demand = atlas.match_clipboard_item(meta_gloves);
-    assert!(!demand.matches.is_empty(), "Meta melee gloves must match ladder archetypes");
+    assert!(
+        !demand.matches.is_empty(),
+        "Meta melee gloves must match ladder archetypes"
+    );
     for m in &demand.matches {
         assert!(m.fit_score.is_finite() && (0.0..=1.0).contains(&m.fit_score));
         assert!(m.meta_share_pct.is_finite() && (0.0..=100.0).contains(&m.meta_share_pct));
@@ -2763,7 +2942,10 @@ fn pob_breakage_attr_resist_spirit_skill_severities_and_ignore_attrs() {
     };
     let res_report = analyze_slot_breakage(&res_eval, &base_stats, Some(&econ))
         .expect("Uncapping Fire Resist must emit a breakage report");
-    assert!(!res_report.has_hard_break, "Resist uncap alone is a soft breakage");
+    assert!(
+        !res_report.has_hard_break,
+        "Resist uncap alone is a soft breakage"
+    );
     assert!(
         res_report
             .issues

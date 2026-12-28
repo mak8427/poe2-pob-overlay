@@ -62,12 +62,7 @@ pub fn format_price_alt(ex: f64, divine_ex_rate: f64) -> String {
 
 /// Returns true when quick-sell (Q25) and patient (Q75) prices differ meaningfully enough
 /// to display a range alongside the fair value.
-pub fn has_price_spread(
-    quick_ex: f64,
-    fair_ex: f64,
-    patient_ex: f64,
-    divine_ex_rate: f64,
-) -> bool {
+pub fn has_price_spread(quick_ex: f64, fair_ex: f64, patient_ex: f64, divine_ex_rate: f64) -> bool {
     if !quick_ex.is_finite()
         || !fair_ex.is_finite()
         || !patient_ex.is_finite()

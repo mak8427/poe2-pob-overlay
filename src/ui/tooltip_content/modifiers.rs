@@ -96,7 +96,9 @@ pub(crate) fn explain_modifier_line(
             Some("https://www.poe2wiki.net/wiki/Armour"),
             vec!["armour_vs_ele", "armour", "resistances", "ele_max_hit"],
         )
-    } else if lower.contains("to level of all") || (lower.contains("to level of") && lower.contains("skill")) {
+    } else if lower.contains("to level of all")
+        || (lower.contains("to level of") && lower.contains("skill"))
+    {
         (
             "+Level of Skills",
             "Raises matching Gem Levels for roughly **+10–15% more DPS** per level via base scaling.".into(),
@@ -138,7 +140,11 @@ pub(crate) fn explain_modifier_line(
     } else if lower.contains("regeneration") || lower.contains("regenerate") {
         let is_mana = lower.contains("mana");
         (
-            if is_mana { "Mana Regeneration" } else { "Life Regeneration" },
+            if is_mana {
+                "Mana Regeneration"
+            } else {
+                "Life Regeneration"
+            },
             if is_mana {
                 "Restores [[mana|Mana]] steadily every second to sustain skills in long boss fights.".into()
             } else {
@@ -224,7 +230,8 @@ pub(crate) fn explain_modifier_line(
         };
         (
             "Armour Rating",
-            "Raises your [[armour]] to cut incoming Physical hit damage from mobs and projectiles.".into(),
+            "Raises your [[armour]] to cut incoming Physical hit damage from mobs and projectiles."
+                .into(),
             practice.into(),
             Some("Adding [[quality|Quality (Q20)]] multiplies local Armour even further.".into()),
             Some("https://www.poe2wiki.net/wiki/Armour"),
@@ -367,7 +374,10 @@ pub(crate) fn explain_modifier_line(
             Some("https://www.poe2wiki.net/wiki/Modifier"),
             vec!["increased_vs_more", "extra_damage", "dps"],
         )
-    } else if lower.contains("attack speed") || lower.contains("cast speed") || lower.contains("skill speed") {
+    } else if lower.contains("attack speed")
+        || lower.contains("cast speed")
+        || lower.contains("skill speed")
+    {
         let is_atk = lower.contains("attack speed");
         let practice = if is_atk && is_weapon_slot {
             "⚒ **LOCAL** on weapons: multiplies base Attacks/sec before global speed, acting like a true MORE DPS multiplier ([[local_vs_global]]).\n⚠ Faster attacks spend [[mana_cost|Mana]] faster; verify your [[mana_loop]]."
@@ -396,7 +406,9 @@ pub(crate) fn explain_modifier_line(
             Some("https://www.poe2wiki.net/wiki/Critical_hit"),
             vec!["crit_chance", "crit_damage", "local_vs_global"],
         )
-    } else if lower.contains("critical damage bonus") || lower.contains("critical strike multiplier") {
+    } else if lower.contains("critical damage bonus")
+        || lower.contains("critical strike multiplier")
+    {
         (
             "Critical Damage Bonus",
             "Raises Critical Hit damage by adding onto your base **+100%** (2×) [[crit_damage|Critical Damage]] bonus.".into(),
@@ -643,7 +655,11 @@ pub(crate) fn explain_modifier_line(
             Some("https://www.poe2wiki.net/wiki/Electrocute"),
             vec!["electrocute", "shock"],
         )
-    } else if lower.contains("projectile") || lower.contains("pierce") || lower.contains("chain") || lower.contains("fork") {
+    } else if lower.contains("projectile")
+        || lower.contains("pierce")
+        || lower.contains("chain")
+        || lower.contains("fork")
+    {
         (
             "Projectile Behavior",
             "Expands projectile multi-target coverage for a major boost to [[mapping_axis|Mapping]] clear speed.".into(),
@@ -775,7 +791,9 @@ pub(crate) fn explain_modifier_line(
             "Guide" => "Matches a target affix from your [[build_guide|Linked Build Guide]].",
             "Unique" => "Signature [[unique_item|Unique]] effect that Rare items cannot roll.",
             "Core" => "Core high-impact stat for this equipment slot.",
-            "Fixes Res" => "Helps patch an uncapped elemental resistance toward your [[resistance_cap|75% Resistance Cap]].",
+            "Fixes Res" => {
+                "Helps patch an uncapped elemental resistance toward your [[resistance_cap|75% Resistance Cap]]."
+            }
             _ => "Flagged as a notable affix for this item.",
         };
         tip = tip.section("Why It's Highlighted", format!("★ **{t}:** {tag_meaning}"));
@@ -867,7 +885,11 @@ pub(crate) fn explain_slot_badge(slot_label: &str) -> RichTooltip {
             "★ [[skill_level|+Level of Skills]], [[spirit]], [[crit_chance|Crit]], and high [[attributes]].\n⚒ Supports an [[amulet_anoint|Anointed]] [[notable|Notable]]; fill with Life or ES.",
             &["skill_level", "spirit", "notable"],
         )
-    } else if low.contains("weapon 2") || low.contains("shield") || low.contains("focus") || low.contains("quiver") {
+    } else if low.contains("weapon 2")
+        || low.contains("shield")
+        || low.contains("focus")
+        || low.contains("quiver")
+    {
         (
             "Off-hand slot for Shields, Bucklers, Focuses, Quivers, or dual-wield weapons.",
             "🛡 Shields: [[block]], local [[armour]] or [[energy_shield]], [[life]], and [[resistances]].\n⚔ Focuses: [[skill_level|+Spell Levels]], Spell Damage, Cast Speed, and local ES.\n⚔ Quivers: flat Damage, Bow Damage, Speed, Crit, and +Projectile Levels.",
@@ -891,7 +913,11 @@ pub(crate) fn explain_slot_badge(slot_label: &str) -> RichTooltip {
         .keywords(kws)
 }
 
-pub(crate) fn explain_subtitle(sub_text: &str, is_vs_diff: bool, is_price_only: bool) -> RichTooltip {
+pub(crate) fn explain_subtitle(
+    sub_text: &str,
+    is_vs_diff: bool,
+    is_price_only: bool,
+) -> RichTooltip {
     if is_vs_diff {
         RichTooltip::new(
             "Item B vs Baseline A",

@@ -381,11 +381,8 @@ pub(crate) fn spawn_state_writer(state_dir: PathBuf) -> mpsc::Sender<Arc<Compari
                     );
                 }
                 let md_str = render_markdown(latest.as_ref());
-                let _ = atomic_write_file_with(
-                    &md_path,
-                    md_str.as_bytes(),
-                    AtomicWriteOptions::CACHE,
-                );
+                let _ =
+                    atomic_write_file_with(&md_path, md_str.as_bytes(), AtomicWriteOptions::CACHE);
             }
         });
     tx
@@ -887,7 +884,11 @@ mod tests {
             source: std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"),
         };
         assert!(spawn_err.source().is_some());
-        assert!(spawn_err.to_string().contains("failed to start luajit bridge"));
+        assert!(
+            spawn_err
+                .to_string()
+                .contains("failed to start luajit bridge")
+        );
 
         let io_err = BridgeError::Io {
             method: "compare_item_raw".to_string(),

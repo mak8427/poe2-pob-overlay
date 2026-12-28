@@ -1242,7 +1242,11 @@ pub(crate) fn build_css(cfg: &UiConfig) -> String {
         radius,
     } = &pal;
 
-    let mut css = String::with_capacity(if is_poe2_theme(cfg) { 84 * 1024 } else { 64 * 1024 });
+    let mut css = String::with_capacity(if is_poe2_theme(cfg) {
+        84 * 1024
+    } else {
+        64 * 1024
+    });
     let _ = write!(
         css,
         r#"
@@ -3819,7 +3823,11 @@ fn box_shadow_layer_has_blur(layer: &str) -> bool {
         }
         // Scan one token outside parentheses.
         let start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'(' && bytes[i] != b')' {
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'('
+            && bytes[i] != b')'
+        {
             i += 1;
         }
         let tok = &layer[start..i];
@@ -4044,8 +4052,14 @@ mod tests {
     fn theme_matching_is_case_insensitive_and_opacity_is_sanitized() {
         for raw in ["PoE2", " POE-GOLD ", "POE"] {
             let css = build_css(&cfg(raw));
-            assert!(css.contains("PoE 2 Trade skin"), "{raw} should use poe2 skin");
-            assert!(css.contains("rgba(6, 6, 8,"), "{raw} should use poe2 palette");
+            assert!(
+                css.contains("PoE 2 Trade skin"),
+                "{raw} should use poe2 skin"
+            );
+            assert!(
+                css.contains("rgba(6, 6, 8,"),
+                "{raw} should use poe2 palette"
+            );
         }
         let obs = build_css(&cfg(" Obsidian "));
         assert!(obs.contains("rgba(9, 10, 14,"));
@@ -4217,8 +4231,12 @@ mod tests {
 
         let poe2 = build_css(&cfg("poe2"));
         assert!(poe2.contains(".craft-expand-btn, .craft-subtab {"));
-        assert!(poe2.contains(".craft-subtab.active {\n    color: #f3e2b8;\n    border-bottom-color: #c8a86b;\n}"));
-        assert!(poe2.contains(".craft-filter-pill.active, .craft-omen-toggle.active, .craft-target-chip.active {"));
+        assert!(poe2.contains(
+            ".craft-subtab.active {\n    color: #f3e2b8;\n    border-bottom-color: #c8a86b;\n}"
+        ));
+        assert!(poe2.contains(
+            ".craft-filter-pill.active, .craft-omen-toggle.active, .craft-target-chip.active {"
+        ));
 
         // Verify Craft M3 de-boxed classes & underline subtabs across all 3 themes
         let m3_required = [
@@ -4508,7 +4526,9 @@ mod tests {
         for theme in ["t3", "obsidian", "noctalia"] {
             let css = build_css(&cfg(theme));
             for sel in tokenized_selectors {
-                let start = css.find(sel).unwrap_or_else(|| panic!("{theme}: missing {sel}"));
+                let start = css
+                    .find(sel)
+                    .unwrap_or_else(|| panic!("{theme}: missing {sel}"));
                 let end = css[start..].find('}').unwrap() + start;
                 let block = &css[start..end];
                 assert!(
@@ -4522,7 +4542,9 @@ mod tests {
         let t3 = build_css(&cfg("t3"));
         assert!(t3.contains("rgba(17, 18, 20,"));
         assert!(t3.contains("color: #dcdde2;"));
-        assert!(t3.contains("/* ── T3 Code Low-Fatigue Dark Skin with Semantic Glance Accents ── */"));
+        assert!(
+            t3.contains("/* ── T3 Code Low-Fatigue Dark Skin with Semantic Glance Accents ── */")
+        );
         assert!(t3.contains(".verdict.d-analyze { color: #dca758; }"));
         assert!(t3.contains(".item-title.rare { color: #e2cb85; }"));
         assert!(t3.contains(".plate-endcap { opacity: 0.85;"));
@@ -4536,11 +4558,21 @@ mod tests {
         assert_eq!(stripped.matches('{').count(), stripped.matches('}').count());
 
         // R12-10: WCAG AA 4.5:1 contrast on poe2 primary equip, comp badges, and unique title
-        assert!(poe2.contains(".item-title.unique, .item-title.item-base.unique {\n    color: #d47a38;")
-            || poe2.contains(".item-title.unique, .item-title.item-base.unique { color: #d47a38; }"));
+        assert!(
+            poe2.contains(
+                ".item-title.unique, .item-title.item-base.unique {\n    color: #d47a38;"
+            ) || poe2
+                .contains(".item-title.unique, .item-title.item-base.unique { color: #d47a38; }")
+        );
         assert!(poe2.contains(".equip-btn.primary {\n    background-color: #227a34;"));
-        assert!(poe2.contains(".equip-btn.primary:hover { background-color: #26873a; color: #ffffff; }"));
-        assert!(poe2.contains(".comp-badge.comp-instant, .comp-badge.comp-online {\n    background-color: #227a34;"));
+        assert!(
+            poe2.contains(
+                ".equip-btn.primary:hover { background-color: #26873a; color: #ffffff; }"
+            )
+        );
+        assert!(poe2.contains(
+            ".comp-badge.comp-instant, .comp-badge.comp-online {\n    background-color: #227a34;"
+        ));
 
         // P05-02: Cairo box-shadow flattener drops blurred layers (`blur > 0`) while keeping crisp 0-blur insets
         let flat = flatten_blurred_box_shadows(&poe2);
@@ -4552,7 +4584,11 @@ mod tests {
         assert!(!flat.contains("0 2px 10px rgba(0, 0, 0, 0.55)"));
         assert!(!flat.contains("0 1px 3px rgba(0, 0, 0, 0.7)"));
         for line in flat.lines() {
-            if let Some(val) = line.trim().strip_prefix("box-shadow:").and_then(|s| s.strip_suffix(';')) {
+            if let Some(val) = line
+                .trim()
+                .strip_prefix("box-shadow:")
+                .and_then(|s| s.strip_suffix(';'))
+            {
                 let vt = val.trim();
                 if !vt.eq_ignore_ascii_case("none") {
                     assert!(

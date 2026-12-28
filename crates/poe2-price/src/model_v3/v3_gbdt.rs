@@ -14,7 +14,13 @@ use super::{
 
 impl Poe2M3Model {
     #[inline]
-    fn bsearch_entry(&self, base: usize, count: usize, stride: usize, target: u32) -> Option<usize> {
+    fn bsearch_entry(
+        &self,
+        base: usize,
+        count: usize,
+        stride: usize,
+        target: u32,
+    ) -> Option<usize> {
         let mut lo = 0usize;
         let mut hi = count;
         while lo < hi {

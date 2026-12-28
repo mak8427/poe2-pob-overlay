@@ -244,7 +244,10 @@ Bonded: +25% to Fire Resistance
     assert_eq!(clean.sockets, 2, "must count S/A sockets and ignore J");
     assert_eq!(with_runes.sockets, 2);
     assert!((clean.life - 62.0).abs() < 1e-6);
-    assert!((with_runes.life - 62.0).abs() < 1e-6, "rune life must not inflate native life");
+    assert!(
+        (with_runes.life - 62.0).abs() < 1e-6,
+        "rune life must not inflate native life"
+    );
     assert!((clean.total_ele_res - 52.0).abs() < 1e-6);
     assert!(
         (with_runes.total_ele_res - 52.0).abs() < 1e-6,
@@ -297,7 +300,10 @@ Item Level: 75
 ";
     let spear_feat = ItemFeatures::from_clipboard_light(chaos_spear);
     assert_eq!(spear_feat.category, "weapon.spear");
-    assert!((spear_feat.edps - 75.0).abs() < 1e-6, "chaos avg 60 * 1.25 = 75");
+    assert!(
+        (spear_feat.edps - 75.0).abs() < 1e-6,
+        "chaos avg 60 * 1.25 = 75"
+    );
 
     // Jewel with % increased maximum Energy Shield & % increased maximum Life
     let jewel_txt = "\
@@ -519,8 +525,12 @@ Item Level: 78
             )
         })
         .collect();
-    let stale_out =
-        estimate_market_price(&rare_boots, &stale_inst_comps, &rates, &EstimatorParams::default());
+    let stale_out = estimate_market_price(
+        &rare_boots,
+        &stale_inst_comps,
+        &rates,
+        &EstimatorParams::default(),
+    );
     assert!(stale_out.ok);
     assert!(stale_out.quick_sell_ex <= stale_out.fair_ex);
     assert!(stale_out.fair_ex <= stale_out.patient_ex);
@@ -548,8 +558,12 @@ Item Level: 78
             l
         })
         .collect();
-    let stale_afk_out =
-        estimate_market_price(&rare_boots, &stale_afk_comps, &rates, &EstimatorParams::default());
+    let stale_afk_out = estimate_market_price(
+        &rare_boots,
+        &stale_afk_comps,
+        &rates,
+        &EstimatorParams::default(),
+    );
     assert!(stale_afk_out.ok);
     assert!(stale_afk_out.quick_sell_ex <= stale_afk_out.fair_ex);
     assert!(stale_afk_out.fair_ex <= stale_afk_out.patient_ex);
@@ -573,8 +587,12 @@ Item Level: 78
             )
         })
         .collect();
-    let fresh_out =
-        estimate_market_price(&rare_boots, &fresh_comps, &rates, &EstimatorParams::default());
+    let fresh_out = estimate_market_price(
+        &rare_boots,
+        &fresh_comps,
+        &rates,
+        &EstimatorParams::default(),
+    );
     assert!(fresh_out.ok);
     assert!(fresh_out.quick_sell_ex <= fresh_out.fair_ex);
     assert!(fresh_out.fair_ex <= fresh_out.patient_ex);
@@ -602,8 +620,12 @@ Item Level: 78
             )
         })
         .collect();
-    let floor_out =
-        estimate_market_price(&rare_boots, &floor_comps, &rates, &EstimatorParams::default());
+    let floor_out = estimate_market_price(
+        &rare_boots,
+        &floor_comps,
+        &rates,
+        &EstimatorParams::default(),
+    );
     assert!(floor_out.ok);
     assert!(floor_out.quick_sell_ex <= floor_out.fair_ex);
     assert!(floor_out.fair_ex <= floor_out.patient_ex);
@@ -627,11 +649,26 @@ fn pricing_single_listing_unique_has_non_zero_iqr_protection() {
         ilvl: 82,
         ..Default::default()
     };
-    let listings = vec![make_listing("solo_seller", 100.0, true, 3.0, unique_amulet.clone())];
-    let out = estimate_market_price(&unique_amulet, &listings, &rates, &EstimatorParams::default());
+    let listings = vec![make_listing(
+        "solo_seller",
+        100.0,
+        true,
+        3.0,
+        unique_amulet.clone(),
+    )];
+    let out = estimate_market_price(
+        &unique_amulet,
+        &listings,
+        &rates,
+        &EstimatorParams::default(),
+    );
 
     assert!(out.ok);
-    assert!((out.fair_ex - 100.0).abs() < 1e-3, "fair_ex={}", out.fair_ex);
+    assert!(
+        (out.fair_ex - 100.0).abs() < 1e-3,
+        "fair_ex={}",
+        out.fair_ex
+    );
     assert!(
         out.quick_sell_ex < out.fair_ex * 0.90 && out.patient_ex > out.fair_ex * 1.10,
         "single-listing Unique must preserve protective non-zero IQR band: q25={:.2}, q50={:.2}, q75={:.2}",
@@ -792,9 +829,14 @@ Item Level: 28
         .iter()
         .find(|f| f.id == "req.lvl_max")
         .expect("campaign chest must include req.lvl_max");
-    assert!(req_lvl.enabled, "req.lvl_max must be auto-enabled on campaign chest");
     assert!(
-        req_lvl.min_value.is_some_and(|v| (40.0..=62.0).contains(&v)),
+        req_lvl.enabled,
+        "req.lvl_max must be auto-enabled on campaign chest"
+    );
+    assert!(
+        req_lvl
+            .min_value
+            .is_some_and(|v| (40.0..=62.0).contains(&v)),
         "campaign req.lvl_max should clamp into 40..=62, got {:?}",
         req_lvl.min_value
     );
@@ -869,7 +911,11 @@ Item Level: 81
         .filter(|f| f.enabled)
         .map(|f| f.id.as_str())
         .collect();
-    assert_eq!(wand_enabled.len(), 3, "enabled wand filters: {wand_enabled:?}");
+    assert_eq!(
+        wand_enabled.len(),
+        3,
+        "enabled wand filters: {wand_enabled:?}"
+    );
     assert!(
         !wand_enabled.contains(&"pseudo.pseudo_total_attributes")
             && !wand_enabled.contains(&"pseudo.pseudo_total_elemental_resistance"),
@@ -998,7 +1044,10 @@ Item Level: 82
         .iter()
         .find(|f| f.id == "type.ilvl")
         .expect("normal crafting base must include type.ilvl");
-    assert!(ilvl_f.enabled, "type.ilvl must be auto-enabled on Normal iLv 82 base");
+    assert!(
+        ilvl_f.enabled,
+        "type.ilvl must be auto-enabled on Normal iLv 82 base"
+    );
     assert_eq!(ilvl_f.min_value, Some(82.0));
     let base_query = build_trade_query(&base_hdr, &base_feat, &base_filters, &opts, 0);
     assert_eq!(base_query["query"]["type"], "Stellar Amulet");
@@ -1032,8 +1081,14 @@ Has 2 Charm Slots (implicit)
         .iter()
         .find(|f| f.id == "implicit.stat_2582079000")
         .expect("belt charm slots implicit must be extracted");
-    assert!(charm_f.enabled, "Has 2 Charm Slots (implicit) must be auto-enabled");
-    assert!(charm_f.is_anchor, "Has 2 Charm Slots (implicit) must be an anchor");
+    assert!(
+        charm_f.enabled,
+        "Has 2 Charm Slots (implicit) must be auto-enabled"
+    );
+    assert!(
+        charm_f.is_anchor,
+        "Has 2 Charm Slots (implicit) must be an anchor"
+    );
     assert_eq!(
         charm_f.min_value,
         Some(2.0),
@@ -1054,12 +1109,16 @@ Item Level: 80
 ";
     let jewel_hdr = parse_item_header(jewel_raw);
     let jewel_feat = ItemFeatures::from_clipboard_light(jewel_raw);
-    let jewel_filters = build_default_filters(jewel_raw, &jewel_hdr, &jewel_feat, &stats_idx, &opts);
+    let jewel_filters =
+        build_default_filters(jewel_raw, &jewel_hdr, &jewel_feat, &stats_idx, &opts);
     let es_f = jewel_filters
         .iter()
         .find(|f| f.id == "explicit.stat_jewel_max_es")
         .expect("jewel % max ES must resolve");
-    assert!(es_f.enabled, "12% increased maximum Energy Shield must be auto-enabled on Jewel");
+    assert!(
+        es_f.enabled,
+        "12% increased maximum Energy Shield must be auto-enabled on Jewel"
+    );
     assert!((es_f.item_value - 12.0).abs() < 1e-6);
 
     // 4. Boolean / non-numeric stat lookup & serialization + misc_filters (identified, mirrored, sanctified)
@@ -1090,8 +1149,14 @@ Unidentified
         .iter()
         .find(|f| f.id == "explicit.stat_cannot_freeze")
         .expect("boolean stat Cannot be Frozen must be included");
-    assert!(bool_f.enabled, "high-priority boolean mod must be auto-enabled");
-    assert_eq!(bool_f.min_value, None, "boolean stat must not synthesize numeric min_value");
+    assert!(
+        bool_f.enabled,
+        "high-priority boolean mod must be auto-enabled"
+    );
+    assert_eq!(
+        bool_f.min_value, None,
+        "boolean stat must not synthesize numeric min_value"
+    );
 
     let bool_query = build_trade_query(&bool_hdr, &bool_feat, &bool_filters, &opts, 0);
     let misc = &bool_query["query"]["filters"]["misc_filters"]["filters"];
@@ -1109,9 +1174,11 @@ Unidentified
 
     // 5. Web URL builders
     let query_url = build_trade_query_web_url("Dawn of the Hunt", &base_query, Some("fallback123"));
-    assert!(query_url.starts_with(
-        "https://www.pathofexile.com/trade2/search/poe2/Dawn%20of%20the%20Hunt?q="
-    ));
+    assert!(
+        query_url.starts_with(
+            "https://www.pathofexile.com/trade2/search/poe2/Dawn%20of%20the%20Hunt?q="
+        )
+    );
     assert!(query_url.contains("Stellar%20Amulet"));
 
     let blank_league_url = build_trade_query_web_url("   ", &base_query, None);
@@ -1120,8 +1187,17 @@ Unidentified
     );
 
     assert!(
-        build_trade_listing_web_url("Standard", "", "Stellar Amulet", None, 82, false, 10.0, "exalted")
-            .is_none(),
+        build_trade_listing_web_url(
+            "Standard",
+            "",
+            "Stellar Amulet",
+            None,
+            82,
+            false,
+            10.0,
+            "exalted"
+        )
+        .is_none(),
         "empty account must return None"
     );
     let listing_url = build_trade_listing_web_url(
@@ -1135,9 +1211,11 @@ Unidentified
         "divine",
     )
     .expect("valid listing URL");
-    assert!(listing_url.starts_with(
-        "https://www.pathofexile.com/trade2/search/poe2/Dawn%20of%20the%20Hunt?q="
-    ));
+    assert!(
+        listing_url.starts_with(
+            "https://www.pathofexile.com/trade2/search/poe2/Dawn%20of%20the%20Hunt?q="
+        )
+    );
     assert!(listing_url.contains("Astramentis"));
     assert!(listing_url.contains("Stellar%20Amulet"));
     assert!(listing_url.contains("Seller%231234"));
@@ -1181,8 +1259,14 @@ fn trade_api_rate_limiter_sliding_window_429_cooldown_and_clean_200_pacing() {
 
     // Clean `200 OK` headers with active_penalty == 0 must NEVER stamp a cooldown
     let ok_headers = vec![
-        ("X-Rate-Limit-Ip".to_string(), "5:10:60,15:60:120".to_string()),
-        ("X-Rate-Limit-Ip-State".to_string(), "2:10:0,4:60:0".to_string()),
+        (
+            "X-Rate-Limit-Ip".to_string(),
+            "5:10:60,15:60:120".to_string(),
+        ),
+        (
+            "X-Rate-Limit-Ip-State".to_string(),
+            "2:10:0,4:60:0".to_string(),
+        ),
     ];
     lim.update_from_headers_at("search", 200, &ok_headers, t_recovered);
     assert_eq!(lim.remaining_cooldown_secs_at("search", t_recovered), None);
@@ -1194,7 +1278,10 @@ fn trade_api_rate_limiter_sliding_window_429_cooldown_and_clean_200_pacing() {
     let rem = lim
         .remaining_cooldown_secs_at("search", t_recovered + Duration::from_secs(5))
         .expect("429 must establish active cooldown");
-    assert!((15..=17).contains(&rem), "expected ~16s remaining, got {rem}s");
+    assert!(
+        (15..=17).contains(&rem),
+        "expected ~16s remaining, got {rem}s"
+    );
     assert!(
         lim.check_allowed_at("search", t_recovered + Duration::from_secs(10))
             .is_err()
@@ -1398,10 +1485,12 @@ fn wealth_evaluate_sell_decision_strictness_tts_and_safety_guards() {
     };
 
     // 1. Strictness monotonicity: Relaxed < Balanced < Strict < UberStrict
-    let t_relaxed = compute_sell_threshold_ex(1000.0, SellStrictness::Relaxed, None, None, None, None);
+    let t_relaxed =
+        compute_sell_threshold_ex(1000.0, SellStrictness::Relaxed, None, None, None, None);
     let t_balanced =
         compute_sell_threshold_ex(1000.0, SellStrictness::Balanced, None, None, None, None);
-    let t_strict = compute_sell_threshold_ex(1000.0, SellStrictness::Strict, None, None, None, None);
+    let t_strict =
+        compute_sell_threshold_ex(1000.0, SellStrictness::Strict, None, None, None, None);
     let t_uber =
         compute_sell_threshold_ex(1000.0, SellStrictness::UberStrict, None, None, None, None);
     assert!(t_relaxed < t_balanced && t_balanced < t_strict && t_strict < t_uber);
@@ -1410,9 +1499,30 @@ fn wealth_evaluate_sell_decision_strictness_tts_and_safety_guards() {
     assert!((t_uber / t_balanced - 5.00).abs() < 1e-6);
 
     // 2. TTS multiplier: <= 2h -> 0.85x, 12h -> 1.00x, >= 72h -> 1.25x
-    let t_fast = compute_sell_threshold_ex(1000.0, SellStrictness::Balanced, None, None, None, Some(1.0));
-    let t_mid = compute_sell_threshold_ex(1000.0, SellStrictness::Balanced, None, None, None, Some(12.0));
-    let t_slow = compute_sell_threshold_ex(1000.0, SellStrictness::Balanced, None, None, None, Some(96.0));
+    let t_fast = compute_sell_threshold_ex(
+        1000.0,
+        SellStrictness::Balanced,
+        None,
+        None,
+        None,
+        Some(1.0),
+    );
+    let t_mid = compute_sell_threshold_ex(
+        1000.0,
+        SellStrictness::Balanced,
+        None,
+        None,
+        None,
+        Some(12.0),
+    );
+    let t_slow = compute_sell_threshold_ex(
+        1000.0,
+        SellStrictness::Balanced,
+        None,
+        None,
+        None,
+        Some(96.0),
+    );
     assert!((t_fast / t_balanced - 0.85).abs() < 1e-6);
     assert!((t_mid / t_balanced - 1.00).abs() < 1e-6);
     assert!((t_slow / t_balanced - 1.25).abs() < 1e-6);
@@ -1645,8 +1755,14 @@ Monsters have 30% increased Life
         "safe juiced waystone must match {}",
         compiled.regex
     );
-    assert!(!matches_poe2_search_query(&compiled.regex, brick_max_res_ws));
-    assert!(!matches_poe2_search_query(&compiled.regex, brick_ele_pen_ws));
+    assert!(!matches_poe2_search_query(
+        &compiled.regex,
+        brick_max_res_ws
+    ));
+    assert!(!matches_poe2_search_query(
+        &compiled.regex,
+        brick_ele_pen_ws
+    ));
     assert!(
         !matches_poe2_search_query(&compiled.regex, plain_rare_no_juice),
         "ws_juice_rarity must not false-match header 'Rarity: Rare'"
@@ -1688,7 +1804,10 @@ fn maps_session_timestamps_log_parsing_and_drop_aggregation_invariants() {
         Some(1_709_209_845)
     );
     assert_eq!(parse_poe_log_timestamp("not a timestamp"), None);
-    assert_eq!(parse_poe_log_timestamp("2025/13/01 00:00:00 bad month"), None);
+    assert_eq!(
+        parse_poe_log_timestamp("2025/13/01 00:00:00 bad month"),
+        None
+    );
 
     // 2. Local timestamp parsing preserves exact elapsed seconds within same day
     let loc1 = parse_poe_log_timestamp_local("2025/06/15 10:00:00 [INFO Client 1] : a")
@@ -1700,7 +1819,10 @@ fn maps_session_timestamps_log_parsing_and_drop_aggregation_invariants() {
     assert_eq!(local_civil_to_utc_epoch(2025, 6, 15, 10, 0, 0), Some(loc1));
 
     // 3. Log line classification & anti-spoof chat rejection
-    assert_eq!(classify_zone("Dreadnought Hideout"), ZoneKind::HideoutOrTown);
+    assert_eq!(
+        classify_zone("Dreadnought Hideout"),
+        ZoneKind::HideoutOrTown
+    );
     assert_eq!(classify_zone("Sandspit"), ZoneKind::CombatMap);
     assert!(
         parse_client_log_line(
@@ -1753,14 +1875,7 @@ fn maps_session_timestamps_log_parsing_and_drop_aggregation_invariants() {
         "duplicate copy inside dedup window must be suppressed"
     );
     // Different stack size or after dedup window logs cleanly
-    assert!(tracker.record_copied_drop(
-        "Exalted Orb",
-        "Exalted Orb",
-        "",
-        5,
-        5.0,
-        t0 + 65
-    ));
+    assert!(tracker.record_copied_drop("Exalted Orb", "Exalted Orb", "", 5, 5.0, t0 + 65));
     assert!(tracker.record_copied_drop(
         "Divine Orb",
         "Divine Orb",
@@ -1977,12 +2092,30 @@ Maximum Honour is 1
 #[test]
 fn affix_classification_all_tags_importance_tiers_and_open_caps() {
     // Direct explicit classification (including item-class-aware +Spell Skills Prefix on Wand vs Suffix on Amulet)
-    assert_eq!(classify_affix_type("+75 to maximum Life"), AffixType::Prefix);
-    assert_eq!(classify_affix_type("30% increased Movement Speed"), AffixType::Prefix);
-    assert_eq!(classify_affix_type("+35% to Fire Resistance"), AffixType::Suffix);
-    assert_eq!(classify_affix_type("18% increased Stun and Block Recovery"), AffixType::Suffix);
-    assert_eq!(classify_affix_type("15% increased Block chance"), AffixType::Prefix);
-    assert_eq!(classify_affix_type("Grants mysterious blessing"), AffixType::Mod);
+    assert_eq!(
+        classify_affix_type("+75 to maximum Life"),
+        AffixType::Prefix
+    );
+    assert_eq!(
+        classify_affix_type("30% increased Movement Speed"),
+        AffixType::Prefix
+    );
+    assert_eq!(
+        classify_affix_type("+35% to Fire Resistance"),
+        AffixType::Suffix
+    );
+    assert_eq!(
+        classify_affix_type("18% increased Stun and Block Recovery"),
+        AffixType::Suffix
+    );
+    assert_eq!(
+        classify_affix_type("15% increased Block chance"),
+        AffixType::Prefix
+    );
+    assert_eq!(
+        classify_affix_type("Grants mysterious blessing"),
+        AffixType::Mod
+    );
     assert_eq!(
         classify_affix_type_for_class("+4 to Level of all Spell Skills", "Wands"),
         AffixType::Prefix
@@ -2000,15 +2133,42 @@ fn affix_classification_all_tags_importance_tiers_and_open_caps() {
         rarity: ItemRarity::Rare,
         props: ItemProps {
             raw_mods: vec![
-                RawMod { line: "+10 to maximum Energy Shield".into(), kind: ModKind::Implicit },
-                RawMod { line: "+12% to Cold Resistance".into(), kind: ModKind::Rune },
-                RawMod { line: "8% increased Movement Speed".into(), kind: ModKind::Enchant },
-                RawMod { line: "30% increased Movement Speed".into(), kind: ModKind::Fractured },
-                RawMod { line: "+40% to Fire Resistance".into(), kind: ModKind::Crafted },
-                RawMod { line: "+65 to maximum Life".into(), kind: ModKind::Explicit },
-                RawMod { line: "+22 to Strength".into(), kind: ModKind::Explicit },
-                RawMod { line: "14% increased Light Radius".into(), kind: ModKind::Explicit },
-                RawMod { line: "Unusual mysterious modifier".into(), kind: ModKind::Explicit },
+                RawMod {
+                    line: "+10 to maximum Energy Shield".into(),
+                    kind: ModKind::Implicit,
+                },
+                RawMod {
+                    line: "+12% to Cold Resistance".into(),
+                    kind: ModKind::Rune,
+                },
+                RawMod {
+                    line: "8% increased Movement Speed".into(),
+                    kind: ModKind::Enchant,
+                },
+                RawMod {
+                    line: "30% increased Movement Speed".into(),
+                    kind: ModKind::Fractured,
+                },
+                RawMod {
+                    line: "+40% to Fire Resistance".into(),
+                    kind: ModKind::Crafted,
+                },
+                RawMod {
+                    line: "+65 to maximum Life".into(),
+                    kind: ModKind::Explicit,
+                },
+                RawMod {
+                    line: "+22 to Strength".into(),
+                    kind: ModKind::Explicit,
+                },
+                RawMod {
+                    line: "14% increased Light Radius".into(),
+                    kind: ModKind::Explicit,
+                },
+                RawMod {
+                    line: "Unusual mysterious modifier".into(),
+                    kind: ModKind::Explicit,
+                },
             ],
             ..Default::default()
         },
@@ -2039,29 +2199,60 @@ fn affix_classification_all_tags_importance_tiers_and_open_caps() {
     assert_eq!(base_affix_caps("Dusk Ring", "Rarity: Magic\n"), (2, 0));
     assert_eq!(base_affix_caps("Gloam Ring", "Rarity: Rare\n"), (2, 4));
     assert_eq!(
-        max_affix_caps_from_raw("Item Class: Rings\nRarity: Unique\nDream Fragments\n", "Sapphire Ring"),
+        max_affix_caps_from_raw(
+            "Item Class: Rings\nRarity: Unique\nDream Fragments\n",
+            "Sapphire Ring"
+        ),
         (0, 0)
     );
 
     let std_mods = vec![
-        RankedAffix { text: "+75 to maximum Life".into(), affix_type: AffixType::Prefix, ..Default::default() },
-        RankedAffix { text: "30% increased Movement Speed".into(), affix_type: AffixType::Fractured, ..Default::default() },
-        RankedAffix { text: "+38% to Fire Resistance".into(), affix_type: AffixType::Suffix, ..Default::default() },
-        RankedAffix { text: "+12% to Cold Resistance".into(), affix_type: AffixType::Rune, ..Default::default() },
+        RankedAffix {
+            text: "+75 to maximum Life".into(),
+            affix_type: AffixType::Prefix,
+            ..Default::default()
+        },
+        RankedAffix {
+            text: "30% increased Movement Speed".into(),
+            affix_type: AffixType::Fractured,
+            ..Default::default()
+        },
+        RankedAffix {
+            text: "+38% to Fire Resistance".into(),
+            affix_type: AffixType::Suffix,
+            ..Default::default()
+        },
+        RankedAffix {
+            text: "+12% to Cold Resistance".into(),
+            affix_type: AffixType::Rune,
+            ..Default::default()
+        },
     ];
     // 2 prefixes used (1 PRE + 1 FRAC prefix) -> 1 open prefix; 1 suffix used -> 2 open suffixes; RUNE excluded
-    assert_eq!(count_open_affixes("Rare", "Boots", &std_mods, ""), (Some(1), Some(2)));
+    assert_eq!(
+        count_open_affixes("Rare", "Boots", &std_mods, ""),
+        (Some(1), Some(2))
+    );
     // Rare Jewel caps at 2P/2S -> 0 open prefixes, 1 open suffix
-    assert_eq!(count_open_affixes("Rare", "Jewels", &std_mods, ""), (Some(0), Some(1)));
+    assert_eq!(
+        count_open_affixes("Rare", "Jewels", &std_mods, ""),
+        (Some(0), Some(1))
+    );
     // Uniques always return (None, None)
-    assert_eq!(count_open_affixes("Unique", "Boots", &std_mods, ""), (None, None));
+    assert_eq!(
+        count_open_affixes("Unique", "Boots", &std_mods, ""),
+        (None, None)
+    );
     // Unclassified explicit "MOD" returns (None, None) instead of inflating open slots
     let unknown_mods = vec![RankedAffix {
         text: "Unusual mysterious modifier".into(),
         affix_type: AffixType::Mod,
         ..Default::default()
     }];
-    assert_eq!(count_open_affixes("Rare", "Boots", &unknown_mods, ""), (None, None));
+    assert_eq!(
+        count_open_affixes("Rare", "Boots", &unknown_mods, ""),
+        (None, None)
+    );
 
     // Alt+Ctrl+C advanced modifier blocks: 2-line hybrid prefix counts as 1 prefix, not 2
     let adv_raw = "\
@@ -2076,7 +2267,10 @@ Expert Plate
 { Suffix Modifier \"of the Furnace\" (Tier: 3) }
 +36% to Fire Resistance
 ";
-    assert_eq!(count_open_affixes("Rare", "Body Armours", &[], adv_raw), (Some(2), Some(2)));
+    assert_eq!(
+        count_open_affixes("Rare", "Body Armours", &[], adv_raw),
+        (Some(2), Some(2))
+    );
 }
 
 // =============================================================================
@@ -2138,8 +2332,16 @@ Implicits: 0
     // Stage selection: level-based, gap fallback, and explicit override
     assert_eq!(pick_stage_index(&guide, 35, None), 0);
     assert_eq!(pick_stage_index(&guide, 85, None), 1);
-    assert_eq!(pick_stage_index(&guide, 68, None), 1, "level 68 is closer to 70 than 60");
-    assert_eq!(pick_stage_index(&guide, 85, Some(0)), 0, "override takes precedence");
+    assert_eq!(
+        pick_stage_index(&guide, 68, None),
+        1,
+        "level 68 is closer to 70 than 60"
+    );
+    assert_eq!(
+        pick_stage_index(&guide, 85, Some(0)),
+        0,
+        "override takes precedence"
+    );
 
     // Guide progress calculation
     let snap = BuildSnapshotLite {
@@ -2214,7 +2416,10 @@ Implicits: 0
     let gm = evaluate_item_against_guide(&custom_guide, 0, "Boots", &boots_meta)
         .expect("Boots guide match");
     assert_eq!(gm.matched_affixes, vec!["Movement Speed", "Maximum Life"]);
-    assert_eq!(gm.missing_affixes, vec!["Fire Resistance", "Chaos Resistance"]);
+    assert_eq!(
+        gm.missing_affixes,
+        vec!["Fire Resistance", "Chaos Resistance"]
+    );
     assert_eq!(gm.match_pct, 50);
 
     // Slot & gem humanization helpers
@@ -2282,7 +2487,10 @@ fn ui_theme_build_css_valid_gtk4_across_all_4_themes_and_scaling_preserves_invar
             "theme {theme_name}: scale_cached_base_css at 1.0 must be byte-for-byte identity"
         );
         let scaled = build_css_scaled(&cfg, 1.5);
-        assert_ne!(scaled, css, "theme {theme_name}: 1.5x scaled CSS must differ");
+        assert_ne!(
+            scaled, css,
+            "theme {theme_name}: 1.5x scaled CSS must differ"
+        );
         let mut s_depth: i32 = 0;
         for ch in strip_css_comments(&scaled).chars() {
             if ch == '{' {
@@ -2292,11 +2500,15 @@ fn ui_theme_build_css_valid_gtk4_across_all_4_themes_and_scaling_preserves_invar
                 assert!(s_depth >= 0);
             }
         }
-        assert_eq!(s_depth, 0, "theme {theme_name}: scaled CSS braces unbalanced");
+        assert_eq!(
+            s_depth, 0,
+            "theme {theme_name}: scaled CSS braces unbalanced"
+        );
     }
 
     // Direct scale_css_px (via scale_cached_base_css) precision check: layout/font px scales, 1px borders/hairlines stay crisp
-    let mini = ".box { border: 1px solid #fff; padding: 10px 20px; font-size: 12px; min-height: 1px; }";
+    let mini =
+        ".box { border: 1px solid #fff; padding: 10px 20px; font-size: 12px; min-height: 1px; }";
     assert_eq!(scale_cached_base_css(mini, 1.0), mini);
     let scaled_mini = scale_cached_base_css(mini, 1.5);
     assert!(scaled_mini.contains("border: 1px solid #fff;"));
@@ -2339,7 +2551,10 @@ fn ui_format_pure_sell_hint_key_changes_and_price_formatting_contracts() {
         is_manual: true,
         ..Default::default()
     };
-    assert_eq!(format_sell_threshold_hint(&sd_manual, 100.0), "Manual ≥50 Ex");
+    assert_eq!(
+        format_sell_threshold_hint(&sd_manual, 100.0),
+        "Manual ≥50 Ex"
+    );
 
     // 2. key_changes: `%` before AND after arrow (`31% → 65%`) + cap-drop priority ordering
     let deltas = StatDeltas {
@@ -2358,7 +2573,10 @@ fn ui_format_pure_sell_hint_key_changes_and_price_formatting_contracts() {
         ..Default::default()
     };
     let changes = key_changes(&deltas);
-    assert_eq!(changes[0].0, "Cold Res", "res cap drop must sort first (prio 100)");
+    assert_eq!(
+        changes[0].0, "Cold Res",
+        "res cap drop must sort first (prio 100)"
+    );
     assert_eq!(changes[0].1, "75% → 62%");
     assert_eq!(changes[0].2, "warn");
 
@@ -2366,7 +2584,10 @@ fn ui_format_pure_sell_hint_key_changes_and_price_formatting_contracts() {
         .iter()
         .find(|(lbl, _, _)| lbl == "Fire Res")
         .expect("Fire Res must appear in key_changes");
-    assert_eq!(fire_row.1, "31% → 65%", "resistance % must appear before and after arrow");
+    assert_eq!(
+        fire_row.1, "31% → 65%",
+        "resistance % must appear before and after arrow"
+    );
     assert_eq!(fire_row.2, "pos");
 
     // 3. Pure price formatting helpers
@@ -2406,11 +2627,17 @@ fn ui_format_pure_sell_hint_key_changes_and_price_formatting_contracts() {
     let mut barren_est = index_est.clone();
     barren_est.source = PriceSource::Trade2Comps;
     barren_est.comp_count = 2;
-    assert_eq!(classify_price_certainty(&barren_est).level, PriceCertainty::Dead);
+    assert_eq!(
+        classify_price_certainty(&barren_est).level,
+        PriceCertainty::Dead
+    );
 
     let mut rl_est = index_est.clone();
     rl_est.error = Some("HTTP 429 rate-limited".into());
-    assert_eq!(classify_price_certainty(&rl_est).level, PriceCertainty::Weak);
+    assert_eq!(
+        classify_price_certainty(&rl_est).level,
+        PriceCertainty::Weak
+    );
     assert_eq!(format_price_pill_text(&rl_est, false), "Rate Ltd");
 }
 
@@ -2425,7 +2652,10 @@ fn ui_tooltip_content_glossary_lookup_rich_specs_and_zero_em_dashes() {
     assert_eq!(canonical_glossary_key("AR"), Some("armour"));
     assert_eq!(canonical_glossary_key("ci"), Some("chaos_inoculation"));
     assert_eq!(canonical_glossary_key("ilvl"), Some("item_level"));
-    assert_eq!(canonical_glossary_key("Energy Shield"), Some("energy_shield"));
+    assert_eq!(
+        canonical_glossary_key("Energy Shield"),
+        Some("energy_shield")
+    );
     assert_eq!(canonical_glossary_key("other"), None);
     assert_eq!(glossary_short_label("energy_shield"), "Energy Shield");
 
@@ -2435,7 +2665,10 @@ fn ui_tooltip_content_glossary_lookup_rich_specs_and_zero_em_dashes() {
         "#88b4e6",
         "#4a6b94",
     );
-    assert_eq!(parsed.plain_text, "Scales 100% with Armour & 75% Cap (<tag>)");
+    assert_eq!(
+        parsed.plain_text,
+        "Scales 100% with Armour & 75% Cap (<tag>)"
+    );
     assert_eq!(parsed.links.len(), 2);
     assert_eq!(&parsed.plain_text[parsed.links[0].0.clone()], "Armour");
     assert_eq!(parsed.links[0].1, "armour");
@@ -2542,21 +2775,49 @@ fn ui_tooltip_content_glossary_lookup_rich_specs_and_zero_em_dashes() {
     let generated_specs: Vec<(&str, RichTooltip)> = vec![
         (
             "explain_modifier_line",
-            explain_modifier_line("+80 to maximum Life", Some("PRE"), Some(2), Some(90), None, Some("Ring 1")),
+            explain_modifier_line(
+                "+80 to maximum Life",
+                Some("PRE"),
+                Some(2),
+                Some(90),
+                None,
+                Some("Ring 1"),
+            ),
         ),
-        ("explain_affix", explain_affix(&sample_affix, Some("Ring 1"))),
+        (
+            "explain_affix",
+            explain_affix(&sample_affix, Some("Ring 1")),
+        ),
         ("explain_prop_chip_ilvl", explain_prop_chip("iLv 82")),
         ("explain_prop_chip_open", explain_prop_chip("1P/2S open")),
-        ("explain_hero_kpi_dps", explain_hero_kpi("DPS", &sample_eval)),
-        ("explain_hero_kpi_ehp", explain_hero_kpi("EHP", &sample_eval)),
-        ("explain_price_kpi_fair", explain_price_kpi("FAIR VALUE", &sample_price)),
+        (
+            "explain_hero_kpi_dps",
+            explain_hero_kpi("DPS", &sample_eval),
+        ),
+        (
+            "explain_hero_kpi_ehp",
+            explain_hero_kpi("EHP", &sample_eval),
+        ),
+        (
+            "explain_price_kpi_fair",
+            explain_price_kpi("FAIR VALUE", &sample_price),
+        ),
         ("explain_price_pill", explain_price_pill(&sample_res, false)),
-        ("explain_waystone_kpi", explain_waystone_kpi("VERDICT", &sample_ws)),
-        ("explain_tablet_relic_report", explain_tablet_relic_report(&sample_tab, 100.0)),
+        (
+            "explain_waystone_kpi",
+            explain_waystone_kpi("VERDICT", &sample_ws),
+        ),
+        (
+            "explain_tablet_relic_report",
+            explain_tablet_relic_report(&sample_tab, 100.0),
+        ),
         ("explain_reforge_ev", explain_reforge_ev(&sample_reforge)),
         ("explain_craft_tab_button", explain_craft_tab_button()),
         ("explain_control_pin", explain_control("pin", None)),
-        ("explain_section_header", explain_section_header("KEY CHANGES")),
+        (
+            "explain_section_header",
+            explain_section_header("KEY CHANGES"),
+        ),
         ("explain_table_column", explain_table_column("DELTA")),
     ];
 

@@ -6,6 +6,7 @@
 
 use crate::affix::{is_downside_mod, rank_item_affixes};
 use crate::config::UiConfig;
+use crate::craft::AffixSlot;
 use crate::craft::advisor::recommend_next_moves;
 use crate::craft::data::{
     CraftBase, CraftEssence, CraftMod, CraftPool, CraftPoolExport, ModPoolKind,
@@ -14,7 +15,6 @@ use crate::craft::item_state::CraftItemState;
 use crate::craft::rules::RulesConfig;
 use crate::craft::wallet::WalletState;
 use crate::craft::weights::WeightTable;
-use crate::craft::AffixSlot;
 use crate::maps::{
     RegexCompileRequest, RegexMode, SessionTracker, compile_regex, evaluate_tablet_or_relic,
     find_rule, parse_client_log_line,
@@ -121,8 +121,12 @@ Adds 2 to 3 Fire damage to Attacks
         .collect();
     fixer_listings.push(mk_listing(1.0, "fixer_a", false, 48.0, target.clone()));
     fixer_listings.push(mk_listing(1.0, "fixer_b", false, 72.0, target.clone()));
-    let est_fix =
-        estimate_market_price(&target, &fixer_listings, &rates, &EstimatorParams::default());
+    let est_fix = estimate_market_price(
+        &target,
+        &fixer_listings,
+        &rates,
+        &EstimatorParams::default(),
+    );
     assert!(
         est_fix.fair_ex >= 250.0,
         "Genuine 1 Ex fixer bait below 300+ Ex market must be stripped (got {:.2} Ex)",
@@ -325,7 +329,9 @@ Item Level: 82
         "Alt+Ctrl+C \"Enchanter's\" must keep explicit Tier 2 instead of being misclassified as Enchant"
     );
     assert!(!is_downside_mod("non-channelling skills cost -8 mana"));
-    assert!(!is_downside_mod("corrupted blood cannot be inflicted on you"));
+    assert!(!is_downside_mod(
+        "corrupted blood cannot be inflicted on you"
+    ));
     assert!(is_downside_mod("-15% to fire resistance"));
 }
 
@@ -349,20 +355,21 @@ fn golden_craft_cross_slot_stun_hybrid_overflow_blocks_dextral_erasure() {
         max_suffixes: 3,
         ..Default::default()
     });
-    let mk = |id: &str, affix: &str, name: &str, group: &str, level: u8, stats: Vec<&str>| CraftMod {
-        id: id.into(),
-        pool: ModPoolKind::Item,
-        affix: affix.into(),
-        name: name.into(),
-        group: group.into(),
-        level,
-        stats: stats.into_iter().map(str::to_string).collect(),
-        weight_keys: vec!["str_armour".into(), "default".into()],
-        weight_vals: vec![1000, 0],
-        mod_tags: Vec::new(),
-        added_tags: Vec::new(),
-        trade_hashes: Vec::new(),
-    };
+    let mk =
+        |id: &str, affix: &str, name: &str, group: &str, level: u8, stats: Vec<&str>| CraftMod {
+            id: id.into(),
+            pool: ModPoolKind::Item,
+            affix: affix.into(),
+            name: name.into(),
+            group: group.into(),
+            level,
+            stats: stats.into_iter().map(str::to_string).collect(),
+            weight_keys: vec!["str_armour".into(), "default".into()],
+            weight_vals: vec![1000, 0],
+            mod_tags: Vec::new(),
+            added_tags: Vec::new(),
+            trade_hashes: Vec::new(),
+        };
     export.mods = vec![
         mk(
             "ArmPct8",
@@ -416,7 +423,8 @@ Item Level: 82
         "Plain Whittling must flag ambiguity on overflowing % Armour + low Stun Threshold"
     );
     assert!(
-        st.whittling_with_erasure_target(AffixSlot::Suffix).is_ambiguous,
+        st.whittling_with_erasure_target(AffixSlot::Suffix)
+            .is_ambiguous,
         "Whittling + Dextral Erasure must remain ambiguous so T1 Fire Res is never silently deleted"
     );
 }
@@ -462,7 +470,13 @@ fn golden_craft_advisor_flask_absent_amulet_and_essence_order() {
         ],
         ..Default::default()
     };
-    let mk = |id: &str, pool: ModPoolKind, affix: &str, group: &str, level: u8, stat: &str, tag: &str| CraftMod {
+    let mk = |id: &str,
+              pool: ModPoolKind,
+              affix: &str,
+              group: &str,
+              level: u8,
+              stat: &str,
+              tag: &str| CraftMod {
         id: id.into(),
         pool,
         affix: affix.into(),

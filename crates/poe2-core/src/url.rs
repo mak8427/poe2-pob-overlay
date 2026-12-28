@@ -131,7 +131,10 @@ pub fn is_safe_weighted_trade_url(url: &str) -> bool {
     let Ok(decoded_str) = std::str::from_utf8(&decoded_bytes) else {
         return false;
     };
-    matches!(serde_json::from_str::<Value>(decoded_str), Ok(Value::Object(_)))
+    matches!(
+        serde_json::from_str::<Value>(decoded_str),
+        Ok(Value::Object(_))
+    )
 }
 
 pub fn is_safe_wiki_url(url: &str) -> bool {

@@ -17,8 +17,8 @@ use crate::ui::assets::{
 };
 use crate::ui::format::{
     clean_zero, drops_res_cap, fmt_diff, fmt_num, fmt_pct, format_price_alt, format_price_ex,
-    is_offline_estimate, is_sell_callout_threshold, key_changes, make_kpi,
-    section_header_with_tip, wrap_scroll_scaled,
+    is_offline_estimate, is_sell_callout_threshold, key_changes, make_kpi, section_header_with_tip,
+    wrap_scroll_scaled,
 };
 use crate::ui::maps_drawer::build_tablet_relic_scanner_card;
 use crate::ui::scaling::scale_px;
@@ -37,7 +37,12 @@ pub(crate) fn build_hero_kpis(container: &GtkBox, eval: &SlotEvaluation, tips: &
     let eval_rc = Rc::new(eval.clone());
     // 1. Offense KPI (Combo if multi-skill else Main DPS)
     let (dps_lbl, dps_pct, old_v, new_v) = if eval.skills.len() > 1 && d.rotation_old_dps > 0.0 {
-        ("COMBO DPS", d.rotation_dps_pct, d.rotation_old_dps, d.rotation_new_dps)
+        (
+            "COMBO DPS",
+            d.rotation_dps_pct,
+            d.rotation_old_dps,
+            d.rotation_new_dps,
+        )
     } else {
         ("DPS", d.dps_pct, d.old_dps, d.new_dps)
     };
@@ -71,9 +76,17 @@ pub(crate) fn build_hero_kpis(container: &GtkBox, eval: &SlotEvaluation, tips: &
 
     // 2. EHP KPI (supports ∞ EHP)
     let (ehp_val, ehp_sub, ehp_tone) = if d.new_ehp_inf && !d.old_ehp_inf {
-        ("∞".to_string(), format!("{} → ∞", fmt_num(d.old_ehp)), "pos")
+        (
+            "∞".to_string(),
+            format!("{} → ∞", fmt_num(d.old_ehp)),
+            "pos",
+        )
     } else if d.old_ehp_inf && !d.new_ehp_inf {
-        ("-∞".to_string(), format!("∞ → {}", fmt_num(d.new_ehp)), "neg")
+        (
+            "-∞".to_string(),
+            format!("∞ → {}", fmt_num(d.new_ehp)),
+            "neg",
+        )
     } else if d.old_ehp_inf && d.new_ehp_inf {
         ("∞".to_string(), "∞ → ∞".to_string(), "")
     } else {
@@ -125,9 +138,22 @@ pub(crate) fn build_hero_kpis(container: &GtkBox, eval: &SlotEvaluation, tips: &
 
     // 4. Resists / Spirit KPI (accurate old_cap vs new_cap resist uncap check)
     let res_sum = d.fire_res + d.cold_res + d.light_res + d.chaos_res;
-    let drops_cap = drops_res_cap(d.old_fire_res, d.fire_res_max_old, d.new_fire_res, d.fire_res_max_new)
-        || drops_res_cap(d.old_cold_res, d.cold_res_max_old, d.new_cold_res, d.cold_res_max_new)
-        || drops_res_cap(d.old_light_res, d.light_res_max_old, d.new_light_res, d.light_res_max_new);
+    let drops_cap = drops_res_cap(
+        d.old_fire_res,
+        d.fire_res_max_old,
+        d.new_fire_res,
+        d.fire_res_max_new,
+    ) || drops_res_cap(
+        d.old_cold_res,
+        d.cold_res_max_old,
+        d.new_cold_res,
+        d.cold_res_max_new,
+    ) || drops_res_cap(
+        d.old_light_res,
+        d.light_res_max_old,
+        d.new_light_res,
+        d.light_res_max_new,
+    );
     let spirit_break = d.old_spirit_unreserved >= 0.0 && d.new_spirit_unreserved < 0.0;
     let (r_lbl, r_val, r_sub, r_tone) = if spirit_break {
         (
@@ -365,7 +391,8 @@ pub(crate) fn build_summary_body(
         } else {
             eval.decision.as_str()
         };
-        let why_txt = if first.starts_with(['✓', '⚠', '✕', '⚔', '🛡', '✦', '⚒', '★', '◈', '•']) {
+        let why_txt = if first.starts_with(['✓', '⚠', '✕', '⚔', '🛡', '✦', '⚒', '★', '◈', '•'])
+        {
             first.to_string()
         } else if matches!(tone, "bad" | "unusable") {
             format!("✕ {first}")
@@ -428,7 +455,10 @@ pub(crate) fn build_summary_body(
             let chip = Label::new(Some(&format!("{name} {}", ax.symbol)));
             chip.add_css_class("axis-chip");
             chip.add_css_class(axis_cls(&ax.symbol));
-            tips.attach(&chip, explain_axis_chip(name, &ax.grade, ax.score, &ax.summary));
+            tips.attach(
+                &chip,
+                explain_axis_chip(name, &ax.grade, ax.score, &ax.summary),
+            );
             arow.append(&chip);
         }
 
@@ -497,9 +527,7 @@ pub(crate) fn build_summary_body(
         }
         astrip.append(&arow);
 
-        if let Some(focus_pill) =
-            tiering::format_axis_focus_pill(tr, eval.upgrade_focus.as_ref())
-        {
+        if let Some(focus_pill) = tiering::format_axis_focus_pill(tr, eval.upgrade_focus.as_ref()) {
             let fl = Label::new(Some(&format!("▸ Focus: {focus_pill}")));
             fl.add_css_class("axis-focus");
             fl.set_xalign(0.0);
@@ -514,8 +542,11 @@ pub(crate) fn build_summary_body(
                 );
             tips.attach(
                 &fl,
-                RichTooltip::new("Upgrade Focus", "build", focus_summary)
-                    .keywords(&["mapping_axis", "bossing_axis", "tankiness_axis"]),
+                RichTooltip::new("Upgrade Focus", "build", focus_summary).keywords(&[
+                    "mapping_axis",
+                    "bossing_axis",
+                    "tankiness_axis",
+                ]),
             );
             astrip.append(&fl);
         }
@@ -540,8 +571,11 @@ pub(crate) fn build_summary_body(
         fl.set_max_width_chars(58);
         tips.attach(
             &fl,
-            RichTooltip::new("Upgrade Focus", "build", &f.summary)
-                .keywords(&["mapping_axis", "bossing_axis", "tankiness_axis"]),
+            RichTooltip::new("Upgrade Focus", "build", &f.summary).keywords(&[
+                "mapping_axis",
+                "bossing_axis",
+                "tankiness_axis",
+            ]),
         );
         body.append(&fl);
     }
@@ -608,7 +642,9 @@ pub(crate) fn build_summary_body(
         let stalled_clear = p
             .sellability
             .as_ref()
-            .filter(|s| s.sell_prob_24h < 0.25 && s.clear_price_ex.is_finite() && s.clear_price_ex > 0.0)
+            .filter(|s| {
+                s.sell_prob_24h < 0.25 && s.clear_price_ex.is_finite() && s.clear_price_ex > 0.0
+            })
             .map(|s| s.clear_price_ex.min(p.fair_ex));
         let display_ex = stalled_clear.unwrap_or(p.fair_ex);
         let fair = format_price_ex(display_ex, p.divine_ex_rate);
@@ -636,7 +672,8 @@ pub(crate) fn build_summary_body(
             sell_tip = sell_tip.section("Your Sell Floor", format!("◈ {h}"));
         }
         if has_warn {
-            sell_tip = sell_tip.note("⚠ Suspected [[price_fixer]] listings were excluded from this floor.");
+            sell_tip = sell_tip
+                .note("⚠ Suspected [[price_fixer]] listings were excluded from this floor.");
         }
 
         // Attach SELL! tooltip to left orb+label box (sibling of inspect_btn) so moving off
@@ -751,7 +788,9 @@ pub(crate) fn build_summary_body(
             v.add_css_class(tone);
             pair.append(&n);
             pair.append(&v);
-            tips.attach_dynamic(&pair, move || Some(explain_stat_metric(&name, None, Some(&val))));
+            tips.attach_dynamic(&pair, move || {
+                Some(explain_stat_metric(&name, None, Some(&val)))
+            });
             g.attach(&pair, (i % 2) as i32, (i / 2) as i32, 1, 1);
         }
         body.append(&g);
@@ -840,7 +879,10 @@ pub(crate) fn build_waystone_body(
     }
 
     let inner = GtkBox::new(Orientation::Vertical, 3);
-    inner.append(&section_header_with_tip("WAYSTONE MODS  ·  RISK ANALYSIS", tips));
+    inner.append(&section_header_with_tip(
+        "WAYSTONE MODS  ·  RISK ANALYSIS",
+        tips,
+    ));
 
     if ws.mods.is_empty() {
         let l = Label::new(Some("No explicit mods on this waystone."));

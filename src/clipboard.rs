@@ -262,7 +262,10 @@ fn process_clipboard_text(
             } else {
                 None
             };
-            let drop_est = instant_est.as_ref().filter(|e| is_valuable_drop_est(e)).cloned();
+            let drop_est = instant_est
+                .as_ref()
+                .filter(|e| is_valuable_drop_est(e))
+                .cloned();
             price_dispatcher.cancel_pending();
             rt.ui.send(UiEvent::TabletRelicScanned {
                 raw_text: raw.to_string(),
@@ -417,7 +420,13 @@ fn process_clipboard_text(
             price_gen,
         });
         if let Some((req_gen, candidate_raw, job_league, opts, debounce_ms)) = pending_price_job {
-            price_dispatcher.enqueue_reserved(req_gen, candidate_raw, job_league, opts, debounce_ms);
+            price_dispatcher.enqueue_reserved(
+                req_gen,
+                candidate_raw,
+                job_league,
+                opts,
+                debounce_ms,
+            );
         }
         if let Some(est) = drop_est_after_show {
             record_session_drop_if_valuable(

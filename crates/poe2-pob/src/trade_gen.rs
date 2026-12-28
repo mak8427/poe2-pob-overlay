@@ -26,7 +26,10 @@ pub struct TradeUrlContext<'a> {
 
 #[inline]
 fn finite_stat(map: &HashMap<String, f64>, key: &str) -> f64 {
-    map.get(key).copied().filter(|v| v.is_finite()).unwrap_or(0.0)
+    map.get(key)
+        .copied()
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
 }
 
 #[inline]
@@ -94,7 +97,13 @@ struct WeightedEntry {
     priority_score: f64,
 }
 
-fn push_or_boost(entries: &mut Vec<WeightedEntry>, id: String, label: &str, weight: f64, priority: f64) {
+fn push_or_boost(
+    entries: &mut Vec<WeightedEntry>,
+    id: String,
+    label: &str,
+    weight: f64,
+    priority: f64,
+) {
     if !weight.is_finite() || weight <= 0.01 {
         return;
     }
@@ -193,10 +202,8 @@ pub fn build_weighted_sum_trade_url_with_context(
     let is_accessory = category.starts_with("accessory.");
 
     let ci = is_ci_stats(base_stats);
-    let sens_map: HashMap<&str, &StatSensitivity> = sensitivities
-        .iter()
-        .map(|s| (s.key.as_str(), s))
-        .collect();
+    let sens_map: HashMap<&str, &StatSensitivity> =
+        sensitivities.iter().map(|s| (s.key.as_str(), s)).collect();
 
     let combined_pct = |key: &str| -> f64 {
         sens_map
@@ -268,7 +275,13 @@ pub fn build_weighted_sum_trade_url_with_context(
                     "Spirit",
                 )
             };
-            push_or_boost(&mut entries, sp_id, sp_lbl, total_sw, sprio.max(deficit_boost * 4.0));
+            push_or_boost(
+                &mut entries,
+                sp_id,
+                sp_lbl,
+                total_sw,
+                sprio.max(deficit_boost * 4.0),
+            );
         }
     }
 
@@ -594,7 +607,15 @@ pub fn build_weighted_sum_trade_url_with_context(
     }
 
     // Critical Hit Chance (PoE 2 1.0 slot-accurate hashes; Jewels/Rings/Belts/Armour cannot roll it)
-    if is_martial_weapon || is_wand || is_staff || is_focus || is_quiver || is_amulet || is_gloves || is_helm {
+    if is_martial_weapon
+        || is_wand
+        || is_staff
+        || is_focus
+        || is_quiver
+        || is_amulet
+        || is_gloves
+        || is_helm
+    {
         let (cw, cprio) = per_unit_weight("crit", 1.0);
         if cw > 0.05 {
             let (crit_id, crit_lbl) = if is_martial_weapon {
@@ -666,9 +687,21 @@ pub fn build_weighted_sum_trade_url_with_context(
             || base_stats.contains_key("ColdResist")
             || base_stats.contains_key("LightningResist");
 
-        let fire_def = if has_res_stats { (fire_cap - fire_res).max(0.0) } else { 0.0 };
-        let cold_def = if has_res_stats { (cold_cap - cold_res).max(0.0) } else { 0.0 };
-        let light_def = if has_res_stats { (light_cap - light_res).max(0.0) } else { 0.0 };
+        let fire_def = if has_res_stats {
+            (fire_cap - fire_res).max(0.0)
+        } else {
+            0.0
+        };
+        let cold_def = if has_res_stats {
+            (cold_cap - cold_res).max(0.0)
+        } else {
+            0.0
+        };
+        let light_def = if has_res_stats {
+            (light_cap - light_res).max(0.0)
+        } else {
+            0.0
+        };
 
         let (er_w, er_prio) = per_unit_weight("ele_res", 1.0);
         let base_ele_w = er_w.max(0.6);
@@ -703,7 +736,11 @@ pub fn build_weighted_sum_trade_url_with_context(
             push_or_boost(
                 &mut entries,
                 fire_id,
-                if fire_def > 0.5 { "Fire Res★" } else { "Fire Res" },
+                if fire_def > 0.5 {
+                    "Fire Res★"
+                } else {
+                    "Fire Res"
+                },
                 fire_w,
                 er_prio + fire_def * 0.45,
             );
@@ -712,7 +749,11 @@ pub fn build_weighted_sum_trade_url_with_context(
             push_or_boost(
                 &mut entries,
                 cold_id,
-                if cold_def > 0.5 { "Cold Res★" } else { "Cold Res" },
+                if cold_def > 0.5 {
+                    "Cold Res★"
+                } else {
+                    "Cold Res"
+                },
                 cold_w,
                 er_prio + cold_def * 0.45,
             );
@@ -721,7 +762,11 @@ pub fn build_weighted_sum_trade_url_with_context(
             push_or_boost(
                 &mut entries,
                 light_id,
-                if light_def > 0.5 { "Light Res★" } else { "Light Res" },
+                if light_def > 0.5 {
+                    "Light Res★"
+                } else {
+                    "Light Res"
+                },
                 light_w,
                 er_prio + light_def * 0.45,
             );
@@ -765,7 +810,11 @@ pub fn build_weighted_sum_trade_url_with_context(
                 push_or_boost(
                     &mut entries,
                     ch_id,
-                    if chaos_def > 0.5 { "Chaos Res★" } else { "Chaos Res" },
+                    if chaos_def > 0.5 {
+                        "Chaos Res★"
+                    } else {
+                        "Chaos Res"
+                    },
                     total_ch,
                     ch_prio + chaos_def * 0.35,
                 );
@@ -776,34 +825,166 @@ pub fn build_weighted_sum_trade_url_with_context(
     // Ensure weapon/quiver/jewel queries always have at least 2 meaningful weighted entries even if sensitivities are empty
     if entries.is_empty() {
         if is_sceptre {
-            push_or_boost(&mut entries, "explicit.stat_3984865854".into(), "% Spirit", 2.0, 12.0);
-            push_or_boost(&mut entries, "explicit.stat_1798257884".into(), "Ally Dmg", 1.5, 10.0);
-            push_or_boost(&mut entries, "explicit.stat_2162097452".into(), "+Minion Lvls", 15.0, 11.0);
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_3984865854".into(),
+                "% Spirit",
+                2.0,
+                12.0,
+            );
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_1798257884".into(),
+                "Ally Dmg",
+                1.5,
+                10.0,
+            );
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_2162097452".into(),
+                "+Minion Lvls",
+                15.0,
+                11.0,
+            );
         } else if is_wand {
-            push_or_boost(&mut entries, "explicit.stat_586295982".into(), "Spell Dmg", 1.5, 10.0);
-            push_or_boost(&mut entries, "explicit.stat_2891184298".into(), "Cast Spd", 2.0, 9.0);
-            push_or_boost(&mut entries, "explicit.stat_124131830".into(), "+Spell Lvls", 15.0, 12.0);
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_586295982".into(),
+                "Spell Dmg",
+                1.5,
+                10.0,
+            );
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_2891184298".into(),
+                "Cast Spd",
+                2.0,
+                9.0,
+            );
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_124131830".into(),
+                "+Spell Lvls",
+                15.0,
+                12.0,
+            );
         } else if is_staff {
-            push_or_boost(&mut entries, "explicit.stat_2886964002".into(), "Spell Dmg", 1.5, 10.0);
-            push_or_boost(&mut entries, "explicit.stat_2891184298".into(), "Cast Spd", 2.0, 9.0);
-            push_or_boost(&mut entries, "explicit.stat_124131830".into(), "+Spell Lvls", 15.0, 12.0);
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_2886964002".into(),
+                "Spell Dmg",
+                1.5,
+                10.0,
+            );
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_2891184298".into(),
+                "Cast Spd",
+                2.0,
+                9.0,
+            );
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_124131830".into(),
+                "+Spell Lvls",
+                15.0,
+                12.0,
+            );
         } else if is_focus {
-            push_or_boost(&mut entries, "explicit.stat_3217704906".into(), "Spell Dmg", 1.5, 10.0);
-            push_or_boost(&mut entries, "explicit.stat_2891184298".into(), "Cast Spd", 2.0, 9.0);
-            push_or_boost(&mut entries, "explicit.stat_124131830".into(), "+Spell Lvls", 15.0, 12.0);
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_3217704906".into(),
+                "Spell Dmg",
+                1.5,
+                10.0,
+            );
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_2891184298".into(),
+                "Cast Spd",
+                2.0,
+                9.0,
+            );
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_124131830".into(),
+                "+Spell Lvls",
+                15.0,
+                12.0,
+            );
         } else if is_quiver {
-            push_or_boost(&mut entries, "explicit.stat_3032590688".into(), "Flat Phys", 1.5, 10.0);
-            push_or_boost(&mut entries, "explicit.stat_1241625305".into(), "Bow Dmg", 1.5, 9.5);
-            push_or_boost(&mut entries, "explicit.stat_681332047".into(), "Atk Spd", 2.5, 9.0);
-            push_or_boost(&mut entries, "explicit.stat_1202301673".into(), "+Proj Lvls", 15.0, 12.0);
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_3032590688".into(),
+                "Flat Phys",
+                1.5,
+                10.0,
+            );
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_1241625305".into(),
+                "Bow Dmg",
+                1.5,
+                9.5,
+            );
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_681332047".into(),
+                "Atk Spd",
+                2.5,
+                9.0,
+            );
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_1202301673".into(),
+                "+Proj Lvls",
+                15.0,
+                12.0,
+            );
         } else if is_jewel {
-            push_or_boost(&mut entries, "explicit.stat_3556824919".into(), "Crit Dmg", 1.5, 10.0);
-            push_or_boost(&mut entries, "explicit.stat_2482852589".into(), "% ES", 1.5, 9.0);
-            push_or_boost(&mut entries, "explicit.stat_3141070085".into(), "Ele Dmg", 1.5, 8.0);
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_3556824919".into(),
+                "Crit Dmg",
+                1.5,
+                10.0,
+            );
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_2482852589".into(),
+                "% ES",
+                1.5,
+                9.0,
+            );
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_3141070085".into(),
+                "Ele Dmg",
+                1.5,
+                8.0,
+            );
         } else {
-            push_or_boost(&mut entries, "explicit.stat_1509134228".into(), "Phys Dmg", 1.5, 10.0);
-            push_or_boost(&mut entries, "explicit.stat_210067635".into(), "Atk Spd", 2.5, 9.0);
-            push_or_boost(&mut entries, "explicit.stat_2375316951".into(), "Crit Chance", 1.5, 8.0);
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_1509134228".into(),
+                "Phys Dmg",
+                1.5,
+                10.0,
+            );
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_210067635".into(),
+                "Atk Spd",
+                2.5,
+                9.0,
+            );
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_2375316951".into(),
+                "Crit Chance",
+                1.5,
+                8.0,
+            );
         }
     }
 
@@ -983,17 +1164,30 @@ mod tests {
         ));
         let q = decode_query_from_url(&boots.trade_url);
         assert_eq!(q["query"]["status"]["option"], "securable");
-        assert_eq!(q["query"]["filters"]["type_filters"]["filters"]["category"]["option"], "armour.boots");
-        assert_eq!(q["query"]["filters"]["trade_filters"]["filters"]["price"]["option"], "exalted");
-        assert_eq!(q["query"]["filters"]["trade_filters"]["filters"]["price"]["max"], 60);
+        assert_eq!(
+            q["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
+            "armour.boots"
+        );
+        assert_eq!(
+            q["query"]["filters"]["trade_filters"]["filters"]["price"]["option"],
+            "exalted"
+        );
+        assert_eq!(
+            q["query"]["filters"]["trade_filters"]["filters"]["price"]["max"],
+            60
+        );
         assert_eq!(q["query"]["stats"][0]["type"], "weight");
         let filters = q["query"]["stats"][0]["filters"].as_array().unwrap();
         assert!(
-            filters.iter().any(|f| f["id"] == "explicit.stat_2250533757"),
+            filters
+                .iter()
+                .any(|f| f["id"] == "explicit.stat_2250533757"),
             "Boots weighted sum must include Movement Speed hash"
         );
         assert!(
-            filters.iter().any(|f| f["id"] == "explicit.stat_3299347043"),
+            filters
+                .iter()
+                .any(|f| f["id"] == "explicit.stat_3299347043"),
             "Boots weighted sum must include Life hash"
         );
 
@@ -1008,8 +1202,14 @@ mod tests {
             None,
         );
         let cq = decode_query_from_url(&chest.trade_url);
-        assert_eq!(cq["query"]["filters"]["trade_filters"]["filters"]["price"]["option"], "divine");
-        assert_eq!(cq["query"]["filters"]["trade_filters"]["filters"]["price"]["max"], 2.5);
+        assert_eq!(
+            cq["query"]["filters"]["trade_filters"]["filters"]["price"]["option"],
+            "divine"
+        );
+        assert_eq!(
+            cq["query"]["filters"]["trade_filters"]["filters"]["price"]["max"],
+            2.5
+        );
     }
 
     #[test]
@@ -1028,8 +1228,24 @@ mod tests {
         let mut base_uncapped = base_capped.clone();
         base_uncapped.insert("ColdResist".into(), 45.0); // 30% Cold deficit!
 
-        let link_cap = build_weighted_sum_trade_url("Ring 1", "Standard", &sens, &base_capped, 40.0, 100.0, None);
-        let link_uncap = build_weighted_sum_trade_url("Ring 1", "Standard", &sens, &base_uncapped, 40.0, 100.0, None);
+        let link_cap = build_weighted_sum_trade_url(
+            "Ring 1",
+            "Standard",
+            &sens,
+            &base_capped,
+            40.0,
+            100.0,
+            None,
+        );
+        let link_uncap = build_weighted_sum_trade_url(
+            "Ring 1",
+            "Standard",
+            &sens,
+            &base_uncapped,
+            40.0,
+            100.0,
+            None,
+        );
 
         let q_cap = decode_query_from_url(&link_cap.trade_url);
         let q_uncap = decode_query_from_url(&link_uncap.trade_url);
@@ -1091,7 +1307,11 @@ mod tests {
         );
         let q = decode_query_from_url(&link.trade_url);
         let filters = q["query"]["stats"][0]["filters"].as_array().unwrap();
-        assert!(filters.iter().any(|f| f["id"] == "explicit.stat_3299347043"));
+        assert!(
+            filters
+                .iter()
+                .any(|f| f["id"] == "explicit.stat_3299347043")
+        );
 
         // CI build skips Life & Chaos Res and includes ES + Spirit on Body Armour with Spirit deficit
         let mut ci_base = HashMap::new();
@@ -1109,28 +1329,87 @@ mod tests {
         );
         let ci_q = decode_query_from_url(&ci_chest.trade_url);
         let ci_filters = ci_q["query"]["stats"][0]["filters"].as_array().unwrap();
-        assert!(ci_filters.iter().any(|f| f["id"] == "explicit.stat_3981240776"), "Spirit deficit chest must weight +Spirit");
-        assert!(ci_filters.iter().any(|f| f["id"] == "explicit.stat_4052037485"), "CI chest must weight local ES");
-        assert!(!ci_filters.iter().any(|f| f["id"] == "explicit.stat_3299347043"), "CI chest must NOT weight Life");
-        assert!(!ci_filters.iter().any(|f| f["id"] == "explicit.stat_2923486259"), "CI chest must NOT weight Chaos Res");
+        assert!(
+            ci_filters
+                .iter()
+                .any(|f| f["id"] == "explicit.stat_3981240776"),
+            "Spirit deficit chest must weight +Spirit"
+        );
+        assert!(
+            ci_filters
+                .iter()
+                .any(|f| f["id"] == "explicit.stat_4052037485"),
+            "CI chest must weight local ES"
+        );
+        assert!(
+            !ci_filters
+                .iter()
+                .any(|f| f["id"] == "explicit.stat_3299347043"),
+            "CI chest must NOT weight Life"
+        );
+        assert!(
+            !ci_filters
+                .iter()
+                .any(|f| f["id"] == "explicit.stat_2923486259"),
+            "CI chest must NOT weight Chaos Res"
+        );
     }
 
     #[test]
     fn routes_quarterstaff_buckler_and_slot_accurate_poe2_1_0_hashes() {
         // 1. SubType routing: Staff + Warstaff -> weapon.warstaff; Shield + Evasion -> armour.buckler; Targe stays armour.shield
-        assert_eq!(slot_to_trade2_category_with_subtype("Staff", Some("Warstaff")), "weapon.warstaff");
-        assert_eq!(slot_to_trade2_category_with_subtype("Staff", None), "weapon.staff");
-        assert_eq!(slot_to_trade2_category_with_subtype("Shield", Some("Evasion")), "armour.buckler");
-        assert_eq!(slot_to_trade2_category_with_subtype("Shield", Some("Buckler")), "armour.buckler");
-        assert_eq!(slot_to_trade2_category_with_subtype("Shield", Some("Armour/Evasion")), "armour.shield");
+        assert_eq!(
+            slot_to_trade2_category_with_subtype("Staff", Some("Warstaff")),
+            "weapon.warstaff"
+        );
+        assert_eq!(
+            slot_to_trade2_category_with_subtype("Staff", None),
+            "weapon.staff"
+        );
+        assert_eq!(
+            slot_to_trade2_category_with_subtype("Shield", Some("Evasion")),
+            "armour.buckler"
+        );
+        assert_eq!(
+            slot_to_trade2_category_with_subtype("Shield", Some("Buckler")),
+            "armour.buckler"
+        );
+        assert_eq!(
+            slot_to_trade2_category_with_subtype("Shield", Some("Armour/Evasion")),
+            "armour.shield"
+        );
 
         let sens = vec![
-            StatSensitivity { key: "all_lvls".into(), dps_pct: 12.0, ..Default::default() },
-            StatSensitivity { key: "phys_dmg".into(), dps_pct: 8.0, ..Default::default() },
-            StatSensitivity { key: "crit".into(), dps_pct: 7.0, ..Default::default() },
-            StatSensitivity { key: "crit_dmg".into(), dps_pct: 7.0, ..Default::default() },
-            StatSensitivity { key: "dot_dmg".into(), dps_pct: 6.0, ..Default::default() },
-            StatSensitivity { key: "minion_dmg".into(), dps_pct: 0.0, ..Default::default() },
+            StatSensitivity {
+                key: "all_lvls".into(),
+                dps_pct: 12.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "phys_dmg".into(),
+                dps_pct: 8.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "crit".into(),
+                dps_pct: 7.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "crit_dmg".into(),
+                dps_pct: 7.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "dot_dmg".into(),
+                dps_pct: 6.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "minion_dmg".into(),
+                dps_pct: 0.0,
+                ..Default::default()
+            },
         ];
 
         // 2. Quarterstaff (Staff + subType Warstaff) -> weapon.warstaff with melee/weapon crit hashes, NO Spell Lvls, NO 967627487
@@ -1142,17 +1421,41 @@ mod tests {
             100.0,
             100.0,
             None,
-            &TradeUrlContext { sub_type: Some("Warstaff"), ..Default::default() },
+            &TradeUrlContext {
+                sub_type: Some("Warstaff"),
+                ..Default::default()
+            },
         );
         let qq = decode_query_from_url(&qstaff.trade_url);
-        assert_eq!(qq["query"]["filters"]["type_filters"]["filters"]["category"]["option"], "weapon.warstaff");
+        assert_eq!(
+            qq["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
+            "weapon.warstaff"
+        );
         let qf = qq["query"]["stats"][0]["filters"].as_array().unwrap();
-        assert!(qf.iter().any(|f| f["id"] == "explicit.stat_9187492"), "Quarterstaff must weight +Melee Lvls");
-        assert!(qf.iter().any(|f| f["id"] == "explicit.stat_2375316951"), "Weapon must weight local Crit Chance (2375316951)");
-        assert!(!qf.iter().any(|f| f["id"] == "explicit.stat_518292764"), "Dead Crit Chance hash 518292764 must not be emitted");
-        assert!(qf.iter().any(|f| f["id"] == "explicit.stat_2694482655"), "Weapon must weight local Crit Dmg Bonus");
-        assert!(!qf.iter().any(|f| f["id"] == "explicit.stat_124131830"), "Quarterstaff must NOT weight +Spell Lvls");
-        assert!(!qf.iter().any(|f| f["id"] == "explicit.stat_967627487"), "Non-rollable DoT hash must never be emitted");
+        assert!(
+            qf.iter().any(|f| f["id"] == "explicit.stat_9187492"),
+            "Quarterstaff must weight +Melee Lvls"
+        );
+        assert!(
+            qf.iter().any(|f| f["id"] == "explicit.stat_2375316951"),
+            "Weapon must weight local Crit Chance (2375316951)"
+        );
+        assert!(
+            !qf.iter().any(|f| f["id"] == "explicit.stat_518292764"),
+            "Dead Crit Chance hash 518292764 must not be emitted"
+        );
+        assert!(
+            qf.iter().any(|f| f["id"] == "explicit.stat_2694482655"),
+            "Weapon must weight local Crit Dmg Bonus"
+        );
+        assert!(
+            !qf.iter().any(|f| f["id"] == "explicit.stat_124131830"),
+            "Quarterstaff must NOT weight +Spell Lvls"
+        );
+        assert!(
+            !qf.iter().any(|f| f["id"] == "explicit.stat_967627487"),
+            "Non-rollable DoT hash must never be emitted"
+        );
 
         // 3. Melee vs Projectile Amulet disambiguation
         let melee_am = build_weighted_sum_trade_url_with_context(
@@ -1169,9 +1472,22 @@ mod tests {
                 ..Default::default()
             },
         );
-        let melee_am_f = decode_query_from_url(&melee_am.trade_url)["query"]["stats"][0]["filters"].clone();
-        assert!(melee_am_f.as_array().unwrap().iter().any(|f| f["id"] == "explicit.stat_9187492"));
-        assert!(!melee_am_f.as_array().unwrap().iter().any(|f| f["id"] == "explicit.stat_1202301673"));
+        let melee_am_f =
+            decode_query_from_url(&melee_am.trade_url)["query"]["stats"][0]["filters"].clone();
+        assert!(
+            melee_am_f
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["id"] == "explicit.stat_9187492")
+        );
+        assert!(
+            !melee_am_f
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["id"] == "explicit.stat_1202301673")
+        );
 
         let proj_am = build_weighted_sum_trade_url_with_context(
             "Amulet",
@@ -1187,37 +1503,127 @@ mod tests {
                 ..Default::default()
             },
         );
-        let proj_am_f = decode_query_from_url(&proj_am.trade_url)["query"]["stats"][0]["filters"].clone();
-        assert!(proj_am_f.as_array().unwrap().iter().any(|f| f["id"] == "explicit.stat_1202301673"));
+        let proj_am_f =
+            decode_query_from_url(&proj_am.trade_url)["query"]["stats"][0]["filters"].clone();
+        assert!(
+            proj_am_f
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["id"] == "explicit.stat_1202301673")
+        );
 
         // 4. Ring / Quiver Phys maps to flat 3032590688; Non-minion Helmet excludes +Skill Lvls
-        let ring = build_weighted_sum_trade_url("Ring 1", "Standard", &sens, &HashMap::new(), 50.0, 100.0, None);
+        let ring = build_weighted_sum_trade_url(
+            "Ring 1",
+            "Standard",
+            &sens,
+            &HashMap::new(),
+            50.0,
+            100.0,
+            None,
+        );
         let rf = decode_query_from_url(&ring.trade_url)["query"]["stats"][0]["filters"].clone();
-        assert!(rf.as_array().unwrap().iter().any(|f| f["id"] == "explicit.stat_3032590688"));
-        assert!(!rf.as_array().unwrap().iter().any(|f| f["id"] == "explicit.stat_1509134228"));
+        assert!(
+            rf.as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["id"] == "explicit.stat_3032590688")
+        );
+        assert!(
+            !rf.as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["id"] == "explicit.stat_1509134228")
+        );
 
-        let helm = build_weighted_sum_trade_url("Helmet", "Standard", &sens, &HashMap::new(), 50.0, 100.0, None);
+        let helm = build_weighted_sum_trade_url(
+            "Helmet",
+            "Standard",
+            &sens,
+            &HashMap::new(),
+            50.0,
+            100.0,
+            None,
+        );
         let hf = decode_query_from_url(&helm.trade_url)["query"]["stats"][0]["filters"].clone();
-        assert!(!hf.as_array().unwrap().iter().any(|f| f["id"] == "explicit.stat_124131830" || f["id"] == "explicit.stat_2162097452"));
+        assert!(
+            !hf.as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["id"] == "explicit.stat_124131830"
+                    || f["id"] == "explicit.stat_2162097452")
+        );
 
         // 5. Sceptre uses %Spirit (3984865854) and Ally Dmg (1798257884); Focus uses Spell Crit (737908626)
         let minion_sens = vec![
-            StatSensitivity { key: "minion_dmg".into(), dps_pct: 10.0, ..Default::default() },
-            StatSensitivity { key: "spirit".into(), dps_pct: 8.0, ..Default::default() },
-            StatSensitivity { key: "all_lvls".into(), dps_pct: 12.0, ..Default::default() },
+            StatSensitivity {
+                key: "minion_dmg".into(),
+                dps_pct: 10.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "spirit".into(),
+                dps_pct: 8.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "all_lvls".into(),
+                dps_pct: 12.0,
+                ..Default::default()
+            },
         ];
-        let sceptre = build_weighted_sum_trade_url("Sceptre", "Standard", &minion_sens, &HashMap::new(), 80.0, 100.0, None);
+        let sceptre = build_weighted_sum_trade_url(
+            "Sceptre",
+            "Standard",
+            &minion_sens,
+            &HashMap::new(),
+            80.0,
+            100.0,
+            None,
+        );
         let sf = decode_query_from_url(&sceptre.trade_url)["query"]["stats"][0]["filters"].clone();
-        assert!(sf.as_array().unwrap().iter().any(|f| f["id"] == "explicit.stat_3984865854"));
-        assert!(sf.as_array().unwrap().iter().any(|f| f["id"] == "explicit.stat_1798257884"));
+        assert!(
+            sf.as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["id"] == "explicit.stat_3984865854")
+        );
+        assert!(
+            sf.as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["id"] == "explicit.stat_1798257884")
+        );
 
         let spell_sens = vec![
-            StatSensitivity { key: "spell_dmg".into(), dps_pct: 9.0, ..Default::default() },
-            StatSensitivity { key: "crit".into(), dps_pct: 7.0, ..Default::default() },
+            StatSensitivity {
+                key: "spell_dmg".into(),
+                dps_pct: 9.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "crit".into(),
+                dps_pct: 7.0,
+                ..Default::default()
+            },
         ];
-        let focus = build_weighted_sum_trade_url("Focus", "Standard", &spell_sens, &HashMap::new(), 80.0, 100.0, None);
+        let focus = build_weighted_sum_trade_url(
+            "Focus",
+            "Standard",
+            &spell_sens,
+            &HashMap::new(),
+            80.0,
+            100.0,
+            None,
+        );
         let ff = decode_query_from_url(&focus.trade_url)["query"]["stats"][0]["filters"].clone();
-        assert!(ff.as_array().unwrap().iter().any(|f| f["id"] == "explicit.stat_737908626"));
+        assert!(
+            ff.as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["id"] == "explicit.stat_737908626")
+        );
 
         // 6. resolve_stat_id ignores hybrid multi-stat/multi-hash mods and matches EnergyShield / LocalIncreasedSpiritPercent
         let mut export = poe2_core::craft_pool::CraftPoolExport::default();
@@ -1228,7 +1634,10 @@ mod tests {
             name: "Hybrid".into(),
             group: "EnergyShield".into(),
             level: 10,
-            stats: vec!["+(10-15) to maximum Energy Shield".into(), "+20 to Stun Threshold".into()],
+            stats: vec![
+                "+(10-15) to maximum Energy Shield".into(),
+                "+20 to Stun Threshold".into(),
+            ],
             weight_keys: vec!["amulet".into()],
             weight_vals: vec![1],
             mod_tags: vec![],
@@ -1251,7 +1660,13 @@ mod tests {
         });
         let pool = CraftPool::from_export(export);
         assert_eq!(
-            resolve_stat_id(Some(&pool), &["EnergyShield"], "maximum energy shield", None, "fallback"),
+            resolve_stat_id(
+                Some(&pool),
+                &["EnergyShield"],
+                "maximum energy shield",
+                None,
+                "fallback"
+            ),
             "explicit.stat_3489782002"
         );
     }
@@ -1259,21 +1674,81 @@ mod tests {
     #[test]
     fn poe2_1_0_live_hashes_and_strict_slot_gating_across_all_slots() {
         let all_sens = vec![
-            StatSensitivity { key: "life".into(), ehp_pct: 6.0, ..Default::default() },
-            StatSensitivity { key: "es".into(), ehp_pct: 6.0, ..Default::default() },
-            StatSensitivity { key: "armour".into(), ehp_pct: 6.0, ..Default::default() },
-            StatSensitivity { key: "evasion".into(), ehp_pct: 6.0, ..Default::default() },
-            StatSensitivity { key: "armour_ele".into(), ehp_pct: 6.0, ..Default::default() },
-            StatSensitivity { key: "block".into(), ehp_pct: 6.0, ..Default::default() },
-            StatSensitivity { key: "all_lvls".into(), dps_pct: 12.0, ..Default::default() },
-            StatSensitivity { key: "spell_dmg".into(), dps_pct: 10.0, ..Default::default() },
-            StatSensitivity { key: "cast_spd".into(), dps_pct: 9.0, ..Default::default() },
-            StatSensitivity { key: "atk_spd".into(), dps_pct: 9.0, ..Default::default() },
-            StatSensitivity { key: "phys_dmg".into(), dps_pct: 9.0, ..Default::default() },
-            StatSensitivity { key: "ele_dmg".into(), dps_pct: 9.0, ..Default::default() },
-            StatSensitivity { key: "crit".into(), dps_pct: 9.0, ..Default::default() },
-            StatSensitivity { key: "crit_dmg".into(), dps_pct: 9.0, ..Default::default() },
-            StatSensitivity { key: "minion_dmg".into(), dps_pct: 9.0, ..Default::default() },
+            StatSensitivity {
+                key: "life".into(),
+                ehp_pct: 6.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "es".into(),
+                ehp_pct: 6.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "armour".into(),
+                ehp_pct: 6.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "evasion".into(),
+                ehp_pct: 6.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "armour_ele".into(),
+                ehp_pct: 6.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "block".into(),
+                ehp_pct: 6.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "all_lvls".into(),
+                dps_pct: 12.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "spell_dmg".into(),
+                dps_pct: 10.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "cast_spd".into(),
+                dps_pct: 9.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "atk_spd".into(),
+                dps_pct: 9.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "phys_dmg".into(),
+                dps_pct: 9.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "ele_dmg".into(),
+                dps_pct: 9.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "crit".into(),
+                dps_pct: 9.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "crit_dmg".into(),
+                dps_pct: 9.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "minion_dmg".into(),
+                dps_pct: 9.0,
+                ..Default::default()
+            },
         ];
         let ids_for = |slot: &str, ctx: &TradeUrlContext<'_>| -> Vec<String> {
             let link = build_weighted_sum_trade_url_with_context(
@@ -1307,10 +1782,22 @@ mod tests {
         let focus = ids_for("Focus", &TradeUrlContext::default());
         assert!(focus.contains(&"explicit.stat_3217704906".into()));
         assert!(focus.contains(&"explicit.stat_274716455".into()));
-        assert!(!focus.contains(&"explicit.stat_3299347043".into()), "Focus cannot roll Life");
-        assert!(!focus.contains(&"explicit.stat_3484657501".into()), "Focus cannot roll Armour");
-        assert!(!focus.contains(&"explicit.stat_53045048".into()), "Focus cannot roll Evasion");
-        assert!(!focus.contains(&"explicit.stat_1589917703".into()), "Focus cannot roll Minion Dmg");
+        assert!(
+            !focus.contains(&"explicit.stat_3299347043".into()),
+            "Focus cannot roll Life"
+        );
+        assert!(
+            !focus.contains(&"explicit.stat_3484657501".into()),
+            "Focus cannot roll Armour"
+        );
+        assert!(
+            !focus.contains(&"explicit.stat_53045048".into()),
+            "Focus cannot roll Evasion"
+        );
+        assert!(
+            !focus.contains(&"explicit.stat_1589917703".into()),
+            "Focus cannot roll Minion Dmg"
+        );
 
         // 2. Quiver uses Bow Dmg (1241625305), Atk Crit (2194114101), Atk Crit Dmg (3714003708)
         let quiver = ids_for("Quiver", &TradeUrlContext::default());
@@ -1323,27 +1810,63 @@ mod tests {
 
         // 3. Ring / Belt / Gloves / Helmet / Buckler strict gating
         let ring = ids_for("Ring 1", &TradeUrlContext::default());
-        assert!(!ring.contains(&"explicit.stat_2974417149".into()), "Ring cannot roll Spell Dmg");
-        assert!(!ring.contains(&"explicit.stat_3489782002".into()), "Ring cannot roll flat ES");
-        assert!(!ring.contains(&"explicit.stat_681332047".into()), "Ring cannot roll Atk Spd");
-        assert!(!ring.contains(&"explicit.stat_387439868".into()), "Ring cannot roll Ele Atk Dmg");
+        assert!(
+            !ring.contains(&"explicit.stat_2974417149".into()),
+            "Ring cannot roll Spell Dmg"
+        );
+        assert!(
+            !ring.contains(&"explicit.stat_3489782002".into()),
+            "Ring cannot roll flat ES"
+        );
+        assert!(
+            !ring.contains(&"explicit.stat_681332047".into()),
+            "Ring cannot roll Atk Spd"
+        );
+        assert!(
+            !ring.contains(&"explicit.stat_387439868".into()),
+            "Ring cannot roll Ele Atk Dmg"
+        );
 
         let belt = ids_for("Belt", &TradeUrlContext::default());
-        assert!(!belt.contains(&"explicit.stat_3489782002".into()), "Belt cannot roll flat ES");
-        assert!(!belt.contains(&"explicit.stat_387439868".into()), "Belt cannot roll Ele Atk Dmg");
+        assert!(
+            !belt.contains(&"explicit.stat_3489782002".into()),
+            "Belt cannot roll flat ES"
+        );
+        assert!(
+            !belt.contains(&"explicit.stat_387439868".into()),
+            "Belt cannot roll Ele Atk Dmg"
+        );
 
         let gloves = ids_for("Gloves", &TradeUrlContext::default());
-        assert!(!gloves.contains(&"explicit.stat_3556824919".into()), "Gloves cannot roll Crit Dmg");
+        assert!(
+            !gloves.contains(&"explicit.stat_3556824919".into()),
+            "Gloves cannot roll Crit Dmg"
+        );
 
         let helmet = ids_for("Helmet", &TradeUrlContext::default());
-        assert!(!helmet.contains(&"explicit.stat_3556824919".into()), "Helmet cannot roll Crit Dmg");
-        assert!(!helmet.contains(&"explicit.stat_1589917703".into()), "Helmet cannot roll Minion Dmg");
+        assert!(
+            !helmet.contains(&"explicit.stat_3556824919".into()),
+            "Helmet cannot roll Crit Dmg"
+        );
+        assert!(
+            !helmet.contains(&"explicit.stat_1589917703".into()),
+            "Helmet cannot roll Minion Dmg"
+        );
 
         let buckler = ids_for("Buckler", &TradeUrlContext::default());
         assert!(buckler.contains(&"explicit.stat_53045048".into()));
-        assert!(!buckler.contains(&"explicit.stat_3484657501".into()), "Buckler cannot roll Armour");
-        assert!(!buckler.contains(&"explicit.stat_4052037485".into()), "Buckler cannot roll ES");
-        assert!(!buckler.contains(&"explicit.stat_2901986750".into()), "Buckler cannot roll All Ele Res");
+        assert!(
+            !buckler.contains(&"explicit.stat_3484657501".into()),
+            "Buckler cannot roll Armour"
+        );
+        assert!(
+            !buckler.contains(&"explicit.stat_4052037485".into()),
+            "Buckler cannot roll ES"
+        );
+        assert!(
+            !buckler.contains(&"explicit.stat_2901986750".into()),
+            "Buckler cannot roll All Ele Res"
+        );
 
         // 4. Spear routes +Proj Lvls (1202301673) for projectile spear builds, +Melee Lvls otherwise
         let proj_spear = ids_for(

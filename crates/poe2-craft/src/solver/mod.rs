@@ -38,9 +38,7 @@ use crate::item_state::{CraftItemState, ItemRarity, ResolvedCraftMod};
 use crate::rules::AbyssalBoneTier;
 use crate::sim::{McVerificationReport, verify_policy_mc};
 use crate::wallet::{BudgetMode, WalletState, WalletValuationMode};
-use crate::weights::{
-    ALPHA_HI, ALPHA_LO, WeightProvenance, WeightTable, tier_decay_prior,
-};
+use crate::weights::{ALPHA_HI, ALPHA_LO, WeightProvenance, WeightTable, tier_decay_prior};
 use poe2_core::item_text::slot_to_trade2_category_with_subtype;
 use poe2_core::url::{TRADE2_SEARCH_BASE, percent_encode_component};
 use poe2_price::economy::EconomySnapshot;
@@ -121,7 +119,8 @@ pub fn solve_craft_policy(
         return make_infeasible_policy(model, reason);
     }
 
-    let ssf_mode = config.mode == SolveMode::SsfOwnedOnly || wallet.mode == BudgetMode::SsfOwnedOnly;
+    let ssf_mode =
+        config.mode == SolveMode::SsfOwnedOnly || wallet.mode == BudgetMode::SsfOwnedOnly;
     let model = BasePoolModel::build(pool, item, &active_targets, weights);
 
     // O(1) pigeonhole pre-check BEFORE expanding up to 25k states!
@@ -225,28 +224,35 @@ pub fn solve_craft_policy(
         None
     };
 
-    let (min_ev_values, min_ev_policy, vi_sweeps, vi_converged, ssf_shadow_prices, ssf_expected_usage, ssf_within_stock) =
-        if ssf_mode {
-            let res = solve_ssf_lagrangian_graph(&graph, &model, pool, wallet, economy, config);
-            (
-                res.values,
-                res.policy,
-                res.sweeps,
-                res.converged,
-                res.shadow_prices,
-                res.expected_usage,
-                res.within_stock,
-            )
-        } else {
-            let (v, p, sw, conv) = solve_min_ev_graph(
-                &graph,
-                &action_costs,
-                step0_costs.as_deref(),
-                config.max_vi_sweeps,
-                config.vi_eps,
-            );
-            (v, p, sw, conv, BTreeMap::new(), BTreeMap::new(), true)
-        };
+    let (
+        min_ev_values,
+        min_ev_policy,
+        vi_sweeps,
+        vi_converged,
+        ssf_shadow_prices,
+        ssf_expected_usage,
+        ssf_within_stock,
+    ) = if ssf_mode {
+        let res = solve_ssf_lagrangian_graph(&graph, &model, pool, wallet, economy, config);
+        (
+            res.values,
+            res.policy,
+            res.sweeps,
+            res.converged,
+            res.shadow_prices,
+            res.expected_usage,
+            res.within_stock,
+        )
+    } else {
+        let (v, p, sw, conv) = solve_min_ev_graph(
+            &graph,
+            &action_costs,
+            step0_costs.as_deref(),
+            config.max_vi_sweeps,
+            config.vi_eps,
+        );
+        (v, p, sw, conv, BTreeMap::new(), BTreeMap::new(), true)
+    };
 
     let abstract_ev_ex = min_ev_values.first().copied().unwrap_or(f64::INFINITY);
 
@@ -267,7 +273,8 @@ pub fn solve_craft_policy(
     // Run Exact Budget Survival DP ONLY in MaxBudgetSurvival mode (saving CPU & RAM in MinEV/SSF!).
     let has_any_goal = graph.is_goal.iter().any(|&g| g);
     let run_budget_dp = has_any_goal && config.mode == SolveMode::MaxBudgetSurvival;
-    let (budget_start_curve, budget_dp_policy, budget_delta, budget_num_buckets) = if run_budget_dp {
+    let (budget_start_curve, budget_dp_policy, budget_delta, budget_num_buckets) = if run_budget_dp
+    {
         solve_budget_survival_graph(
             &graph,
             &action_costs,
@@ -311,7 +318,10 @@ pub fn solve_craft_policy(
             Some("One or more target mods cannot roll on this base or item level.".to_string())
         }
     } else if ssf_mode && !ssf_within_stock {
-        Some("Expected SSF currency exceeds stash stock. Farm more currency or relax a target tier.".to_string())
+        Some(
+            "Expected SSF currency exceeds stash stock. Farm more currency or relax a target tier."
+                .to_string(),
+        )
     } else {
         None
     };
@@ -510,21 +520,30 @@ pub fn extract_plan_report(
                 }
             }
 
-            let cur_ev = policy.min_ev_values.get(cur_sid).copied().unwrap_or(f64::INFINITY);
+            let cur_ev = policy
+                .min_ev_values
+                .get(cur_sid)
+                .copied()
+                .unwrap_or(f64::INFINITY);
 
             // Classify progress ("hit") vs setback ("miss") transitions.
             let mut hit_edges: Vec<(usize, f64)> = Vec::new();
             let mut miss_edges: Vec<(usize, f64)> = Vec::new();
             for &(to, p) in &edges {
                 let ns = policy.graph.states[to];
-                let to_ev = policy.min_ev_values.get(to).copied().unwrap_or(f64::INFINITY);
+                let to_ev = policy
+                    .min_ev_values
+                    .get(to)
+                    .copied()
+                    .unwrap_or(f64::INFINITY);
                 let preserved_targets = (ns.target_mask & st.target_mask) == st.target_mask;
                 let gained_target = preserved_targets && ns.target_mask != st.target_mask;
                 let fractured_target = !st.has_fractured()
                     && ns.frac_slot >= 1
                     && ns.frac_slot <= (policy.targets.len() as u8);
-                let staged_for_frac = matches!(act, CraftPlanAction::DesecrateStageUnrevealed { .. })
-                    && ns.has_unrevealed_desecrated();
+                let staged_for_frac =
+                    matches!(act, CraftPlanAction::DesecrateStageUnrevealed { .. })
+                        && ns.has_unrevealed_desecrated();
                 let clean_progress = policy.graph.is_goal[to]
                     || gained_target
                     || fractured_target
@@ -539,7 +558,11 @@ pub fn extract_plan_report(
 
             let is_deterministic = edges.len() == 1;
             let hit_prob: f64 = if !hit_edges.is_empty() {
-                hit_edges.iter().map(|(_, p)| *p).sum::<f64>().clamp(0.0, 1.0)
+                hit_edges
+                    .iter()
+                    .map(|(_, p)| *p)
+                    .sum::<f64>()
+                    .clamp(0.0, 1.0)
             } else if is_deterministic {
                 edges[0].1.clamp(0.0, 1.0)
             } else {
@@ -566,8 +589,16 @@ pub fn extract_plan_report(
             let next_hit_sid = hit_edges
                 .iter()
                 .min_by(|a, b| {
-                    let va = policy.min_ev_values.get(a.0).copied().unwrap_or(f64::INFINITY);
-                    let vb = policy.min_ev_values.get(b.0).copied().unwrap_or(f64::INFINITY);
+                    let va = policy
+                        .min_ev_values
+                        .get(a.0)
+                        .copied()
+                        .unwrap_or(f64::INFINITY);
+                    let vb = policy
+                        .min_ev_values
+                        .get(b.0)
+                        .copied()
+                        .unwrap_or(f64::INFINITY);
                     va.total_cmp(&vb).then_with(|| b.1.total_cmp(&a.1))
                 })
                 .or_else(|| edges.iter().max_by(|a, b| a.1.total_cmp(&b.1)))
@@ -612,25 +643,24 @@ pub fn extract_plan_report(
                 None => "Continue".to_string(),
             };
 
-            let on_miss_summary = if let Some(&(miss_to, _)) =
-                miss_edges.iter().max_by(|a, b| a.1.total_cmp(&b.1))
-            {
-                let ms = policy.graph.states[miss_to];
-                if let Some(rec_act) = policy.select_action(
-                    &ms,
-                    false,
-                    (policy.config.mode == SolveMode::MaxBudgetSurvival).then_some(rem_budget),
-                ) {
-                    format!(
-                        "Recover with {}",
-                        rec_act.display_label(&policy.model.item_type, Some(pool))
-                    )
+            let on_miss_summary =
+                if let Some(&(miss_to, _)) = miss_edges.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+                    let ms = policy.graph.states[miss_to];
+                    if let Some(rec_act) = policy.select_action(
+                        &ms,
+                        false,
+                        (policy.config.mode == SolveMode::MaxBudgetSurvival).then_some(rem_budget),
+                    ) {
+                        format!(
+                            "Recover with {}",
+                            rec_act.display_label(&policy.model.item_type, Some(pool))
+                        )
+                    } else {
+                        "Out of budget (stop)".to_string()
+                    }
                 } else {
-                    "Out of budget (stop)".to_string()
-                }
-            } else {
-                "Deterministic step (0% miss)".to_string()
-            };
+                    "Deterministic step (0% miss)".to_string()
+                };
 
             let wallet_owned_note = format_wallet_note(act, &policy.model.item_type, pool, wallet);
 
@@ -679,10 +709,9 @@ pub fn extract_plan_report(
         } else {
             CraftVsBuyVerdict::UnpricedCheckTrade2 {
                 expected_craft_ex: 0.0,
-                reason: policy
-                    .warning
-                    .clone()
-                    .unwrap_or_else(|| "Craft is not feasible with current base or constraints.".to_string()),
+                reason: policy.warning.clone().unwrap_or_else(|| {
+                    "Craft is not feasible with current base or constraints.".to_string()
+                }),
             }
         }
     } else {
@@ -898,7 +927,8 @@ pub fn diff_craft_progress(
         && prev_item.has_unrevealed_desecrated() == curr_item.has_unrevealed_desecrated()
         && prev_item.is_craftable() == curr_item.is_craftable();
 
-    let restarted_fresh = prev_item.rarity != ItemRarity::Normal && curr_item.rarity == ItemRarity::Normal;
+    let restarted_fresh =
+        prev_item.rarity != ItemRarity::Normal && curr_item.rarity == ItemRarity::Normal;
 
     let fractured_junk_blocks_goal = fractured_junk && {
         // Only bricked if fracturing this junk mod leaves fewer slots on its side than
@@ -952,7 +982,8 @@ pub fn diff_craft_progress(
         CraftProgressOutcome::Miss
     };
 
-    let suggested_deduct_currency = if outcome == CraftProgressOutcome::Unchanged || restarted_fresh {
+    let suggested_deduct_currency = if outcome == CraftProgressOutcome::Unchanged || restarted_fresh
+    {
         None
     } else {
         infer_used_currency(prev_item, curr_item, &added_mods, &removed_mods, plan)
@@ -1036,7 +1067,9 @@ fn infer_used_currency(
         let mats = step1.action.materials(&curr_item.item_type, None);
         if let Some((primary_mat, qty)) = mats.first() {
             let matches_shape = match &step1.action {
-                CraftPlanAction::FractureOrb => !prev_item.has_fractured() && curr_item.has_fractured(),
+                CraftPlanAction::FractureOrb => {
+                    !prev_item.has_fractured() && curr_item.has_fractured()
+                }
                 CraftPlanAction::Transmute
                 | CraftPlanAction::GreaterTransmute
                 | CraftPlanAction::PerfectTransmute => {
@@ -1081,9 +1114,7 @@ fn infer_used_currency(
                 CraftPlanAction::Annul
                 | CraftPlanAction::AnnulSinistral
                 | CraftPlanAction::AnnulDextral
-                | CraftPlanAction::AnnulLight => {
-                    added_mods.is_empty() && !removed_mods.is_empty()
-                }
+                | CraftPlanAction::AnnulLight => added_mods.is_empty() && !removed_mods.is_empty(),
                 CraftPlanAction::DesecrateBone { .. }
                 | CraftPlanAction::DesecrateStageUnrevealed { .. } => {
                     !prev_item.has_desecrated() && curr_item.has_desecrated()
@@ -1234,14 +1265,23 @@ pub fn build_craft_target_trade_query(
     let sub_type = infer_trade2_subtype_from_base(base_name);
     let category = slot_to_trade2_category_with_subtype(item_type, sub_type);
     let mut type_f = serde_json::Map::new();
-    type_f.insert("category".to_string(), serde_json::json!({ "option": category }));
-    type_f.insert("rarity".to_string(), serde_json::json!({ "option": "nonunique" }));
+    type_f.insert(
+        "category".to_string(),
+        serde_json::json!({ "option": category }),
+    );
+    type_f.insert(
+        "rarity".to_string(),
+        serde_json::json!({ "option": "nonunique" }),
+    );
     if min_ilvl > 0 {
         type_f.insert("ilvl".to_string(), serde_json::json!({ "min": min_ilvl }));
     }
 
     let mut query_obj = serde_json::Map::new();
-    query_obj.insert("status".to_string(), serde_json::json!({ "option": "securable" }));
+    query_obj.insert(
+        "status".to_string(),
+        serde_json::json!({ "option": "securable" }),
+    );
     if let Some(bn) = base_name.map(str::trim).filter(|s| !s.is_empty()) {
         query_obj.insert("type".to_string(), serde_json::json!(bn));
     }

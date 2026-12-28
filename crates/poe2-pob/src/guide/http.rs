@@ -9,7 +9,9 @@ use std::process::{Command, Stdio};
 
 const MAX_GUIDE_REDIRECTS: usize = 5;
 
-pub(super) fn parse_curl_dump(stdout: &str) -> Result<(u16, Option<String>, String), HttpClientError> {
+pub(super) fn parse_curl_dump(
+    stdout: &str,
+) -> Result<(u16, Option<String>, String), HttpClientError> {
     let (raw, code_str) = stdout
         .rsplit_once('\n')
         .ok_or(HttpClientError::MalformedResponse("unexpected curl output"))?;
@@ -213,10 +215,7 @@ fn curl_single_hop(
     if !out.status.success() {
         return Err(HttpClientError::CurlFailed {
             status: out.status.code(),
-            stderr: format!(
-                "{url}: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
+            stderr: format!("{url}: {}", String::from_utf8_lossy(&out.stderr).trim()),
         });
     }
     let text = String::from_utf8_lossy(&out.stdout);
@@ -246,11 +245,7 @@ where
         let cur_host = parse_allowed_url(&current_url)
             .map(|p| p.host)
             .unwrap_or_default();
-        let hop_headers = if cur_host == orig_host {
-            headers
-        } else {
-            &[]
-        };
+        let hop_headers = if cur_host == orig_host { headers } else { &[] };
         let (code, location, body) = fetch_hop(&current_url, hop_headers)?;
         if matches!(code, 301 | 302 | 303 | 307 | 308)
             && let Some(loc) = location
@@ -300,8 +295,8 @@ pub(super) fn parse_allowed_url(url: &str) -> Option<ParsedAllowedUrl> {
         return None;
     }
 
-    let rest = strip_ascii_prefix_ci(url, "https://")
-        .or_else(|| strip_ascii_prefix_ci(url, "http://"))?;
+    let rest =
+        strip_ascii_prefix_ci(url, "https://").or_else(|| strip_ascii_prefix_ci(url, "http://"))?;
 
     let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..auth_end];
@@ -464,7 +459,10 @@ pub(super) fn resolve_pob_site_raw_url_parsed(u: &ParsedAllowedUrl) -> Option<(S
             if !is_safe_id(id) {
                 return None;
             }
-            Some(("pob.codes".into(), format!("https://api.pob.codes/{id}/raw")))
+            Some((
+                "pob.codes".into(),
+                format!("https://api.pob.codes/{id}/raw"),
+            ))
         }
         "pastebin.com" => {
             let rest = u.path.strip_prefix('/')?;
@@ -473,10 +471,7 @@ pub(super) fn resolve_pob_site_raw_url_parsed(u: &ParsedAllowedUrl) -> Option<(S
             if !is_safe_id(id) {
                 return None;
             }
-            Some((
-                "Pastebin".into(),
-                format!("https://pastebin.com/raw/{id}"),
-            ))
+            Some(("Pastebin".into(), format!("https://pastebin.com/raw/{id}")))
         }
         _ => None,
     }
@@ -495,9 +490,15 @@ pub(super) fn parse_poe_ninja_character_url(u: &ParsedAllowedUrl) -> Option<PoeN
     }
     let segs: Vec<&str> = u.path.split('/').filter(|s| !s.is_empty()).collect();
     let tail = match segs.as_slice() {
-        ["poe2", "builds", league, "character", account, character, ..] => {
-            (*league, *account, *character)
-        }
+        [
+            "poe2",
+            "builds",
+            league,
+            "character",
+            account,
+            character,
+            ..,
+        ] => (*league, *account, *character),
         ["builds", league, "character", account, character, ..] if u.host == "poe2.ninja" => {
             (*league, *account, *character)
         }
@@ -635,19 +636,16 @@ where
             "https://poe.ninja/poe2/pob/raw/overview/code?account={enc_account}&name={enc_char}&overview={enc_overview}"
         );
         match http_fetch(&raw_url) {
-            Ok((code, body)) => {
-                match parse_pob_site_response(orig_url, "poe.ninja", code, &body) {
-                    Ok(fetched) => return Ok(fetched),
-                    Err(e) => last_err = format!("HTTP {code} ({e})"),
-                }
-            }
+            Ok((code, body)) => match parse_pob_site_response(orig_url, "poe.ninja", code, &body) {
+                Ok(fetched) => return Ok(fetched),
+                Err(e) => last_err = format!("HTTP {code} ({e})"),
+            },
             Err(e) => last_err = e.to_string(),
         }
     }
 
     Err(HttpClientError::Parse(format!(
         "Could not fetch PoB export for poe.ninja character '{}' in '{}' ({last_err}). Open the character on poe.ninja, click 'Copy PoB code', and paste the code or /pob/ link here.",
-        char_ref.character,
-        char_ref.league
+        char_ref.character, char_ref.league
     )))
 }

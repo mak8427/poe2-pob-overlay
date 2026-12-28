@@ -157,10 +157,8 @@ pub(super) fn derive_live_scaling_priorities(
     let mut boss_prios: Vec<ScalingPriority> = Vec::new();
 
     // 1. Single-Target priorities ranked directly by live PoB measured % DPS gain!
-    let mut off_ranked: Vec<&StatSensitivity> = sensitivities
-        .iter()
-        .filter(|s| s.dps_pct >= 0.8)
-        .collect();
+    let mut off_ranked: Vec<&StatSensitivity> =
+        sensitivities.iter().filter(|s| s.dps_pct >= 0.8).collect();
     off_ranked.sort_by(|a, b| b.dps_pct.total_cmp(&a.dps_pct));
 
     for s in off_ranked.iter().take(4) {
@@ -276,7 +274,8 @@ pub(super) fn derive_live_scaling_priorities(
         });
     }
     if has_minion {
-        let reason = "More Spirit unlocks extra summons and aura coverage while mapping.".to_string();
+        let reason =
+            "More Spirit unlocks extra summons and aura coverage while mapping.".to_string();
         clear_prios.push(ScalingPriority("spirit".to_string(), reason.clone()));
         aoe_clear_tips.push(OptimizationTip {
             kind: "scaling".to_string(),
@@ -405,10 +404,8 @@ pub(crate) fn auto_target_affixes_from_sensitivities(
         }
     };
 
-    let sens_map: HashMap<&str, &StatSensitivity> = sensitivities
-        .iter()
-        .map(|s| (s.key.as_str(), s))
-        .collect();
+    let sens_map: HashMap<&str, &StatSensitivity> =
+        sensitivities.iter().map(|s| (s.key.as_str(), s)).collect();
     let dps_of = |k: &str| sens_map.get(k).map(|s| s.dps_pct).unwrap_or(0.0);
     let ehp_of = |k: &str| {
         sens_map
@@ -784,8 +781,8 @@ pub(super) fn infer_defense_layers(
     let ci = stat_f(stats, "ChaosInoculation") > 0.5
         || keystones.contains("chaos inoculation")
         || (es >= 500.0 && life > 0.0 && life <= 5.0);
-    let mom = keystones.contains("mind over matter")
-        || (mana >= 1200.0 && mana >= life.max(es) * 0.9);
+    let mom =
+        keystones.contains("mind over matter") || (mana >= 1200.0 && mana >= life.max(es) * 0.9);
 
     if ci {
         out.push("ci".to_string());
@@ -879,12 +876,12 @@ pub(super) fn collect_defense_diagnostics(
                     "Archetype relies on Block (Tower Shield or Buckler) for multi-hit survival.",
                 ),
                 "ci" => Some("Endgame version transitions to Chaos Inoculation (CI) + high ES."),
-                "mom" => Some(
-                    "Pair Mind Over Matter with high Mana Regen to scale both DPS and EHP.",
-                ),
-                "armour" => Some(
-                    "Stack Armour + '% of Armour applies to Elemental' to survive boss slams.",
-                ),
+                "mom" => {
+                    Some("Pair Mind Over Matter with high Mana Regen to scale both DPS and EHP.")
+                }
+                "armour" => {
+                    Some("Stack Armour + '% of Armour applies to Elemental' to survive boss slams.")
+                }
                 "evasion" => {
                     Some("Pair Evasion with Wind Dancer or Ghost Dance for deflection mitigation.")
                 }
@@ -894,7 +891,10 @@ pub(super) fn collect_defense_diagnostics(
                 tips.push(OptimizationTip {
                     kind: "defense".to_string(),
                     severity: "info".to_string(),
-                    title: format!("Defense layer opportunity: {}", expected.to_ascii_uppercase()),
+                    title: format!(
+                        "Defense layer opportunity: {}",
+                        expected.to_ascii_uppercase()
+                    ),
                     detail: detail.to_string(),
                 });
             }

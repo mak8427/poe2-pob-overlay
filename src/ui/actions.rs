@@ -5,7 +5,6 @@ use super::render::{
     result_supports_drawer, should_accept_price_event, summary_price_signature,
 };
 use super::{ALL_TABS, ActiveTab, OverlayUi, UiAction, UiState};
-use gtk4_layer_shell::LayerShell;
 use crate::craft::{BudgetMode, WalletState, WalletValuationMode};
 use crate::maps::{BuildRegexContext, MapSessionSnapshot, RegexMode, TabletRelicReport};
 use crate::runtime::{
@@ -27,6 +26,7 @@ use crate::ui::scaling::scaled_scroll_max_height;
 use crate::ui::tabs::{DumpQueueSort, format_preset_display_name};
 use gtk4::prelude::*;
 use gtk4::{Box as GtkBox, Orientation};
+use gtk4_layer_shell::LayerShell;
 use std::rc::Rc;
 
 impl OverlayUi {
@@ -804,16 +804,12 @@ impl OverlayUi {
             let scroll_max_h = scaled_scroll_max_height(DEEP_TAB_MAX_H, eff_scale, st.mon_metrics);
             // Maps hides the item plate & KPI band (~180px headroom), so give it room to show
             // the full POE 2 SEARCH REGEX box & Copy button above the fold without scrolling.
-            let maps_scroll_h = compute_expanded_scroll_max_height(
-                scroll_max_h,
-                eff_scale,
-                st.mon_metrics,
-            )
-            .max(
-                ((st.mon_metrics.height as f64) * 0.58)
-                    .round()
-                    .clamp(380.0, 560.0) as i32,
-            );
+            let maps_scroll_h =
+                compute_expanded_scroll_max_height(scroll_max_h, eff_scale, st.mon_metrics).max(
+                    ((st.mon_metrics.height as f64) * 0.58)
+                        .round()
+                        .clamp(380.0, 560.0) as i32,
+                );
             let tips = st.tips.clone();
             let maps_state = Rc::clone(&st.maps_state);
             let has_item = st.current_result.is_some();
@@ -855,7 +851,12 @@ impl OverlayUi {
                 } else {
                     let has_craft = error_has_craft_tab(&cur);
                     if cur.price.is_some() || has_craft {
-                        Self::configure_nav_error(&st, cur.price.is_some(), has_craft, st.active_tab);
+                        Self::configure_nav_error(
+                            &st,
+                            cur.price.is_some(),
+                            has_craft,
+                            st.active_tab,
+                        );
                     } else {
                         Self::configure_nav_single_tab(&st, "Error");
                     }
@@ -899,7 +900,8 @@ impl OverlayUi {
         st.status_override = Some((msg.to_string(), is_err));
         st.footer_lbl.remove_css_class("ok");
         st.footer_lbl.remove_css_class("err");
-        st.footer_lbl.add_css_class(if is_err { "err" } else { "ok" });
+        st.footer_lbl
+            .add_css_class(if is_err { "err" } else { "ok" });
         st.footer_lbl.set_text(msg);
     }
 
@@ -964,7 +966,11 @@ impl OverlayUi {
 
     /// Optimistically adjusts a Wallet stack in-place (zero panel teardown, preserves Wallet scroll)
     /// and returns `(new_qty, total_tracked_stacks)`.
-    pub(crate) fn request_adjust_wallet_stack_in_place(&self, name: String, delta: i32) -> (u32, usize) {
+    pub(crate) fn request_adjust_wallet_stack_in_place(
+        &self,
+        name: String,
+        delta: i32,
+    ) -> (u32, usize) {
         let (tx, new_qty, tracked_cnt) = {
             let st = self.state.borrow();
             let (q, cnt) = {
@@ -1396,10 +1402,10 @@ impl OverlayUi {
             if !matches_current {
                 false
             } else {
-                let accepted = st
-                    .craft_state
-                    .borrow_mut()
-                    .apply_plan_ready(candidate_raw, generation, plan);
+                let accepted =
+                    st.craft_state
+                        .borrow_mut()
+                        .apply_plan_ready(candidate_raw, generation, plan);
                 if accepted {
                     Self::invalidate_tab_panel(&mut st, 5);
                     st.active_tab == ActiveTab::Craft && st.current_result.is_some()
@@ -1413,7 +1419,11 @@ impl OverlayUi {
         }
     }
 
-    pub(crate) fn show_craft_plan_error(&self, generation: Generation<CraftPlanTag>, message: String) {
+    pub(crate) fn show_craft_plan_error(
+        &self,
+        generation: Generation<CraftPlanTag>,
+        message: String,
+    ) {
         let should_rerender = {
             let mut st = self.state.borrow_mut();
             let accepted = st
@@ -1636,10 +1646,8 @@ impl OverlayUi {
                 return;
             }
             let was_maps = st.maps_state.borrow().open;
-            let Some((is_price_only, is_two_tab, is_error, has_price, has_err_craft)) = st
-                .current_result
-                .as_ref()
-                .map(|r| {
+            let Some((is_price_only, is_two_tab, is_error, has_price, has_err_craft)) =
+                st.current_result.as_ref().map(|r| {
                     let has_tr = st.tablet_relic_for(r).is_some();
                     (
                         r.price_only,
@@ -1678,10 +1686,7 @@ impl OverlayUi {
                     err_tabs[(cur + delta).rem_euclid(err_tabs.len() as i32) as usize]
                 }
             } else {
-                let cur = ALL_TABS
-                    .iter()
-                    .position(|&t| t == prev_tab)
-                    .unwrap_or(0) as i32;
+                let cur = ALL_TABS.iter().position(|&t| t == prev_tab).unwrap_or(0) as i32;
                 ALL_TABS[(cur + delta).rem_euclid(ALL_TABS.len() as i32) as usize]
             };
             if !was_maps && next_tab == prev_tab {
@@ -1715,7 +1720,8 @@ impl OverlayUi {
                 (false, false, false)
             } else {
                 let target = (st.history_index as isize + delta)
-                    .clamp(0, (st.history.len() - 1) as isize) as usize;
+                    .clamp(0, (st.history.len() - 1) as isize)
+                    as usize;
                 if target != st.history_index
                     && let Some(rc) = st.history.get(target).cloned()
                 {
@@ -1738,10 +1744,7 @@ impl OverlayUi {
                         st.active_tab = ActiveTab::Summary;
                     }
                     if st.active_tab == ActiveTab::Guide
-                        && (rc.price_only
-                            || rc.waystone.is_some()
-                            || has_tr
-                            || is_err_item)
+                        && (rc.price_only || rc.waystone.is_some() || has_tr || is_err_item)
                     {
                         st.active_tab = if rc.price_only {
                             ActiveTab::Price
@@ -1857,11 +1860,7 @@ impl OverlayUi {
         self.reset_hide_timer();
     }
 
-    pub(crate) fn request_paste_and_load_guide(
-        &self,
-        slots: Vec<String>,
-        candidate_raw: String,
-    ) {
+    pub(crate) fn request_paste_and_load_guide(&self, slots: Vec<String>, candidate_raw: String) {
         let tx = {
             let mut st = self.state.borrow_mut();
             {
@@ -2166,7 +2165,8 @@ impl OverlayUi {
             let generation = st.gens.price.next();
             record_price_generation(&mut st.price_generations, &candidate_raw, generation);
             prune_price_generations(&mut st.price_generations, &st.history, &st.current_result);
-            let finalized_other = clear_other_history_loading(&mut st.history, Some(&candidate_raw));
+            let finalized_other =
+                clear_other_history_loading(&mut st.history, Some(&candidate_raw));
             if !finalized_other.is_empty() {
                 let mut qs = st.price_queue_state.borrow_mut();
                 for (raw, est) in finalized_other {
@@ -2365,9 +2365,7 @@ impl OverlayUi {
                     .as_ref()
                     .map(|r| summary_price_signature(r, st.selected_slot));
                 if let Some(cur_rc) = st.current_result.as_mut() {
-                    if matches_hist_cur
-                        && let Some(h_rc) = st.history.get(h_idx)
-                    {
+                    if matches_hist_cur && let Some(h_rc) = st.history.get(h_idx) {
                         *cur_rc = Rc::clone(h_rc);
                     } else {
                         Rc::make_mut(cur_rc).price = Some(estimate);
@@ -2631,7 +2629,11 @@ impl OverlayUi {
             if arch_changed && !will_rerender {
                 Self::invalidate_tab_panel(st, 3);
             }
-            (will_rerender, on_craft && st.current_result.is_some(), doc_req)
+            (
+                will_rerender,
+                on_craft && st.current_result.is_some(),
+                doc_req,
+            )
         };
         if let Some((tx, generation)) = doctor_req {
             let _ = tx.send(UiAction::RequestBuildDoctor { generation });
@@ -2679,16 +2681,16 @@ impl OverlayUi {
                     &mut st.current_result,
                     archetype_report,
                 );
-                let d_req =
-                    if st.active_tab == ActiveTab::Guide && st.build_doctor_state.borrow().expanded
-                    {
-                        st.build_doctor_state
-                            .borrow_mut()
-                            .begin_request_if_needed()
-                            .map(|g| (st.action_tx.clone(), g))
-                    } else {
-                        None
-                    };
+                let d_req = if st.active_tab == ActiveTab::Guide
+                    && st.build_doctor_state.borrow().expanded
+                {
+                    st.build_doctor_state
+                        .borrow_mut()
+                        .begin_request_if_needed()
+                        .map(|g| (st.action_tx.clone(), g))
+                } else {
+                    None
+                };
                 (cleared_vs, toggled, d_req)
             } else {
                 (false, false, None)
@@ -2820,10 +2822,9 @@ impl OverlayUi {
                     g.notes_expanded = false;
                 }
             }
-            let cur_differs = st
-                .current_result
-                .as_ref()
-                .is_some_and(|cur| guide_progress_differs(cur.guide_progress.as_ref(), gp.as_ref()));
+            let cur_differs = st.current_result.as_ref().is_some_and(|cur| {
+                guide_progress_differs(cur.guide_progress.as_ref(), gp.as_ref())
+            });
             if cur_differs || refreshed.is_some() {
                 Self::clear_baseline_a(st);
             }
@@ -2938,10 +2939,9 @@ impl OverlayUi {
             }
             let h_idx = st.history_index;
             if let Some(mut new_res) = refreshed
-                && st
-                    .current_result
-                    .as_ref()
-                    .is_some_and(|cur| !cur.candidate_raw.is_empty() && cur.candidate_raw == new_res.candidate_raw)
+                && st.current_result.as_ref().is_some_and(|cur| {
+                    !cur.candidate_raw.is_empty() && cur.candidate_raw == new_res.candidate_raw
+                })
             {
                 if let Some(cur) = st.current_result.as_ref() {
                     if new_res.price.is_none() {
@@ -2993,12 +2993,9 @@ impl OverlayUi {
         let updated = {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
-            let matches = st
-                .current_result
-                .as_ref()
-                .is_some_and(|cur| {
-                    !cur.candidate_raw.is_empty() && cur.candidate_raw == refreshed.candidate_raw
-                });
+            let matches = st.current_result.as_ref().is_some_and(|cur| {
+                !cur.candidate_raw.is_empty() && cur.candidate_raw == refreshed.candidate_raw
+            });
             if !matches {
                 false
             } else {

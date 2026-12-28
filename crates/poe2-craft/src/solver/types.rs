@@ -68,7 +68,11 @@ impl CraftTargetSpec {
         } else if is_charm {
             &[ModPoolKind::Charm]
         } else {
-            &[ModPoolKind::Item, ModPoolKind::Veiled, ModPoolKind::Bloodmarked]
+            &[
+                ModPoolKind::Item,
+                ModPoolKind::Veiled,
+                ModPoolKind::Bloodmarked,
+            ]
         };
         let slot_filter = (affix_type != AffixSlot::Unknown).then_some(affix_type);
         let eligible = pool.eligible_mods_for_item(
@@ -238,7 +242,11 @@ impl CraftAbstractState {
 
     #[inline]
     pub fn is_goal(self, k: usize) -> bool {
-        let mask = if k == 0 { 0 } else { (1u8 << k.min(MAX_TARGETS)) - 1 };
+        let mask = if k == 0 {
+            0
+        } else {
+            (1u8 << k.min(MAX_TARGETS)) - 1
+        };
         (self.target_mask & mask) == mask
     }
 
@@ -1047,12 +1055,18 @@ impl CraftPlanAction {
             Self::PerfectTransmute | Self::PerfectAugment => {
                 "Enforces iLv 70+ floor (keeps highest tier if a mod group caps below 70)."
             }
-            Self::GreaterRegal | Self::GreaterExalt | Self::GreaterChaos
-            | Self::ExaltGreaterSinistral | Self::ExaltGreaterDextral => {
+            Self::GreaterRegal
+            | Self::GreaterExalt
+            | Self::GreaterChaos
+            | Self::ExaltGreaterSinistral
+            | Self::ExaltGreaterDextral => {
                 "Enforces iLv 35+ floor (retains top tier for groups capped below 35)."
             }
-            Self::PerfectRegal | Self::PerfectExalt | Self::PerfectChaos
-            | Self::ExaltPerfectSinistral | Self::ExaltPerfectDextral => {
+            Self::PerfectRegal
+            | Self::PerfectExalt
+            | Self::PerfectChaos
+            | Self::ExaltPerfectSinistral
+            | Self::ExaltPerfectDextral => {
                 "Enforces iLv 50+ floor (retains top tier for groups capped below 50)."
             }
             Self::WhittleChaos => {
@@ -1070,11 +1084,15 @@ impl CraftPlanAction {
             Self::PerfectEssence {
                 crystallisation: Some(AffixSlot::Prefix),
                 ..
-            } => "Sinistral Crystallisation forces removal onto a Prefix before adding the Essence mod.",
+            } => {
+                "Sinistral Crystallisation forces removal onto a Prefix before adding the Essence mod."
+            }
             Self::PerfectEssence {
                 crystallisation: Some(AffixSlot::Suffix),
                 ..
-            } => "Dextral Crystallisation forces removal onto a Suffix before adding the Essence mod.",
+            } => {
+                "Dextral Crystallisation forces removal onto a Suffix before adding the Essence mod."
+            }
             Self::PerfectEssence { .. } => {
                 "Rare-only Perfect Essence removes 1 random non-fractured mod (or from the target side if full)."
             }
@@ -1082,12 +1100,16 @@ impl CraftPlanAction {
                 bone_tier: AbyssalBoneTier::Ancient,
                 echoes: true,
                 ..
-            } => "Ancient Bone enforces iLv 40+ floor; Abyssal Echoes gives 1 commit-or-discard reroll.",
+            } => {
+                "Ancient Bone enforces iLv 40+ floor; Abyssal Echoes gives 1 commit-or-discard reroll."
+            }
             Self::DesecrateBone {
                 bone_tier: AbyssalBoneTier::Ancient,
                 echoes: false,
                 ..
-            } => "Ancient Bone enforces iLv 40+ floor and unveils 3 distinct mod groups without replacement.",
+            } => {
+                "Ancient Bone enforces iLv 40+ floor and unveils 3 distinct mod groups without replacement."
+            }
             Self::DesecrateBone { echoes: true, .. } => {
                 "Abyssal Echoes gives 1 full reroll of the 3 Well of Souls options (1 - (1 - p3)^2)."
             }
@@ -1123,7 +1145,10 @@ impl CraftPlanAction {
 }
 
 /// Prices a currency/omen/essence/bone with live `EconomySnapshot` and realistic PoE 2 1.0 priors.
-pub fn solver_price_material_ex(display_name: &str, economy: Option<&EconomySnapshot>) -> (f64, bool) {
+pub fn solver_price_material_ex(
+    display_name: &str,
+    economy: Option<&EconomySnapshot>,
+) -> (f64, bool) {
     let (px, is_live) = price_material_ex(display_name, economy);
     if is_live {
         return (px, true);

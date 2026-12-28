@@ -50,20 +50,15 @@ impl ItemFeatures {
             .get("sockets")
             .and_then(Value::as_array)
             .map_or(0, |arr| {
-                arr.iter()
-                    .filter(|s| !is_jewel_socket_json(s))
-                    .count() as i64
+                arr.iter().filter(|s| !is_jewel_socket_json(s)).count() as i64
             });
 
         let category = extract_trade_json_category(item, fallback_category);
         let frame_type = item.get("frameType").and_then(Value::as_u64);
         let is_unique = matches!(frame_type, Some(3 | 9))
-            || item
-                .get("rarity")
-                .and_then(Value::as_str)
-                .is_some_and(|r| {
-                    r.eq_ignore_ascii_case("unique") || r.eq_ignore_ascii_case("relic")
-                });
+            || item.get("rarity").and_then(Value::as_str).is_some_and(|r| {
+                r.eq_ignore_ascii_case("unique") || r.eq_ignore_ascii_case("relic")
+            });
 
         let mut feat = Self {
             category,
@@ -316,9 +311,13 @@ impl ItemFeatures {
                 let is_jewel = feat.category.starts_with("jewel");
                 let is_magic = rarity_label.eq_ignore_ascii_case("magic");
                 let static_raw = match (is_jewel, is_magic, feat.corrupted) {
-                    (true, true, true) => "Item Class: Jewels\nRarity: Magic\n--------\nCorrupted\n",
+                    (true, true, true) => {
+                        "Item Class: Jewels\nRarity: Magic\n--------\nCorrupted\n"
+                    }
                     (true, true, false) => "Item Class: Jewels\nRarity: Magic\n",
-                    (true, false, true) => "Item Class: Jewels\nRarity: Rare\n--------\nCorrupted\n",
+                    (true, false, true) => {
+                        "Item Class: Jewels\nRarity: Rare\n--------\nCorrupted\n"
+                    }
                     (true, false, false) => "Item Class: Jewels\nRarity: Rare\n",
                     (false, true, true) => "Rarity: Magic\n--------\nCorrupted\n",
                     (false, true, false) => "Rarity: Magic\n",
@@ -613,9 +612,13 @@ impl ItemFeatures {
                 let is_jewel = feat.category.starts_with("jewel");
                 let is_magic = rarity_label.eq_ignore_ascii_case("magic");
                 let static_raw = match (is_jewel, is_magic, feat.corrupted) {
-                    (true, true, true) => "Item Class: Jewels\nRarity: Magic\n--------\nCorrupted\n",
+                    (true, true, true) => {
+                        "Item Class: Jewels\nRarity: Magic\n--------\nCorrupted\n"
+                    }
                     (true, true, false) => "Item Class: Jewels\nRarity: Magic\n",
-                    (true, false, true) => "Item Class: Jewels\nRarity: Rare\n--------\nCorrupted\n",
+                    (true, false, true) => {
+                        "Item Class: Jewels\nRarity: Rare\n--------\nCorrupted\n"
+                    }
                     (true, false, false) => "Item Class: Jewels\nRarity: Rare\n",
                     (false, true, true) => "Rarity: Magic\n--------\nCorrupted\n",
                     (false, true, false) => "Rarity: Magic\n",
@@ -764,10 +767,9 @@ fn is_jewel_socket_json(sock: &Value) -> bool {
 }
 
 fn is_jewel_socket_dto(sock: &crate::model_v3::TradeFetchSocketDto) -> bool {
-    let is_jewel_type = sock
-        .sock_type
-        .as_deref()
-        .is_some_and(|t| t.trim().eq_ignore_ascii_case("jewel") || t.trim().eq_ignore_ascii_case("j"));
+    let is_jewel_type = sock.sock_type.as_deref().is_some_and(|t| {
+        t.trim().eq_ignore_ascii_case("jewel") || t.trim().eq_ignore_ascii_case("j")
+    });
     let is_jewel_attr = sock
         .attr
         .as_deref()
