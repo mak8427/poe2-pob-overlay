@@ -65,11 +65,11 @@ fn remove_css_class_cstr(w: &impl IsA<Widget>, cls: &CStr) {
 /// Maximum nested tooltip stack depth (`0` = primary HUD tooltip, `1..=3` = nested glossary cards).
 pub(crate) const MAX_DEPTH: usize = 4;
 /// Initial hover delay before opening a depth-0 tooltip on a HUD widget.
-pub(crate) const SHOW_DELAY_MS: u64 = 170;
-/// Crisp switch delay when moving to a sibling widget while an unlocked depth-0 tooltip is open.
-pub(crate) const UNLOCKED_SWITCH_DELAY_MS: u64 = 85;
-/// Crisp hover delay when inspecting a nested keyword inside an open tooltip.
-pub(crate) const NESTED_DELAY_MS: u64 = 120;
+pub(crate) const SHOW_DELAY_MS: u64 = 380;
+/// Switch delay when moving to a sibling widget while an unlocked depth-0 tooltip is open.
+pub(crate) const UNLOCKED_SWITCH_DELAY_MS: u64 = 200;
+/// Hover delay when inspecting a nested keyword inside an open tooltip.
+pub(crate) const NESTED_DELAY_MS: u64 = 240;
 /// Signature EU5 hover-lock fill duration (driven via `add_tick_callback`).
 pub(crate) const LOCK_DURATION_MS: u64 = 450;
 /// Grace bridge so moving diagonally from trigger -> tooltip 0 -> tooltip 1 never drops the stack.

@@ -1316,7 +1316,9 @@ pub(crate) fn build_price_body(
         sh.set_hexpand(true);
         crit_hdr.append(&sh);
 
+        type WeakFilterRows = Rc<RefCell<Vec<(usize, glib::WeakRef<GtkBox>)>>>;
         let total_filters = draft_snap.filters.len();
+        let filter_rows: WeakFilterRows = Rc::new(RefCell::new(Vec::with_capacity(total_filters)));
         let mut exp_btn_weak: Option<glib::WeakRef<Button>> = None;
         if total_filters > 2 {
             let expanded = draft_snap.filters_expanded;
@@ -1324,6 +1326,8 @@ pub(crate) fn build_price_body(
             let toggle_lbl = format_expand_filters_label(expanded, enabled_cnt, total_filters);
             let exp_btn = Button::with_label(&toggle_lbl);
             exp_btn.add_css_class("hdr-btn");
+            exp_btn.set_focusable(false);
+            exp_btn.set_focus_on_click(false);
             if expanded {
                 exp_btn.add_css_class("active");
             }
@@ -1367,20 +1371,38 @@ pub(crate) fn build_price_body(
                 let draft_c = Rc::clone(&draft_store);
                 let raw_c = res.candidate_raw.clone();
                 let ui_c = ui.clone();
-                exp_btn.connect_clicked(move |_| {
+                let rows_c = Rc::clone(&filter_rows);
+                exp_btn.connect_clicked(move |btn| {
                     let toggled = {
                         let mut guard = draft_c.borrow_mut();
                         if let Some((stored_raw, d)) = guard.as_mut()
                             && *stored_raw == raw_c
                         {
                             d.filters_expanded = !d.filters_expanded;
-                            true
+                            let vis = visible_filter_indices(&d.filters, d.filters_expanded);
+                            let enabled_cnt = d.filters.iter().filter(|f| f.enabled).count();
+                            Some((d.filters_expanded, vis, enabled_cnt, d.filters.len()))
                         } else {
-                            false
+                            None
                         }
                     };
-                    if toggled {
-                        ui_c.rerender_price_tab_only();
+                    if let Some((expanded, vis, enabled_cnt, total_cnt)) = toggled {
+                        // Toggle rows in place without tearing down the ScrolledWindow so
+                        // expanding/collapsing never jumps the Price tab back to the top.
+                        for (idx, rw) in rows_c.borrow().iter() {
+                            if let Some(row) = rw.upgrade() {
+                                row.set_visible(vis.contains(idx));
+                            }
+                        }
+                        btn.set_label(&format_expand_filters_label(
+                            expanded, enabled_cnt, total_cnt,
+                        ));
+                        if expanded {
+                            btn.add_css_class("active");
+                        } else {
+                            btn.remove_css_class("active");
+                        }
+                        ui_c.reset_hide_timer();
                     }
                 });
             }
@@ -1392,16 +1414,13 @@ pub(crate) fn build_price_body(
         let syncing_entries = Rc::new(Cell::new(false));
         let visible_indices =
             visible_filter_indices(&draft_snap.filters, draft_snap.filters_expanded);
-        let mut filter_entries: Vec<(usize, Entry)> = Vec::with_capacity(visible_indices.len());
+        let mut filter_entries: Vec<(usize, Entry)> = Vec::with_capacity(draft_snap.filters.len());
         if !draft_snap.filters.is_empty() {
             let filter_list = GtkBox::new(Orientation::Vertical, 2);
             filter_list.add_css_class("filter-scroll");
             filter_list.add_css_class("filter-list");
 
             for (i, spec) in draft_snap.filters.iter().enumerate() {
-                if !visible_indices.contains(&i) {
-                    continue;
-                }
                 let row = GtkBox::new(Orientation::Horizontal, 5);
                 row.add_css_class("filter-row");
                 row.add_css_class(if spec.enabled {
@@ -1409,6 +1428,7 @@ pub(crate) fn build_price_body(
                 } else {
                     "filter-row-off"
                 });
+                row.set_visible(visible_indices.contains(&i));
 
                 let toggle_btn = Button::with_label(if spec.enabled { "✓" } else { "○" });
                 toggle_btn.add_css_class("filter-toggle");
@@ -1613,6 +1633,7 @@ pub(crate) fn build_price_body(
                 }
 
                 all_entries.borrow_mut().push(min_entry.downgrade());
+                filter_rows.borrow_mut().push((i, row.downgrade()));
                 filter_list.append(&row);
                 filter_entries.push((i, min_entry));
                 built_editable_entries = true;

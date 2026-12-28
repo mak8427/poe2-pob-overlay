@@ -744,15 +744,6 @@ impl OverlayUi {
     /// updates the persistent tab button `.active` classes and switches to the cached tab panel
     /// in O(1) when already built for the current item, building lazily only on first visit or
     /// after targeted invalidation (e.g. `PriceUpdate`).
-    pub(super) fn rerender_price_tab_only(&self) {
-        {
-            let mut st = self.state.borrow_mut();
-            Self::invalidate_tab_panel(&mut st, 4);
-        }
-        self.render_body_only();
-        self.reset_hide_timer();
-    }
-
     pub(super) fn render_body_only(&self) {
         let (tips_pre_hide, need_full) = {
             let Ok(st) = self.state.try_borrow() else {
