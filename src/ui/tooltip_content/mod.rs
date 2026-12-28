@@ -2433,6 +2433,21 @@ mod tests {
         let strip_dead = explain_sellability_strip(&dead_sell, 1.0, 10_000, 345.0);
         assert_clean_tooltip("sellability_strip_dead", &strip_dead);
 
+        // Rate-limited fallback tooltip
+        let rate_ltd = explain_price_pill(
+            &mk(PriceEstimate {
+                ok: true,
+                source: crate::price::SOURCE_OFFLINE_MODEL.into(),
+                divine_ex_rate: 345.0,
+                fair_ex: 55.0,
+                error: Some("GGG Trade rate-limited (retry in 12s)".into()),
+                ..Default::default()
+            }),
+            false,
+        );
+        assert_clean_tooltip("price_pill_rate_limited", &rate_ltd);
+        assert!(rate_ltd.title.contains("Rate-Limited"));
+
         // Red: no live match at all
         let miss = explain_price_pill(
             &mk(PriceEstimate {

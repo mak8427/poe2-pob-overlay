@@ -294,6 +294,16 @@ pub(crate) fn is_offline_estimate(p: &PriceEstimate) -> bool {
     p.ok && p.source == crate::price::SOURCE_OFFLINE_MODEL
 }
 
+/// True when the live GGG Trade2 query was rate-limited (HTTP 429 or local burst guard),
+/// even if an offline fallback estimate is attached.
+pub(crate) fn is_rate_limited_price(p: &PriceEstimate) -> bool {
+    !p.loading
+        && p.error.as_deref().is_some_and(|e| {
+            let low = e.to_ascii_lowercase();
+            low.contains("rate-limit") || low.contains("rate limit") || low.contains("429")
+        })
+}
+
 /// 4-tier price certainty & sellability scale shown as a crisp colored triangle inside the
 /// header Price Pill:
 /// - **Green (`High`)**: solid, liquid consensus (or stable league index).
@@ -367,6 +377,20 @@ pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyRepor
     } else {
         None
     };
+
+    if is_rate_limited_price(p) {
+        return PriceCertaintyReport {
+            level: PriceCertainty::Weak,
+            liquidity: MarketLiquidity::OfflineOnly,
+            iqr_ratio,
+            instant_share: None,
+            avg_similarity_pct: None,
+            median_age_hours: None,
+            afk_share: None,
+            needs_tilde: true,
+            badge_label: "Rate Limited",
+        };
+    }
 
     if !p.ok {
         return PriceCertaintyReport {
@@ -585,6 +609,8 @@ pub(crate) fn format_price_pill_text(p: &PriceEstimate, is_sell: bool) -> String
         } else {
             "Pricing…".to_string()
         }
+    } else if is_rate_limited_price(p) {
+        "Rate Ltd".to_string()
     } else if p.ok {
         let fair = format_price_ex(p.fair_ex, p.divine_ex_rate);
         let cert = classify_price_certainty(p);
@@ -621,6 +647,9 @@ pub(crate) fn is_sell_callout_threshold(
     } else {
         30.0
     };
+    if is_rate_limited_price(p) {
+        return false;
+    }
     if p.sellability
         .as_ref()
         .is_some_and(|s| s.below_trade_friction)
@@ -2108,6 +2137,30 @@ mod tests {
         let c_loose = classify_price_certainty(&loose_market);
         assert_eq!(c_loose.level, PriceCertainty::Moderate);
         assert_eq!(c_loose.badge_label, "Loose Comps");
+
+        // Rate-limited offline fallback must show "Rate Ltd" (never a misleading ~55 Ex guess)
+        let rate_limited_off = PriceEstimate {
+            ok: true,
+            source: crate::price::SOURCE_OFFLINE_MODEL.to_string(),
+            divine_ex_rate: 345.0,
+            quick_sell_ex: 35.0,
+            fair_ex: 55.0,
+            patient_ex: 80.0,
+            error: Some("GGG Trade rate-limited (retry in 12s) · Showing offline estimate".into()),
+            ..Default::default()
+        };
+        assert!(is_rate_limited_price(&rate_limited_off));
+        assert_eq!(format_price_pill_text(&rate_limited_off, false), "Rate Ltd");
+        assert_eq!(
+            classify_price_certainty(&rate_limited_off).level,
+            PriceCertainty::Weak
+        );
+        assert!(!is_sell_callout_threshold(
+            false,
+            Some("bad"),
+            &rate_limited_off,
+            10.0
+        ));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::types::{
 };
 use crate::ui::format::{
     MarketLiquidity, PriceCertainty, classify_price_certainty, format_age_hours, format_price_ex,
-    format_price_range, format_wait_hours,
+    format_price_range, format_wait_hours, is_rate_limited_price,
 };
 
 pub(crate) fn explain_waystone_kpi(kpi_label: &str, ws: &WaystoneReport) -> RichTooltip {
@@ -752,6 +752,32 @@ pub(crate) fn explain_price_pill(res: &ComparisonResult, is_sell: bool) -> RichT
         .badge("Loading")
         .note("⏳ Click to pin the HUD and adjust live filters on the Price tab.")
         .keywords(&["fair_value", "price_fixer"]);
+    }
+
+    if is_rate_limited_price(p) {
+        let err = p
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("GGG Trade is temporarily rate-limiting searches.");
+        let mut tip = RichTooltip::new(
+            "GGG Trade Rate-Limited",
+            "pricing",
+            "Live Trade2 pricing paused briefly to respect GGG's burst limit. Wait a few seconds and click **Retry** (or **Trade**).",
+        )
+        .badge("Rate Limited")
+        .section("Status", format!("⏳ {err}"))
+        .keywords(&["fair_value", "offline_estimate"]);
+        if p.ok && p.fair_ex.is_finite() && p.fair_ex > 0.0 {
+            tip = tip.section(
+                "Rough Local Prior (Unverified)",
+                format!(
+                    "⚠ Local offline model guesses **~{fair}** without live comps (can run high on campaign/leveling gear; verify live once cooldown ends)."
+                ),
+            );
+        }
+        return tip.note("⏳ Avoid rapid Ctrl+C spam for a few seconds, then click **Retry** on the Price tab.");
     }
 
     if !p.ok {

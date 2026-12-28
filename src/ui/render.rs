@@ -16,8 +16,8 @@ use crate::ui::craft_tab::{build_craft_body, compute_expanded_scroll_max_height}
 use crate::ui::format::{
     DEEP_TAB_MAX_H, PriceCertainty, canonical_decision, classify_price_certainty, clear_box,
     decision_of, diff_eval_vs_baseline, fmt_pct, format_price_pill_text, is_offline_estimate,
-    is_sell_callout_threshold, item_display_name, item_title_lines, pct_delta, sell_decision_of,
-    slot_family, slots_compatible, visual_decision,
+    is_rate_limited_price, is_sell_callout_threshold, item_display_name, item_title_lines,
+    pct_delta, sell_decision_of, slot_family, slots_compatible, visual_decision,
 };
 use crate::ui::scaling::{scale_px, scaled_scroll_max_height};
 use crate::ui::tabs::{
@@ -1143,7 +1143,13 @@ impl OverlayUi {
             return;
         }
 
-        if p.ok {
+        if is_rate_limited_price(p) {
+            st.price_pill_btn.add_css_class("price-miss");
+            set_icon(&st.price_pill_icon, ICON_PRICE);
+            set_icon(&st.price_pill_warn, ICON_CERT_ORANGE);
+            st.price_pill_warn.set_visible(true);
+            st.price_pill_lbl.set_text(&pill_txt);
+        } else if p.ok {
             let cert = classify_price_certainty(p);
             set_icon(&st.price_pill_warn, cert_icon(cert.level));
             st.price_pill_warn.set_visible(true);

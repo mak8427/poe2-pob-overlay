@@ -3155,8 +3155,8 @@ pub fn estimate_market_price(
             && !target.is_unique
             && target.plus_skills < 3.0
             && target.move_speed < 30.0
-            && raw_price_iqr <= 0.15
-            && raw_price_q50_ln <= 2.5_f64.ln();
+            && raw_price_iqr <= 0.75
+            && raw_price_q50_ln <= 5.0_f64.ln();
         let floor_prior_ok =
             (h_prior_target <= 25.0_f64.ln() && h_target <= 25.0_f64.ln()) || low_ilvl_ood_floor;
         let target_uncraftable = target.is_uncraftable();
@@ -3292,8 +3292,8 @@ pub fn estimate_market_price(
             && !target.is_unique
             && target.plus_skills < 3.0
             && target.move_speed < 30.0
-            && raw_price_iqr <= 0.15
-            && raw_price_q50_ln <= 2.5_f64.ln();
+            && raw_price_iqr <= 0.75
+            && raw_price_q50_ln <= 5.0_f64.ln();
         let floor_prior_ok =
             (h_prior_target <= 25.0_f64.ln() && h_target <= 25.0_f64.ln()) || low_ilvl_ood_floor;
         let target_uncraftable = target.is_uncraftable();
@@ -3338,12 +3338,16 @@ pub fn estimate_market_price(
         }
         let comp_weight_share = (w_comp_or_better / sum_w_safe).clamp(0.0, 1.0);
         let inst_comp_weight_share = (w_inst_comp / sum_w_safe).clamp(0.0, 1.0);
-        let is_commodity_floor = n_surv >= 5
+        let is_commodity_floor = (n_surv >= 5
             && raw_price_iqr <= 0.35
             && raw_price_q50_ln <= 2.5_f64.ln()
             && raw_price_q50_ln <= h_prior_target + 0.25
             && ((n_ml_at_floor >= 3 || n_ml_inst_at_floor >= 2)
-                || (floor_prior_ok && (n_comp_at_floor >= 3 || n_inst_comp_at_floor >= 2)));
+                || (floor_prior_ok && (n_comp_at_floor >= 3 || n_inst_comp_at_floor >= 2))))
+            || (low_ilvl_ood_floor
+                && n_surv >= 2
+                && raw_price_q50_ln <= h_prior_target + 0.25
+                && (n_comp_at_floor >= 2 || n_inst_comp_at_floor >= 1 || n_surv >= 3));
         let q_gate = if is_commodity_floor
             || (n_comp_or_better >= 4 && comp_weight_share >= 0.50)
             || (n_inst_comp >= 2 && inst_comp_weight_share >= 0.50)
@@ -3368,6 +3372,10 @@ pub fn estimate_market_price(
             }
         } else if n_surv < 2 || n_eff <= 0.5 {
             0.0
+        } else if low_ilvl_ood_floor && is_commodity_floor {
+            // Live campaign comps at <= 5 Ex decisively override an OOD endgame offline prior
+            // even when only 2–4 leveling listings exist in that character-level bracket.
+            (n_eff / (n_eff + 0.35)).clamp(0.75, 0.96)
         } else {
             let se_live = comp_sig / n_eff.max(1.0).sqrt();
             let z_shift = (q50_live_ln - h_prior_target).abs()

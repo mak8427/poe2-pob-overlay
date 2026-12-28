@@ -1906,13 +1906,38 @@ pub fn build_default_filters(
         return Vec::new();
     }
 
-    const MAX_AUTO_ENABLED: usize = 4;
+    let cat = features.category.as_str();
+    let is_jewel = cat.starts_with("jewel");
+    let effective_req_lvl = if is_jewel {
+        0
+    } else if features.req_lvl > 0 {
+        features.req_lvl
+    } else if features.ilvl >= 1
+        && features.ilvl <= 58
+        && is_live_comp_equipment_category(cat)
+    {
+        features.ilvl
+    } else {
+        0
+    };
+    let is_leveling = (1..=62).contains(&effective_req_lvl);
+
+    // Campaign / leveling Trade2 supply is 50–100x smaller than endgame: use up to 3 core stats
+    // at a practical <=75% roll floor alongside `req.lvl_max` so Step 0 hits comps on 1 POST
+    // instead of returning 0 matches and burning rate-limit tokens. Endgame gear stays tight
+    // (4 stats at 85% in strict AND).
+    let max_auto_enabled: usize = if is_leveling { 3 } else { 4 };
     const MAX_TOTAL_FILTERS: usize = 16;
 
-    let ratio = if opts.min_roll_ratio.is_finite() {
+    let base_ratio = if opts.min_roll_ratio.is_finite() {
         opts.min_roll_ratio.clamp(0.30, 1.0)
     } else {
         0.85
+    };
+    let ratio = if is_leveling {
+        base_ratio.min(0.75)
+    } else {
+        base_ratio
     };
     let mut filters: Vec<PriceFilterSpec> = Vec::with_capacity(8);
     let mut anchor_count = 0usize;
@@ -1936,7 +1961,6 @@ pub fn build_default_filters(
         }
     }
 
-    let cat = features.category.as_str();
     let is_boots = cat == "armour.boots";
     let is_gloves = cat == "armour.gloves";
     let is_chest = cat == "armour.chest";
@@ -2286,7 +2310,7 @@ pub fn build_default_filters(
     let mut covered_chaos_res = false;
     let mut covered_attrs = false;
 
-    if enabled_count < MAX_AUTO_ENABLED
+    if enabled_count < max_auto_enabled
         && features.life >= 30.0
         && let Some(ref id) = stats_idx.pseudo_life
         && push_filter(
@@ -2305,7 +2329,7 @@ pub fn build_default_filters(
         enabled_count += 1;
     }
 
-    if enabled_count < MAX_AUTO_ENABLED
+    if enabled_count < max_auto_enabled
         && features.total_ele_res >= 25.0
         && let Some(ref id) = stats_idx.pseudo_ele_res
         && push_filter(
@@ -2324,7 +2348,7 @@ pub fn build_default_filters(
         enabled_count += 1;
     }
 
-    if enabled_count < MAX_AUTO_ENABLED
+    if enabled_count < max_auto_enabled
         && features.chaos_res >= 12.0
         && let Some(ref id) = stats_idx.pseudo_chaos_res
         && push_filter(
@@ -2343,7 +2367,7 @@ pub fn build_default_filters(
         enabled_count += 1;
     }
 
-    if enabled_count < MAX_AUTO_ENABLED
+    if enabled_count < max_auto_enabled
         && features.total_attrs >= 25.0
         && let Some(ref id) = stats_idx.pseudo_attrs
         && push_filter(
@@ -2362,8 +2386,8 @@ pub fn build_default_filters(
         enabled_count += 1;
     }
 
-    // Score remaining high-priority explicit mods to fill up to `MAX_AUTO_ENABLED` (2–3 total)
-    if enabled_count < MAX_AUTO_ENABLED {
+    // Score remaining high-priority explicit mods to fill up to `max_auto_enabled`
+    if enabled_count < max_auto_enabled {
         let has_weapon_dps_anchor = is_martial_weapon
             && (has_filter_id(&filters, "equip.pdps") || has_filter_id(&filters, "equip.edps"));
         let mut scored_mods: Vec<(i32, &str, &str, f64)> = Vec::with_capacity(explicit_mods.len());
@@ -2420,7 +2444,7 @@ pub fn build_default_filters(
 
         scored_mods.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (_score, stat_id, label, val) in scored_mods {
-            if enabled_count >= MAX_AUTO_ENABLED {
+            if enabled_count >= max_auto_enabled {
                 break;
             }
             if has_filter_id(&filters, stat_id) {
@@ -2444,24 +2468,10 @@ pub fn build_default_filters(
     }
 
     // Equipability Character-Level Cap for leveling gear (`req_filters.filters.lvl.max`):
-    // prevents Lv 65–82 endgame dump-tab gear from polluting campaign/midgame item searches!
-    // Placed right after enabled item stats so it is active on Step 0 without displacing the
-    // top 2 mods in the collapsed preview and without consuming a stat filter slot.
-    let is_jewel = cat.starts_with("jewel");
-    let effective_req_lvl = if is_jewel {
-        0
-    } else if features.req_lvl > 0 {
-        features.req_lvl
-    } else if features.ilvl >= 1
-        && features.ilvl <= 58
-        && is_live_comp_equipment_category(cat)
-    {
-        features.ilvl
-    } else {
-        0
-    };
-    if (1..=62).contains(&effective_req_lvl) && !has_filter_id(&filters, "req.lvl_max") {
-        let cap = (effective_req_lvl + 4).min(64) as f64;
+    // uses a practical +8 level bracket (capped at Lv 64) so Lv 65–82 endgame dump-tab gear
+    // never pollutes campaign pricing while still matching enough leveling comps on Step 0.
+    if is_leveling && !has_filter_id(&filters, "req.lvl_max") {
+        let cap = (effective_req_lvl + 8).min(64) as f64;
         push_filter(
             &mut filters,
             PriceFilterSpec {
@@ -2992,8 +3002,8 @@ pub fn build_trade_query(
     // truthfulness); Step 1 softens roll minimums by 0.85x, Step 2 softens by 0.80x and allows
     // dropping 1 flex mod, and Step 3+ uses pre-relaxed `build_step2_filters` minimums directly.
     let relax_mult = match relax_step {
-        1 => 0.85,
-        2 => 0.80,
+        1 => 0.82,
+        2 => 0.78,
         _ => 1.0,
     };
     let use_count_for_flex = relax_step == 2 && opts.custom_filters.is_none();
@@ -3018,7 +3028,7 @@ pub fn build_trade_query(
         if spec.id == "req.lvl_max" {
             if let Some(max_v) = spec.min_value {
                 let adj = match relax_step {
-                    1 if max_v < 64.0 => (max_v + 6.0).min(64.0),
+                    1 if max_v < 64.0 => (max_v + 8.0).min(64.0),
                     2 if max_v < 65.0 => (max_v + 10.0).min(65.0),
                     _ => max_v,
                 }
@@ -4199,151 +4209,103 @@ pub(crate) fn fetch_live_comps_with_prefilters(
         lim.has_burst_headroom_at("search", min_spare, Instant::now())
     };
 
-    // Step 0b Bidirectional Auto-Tighten: when Step 0 (Strict AND) is still flooded (>= 250 matches)
-    // and unchecked strong stats/defenses/iLvl81+ exist, tighten by enabling up to 2 extra filters
-    // (accepting only if the tightened query keeps >= 5 real comps and burst headroom allows).
-    let can_tighten = opts.custom_filters.is_none()
-        && total_matches >= 250
+    // Hard per-item search budget: Step 0 + AT MOST ONE adaptive follow-up POST, and ONLY when
+    // burst rate-limit headroom has >= 2 spare tokens so rapid item checks never trip GGG 429s!
+    if opts.custom_filters.is_none()
         && !is_unique_rarity(&hdr.rarity)
-        && has_search_headroom(2);
-
-    if can_tighten && let Some(tight_filters) = build_tightened_filters(&base_filters, target_features)
+        && has_search_headroom(2)
     {
-        let prev_total = total_matches;
-        let payload_tight = build_trade_query(hdr, target_features, &tight_filters, opts, 0);
-        if let Ok(payload_tight_str) = serde_json::to_string(&payload_tight)
-            && let Ok(resp_t) = trade_http_request(
-                ctx.limiter,
-                "search",
-                "POST",
-                &search_url,
-                Some(&payload_tight_str),
-            )
-            && resp_t.status == 200
-            && let Ok((qid_t, ids_t, total_t)) = parse_trade_search_body(&resp_t.body)
-            && ids_t.len() >= 5
-            && total_t < prev_total
-            && !qid_t.is_empty()
+        if total_matches >= 400
+            && let Some(tight_filters) = build_tightened_filters(&base_filters, target_features)
         {
-            query_id = qid_t;
-            total_matches = total_t;
-            relaxation_note = Some(format!(
-                "Auto-tightened filters ({prev_total} to {total_t} matches)"
-            ));
-            active_filters = tight_filters;
-            ids = ids_t;
-        }
-    }
-
-    // Step 1 Iterative Relaxation (< 5 matches): keep ALL enabled mods in strict `AND`,
-    // soften roll minimums by 0.85x, and drop `same_base`.
-    let can_relax_step1 = opts.custom_filters.is_none()
-        && ids.len() < 5
-        && !is_unique_rarity(&hdr.rarity)
-        && (opts.same_base || base_filters.iter().any(|f| f.enabled))
-        && (ids.is_empty() || has_search_headroom(1));
-
-    if can_relax_step1 {
-        let initial_count = ids.len();
-        let payload_1 = build_trade_query(hdr, target_features, &base_filters, opts, 1);
-        if let Ok(payload_1_str) = serde_json::to_string(&payload_1)
-            && let Ok(resp_1) = trade_http_request(
-                ctx.limiter,
-                "search",
-                "POST",
-                &search_url,
-                Some(&payload_1_str),
-            )
-            && resp_1.status == 200
-            && let Ok((qid_1, ids_1, total_1)) = parse_trade_search_body(&resp_1.body)
-            && ids_1.len() > initial_count
-            && (!qid_1.is_empty() || query_id.is_empty())
+            // Bidirectional Auto-Tighten (1 POST max): narrow flooded >= 400-match searches
+            let prev_total = total_matches;
+            let payload_tight = build_trade_query(hdr, target_features, &tight_filters, opts, 0);
+            if let Ok(payload_tight_str) = serde_json::to_string(&payload_tight)
+                && let Ok(resp_t) = trade_http_request(
+                    ctx.limiter,
+                    "search",
+                    "POST",
+                    &search_url,
+                    Some(&payload_tight_str),
+                )
+                && resp_t.status == 200
+                && let Ok((qid_t, ids_t, total_t)) = parse_trade_search_body(&resp_t.body)
+                && ids_t.len() >= 5
+                && total_t < prev_total
+                && !qid_t.is_empty()
+            {
+                query_id = qid_t;
+                total_matches = total_t;
+                relaxation_note = Some(format!(
+                    "Auto-tightened filters ({prev_total} to {total_t} matches)"
+                ));
+                active_filters = tight_filters;
+                ids = ids_t;
+            }
+        } else if ids.len() < 5
+            && (opts.same_base || base_filters.iter().any(|f| f.enabled))
         {
-            query_id = qid_1;
-            total_matches = total_1;
-            relaxation_note = Some(format!(
-                "Auto-relaxed roll floors ({initial_count} to {} matches)",
-                ids_1.len()
-            ));
-            active_filters = relaxed_filter_specs_with_mult(&base_filters, 0.85);
-            ids = ids_1;
-        }
-    }
+            // Smart Single-Hop Relaxation (1 POST max):
+            // - 1..=4 matches -> Step 1 (keep ALL mods in strict AND, soften rolls 0.82x)
+            // - 0 matches & >=2 flex mods -> jump directly to Step 2 (anchors AND + COUNT(n-1) at 0.78x)
+            // - 0 matches & <=1 flex mod -> jump directly to Step 3 (core anchors / category + iLvl)
+            let initial_count = ids.len();
+            let enabled_stat_flex_count = base_filters
+                .iter()
+                .filter(|f| f.enabled && !f.is_anchor && is_stat_filter_id(&f.id))
+                .count();
 
-    // Step 2 Iterative Relaxation (still < 5 matches & >= 2 flex stat mods):
-    // keep anchors in strict `AND` and allow `COUNT(min: n - 1)` on flex mods at 0.80x rolls.
-    let enabled_stat_flex_count = base_filters
-        .iter()
-        .filter(|f| f.enabled && !f.is_anchor && is_stat_filter_id(&f.id))
-        .count();
-    let can_relax_step2 = opts.custom_filters.is_none()
-        && ids.len() < 5
-        && enabled_stat_flex_count >= 2
-        && !is_unique_rarity(&hdr.rarity)
-        && (ids.len() < 3 || has_search_headroom(2));
+            let (step_filters, step_code, note_prefix) = if initial_count >= 1 {
+                (
+                    relaxed_filter_specs_with_mult(&base_filters, 0.82),
+                    1u8,
+                    "Auto-relaxed roll floors".to_string(),
+                )
+            } else if enabled_stat_flex_count >= 2 {
+                (
+                    relaxed_filter_specs_with_mult(&base_filters, 0.78),
+                    2u8,
+                    format!(
+                        "Auto-relaxed to match {}/{} flex mods",
+                        enabled_stat_flex_count - 1,
+                        enabled_stat_flex_count
+                    ),
+                )
+            } else {
+                let (s3_filters, s3_label) = build_step2_filters(&base_filters, target_features);
+                (s3_filters, 3u8, s3_label)
+            };
 
-    if can_relax_step2 {
-        let prev_count = ids.len();
-        let payload_2 = build_trade_query(hdr, target_features, &base_filters, opts, 2);
-        if let Ok(payload_2_str) = serde_json::to_string(&payload_2)
-            && let Ok(resp_2) = trade_http_request(
-                ctx.limiter,
-                "search",
-                "POST",
-                &search_url,
-                Some(&payload_2_str),
-            )
-            && resp_2.status == 200
-            && let Ok((qid_2, ids_2, total_2)) = parse_trade_search_body(&resp_2.body)
-            && ids_2.len() > prev_count
-            && (!qid_2.is_empty() || query_id.is_empty())
-        {
-            query_id = qid_2;
-            total_matches = total_2;
-            relaxation_note = Some(format!(
-                "Auto-relaxed to match {}/{} flex mods ({prev_count} to {} matches)",
-                enabled_stat_flex_count - 1,
-                enabled_stat_flex_count,
-                ids_2.len()
-            ));
-            active_filters = relaxed_filter_specs_with_mult(&base_filters, 0.80);
-            ids = ids_2;
-        }
-    }
-
-    // Step 3 Last-Resort Fallback when STILL < 3 matches:
-    // drop flex mods down to core anchors at 0.70x (or category + `type.ilvl` fallback).
-    let can_relax_step3 = opts.custom_filters.is_none()
-        && ids.len() < 3
-        && !is_unique_rarity(&hdr.rarity)
-        && !target_features.category.is_empty()
-        && (ids.is_empty() || has_search_headroom(2));
-
-    if can_relax_step3 {
-        let prev_count = ids.len();
-        let (step3_filters, step3_label) = build_step2_filters(&base_filters, target_features);
-        let payload_3 = build_trade_query(hdr, target_features, &step3_filters, opts, 3);
-        if let Ok(payload_3_str) = serde_json::to_string(&payload_3)
-            && let Ok(resp_3) = trade_http_request(
-                ctx.limiter,
-                "search",
-                "POST",
-                &search_url,
-                Some(&payload_3_str),
-            )
-            && resp_3.status == 200
-            && let Ok((qid_3, ids_3, total_3)) = parse_trade_search_body(&resp_3.body)
-            && ids_3.len() > prev_count
-            && (!qid_3.is_empty() || query_id.is_empty())
-        {
-            query_id = qid_3;
-            total_matches = total_3;
-            relaxation_note = Some(format!(
-                "{step3_label} ({prev_count} to {} matches)",
-                ids_3.len()
-            ));
-            active_filters = step3_filters;
-            ids = ids_3;
+            let query_filters = if step_code == 3 {
+                &step_filters
+            } else {
+                &base_filters
+            };
+            let payload_rel =
+                build_trade_query(hdr, target_features, query_filters, opts, step_code);
+            if let Ok(payload_rel_str) = serde_json::to_string(&payload_rel)
+                && let Ok(resp_rel) = trade_http_request(
+                    ctx.limiter,
+                    "search",
+                    "POST",
+                    &search_url,
+                    Some(&payload_rel_str),
+                )
+                && resp_rel.status == 200
+                && let Ok((qid_r, ids_r, total_r)) = parse_trade_search_body(&resp_rel.body)
+                && ids_r.len() > initial_count
+                && (!qid_r.is_empty() || query_id.is_empty())
+            {
+                query_id = qid_r;
+                total_matches = total_r;
+                relaxation_note = Some(format!(
+                    "{note_prefix} ({initial_count} to {} matches)",
+                    ids_r.len()
+                ));
+                active_filters = step_filters;
+                ids = ids_r;
+            }
         }
     }
 
@@ -5641,7 +5603,7 @@ Item Level: 32
         assert!(
             q0["query"]["filters"]["req_filters"]["filters"]["lvl"]["max"]
                 .as_i64()
-                .is_some_and(|v| v <= 36),
+                .is_some_and(|v| v <= 40),
             "leveling shield must cap req_filters.filters.lvl.max: {q0}"
         );
         assert_eq!(
@@ -5650,6 +5612,7 @@ Item Level: 32
         );
 
         // Enabling equip.ar + equip.block + type.ilvl emits them into exact Trade2 filter blocks
+        // (Dusk Duty is iLv 32 leveling gear -> uses <= 0.75 leveling roll floor: 153*0.75=114, 26*0.75=19)
         let mut custom = filters.clone();
         for f in &mut custom {
             if matches!(f.id.as_str(), "equip.ar" | "equip.block" | "type.ilvl") {
@@ -5668,11 +5631,11 @@ Item Level: 32
         );
         assert_eq!(
             q_custom["query"]["filters"]["equipment_filters"]["filters"]["ar"]["min"],
-            json!(130.0)
+            json!(114.0)
         );
         assert_eq!(
             q_custom["query"]["filters"]["equipment_filters"]["filters"]["block"]["min"],
-            json!(22.0)
+            json!(19.0)
         );
         assert_eq!(
             q_custom["query"]["filters"]["type_filters"]["filters"]["ilvl"]["min"],
@@ -5779,21 +5742,21 @@ Item Level: 30
             .find(|f| f.id == "req.lvl_max")
             .expect("lv28 boots must have req.lvl_max");
         assert!(lv_req.enabled);
-        assert_eq!(lv_req.min_value, Some(32.0));
+        assert_eq!(lv_req.min_value, Some(36.0));
         let lv_q0 = build_trade_query(&lv_hdr, &lv_feat, &lv_filters, &opts, 0);
         assert_eq!(
             lv_q0["query"]["filters"]["req_filters"]["filters"]["lvl"]["max"],
-            json!(32)
+            json!(36)
         );
         let lv_q1 = build_trade_query(&lv_hdr, &lv_feat, &lv_filters, &opts, 1);
         assert_eq!(
             lv_q1["query"]["filters"]["req_filters"]["filters"]["lvl"]["max"],
-            json!(38)
+            json!(44)
         );
         let lv_q2 = build_trade_query(&lv_hdr, &lv_feat, &lv_filters, &opts, 2);
         assert_eq!(
             lv_q2["query"]["filters"]["req_filters"]["filters"]["lvl"]["max"],
-            json!(42)
+            json!(46)
         );
         // Endgame item (Requires Level 68) keeps req.lvl_max selectable (disabled) so endgame
         // mapping searches aren't artificially restricted.
