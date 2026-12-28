@@ -549,7 +549,7 @@ pub(crate) fn build_doctor_drawer(
         .section(
             "Details",
             format!(
-                "◈ Rate: **1 Div ≈ {:.0} Ex** ([[divine_exalt_rate|Alva rate]])\n🛡 Checks run: **{}** T15 survivability rules",
+                "◈ Rate: **1 Div ≈ {:.0} Ex** ([[divine_exalt_rate|exchange rate]])\n🛡 Checks run: **{}** T15 survivability rules",
                 div_rate.round(),
                 rep.findings.len(),
             ),

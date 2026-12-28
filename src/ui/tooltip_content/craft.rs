@@ -140,7 +140,7 @@ pub(crate) fn explain_craft_move_goal(is_profit: bool) -> RichTooltip {
         RichTooltip::new(
             "For Profit Mode",
             "pricing",
-            "Ranks crafting orbs by expected resale profit after orb costs using [[offline_estimate|offline pricing]] and live Alva rates.",
+            "Ranks crafting orbs by expected resale profit after orb costs using [[offline_estimate|offline pricing]].",
         )
         .badge("Resale Value")
         .section(
@@ -320,9 +320,9 @@ pub(crate) fn explain_profit_craft_move(
         fmt_ex_plain(gain_ex.abs()),
         fmt_ex_plain(cost_clean),
         if owned {
-            " (owned in stash)"
+            " (in stash)"
         } else {
-            " (live Alva rate)"
+            ""
         },
         fmt_ex_plain(upside_ex),
         verification_label,
@@ -1180,7 +1180,7 @@ pub(crate) fn explain_reforge_ev(ev: &crate::types::ReforgeEvInfo) -> RichToolti
                 "Reforging 3× **{input}** into 1× **{output}** nets **+{profit:.1} Ex** (**{roi:+.0}%**) over selling inputs directly."
             ),
             "✓",
-            "✓ Guaranteed profit with no RNG. Reforge in sets of 3 before selling on Alva, and check buy-order volume on big stacks.",
+            "✓ Guaranteed profit with no RNG. Reforge in sets of 3 before selling, and check buy-order volume on big stacks.",
         )
     } else if profit > 0.0 {
         (
@@ -1189,7 +1189,7 @@ pub(crate) fn explain_reforge_ev(ev: &crate::types::ReforgeEvInfo) -> RichToolti
                 "Reforging 3× **{input}** into 1× **{output}** clears only **+{profit:.1} Ex**, below the **5% ROI** fee buffer."
             ),
             "⚠",
-            "⚠ Profit margin is too small after trade fees. Sell the 3 inputs directly on Alva instead.",
+            "⚠ Profit margin is too small after trade fees. Sell the 3 inputs directly instead.",
         )
     } else {
         (
@@ -1199,14 +1199,14 @@ pub(crate) fn explain_reforge_ev(ev: &crate::types::ReforgeEvInfo) -> RichToolti
                 profit.abs()
             ),
             "✕",
-            "✕ Skip reforging at current league prices. Selling 3 inputs on Alva pays more than 1 upgraded tier.",
+            "✕ Skip reforging at current prices. Selling 3 inputs directly pays more than 1 upgraded tier.",
         )
     };
 
     RichTooltip::new(title, "pricing", summary)
         .badge(format!("{profit:+.1} Ex ({roi:+.0}%)"))
         .section(
-            "3-to-1 Math (Alva Rates)",
+            "3-to-1 Math",
             format!(
                 "◈ Inputs: **3× {input}** = **{cost_3:.2} Ex**\n⚒ Output: **1× {output}** = **{out_ex:.2} Ex** ([[reforge_3to1|Reforging Bench]])\n{net_icon} Net per reforge: **{profit:+.2} Ex** (**{roi:+.1}% ROI**)"
             ),
@@ -1270,7 +1270,7 @@ pub(crate) fn explain_next_craft_move(
             "Guaranteed [[craft_goal_build|build upgrade]] using currency already in your [[craft_wallet|stash]].".to_string()
         } else if cost > 0.0 {
             format!(
-                "Guaranteed [[craft_goal_build|build upgrade]] costing **~{}** per try at live Alva rates.",
+                "Guaranteed [[craft_goal_build|build upgrade]] costing **~{}** per try.",
                 fmt_ex_plain(cost)
             )
         } else {
@@ -1316,7 +1316,7 @@ pub(crate) fn explain_next_craft_move(
     }
     if owned && cost > 0.0 {
         details.push(format!(
-            "◈ **In your stash** (worth **~{}** if sold on Alva instead).",
+            "◈ **In your stash** (worth **~{}** if sold instead).",
             fmt_ex_plain(cost)
         ));
     }
@@ -1377,14 +1377,14 @@ pub(crate) fn explain_wallet_mode(
         } else {
             (
                 "Trade Liquid",
-                "⚒ Mode: **Trade Liquid** (prices every orb, Omen, Essence, and Bone at live Alva league rates).",
+                "⚒ Mode: **Trade Liquid** (prices orbs, Omens, Essences, and Bones at current market prices).",
             )
         };
 
     let val_desc = if val_low.contains("sunk") || val_low.contains("free") {
         "◈ Valuation: **Owned = Free** (treats stash orbs as 0 Ex outlay to show all no-trade steps)."
     } else {
-        "◈ Valuation: **Opportunity Cost** (prices stash orbs at Alva resale value so you do not waste 2-Div Omens on 40-Ex bases)."
+        "◈ Valuation: **Opportunity Cost** (prices stash orbs at resale value so you don't waste 2-Div Omens on 40-Ex bases)."
     };
 
     let clean_budget = budget_ex.filter(|b| b.is_finite() && *b >= 0.0);

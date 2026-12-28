@@ -1115,7 +1115,7 @@ pub(crate) fn explain_tablet_relic_report(
         };
         tip = tip.section(
             "League Market Quote",
-            format!("◈ Est. **{}** from cached league economy rates.", format_price_ex(ex, rate)),
+            format!("◈ Est. **{}**.", format_price_ex(ex, rate)),
         );
     }
 

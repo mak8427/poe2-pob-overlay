@@ -1549,7 +1549,7 @@ pub(crate) fn explain_anoint_option(a: &crate::types::AnointOption) -> RichToolt
     let cost_str = if cost > 0.0 {
         format!("~{}", fmt_ex_plain(cost))
     } else {
-        "Check Alva rates".to_string()
+        "Check market price".to_string()
     };
 
     let badge = if a.already_allocated {

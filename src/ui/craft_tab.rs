@@ -2082,11 +2082,7 @@ fn build_compact_diag_strip(
         } else if w.is_ambiguous {
             "WHITTLING · ALT+CTRL+C".to_string()
         } else if let Some(ilv) = w.target_ilvl {
-            if w.is_tie {
-                format!("WHITTLING · iLv {ilv} · TIE")
-            } else {
-                format!("WHITTLING · iLv {ilv}")
-            }
+            format!("WHITTLING · iLv {ilv}")
         } else {
             "WHITTLING".to_string()
         };
@@ -2095,8 +2091,16 @@ fn build_compact_diag_strip(
         w_hdr.add_css_class("craft-diag-hdr");
         left.append(&w_hdr);
 
-        let w_val_txt = if !w.target_lines.is_empty() {
-            w.target_lines.join(" | ")
+        let w_val_txt = if w.is_tie && w.target_lines.len() > 1 {
+            let n = w.target_lines.len();
+            if n == 2 {
+                "2 tied mods (50/50)".to_string()
+            } else {
+                let pct = (100.0 / n as f64).round() as usize;
+                format!("{n} tied mods ({pct}%)")
+            }
+        } else if let Some(single) = w.target_lines.first() {
+            single.clone()
         } else {
             w.summary.clone()
         };
@@ -5857,7 +5861,7 @@ fn build_virtual_bench_subtab(
         )
         .section(
             "Live Tracking",
-            "◈ Tracks simulated currency spent using live Alva rates\n✓ Every click supports **50-step Undo** and Reset on the [[virtual_craft_bench|Virtual Bench]]",
+            "◈ Tracks simulated currency spent\n✓ Every click supports **50-step Undo** and Reset on the [[virtual_craft_bench|Virtual Bench]]",
         )
         .keywords(&["virtual_craft_bench"]),
         tips,
