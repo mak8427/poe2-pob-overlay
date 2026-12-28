@@ -10,6 +10,7 @@ use crate::{
     reload_config_and_notify_ui, resolve_active_league, resolve_league_with_hint,
     spawn_background_guide_fetch,
 };
+use poe2_core::text::{contains_ascii_ci, round1, round2, starts_with_ascii_ci};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -22,34 +23,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-#[inline]
-fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
-    s.get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-}
-
-#[inline]
-fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
-    let nb = needle_lower.as_bytes();
-    let hb = haystack.as_bytes();
-    if nb.is_empty() {
-        return true;
-    }
-    if nb.len() > hb.len() {
-        return false;
-    }
-    let first = nb[0];
-    let limit = hb.len() - nb.len();
-    let mut i = 0;
-    while i <= limit {
-        if hb[i].to_ascii_lowercase() == first && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
 
 #[inline]
 fn contains_ascii_ci_any(haystack: &str, needle: &str) -> bool {
@@ -1262,22 +1235,6 @@ fn write_http_response_to<W: Write>(
     let _ = stream.flush();
 }
 
-fn round1(v: f64) -> f64 {
-    if v.is_finite() {
-        (v * 10.0).round() / 10.0
-    } else {
-        0.0
-    }
-}
-
-fn round2(v: f64) -> f64 {
-    if v.is_finite() {
-        (v * 100.0).round() / 100.0
-    } else {
-        0.0
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BatchBuildSnap {
     loaded_path: Option<PathBuf>,
@@ -1295,8 +1252,8 @@ fn capture_batch_build_snap(eng: &PobEngine) -> BatchBuildSnap {
         .map(|g| g.active_stage_index)
         .or(eng.active_profile().guide_stage);
     BatchBuildSnap {
-        loaded_path: eng.loaded_path.clone(),
-        loaded_mtime: eng.loaded_mtime,
+        loaded_path: eng.loaded_path().map(Path::to_path_buf),
+        loaded_mtime: eng.loaded_mtime(),
         preset_name: eng.active_profile().preset,
         weight_bits: (
             weights.dps.max(0.1).to_bits(),
@@ -3519,7 +3476,6 @@ fn percent_encode_bookmarklet(js: &str) -> String {
             out.push(b);
         }
     }
-    // SAFETY: Every byte pushed is pure 7-bit ASCII.
     String::from_utf8(out).unwrap_or_default()
 }
 

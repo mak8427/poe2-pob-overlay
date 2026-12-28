@@ -7,6 +7,7 @@
 //! another app or virtual desktop so the overlay disappears cleanly.
 
 use crate::runtime::{ChildProcessSlot, ShutdownSignal};
+use poe2_core::text::contains_ascii_ci;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::env;
@@ -24,30 +25,6 @@ impl Drop for SwayChildGuard<'_> {
     fn drop(&mut self) {
         self.0.kill_and_reap();
     }
-}
-
-#[inline]
-fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
-    let hb = haystack.as_bytes();
-    let nb = needle.as_bytes();
-    if nb.is_empty() {
-        return true;
-    }
-    if hb.len() < nb.len() {
-        return false;
-    }
-    let first_lo = nb[0].to_ascii_lowercase();
-    let first_hi = nb[0].to_ascii_uppercase();
-    let limit = hb.len() - nb.len();
-    let mut i = 0;
-    while i <= limit {
-        let b = hb[i];
-        if (b == first_lo || b == first_hi) && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
-            return true;
-        }
-        i += 1;
-    }
-    false
 }
 
 #[inline]

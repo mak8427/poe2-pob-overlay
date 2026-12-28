@@ -1,13 +1,23 @@
+#[cfg(test)]
 use crate::price::SellDecision;
+#[cfg(test)]
+use crate::types::PriceSource;
 use crate::types::{
-    ComparisonResult, PriceConfidence, PriceEstimate, PriceSource, SkillDelta, SlotDecision,
-    SlotEvaluation, SlotVerdict, StatDeltas, UpgradeTierCode,
+    ComparisonResult, PriceConfidence, PriceEstimate, SkillDelta, SlotDecision, SlotEvaluation,
+    SlotVerdict, StatDeltas, UpgradeTierCode,
 };
 use crate::ui::tooltip::TooltipManager;
 use crate::ui::tooltip_content::{explain_section_header, explain_table_column};
 use gtk4::pango::EllipsizeMode;
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Label, Orientation, PolicyType, ScrolledWindow, SizeGroup, SizeGroupMode};
+pub(crate) use poe2_core::fmt::{
+    format_age_hours, format_price_alt, format_price_ex, format_price_range, format_wait_hours,
+    has_price_spread, is_offline_estimate, is_rate_limited_price,
+};
+pub(crate) use poe2_price::is_sell_callout_threshold;
+#[cfg(test)]
+pub(crate) use poe2_price::format_sell_threshold_hint;
 
 /// Body area of every deep tab scrolls inside this height so the HUD never
 /// reaches the skill bar / mana globe.
@@ -186,100 +196,6 @@ pub(crate) fn item_title_lines(res: &ComparisonResult) -> (String, Option<String
     (name, Some(base.to_string()))
 }
 
-/// Format an Exalt-denominated market value cleanly (e.g. `18 Ex`, `3.5 Ex`, `0.25 Ex`, `2.4 Div`, `120 Div`).
-/// Switches to Divines when `divine_ex_rate > 0` and `ex >= divine_ex_rate`.
-pub(crate) fn format_price_ex(ex: f64, divine_ex_rate: f64) -> String {
-    if !ex.is_finite() || ex <= 0.0 {
-        return "0 Ex".to_string();
-    }
-    if divine_ex_rate.is_finite() && divine_ex_rate > 0.0 && ex >= divine_ex_rate {
-        let divs = ex / divine_ex_rate;
-        return if divs >= 100.0 || (divs - divs.round()).abs() < 0.05 {
-            format!("{:.0} Div", divs.round())
-        } else {
-            format!("{divs:.1} Div")
-        };
-    }
-    if ex < 0.01 {
-        "<0.01 Ex".to_string()
-    } else if ex < 1.0 {
-        if (ex * 10.0 - (ex * 10.0).round()).abs() < 0.05 {
-            format!("{ex:.1} Ex")
-        } else {
-            format!("{ex:.2} Ex")
-        }
-    } else if ex < 10.0 {
-        if (ex - ex.round()).abs() < 0.05 {
-            format!("{:.0} Ex", ex.round())
-        } else {
-            format!("{ex:.1} Ex")
-        }
-    } else if ex >= 10_000.0 {
-        format!("{:.1}k Ex", ex / 1000.0)
-    } else {
-        format!("{:.0} Ex", ex.round())
-    }
-}
-
-/// Secondary currency conversion string paired with `format_price_ex`
-/// (e.g. `0.06 Div` when primary is Exalts, or `715 Ex` when primary is Divines).
-pub(crate) fn format_price_alt(ex: f64, divine_ex_rate: f64) -> String {
-    if !ex.is_finite() || ex <= 0.0 || !divine_ex_rate.is_finite() || divine_ex_rate <= 0.0 {
-        return String::new();
-    }
-    if ex >= divine_ex_rate {
-        if ex >= 10_000.0 {
-            format!("{:.1}k Ex", ex / 1000.0)
-        } else {
-            format!("{:.0} Ex", ex.round())
-        }
-    } else {
-        let divs = ex / divine_ex_rate;
-        if divs >= 0.01 {
-            format!("{divs:.2} Div")
-        } else {
-            "<0.01 Div".to_string()
-        }
-    }
-}
-
-/// Returns true when quick-sell (Q25) and patient (Q75) prices differ meaningfully enough
-/// to display a range alongside the fair value.
-pub(crate) fn has_price_spread(
-    quick_ex: f64,
-    fair_ex: f64,
-    patient_ex: f64,
-    divine_ex_rate: f64,
-) -> bool {
-    if !quick_ex.is_finite()
-        || !fair_ex.is_finite()
-        || !patient_ex.is_finite()
-        || quick_ex <= 0.0
-        || patient_ex <= quick_ex
-    {
-        return false;
-    }
-    let rel_spread = (patient_ex - quick_ex) / fair_ex.max(1.0);
-    rel_spread >= 0.15
-        && format_price_ex(quick_ex, divine_ex_rate) != format_price_ex(patient_ex, divine_ex_rate)
-}
-
-/// Format a compact Q25–Q75 price range (e.g. `12–28 Ex`, `1.8–3.2 Div`, or `240 Ex–1.2 Div`).
-pub(crate) fn format_price_range(quick_ex: f64, patient_ex: f64, divine_ex_rate: f64) -> String {
-    let lo = format_price_ex(quick_ex, divine_ex_rate);
-    let hi = format_price_ex(patient_ex, divine_ex_rate);
-    if lo == hi {
-        return lo;
-    }
-    if let (Some(lo_num), Some(_)) = (lo.strip_suffix(" Ex"), hi.strip_suffix(" Ex")) {
-        format!("{lo_num}–{hi}")
-    } else if let (Some(lo_num), Some(_)) = (lo.strip_suffix(" Div"), hi.strip_suffix(" Div")) {
-        format!("{lo_num}–{hi}")
-    } else {
-        format!("{lo}–{hi}")
-    }
-}
-
 /// UI-only visual verdict class (extends wire [`SlotDecision`] with antique-gold `Massive`
 /// styling for `U4` and locked future upgrades without polluting wire JSON).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -321,22 +237,6 @@ pub(crate) fn is_sell_callout(
     p: &PriceEstimate,
 ) -> bool {
     is_sell_callout_threshold(price_only, decision, p, 30.0)
-}
-
-/// True when this price estimate comes from the `<1 ms` embedded offline pricing model
-/// (either while live Trade2 comps are still loading or as an offline fallback).
-pub(crate) fn is_offline_estimate(p: &PriceEstimate) -> bool {
-    p.ok && p.source == PriceSource::OfflineModel
-}
-
-/// True when the live GGG Trade2 query was rate-limited (HTTP 429 or local burst guard),
-/// even if an offline fallback estimate is attached.
-pub(crate) fn is_rate_limited_price(p: &PriceEstimate) -> bool {
-    !p.loading
-        && p.error.as_deref().is_some_and(|e| {
-            let low = e.to_ascii_lowercase();
-            low.contains("rate-limit") || low.contains("rate limit") || low.contains("429")
-        })
 }
 
 /// 4-tier price certainty & sellability scale shown as a crisp colored triangle inside the
@@ -694,93 +594,6 @@ pub(crate) fn format_price_pill_text(p: &PriceEstimate, is_sell: bool) -> String
         }
     } else {
         "Price ?".to_string()
-    }
-}
-
-/// True when an equippable item is bad/unusable for the user's build yet valuable
-/// (`>= threshold_ex`), triggering the prominent `💰 SELL!` callout.
-///
-/// For offline-only model estimates (`source == "offline-model"`), requires the conservative
-/// Q25 lower bound (`quick_sell_ex`) to clear `threshold_ex` so noisy borderline guesses do not
-/// flash false `SELL!` alerts while genuinely high-value drops still warn the player.
-pub(crate) fn is_sell_callout_threshold(
-    price_only: bool,
-    decision: Option<SlotDecision>,
-    p: &PriceEstimate,
-    threshold_ex: f64,
-) -> bool {
-    let thresh = if threshold_ex.is_finite() && threshold_ex > 0.0 {
-        threshold_ex
-    } else {
-        30.0
-    };
-    if is_rate_limited_price(p) {
-        return false;
-    }
-    if p.comp_count > 0 && p.comp_count < 3 {
-        return false;
-    }
-    if p.sellability
-        .as_ref()
-        .is_some_and(|s| s.below_trade_friction)
-    {
-        return false;
-    }
-    let effective_ex = if is_offline_estimate(p) {
-        p.quick_sell_ex
-    } else if let Some(s) = p.sellability.as_ref().filter(|s| s.sell_prob_24h < 0.25) {
-        // Stalled asking pools must clear the SELL! threshold at their realistic clearing price.
-        s.clear_price_ex.min(p.fair_ex)
-    } else {
-        p.fair_ex
-    };
-    !price_only
-        && matches!(decision, Some(SlotDecision::Bad | SlotDecision::Unusable))
-        && p.ok
-        && !p.loading
-        && effective_ex.is_finite()
-        && effective_ex >= thresh
-}
-
-/// Concise UI hint explaining the active dynamic `SELL!` threshold
-/// (e.g. `"Gear ~12 Div · Balanced ≥115 Ex"` or `"Manual ≥50 Ex"`).
-pub(crate) fn format_sell_threshold_hint(sd: &SellDecision, divine_ex_rate: f64) -> String {
-    let thresh_str = format_price_ex(sd.threshold_ex, divine_ex_rate);
-    if sd.wealth_ex.is_finite() && sd.wealth_ex > 0.0 {
-        let gear_str = format_price_ex(sd.wealth_ex, divine_ex_rate);
-        format!("Gear ~{gear_str} · {} ≥{thresh_str}", sd.strictness_label)
-    } else {
-        format!("{} ≥{thresh_str}", sd.strictness_label)
-    }
-}
-
-pub(crate) fn format_age_hours(age_hours: f64) -> String {
-    if !age_hours.is_finite() || age_hours < 0.0 {
-        return String::new();
-    }
-    if age_hours < 1.0 {
-        let mins = (age_hours * 60.0).round().max(1.0) as u64;
-        format!("{mins}m")
-    } else if age_hours < 48.0 {
-        format!("{}h", age_hours.round().max(1.0) as u64)
-    } else {
-        format!("{}d", (age_hours / 24.0).round().max(1.0) as u64)
-    }
-}
-
-/// Human-friendly expected sell-wait duration (`<1h`, `~6h`, `~5d`, `30d+`).
-pub(crate) fn format_wait_hours(hours: f64) -> String {
-    if !hours.is_finite() || hours <= 0.0 {
-        return String::new();
-    }
-    if hours < 1.0 {
-        "<1h".to_string()
-    } else if hours < 48.0 {
-        format!("~{}h", hours.round().max(1.0) as u64)
-    } else if hours <= 720.0 {
-        format!("~{}d", (hours / 24.0).round().max(1.0) as u64)
-    } else {
-        "30d+".to_string()
     }
 }
 

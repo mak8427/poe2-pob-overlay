@@ -518,15 +518,68 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "poe2-core"
+version = "0.5.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "poe2-craft"
+version = "0.5.1"
+dependencies = [
+ "poe2-core",
+ "poe2-price",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "poe2-maps"
+version = "0.5.1"
+dependencies = [
+ "poe2-core",
+ "poe2-price",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "poe2-pob"
+version = "0.5.1"
+dependencies = [
+ "poe2-core",
+ "poe2-price",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "poe2-pob-overlay"
 version = "0.5.1"
 dependencies = [
  "anyhow",
  "gtk4",
  "gtk4-layer-shell",
+ "poe2-core",
+ "poe2-craft",
+ "poe2-maps",
+ "poe2-pob",
+ "poe2-price",
  "serde",
  "serde_json",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "poe2-price"
+version = "0.5.1"
+dependencies = [
+ "poe2-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

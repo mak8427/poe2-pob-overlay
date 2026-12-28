@@ -1606,7 +1606,7 @@ pub(crate) fn explain_craft_vs_buy(
             expected_craft_ex,
             market_buy_ex,
             savings_ex,
-            summary: _,
+            ..
         } => {
             let craft_str = format_price_ex(*expected_craft_ex, rate);
             let buy_str = format_price_ex(*market_buy_ex, rate);
@@ -1632,7 +1632,7 @@ pub(crate) fn explain_craft_vs_buy(
             expected_craft_ex,
             market_buy_ex,
             extra_cost_ex,
-            summary: _,
+            ..
         } => {
             let buy_str = format_price_ex(*market_buy_ex, rate);
             if !expected_craft_ex.is_finite() || *expected_craft_ex <= 0.0 {
@@ -1676,7 +1676,7 @@ pub(crate) fn explain_craft_vs_buy(
         crate::craft::CraftVsBuyVerdict::CloseCall {
             expected_craft_ex,
             market_buy_ex,
-            summary: _,
+            ..
         } => {
             let craft_str = format_price_ex(*expected_craft_ex, rate);
             let buy_str = format_price_ex(*market_buy_ex, rate);
@@ -1699,7 +1699,7 @@ pub(crate) fn explain_craft_vs_buy(
         }
         crate::craft::CraftVsBuyVerdict::UnpricedCheckTrade2 {
             expected_craft_ex,
-            reason: _,
+            ..
         } => {
             if expected_craft_ex.is_finite() && *expected_craft_ex > 0.0 {
                 let craft_str = format_price_ex(*expected_craft_ex, rate);

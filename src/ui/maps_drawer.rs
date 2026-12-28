@@ -1590,7 +1590,6 @@ pub(crate) fn build_maps_drawer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     #[test]
     fn maps_drawer_state_auto_seeds_toggles_clears_and_resets_to_build() {

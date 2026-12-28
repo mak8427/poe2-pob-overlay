@@ -1610,7 +1610,8 @@ pub(crate) fn spawn_profit_verify_worker(
                         }
                         let mut rep = job.profit_report;
                         let raw = job.candidate_raw;
-                        price_svc.verify_profit_report_iterative(
+                        crate::craft::verify_profit_report_iterative(
+                            &price_svc,
                             &mut rep,
                             &league,
                             job.max_probes.min(3),
@@ -1653,7 +1654,8 @@ pub(crate) fn spawn_profit_verify_worker(
                         }
                         let mut rep = job.profit_report;
                         let raw = job.candidate_raw;
-                        price_svc.verify_profit_report_iterative(
+                        crate::craft::verify_profit_report_iterative(
+                            &price_svc,
                             &mut rep,
                             &league,
                             job.max_probes.min(2),
@@ -2288,7 +2290,7 @@ pub(crate) fn spawn_ui_action_worker(
                         wealth.as_ref(),
                         Some(&price_cfg),
                     );
-                    let hint = crate::ui::format::format_sell_threshold_hint(&sd, div_rate);
+                    let hint = crate::price::format_sell_threshold_hint(&sd, div_rate);
                     rt.ui.send(UiEvent::SellPolicyUpdate {
                         threshold_ex: sd.threshold_ex,
                         hint,

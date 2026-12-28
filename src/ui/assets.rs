@@ -1143,7 +1143,7 @@ mod tests {
         assert_eq!(materialize_into(&dir).expect("first"), ASSETS.len());
         for (name, bytes) in ASSETS {
             assert_eq!(
-                &fs::read(dir.join(name)).expect("read")[..],
+                fs::read(dir.join(name)).expect("read").as_slice(),
                 *bytes,
                 "{name}"
             );

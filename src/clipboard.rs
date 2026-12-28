@@ -821,7 +821,7 @@ mod tests {
 
     #[test]
     fn save_locked_wallet_preserves_concurrent_ui_wallet_edits_on_disk() {
-        let _env_lock = crate::config::test_env_lock();
+        let _env_lock = crate::test_env_lock();
         let _cache = TempCacheEnvGuard::new("wallet_save");
         let league = "TestWalletRaceLeague";
 

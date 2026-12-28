@@ -1,23 +1,28 @@
-mod affix;
 mod cli;
 mod clipboard;
-mod config;
-mod craft;
 mod daemon;
 mod focus_watch;
 mod game_watch;
-mod guide;
-mod item_text;
-pub mod maps;
-pub(crate) mod platform;
-mod pob;
-mod price;
 pub(crate) mod runtime;
-mod sync;
 mod trade_http;
-mod types;
 mod ui;
 mod workers;
+
+#[allow(unused_imports)]
+use poe2_core::{affix, config, item_text, platform, types};
+use poe2_craft as craft;
+pub use poe2_maps as maps;
+use poe2_pob as pob;
+use poe2_pob::{guide, sync};
+use poe2_price as price;
+
+#[cfg(test)]
+static ROOT_TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    ROOT_TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[cfg(test)]
 #[path = "main_tests.rs"]

@@ -414,7 +414,7 @@ pub(crate) fn attach_sell_policy(
         Some(price_cfg),
     );
     res.sell_threshold_ex = Some(sd.threshold_ex);
-    res.sell_hint = Some(crate::ui::format::format_sell_threshold_hint(&sd, div_rate));
+    res.sell_hint = Some(crate::price::format_sell_threshold_hint(&sd, div_rate));
     res.sell_strictness = Some(if sd.is_manual {
         "custom".to_string()
     } else {

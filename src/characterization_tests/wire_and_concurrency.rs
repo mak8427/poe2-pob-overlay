@@ -12,8 +12,9 @@ use crate::cli::{
 };
 use crate::config::{
     AppConfig, BuildProfile, CURRENT_CONFIG_VERSION, PathsConfig, PriceConfig, ScoringWeights,
-    SyncConfig, TradeConfig, UiConfig, WaystoneConfig, test_env_lock,
+    SyncConfig, TradeConfig, UiConfig, WaystoneConfig,
 };
+use crate::test_env_lock;
 use crate::craft::data::{
     AffixSlot, CraftBase, CraftEssence, CraftLiquidEmotion, CraftMod, CraftPool, CraftPoolExport,
     CraftRune, CraftRuneSlot, EssenceTier, ModPoolKind,

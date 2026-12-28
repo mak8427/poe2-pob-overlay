@@ -210,7 +210,7 @@ fn check_price_superseded_distinguishes_new_item_vs_same_item_recheck() {
 
 #[test]
 fn attach_sell_policy_marks_manual_fixed_threshold_as_custom() {
-    let _env_lock = config::test_env_lock();
+    let _env_lock = crate::test_env_lock();
     let _cache = TempCacheEnvGuard::new("sell_policy");
     let cfg = PriceConfig {
         fixed_sell_threshold_ex: Some(75.0),
@@ -691,7 +691,7 @@ fn craft_target_trade_query_url_passes_is_safe_open_url() {
 fn ensure_map_session_loaded_saves_previous_league_and_preserves_client_log_tail() {
     use std::io::Write as _;
 
-    let _env_lock = config::test_env_lock();
+    let _env_lock = crate::test_env_lock();
     let cache = TempCacheEnvGuard::new("map_session_h1");
     let pid = std::process::id();
     let league_a = format!("TestWave3FixA_{pid}");

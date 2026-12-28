@@ -42,9 +42,9 @@ DEFAULT_SOCK = Path(
 ) / "pob-overlay.sock"
 
 DEFAULT_WATCHED_PATHS = (
-    "src/price/",
-    "src/craft/profit.rs",
-    "src/types.rs",
+    "crates/poe2-price/",
+    "crates/poe2-craft/src/profit.rs",
+    "crates/poe2-core/src/types.rs",
     "assets/pricing/",
     "tests/fixtures/live_pricing_dataset_cases.json",
     "tests/test_live_pricing_e2e.py",
