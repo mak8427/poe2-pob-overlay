@@ -7,8 +7,10 @@
 use crate::affix::{contains_ascii_ci, ends_with_ascii_ci, lowercase_into, starts_with_ascii_ci};
 use crate::pob::parse_item_header;
 use crate::price::economy::EconomySnapshot;
+use crate::types::ItemRarity;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::fmt;
 
 /// Distinguishes Atlas Precursor Tablets from Trial of the Sekhemas Relics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,13 +77,78 @@ impl RelicShape {
     }
 }
 
+/// Tier grade for a Precursor Tablet / Sekhema Relic or individual rolled modifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum TabletTier {
+    #[serde(rename = "S")]
+    S,
+    #[serde(rename = "A")]
+    A,
+    #[serde(rename = "B")]
+    B,
+    #[default]
+    #[serde(rename = "C", other)]
+    C,
+}
+
+impl TabletTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::S => "S",
+            Self::A => "A",
+            Self::B => "B",
+            Self::C => "C",
+        }
+    }
+}
+
+impl fmt::Display for TabletTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Actionable verdict for a Precursor Tablet or Trial of the Sekhemas Relic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum TabletVerdict {
+    #[serde(rename = "KEEP / JUICE")]
+    KeepJuice,
+    #[serde(rename = "SELLABLE")]
+    Sellable,
+    #[serde(rename = "CRAFT")]
+    Craft,
+    #[serde(rename = "REFORGE 3:1")]
+    Reforge,
+    #[default]
+    #[serde(rename = "SOLID", other)]
+    Solid,
+}
+
+impl TabletVerdict {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::KeepJuice => "KEEP / JUICE",
+            Self::Sellable => "SELLABLE",
+            Self::Solid => "SOLID",
+            Self::Craft => "CRAFT",
+            Self::Reforge => "REFORGE 3:1",
+        }
+    }
+}
+
+impl fmt::Display for TabletVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Individual scored modifier on a Precursor Tablet or Sekhema Relic.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TabletRelicModScore {
     pub text: String,
     pub tag: String,
     /// `"S"` | `"A"` | `"B"` | `"C"`
-    pub tier: String,
+    pub tier: TabletTier,
     pub rolled_value: Option<f64>,
     pub points: u8,
     pub note: String,
@@ -93,7 +160,7 @@ pub struct TabletRelicReport {
     pub kind: TabletRelicKind,
     pub name: String,
     pub base: String,
-    pub rarity: String,
+    pub rarity: ItemRarity,
     pub mechanic: TabletMechanic,
     pub relic_shape: Option<RelicShape>,
     pub maps_in_range: Option<u32>,
@@ -101,9 +168,9 @@ pub struct TabletRelicReport {
     pub unidentified: bool,
     pub corrupted: bool,
     /// `"S"` | `"A"` | `"B"` | `"C"`
-    pub tier: String,
+    pub tier: TabletTier,
     /// `"KEEP / JUICE"` | `"SELLABLE"` | `"SOLID"` | `"CRAFT"` | `"REFORGE 3:1"`
-    pub verdict: String,
+    pub verdict: TabletVerdict,
     /// Normalized endgame quality score (`0..=100`).
     pub juice_score: u8,
     pub synergies: Vec<String>,
@@ -198,8 +265,7 @@ pub fn evaluate_tablet_or_relic(
     let kind = detect_kind_fast(raw_text)?;
     let header = parse_item_header(raw_text);
 
-    let is_unique = header.rarity.eq_ignore_ascii_case("unique")
-        || header.rarity.eq_ignore_ascii_case("relic");
+    let is_unique = header.rarity.is_unique_like();
     let mut item_level: Option<u32> = None;
     let mut maps_in_range: Option<u32> = None;
     let mut unidentified = false;
@@ -347,7 +413,7 @@ pub fn evaluate_tablet_or_relic(
             eco.lookup_item(
                 &header.name,
                 &header.base,
-                &header.rarity,
+                header.rarity.as_str(),
                 &header.item_class,
             )
         })
@@ -365,8 +431,8 @@ pub fn evaluate_tablet_or_relic(
             item_level,
             unidentified: true,
             corrupted,
-            tier: "B".to_string(),
-            verdict: "SOLID".to_string(),
+            tier: TabletTier::B,
+            verdict: TabletVerdict::Solid,
             juice_score: 50,
             synergies: Vec::new(),
             plain_summary: "Unidentified · Identify before running or 3:1 reforging."
@@ -376,7 +442,7 @@ pub fn evaluate_tablet_or_relic(
         });
     }
 
-    if header.rarity.eq_ignore_ascii_case("normal") && !corrupted && explicit_lines.is_empty() {
+    if header.rarity == ItemRarity::Normal && !corrupted && explicit_lines.is_empty() {
         let plain_summary = match kind {
             TabletRelicKind::PrecursorTablet => {
                 let reach = maps_in_range
@@ -405,8 +471,8 @@ pub fn evaluate_tablet_or_relic(
             item_level,
             unidentified: false,
             corrupted: false,
-            tier: "B".to_string(),
-            verdict: "CRAFT".to_string(),
+            tier: TabletTier::B,
+            verdict: TabletVerdict::Craft,
             juice_score: 50,
             synergies: Vec::new(),
             plain_summary,
@@ -445,8 +511,8 @@ pub fn evaluate_tablet_or_relic(
                 item_level,
                 unidentified: false,
                 corrupted,
-                tier: tier.to_string(),
-                verdict: verdict.to_string(),
+                tier,
+                verdict,
                 juice_score,
                 synergies,
                 plain_summary,
@@ -481,8 +547,8 @@ pub fn evaluate_tablet_or_relic(
                 item_level,
                 unidentified: false,
                 corrupted,
-                tier: tier.to_string(),
-                verdict: verdict.to_string(),
+                tier,
+                verdict,
                 juice_score,
                 synergies,
                 plain_summary,
@@ -547,7 +613,7 @@ fn score_tablet_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Hazard Ground".to_string(),
-            tier: "C".to_string(),
+            tier: TabletTier::C,
             rolled_value: val,
             points: 0,
             note: "Adds annoying ground hazards across Tower range (-12 score penalty).".to_string(),
@@ -573,7 +639,7 @@ fn score_tablet_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Mechanic Juice".to_string(),
-            tier: "S".to_string(),
+            tier: TabletTier::S,
             rolled_value: val,
             points: pts,
             note: "Premium mechanic reward modifier for dedicated Tower stacking.".to_string(),
@@ -587,7 +653,7 @@ fn score_tablet_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Item Quantity".to_string(),
-            tier: "S".to_string(),
+            tier: TabletTier::S,
             rolled_value: val,
             points: pts,
             note: "Top Tower multiplier that directly scales raw currency and splinter drops."
@@ -602,7 +668,7 @@ fn score_tablet_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Item Rarity".to_string(),
-            tier: "A".to_string(),
+            tier: TabletTier::A,
             rolled_value: val,
             points: pts,
             note: "Strong currency & unique upgrade multiplier in PoE 2.".to_string(),
@@ -616,7 +682,7 @@ fn score_tablet_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Pack Size".to_string(),
-            tier: "A".to_string(),
+            tier: TabletTier::A,
             rolled_value: val,
             points: pts,
             note: "Adds more monsters per map, scaling loot, XP, and Breach/Delirium density."
@@ -631,7 +697,7 @@ fn score_tablet_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Rare Monsters".to_string(),
-            tier: if roll >= 15.0 { "A" } else { "B" }.to_string(),
+            tier: if roll >= 15.0 { TabletTier::A } else { TabletTier::B },
             rolled_value: val,
             points: pts,
             note: "Extra Rare monsters drive raw Exalt/Divine and high-tier rare drops.".to_string(),
@@ -643,7 +709,7 @@ fn score_tablet_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Magic Monsters".to_string(),
-            tier: "B".to_string(),
+            tier: TabletTier::B,
             rolled_value: val,
             points: 16,
             note: "Good pack density & XP filler mod.".to_string(),
@@ -653,7 +719,7 @@ fn score_tablet_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Waystones".to_string(),
-            tier: "B".to_string(),
+            tier: TabletTier::B,
             rolled_value: val,
             points: 16,
             note: "Helps sustain T15 Waystone drops.".to_string(),
@@ -663,7 +729,7 @@ fn score_tablet_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Gold".to_string(),
-            tier: "B".to_string(),
+            tier: TabletTier::B,
             rolled_value: val,
             points: 13,
             note: "Useful for Alva exchange fees and vendor gambles.".to_string(),
@@ -678,7 +744,7 @@ fn score_tablet_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Map Extra".to_string(),
-            tier: "B".to_string(),
+            tier: TabletTier::B,
             rolled_value: val,
             points: 15,
             note: "Decent bonus encounter / XP modifier.".to_string(),
@@ -689,7 +755,7 @@ fn score_tablet_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
     TabletRelicModScore {
         text: line.to_string(),
         tag: "Filler".to_string(),
-        tier: "C".to_string(),
+        tier: TabletTier::C,
         rolled_value: val,
         points: 8,
         note: "Low-impact Tower modifier with minimal loot or density scaling.".to_string(),
@@ -703,7 +769,7 @@ fn finalize_tablet_score(
     is_unique: bool,
     mods: &[TabletRelicModScore],
     economy_price_ex: Option<f64>,
-) -> (u8, Vec<String>, &'static str, &'static str, String) {
+) -> (u8, Vec<String>, TabletTier, TabletVerdict, String) {
     let mut score: f64 = mods.iter().map(|m| f64::from(m.points)).sum();
     let mut synergies: Vec<String> = Vec::new();
 
@@ -774,7 +840,7 @@ fn finalize_tablet_score(
             mechanic.label(),
             synergies[0]
         )
-    } else if tier == "C" {
+    } else if tier == TabletTier::C {
         format!(
             "Low-value {} Tablet ({final_score}/100) · {verdict}.",
             mechanic.label()
@@ -825,7 +891,7 @@ fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
             return TabletRelicModScore {
                 text: line.to_string(),
                 tag: "Downside".to_string(),
-                tier: "C".to_string(),
+                tier: TabletTier::C,
                 rolled_value: val,
                 points: 0,
                 note: "Negative or challenge Honour Resistance modifier.".to_string(),
@@ -836,7 +902,7 @@ fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Honour Resistance".to_string(),
-            tier: "S".to_string(),
+            tier: TabletTier::S,
             rolled_value: val,
             points: pts,
             note: "Mandatory until you hit the 75% Honour Resistance cap.".to_string(),
@@ -850,7 +916,7 @@ fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Merchant Choices".to_string(),
-            tier: "S".to_string(),
+            tier: TabletTier::S,
             rolled_value: val,
             points: pts,
             note: "Extra Merchant choices let you snowball Boons every floor.".to_string(),
@@ -864,7 +930,7 @@ fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Boss Damage".to_string(),
-            tier: "S".to_string(),
+            tier: TabletTier::S,
             rolled_value: val,
             points: pts,
             note: "Directly melts Trial bosses including Zarokh on Floor 4.".to_string(),
@@ -878,7 +944,7 @@ fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Relic Quantity".to_string(),
-            tier: "S".to_string(),
+            tier: TabletTier::S,
             rolled_value: val,
             points: pts,
             note: "Top profit stat for farming Vase / Desperate Alliance / Last Flame drops."
@@ -892,7 +958,7 @@ fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
             return TabletRelicModScore {
                 text: line.to_string(),
                 tag: "Downside".to_string(),
-                tier: "C".to_string(),
+                tier: TabletTier::C,
                 rolled_value: val,
                 points: 0,
                 note: "Negative or challenge Maximum Honour modifier.".to_string(),
@@ -903,7 +969,7 @@ fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Maximum Honour".to_string(),
-            tier: "A".to_string(),
+            tier: TabletTier::A,
             rolled_value: val,
             points: pts,
             note: "Bigger Honour pool gives more breathing room for traps and Floor 4.".to_string(),
@@ -916,7 +982,7 @@ fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
             return TabletRelicModScore {
                 text: line.to_string(),
                 tag: "Downside".to_string(),
-                tier: "C".to_string(),
+                tier: TabletTier::C,
                 rolled_value: val,
                 points: 0,
                 note: "Negative or challenge Movement Speed modifier.".to_string(),
@@ -927,7 +993,7 @@ fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Movement Speed".to_string(),
-            tier: "A".to_string(),
+            tier: TabletTier::A,
             rolled_value: val,
             points: pts,
             note: "Huge for Gauntlet traps, Hourglass trials, and faster clears.".to_string(),
@@ -939,7 +1005,7 @@ fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Merchant Discount".to_string(),
-            tier: "A".to_string(),
+            tier: TabletTier::A,
             rolled_value: val,
             points: 26,
             note: "Pairs with Merchant Choices to buy every strong Boon.".to_string(),
@@ -949,7 +1015,7 @@ fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Room Vision".to_string(),
-            tier: "A".to_string(),
+            tier: TabletTier::A,
             rolled_value: val,
             points: 24,
             note: "Avoids brick Afflictions by revealing paths ahead.".to_string(),
@@ -961,7 +1027,7 @@ fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Sacred Water".to_string(),
-            tier: "B".to_string(),
+            tier: TabletTier::B,
             rolled_value: val,
             points: 17,
             note: "Funds Merchant Boon purchases across the Trial.".to_string(),
@@ -975,7 +1041,7 @@ fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Defences".to_string(),
-            tier: "B".to_string(),
+            tier: TabletTier::B,
             rolled_value: val,
             points: 18,
             note: "Boosts Armour/Evasion/ES inside the Trial to shrink Honour hits.".to_string(),
@@ -986,7 +1052,7 @@ fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
             return TabletRelicModScore {
                 text: line.to_string(),
                 tag: "Downside".to_string(),
-                tier: "C".to_string(),
+                tier: TabletTier::C,
                 rolled_value: val,
                 points: 0,
                 note: "Negative or reduced Honour Restored modifier.".to_string(),
@@ -995,7 +1061,7 @@ fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Honour Restored".to_string(),
-            tier: "B".to_string(),
+            tier: TabletTier::B,
             rolled_value: val,
             points: 15,
             note: "Extra recovery from shrines and rooms.".to_string(),
@@ -1006,7 +1072,7 @@ fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
     TabletRelicModScore {
         text: line.to_string(),
         tag: "Filler".to_string(),
-        tier: "C".to_string(),
+        tier: TabletTier::C,
         rolled_value: val,
         points: 7,
         note: "Low-demand Trial modifier with minimal combat or Merchant value.".to_string(),
@@ -1019,7 +1085,7 @@ fn finalize_relic_score(
     is_unique: bool,
     mods: &[TabletRelicModScore],
     economy_price_ex: Option<f64>,
-) -> (u8, Vec<String>, &'static str, &'static str, String) {
+) -> (u8, Vec<String>, TabletTier, TabletVerdict, String) {
     let mut score: f64 = mods.iter().map(|m| f64::from(m.points)).sum();
     let mut synergies: Vec<String> = Vec::new();
 
@@ -1071,7 +1137,7 @@ fn finalize_relic_score(
             shape.footprint(),
             synergies[0]
         )
-    } else if tier == "C" {
+    } else if tier == TabletTier::C {
         format!(
             "Low-value {} Sekhema Relic ({final_score}/100) · {verdict}.",
             shape.footprint()
@@ -1087,15 +1153,15 @@ fn finalize_relic_score(
     (final_score, synergies, tier, verdict, plain_summary)
 }
 
-fn score_to_tier_verdict(score: u8, is_unique: bool) -> (&'static str, &'static str) {
+fn score_to_tier_verdict(score: u8, is_unique: bool) -> (TabletTier, TabletVerdict) {
     if score >= 78 {
-        ("S", "KEEP / JUICE")
+        (TabletTier::S, TabletVerdict::KeepJuice)
     } else if score >= 58 || is_unique {
-        ("A", "SELLABLE")
+        (TabletTier::A, TabletVerdict::Sellable)
     } else if score >= 36 {
-        ("B", "SOLID")
+        (TabletTier::B, TabletVerdict::Solid)
     } else {
-        ("C", "REFORGE 3:1")
+        (TabletTier::C, TabletVerdict::Reforge)
     }
 }
 
@@ -1294,8 +1360,8 @@ Can be used in a completed Tower on your Atlas to influence surrounding Maps.";
         assert_eq!(rep.kind, TabletRelicKind::PrecursorTablet);
         assert_eq!(rep.mechanic, TabletMechanic::Breach);
         assert_eq!(rep.maps_in_range, Some(9));
-        assert_eq!(rep.tier, "S");
-        assert_eq!(rep.verdict, "KEEP / JUICE");
+        assert_eq!(rep.tier, TabletTier::S);
+        assert_eq!(rep.verdict, TabletVerdict::KeepJuice);
         assert!(rep.juice_score >= 85);
         assert!(rep.synergies.iter().any(|s| s == "Combo: Quantity + Rare Monsters"));
         assert!(rep.synergies.iter().any(|s| s == "High Tower reach"));
@@ -1317,8 +1383,8 @@ Delirium Precursor Tablet
 20% increased Simulacrum Splinters dropped by Delirium Monsters in your Maps";
         let del_rep = evaluate_tablet_or_relic(del, None).unwrap();
         assert_eq!(del_rep.mechanic, TabletMechanic::Delirium);
-        assert_eq!(del_rep.tier, "S");
-        assert_eq!(del_rep.verdict, "KEEP / JUICE");
+        assert_eq!(del_rep.tier, TabletTier::S);
+        assert_eq!(del_rep.verdict, TabletVerdict::KeepJuice);
 
         // Ritual Tablet
         let rit = "\
@@ -1332,7 +1398,7 @@ Ritual Precursor Tablet
 7% increased Pack Size in your Maps";
         let rit_rep = evaluate_tablet_or_relic(rit, None).unwrap();
         assert_eq!(rit_rep.mechanic, TabletMechanic::Ritual);
-        assert!(matches!(rit_rep.tier.as_str(), "S" | "A"));
+        assert!(matches!(rit_rep.tier, TabletTier::S | TabletTier::A));
 
         // Expedition Tablet (junk filler -> C-tier REFORGE 3:1)
         let junk_exp = "\
@@ -1345,8 +1411,8 @@ Expedition Precursor Tablet
 12% increased Chests in your Maps";
         let exp_rep = evaluate_tablet_or_relic(junk_exp, None).unwrap();
         assert_eq!(exp_rep.mechanic, TabletMechanic::Expedition);
-        assert_eq!(exp_rep.tier, "C");
-        assert_eq!(exp_rep.verdict, "REFORGE 3:1");
+        assert_eq!(exp_rep.tier, TabletTier::C);
+        assert_eq!(exp_rep.verdict, TabletVerdict::Reforge);
 
         // Overseer Tablet
         let overseer = "\
@@ -1360,7 +1426,7 @@ Overseer Precursor Tablet
 18% increased Waystones found in your Maps";
         let ov_rep = evaluate_tablet_or_relic(overseer, None).unwrap();
         assert_eq!(ov_rep.mechanic, TabletMechanic::Overseer);
-        assert!(matches!(ov_rep.tier.as_str(), "A" | "B"));
+        assert!(matches!(ov_rep.tier, TabletTier::A | TabletTier::B));
     }
 
     #[test]
@@ -1381,8 +1447,8 @@ Place this item on the Relic Altar at the start of the Trial of the Sekhemas";
         let rep = evaluate_tablet_or_relic(urn, None).unwrap();
         assert_eq!(rep.kind, TabletRelicKind::SekhemaRelic);
         assert_eq!(rep.relic_shape, Some(RelicShape::Urn));
-        assert_eq!(rep.tier, "S");
-        assert_eq!(rep.verdict, "KEEP / JUICE");
+        assert_eq!(rep.tier, TabletTier::S);
+        assert_eq!(rep.verdict, TabletVerdict::KeepJuice);
         assert!(rep.synergies.iter().any(|s| s.contains("Honour Res + Merchant Choices")));
 
         // S-tier Vase Relic for Zarokh Relic Quantity + Boss Damage farming
@@ -1395,8 +1461,8 @@ Vase Relic of the Slayer
 Bosses take 20% increased Damage";
         let vase_rep = evaluate_tablet_or_relic(vase, None).unwrap();
         assert_eq!(vase_rep.relic_shape, Some(RelicShape::Vase));
-        assert_eq!(vase_rep.tier, "S");
-        assert_eq!(vase_rep.verdict, "KEEP / JUICE");
+        assert_eq!(vase_rep.tier, TabletTier::S);
+        assert_eq!(vase_rep.verdict, TabletVerdict::KeepJuice);
 
         // Solid Amphora Relic (Movement Speed + Defences)
         let amphora = "\
@@ -1408,7 +1474,7 @@ Amphora Relic
 18% increased Defences";
         let amp_rep = evaluate_tablet_or_relic(amphora, None).unwrap();
         assert_eq!(amp_rep.relic_shape, Some(RelicShape::Amphora));
-        assert!(matches!(amp_rep.tier.as_str(), "B" | "A"));
+        assert!(matches!(amp_rep.tier, TabletTier::B | TabletTier::A));
 
         // Junk Tapestry Relic -> REFORGE 3:1
         let junk_tap = "\
@@ -1420,8 +1486,8 @@ Traps deal 14% reduced Damage
 15% increased Keys dropped by Monsters";
         let tap_rep = evaluate_tablet_or_relic(junk_tap, None).unwrap();
         assert_eq!(tap_rep.relic_shape, Some(RelicShape::Tapestry));
-        assert_eq!(tap_rep.tier, "C");
-        assert_eq!(tap_rep.verdict, "REFORGE 3:1");
+        assert_eq!(tap_rep.tier, TabletTier::C);
+        assert_eq!(tap_rep.verdict, TabletVerdict::Reforge);
 
         // Chase Unique Incense Relic (The Last Flame) MUST NEVER be recommended for Reforge 3:1!
         let last_flame = "\
@@ -1434,8 +1500,8 @@ Maximum Honour is 1
 The Boss drops Temporalis";
         let lf_rep = evaluate_tablet_or_relic(last_flame, None).unwrap();
         assert_eq!(lf_rep.relic_shape, Some(RelicShape::Incense));
-        assert_eq!(lf_rep.tier, "S");
-        assert_eq!(lf_rep.verdict, "KEEP / JUICE");
+        assert_eq!(lf_rep.tier, TabletTier::S);
+        assert_eq!(lf_rep.verdict, TabletVerdict::KeepJuice);
     }
 
     #[test]
@@ -1482,8 +1548,8 @@ Corrupted";
         assert_eq!(rep.mechanic, TabletMechanic::Precursor);
         assert_eq!(rep.maps_in_range, Some(10));
         assert!(rep.corrupted);
-        assert_eq!(rep.tier, "S");
-        assert_eq!(rep.verdict, "KEEP / JUICE");
+        assert_eq!(rep.tier, TabletTier::S);
+        assert_eq!(rep.verdict, TabletVerdict::KeepJuice);
         assert_eq!(rep.mods[0].rolled_value, Some(7.0));
 
         // Unidentified relic should NEVER be flagged as REFORGE 3:1
@@ -1491,7 +1557,7 @@ Corrupted";
         let unid_rep = evaluate_tablet_or_relic(unid, None).unwrap();
         assert!(unid_rep.unidentified);
         assert_eq!(unid_rep.relic_shape, Some(RelicShape::Seal));
-        assert_ne!(unid_rep.verdict, "REFORGE 3:1");
+        assert_ne!(unid_rep.verdict, TabletVerdict::Reforge);
 
         // Trade-scrape style fallback (no Item Class line) + EconomySnapshot price lookup
         let mut eco = EconomySnapshot::default();
@@ -1516,8 +1582,8 @@ The Boss drops Against the Darkness";
         let scrape_rep = evaluate_tablet_or_relic(scrape_relic, Some(&eco)).unwrap();
         assert_eq!(scrape_rep.kind, TabletRelicKind::SekhemaRelic);
         assert_eq!(scrape_rep.economy_price_ex, Some(320.0));
-        assert_eq!(scrape_rep.tier, "S");
-        assert_eq!(scrape_rep.verdict, "KEEP / JUICE");
+        assert_eq!(scrape_rep.tier, TabletTier::S);
+        assert_eq!(scrape_rep.verdict, TabletVerdict::KeepJuice);
     }
 
     #[test]
@@ -1536,9 +1602,9 @@ Maps in Range have 15% increased Quantity of Items found in your Maps
         let rep = evaluate_tablet_or_relic(trade_tab, None).expect("valid tablet");
         assert_eq!(rep.maps_in_range, None);
         assert_eq!(rep.mods.len(), 2);
-        assert!(rep.mods.iter().any(|m| m.tag == "Item Quantity" && m.tier == "S"));
-        assert!(rep.mods.iter().any(|m| m.tag == "Pack Size" && m.tier == "A"));
-        assert_eq!(rep.tier, "S");
+        assert!(rep.mods.iter().any(|m| m.tag == "Item Quantity" && m.tier == TabletTier::S));
+        assert!(rep.mods.iter().any(|m| m.tag == "Pack Size" && m.tier == TabletTier::A));
+        assert_eq!(rep.tier, TabletTier::S);
 
         // 2. Unique Relic & Unique Tablet with multi-line prose flavor text + trailing Corrupted:
         //    flavor text must NOT be scored as Filler mods, while Corrupted is preserved!
@@ -1611,20 +1677,20 @@ Item Level: 81
 --------
 10 uses remaining (implicit)";
         let wt_rep = evaluate_tablet_or_relic(white_tab, None).unwrap();
-        assert_eq!(wt_rep.verdict, "CRAFT");
-        assert_eq!(wt_rep.tier, "B");
+        assert_eq!(wt_rep.verdict, TabletVerdict::Craft);
+        assert_eq!(wt_rep.tier, TabletTier::B);
         assert_eq!(wt_rep.maps_in_range, Some(10));
 
         let white_relic = "Item Class: Relics\nRarity: Normal\nUrn Relic\n--------\nItem Level: 80";
         let wr_rep = evaluate_tablet_or_relic(white_relic, None).unwrap();
-        assert_eq!(wr_rep.verdict, "CRAFT");
-        assert_eq!(wr_rep.tier, "B");
+        assert_eq!(wr_rep.verdict, TabletVerdict::Craft);
+        assert_eq!(wr_rep.tier, TabletTier::B);
 
         // Corrupted Normal 0-mod cannot be crafted -> falls through to REFORGE 3:1
         let brick_white =
             "Item Class: Tablet\nRarity: Normal\nPrecursor Tablet\n--------\nCorrupted";
         let bw_rep = evaluate_tablet_or_relic(brick_white, None).unwrap();
-        assert_eq!(bw_rep.verdict, "REFORGE 3:1");
+        assert_eq!(bw_rep.verdict, TabletVerdict::Reforge);
 
         // R11-06: PoE 2 0.3.1+ singular "1 use remaining" and untagged "X Maps in Range..."
         let untagged_tab = "\
@@ -1711,8 +1777,8 @@ when taking Damage in the Trial)
 15% less Honour Restored
 The Boss drops Temporalis";
         let lf = evaluate_tablet_or_relic(last_flame_full, None).unwrap();
-        assert_eq!(lf.tier, "S");
-        assert_eq!(lf.verdict, "KEEP / JUICE");
+        assert_eq!(lf.tier, TabletTier::S);
+        assert_eq!(lf.verdict, TabletVerdict::KeepJuice);
         assert_eq!(lf.mods.len(), 5, "metadata & multi-line reminder must be filtered: {:?}", lf.mods);
         for text_needle in [
             "Maximum Honour is 1",
@@ -1725,7 +1791,7 @@ The Boss drops Temporalis";
                 .iter()
                 .find(|m| m.text == text_needle)
                 .expect("expected downside mod present");
-            assert_eq!(m.tier, "C", "downside mod {text_needle} must be C-tier");
+            assert_eq!(m.tier, TabletTier::C, "downside mod {text_needle} must be C-tier");
             assert_eq!(m.points, 0, "downside mod {text_needle} must score 0 pts");
         }
     }

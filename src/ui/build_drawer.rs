@@ -6,7 +6,7 @@
 
 use crate::runtime::{DoctorTag, Generation, GenerationCounter};
 use crate::types::{
-    AnointOption, BuildDoctorReport, DoctorFinding, SlotTradeLink, UpgradeRoiItem,
+    AnointOption, BuildDoctorReport, DoctorFinding, DoctorSeverity, SlotTradeLink, UpgradeRoiItem,
 };
 use crate::ui::OverlayUi;
 use crate::ui::format::{format_price_ex, rule, wrap_scroll_scaled};
@@ -165,11 +165,10 @@ fn build_finding_card(
     div_rate: f64,
     tips: &TooltipManager,
 ) -> GtkBox {
-    let sev = finding.severity.trim().to_ascii_lowercase();
-    let (sev_cls, icon, title_cls) = match sev.as_str() {
-        "critical" => ("critical", "✕", "diff-neg"),
-        "warn" => ("warn", "⚠", "diff-warn"),
-        _ => ("good", "✓", "diff-pos"),
+    let (sev_cls, icon, title_cls) = match finding.severity {
+        DoctorSeverity::Critical => ("critical", "✕", "diff-neg"),
+        DoctorSeverity::Warn => ("warn", "⚠", "diff-warn"),
+        DoctorSeverity::Good => ("good", "✓", "diff-pos"),
     };
 
     let card = GtkBox::new(Orientation::Vertical, 2);

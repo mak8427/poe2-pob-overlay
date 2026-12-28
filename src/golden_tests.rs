@@ -191,7 +191,7 @@ Item Level: 32
 
     let hdr_bom = parse_item_header(&with_bom);
     assert_eq!(hdr_bom.item_class, "Body Armours");
-    assert_eq!(hdr_bom.rarity, "Rare");
+    assert_eq!(hdr_bom.rarity, crate::types::ItemRarity::Rare);
 
     let e_plain = extract_v3_from_clipboard(
         plain,
@@ -303,7 +303,7 @@ Item Level: 82
         item_name: "Brimstone Spire".into(),
         base_name: "Attuned Wand".into(),
         item_type: "Wand".into(),
-        rarity: "Rare".into(),
+        rarity: crate::types::ItemRarity::Rare,
         props: ItemProps {
             mods: vec![
                 "+3 to Level of all Spell Skills".into(),
@@ -673,7 +673,7 @@ Item Level: 80
 10 uses remaining
 ";
     let rep = evaluate_tablet_or_relic(normal_tablet, None).expect("tablet report");
-    assert_eq!(rep.verdict, "CRAFT");
+    assert_eq!(rep.verdict, crate::maps::TabletVerdict::Craft);
 
     let mut tracker = SessionTracker::new("TestLeague", 300.0);
     tracker.set_character_name(Some("The_Wall".to_string()));

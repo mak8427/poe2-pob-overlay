@@ -10,7 +10,7 @@ use crate::price::economy::percent_encode_component;
 use crate::price::estimator::{
     ItemFeatures, MarketListing, format_age_hours, format_price_ex,
 };
-use crate::types::{ItemHeader, PriceFilterSpec, PriceQueryOptions};
+use crate::types::{ItemHeader, ItemRarity, PriceFilterSpec, PriceQueryOptions};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
@@ -1174,11 +1174,6 @@ fn strip_jewel_suffix(s: &str) -> Option<&str> {
     strip_ascii_suffix_ci(s.trim_end(), "(jewel)").map(str::trim_end)
 }
 
-/// Returns `true` for Unique and foil Relic rarities (both priced via exact unique name/base).
-pub(crate) fn is_unique_rarity(rarity: &str) -> bool {
-    rarity.eq_ignore_ascii_case("unique") || rarity.eq_ignore_ascii_case("relic")
-}
-
 /// Returns `true` for Trade2 equipment categories supported by live comp valuation.
 pub(crate) fn is_live_comp_equipment_category(category: &str) -> bool {
     category.starts_with("armour.")
@@ -1189,12 +1184,6 @@ pub(crate) fn is_live_comp_equipment_category(category: &str) -> bool {
         || category.starts_with("flask.")
 }
 
-fn is_equipment_nonunique_rarity(rarity: &str) -> bool {
-    rarity.eq_ignore_ascii_case("normal")
-        || rarity.eq_ignore_ascii_case("magic")
-        || rarity.eq_ignore_ascii_case("rare")
-}
-
 /// Guards live GGG Trade2 comp searches so carved Skill Gems, Djinn Baryas, Inscribed Ultimatums,
 /// Sanctum Relics, or unmapped non-equipment items missing from `poe.ninja` NEVER fall through
 /// into a server-wide nameless wildcard search.
@@ -1202,15 +1191,13 @@ pub(crate) fn validate_live_trade_target(
     hdr: &ItemHeader,
     features: &ItemFeatures,
 ) -> Result<(), TradeApiError> {
-    if is_unique_rarity(&hdr.rarity) {
+    if hdr.rarity.is_unique_like() {
         if hdr.name.trim().is_empty() && features.base_type.trim().is_empty() {
             return Err(TradeApiError::MissingTargetIdentity);
         }
         return Ok(());
     }
-    if is_live_comp_equipment_category(&features.category)
-        && is_equipment_nonunique_rarity(&hdr.rarity)
-    {
+    if is_live_comp_equipment_category(&features.category) && hdr.rarity.is_craftable() {
         return Ok(());
     }
     let label = if !hdr.item_class.trim().is_empty() {
@@ -1992,7 +1979,7 @@ pub fn build_default_filters(
     opts: &PriceQueryOptions,
 ) -> Vec<PriceFilterSpec> {
     // Unique / foil Relic items search directly by name + base type unless custom filters are provided.
-    if is_unique_rarity(&hdr.rarity) {
+    if hdr.rarity.is_unique_like() {
         return Vec::new();
     }
 
@@ -2920,7 +2907,7 @@ pub fn build_default_filters(
 
     // For high-iLv Normal crafting bases (no explicit mods), auto-enable `type.ilvl` breakpoint
     // instead of falling back to an unrelated `req.lvl_max`!
-    let is_normal_base = hdr.rarity.eq_ignore_ascii_case("normal");
+    let is_normal_base = hdr.rarity == ItemRarity::Normal;
     if is_normal_base
         && features.ilvl >= 75
         && enabled_count == 0
@@ -3094,7 +3081,7 @@ pub fn build_trade_query(
     let mut query_obj = Map::new();
     query_obj.insert("status".to_string(), json!({ "option": status_opt }));
 
-    let is_unique = is_unique_rarity(&hdr.rarity);
+    let is_unique = hdr.rarity.is_unique_like();
     if is_unique {
         let is_unidentified =
             hdr.base.trim().is_empty() || hdr.base.eq_ignore_ascii_case(&hdr.name);
@@ -3120,28 +3107,29 @@ pub fn build_trade_query(
         // Defense-in-depth when called directly for non-equipment items (e.g. Gems, Djinn Baryas,
         // Inscribed Ultimatums, Currency): pin exact `query.type` whenever a clean non-affixed
         // item name is available instead of emitting a nameless wildcard search.
-        let clean_type: Option<&str> = if hdr.rarity.eq_ignore_ascii_case("gem")
-            || hdr.rarity.eq_ignore_ascii_case("currency")
-        {
-            let raw = if !hdr.base.trim().is_empty() {
-                hdr.base.trim()
-            } else {
-                hdr.name.trim()
-            };
-            (!raw.is_empty()).then_some(raw)
-        } else if hdr.rarity.eq_ignore_ascii_case("normal") {
-            let raw = if !hdr.base.trim().is_empty() {
-                hdr.base.trim()
-            } else {
-                features.base_type.trim()
-            };
-            let stripped = strip_item_base_prefixes(raw);
-            (!stripped.is_empty()).then_some(stripped)
-        } else if hdr.rarity.eq_ignore_ascii_case("rare") {
-            let base = hdr.base.trim();
-            (!base.is_empty()).then_some(base)
-        } else {
-            None
+        let clean_type: Option<&str> = match hdr.rarity {
+            ItemRarity::Gem | ItemRarity::Currency => {
+                let raw = if !hdr.base.trim().is_empty() {
+                    hdr.base.trim()
+                } else {
+                    hdr.name.trim()
+                };
+                (!raw.is_empty()).then_some(raw)
+            }
+            ItemRarity::Normal => {
+                let raw = if !hdr.base.trim().is_empty() {
+                    hdr.base.trim()
+                } else {
+                    features.base_type.trim()
+                };
+                let stripped = strip_item_base_prefixes(raw);
+                (!stripped.is_empty()).then_some(stripped)
+            }
+            ItemRarity::Rare => {
+                let base = hdr.base.trim();
+                (!base.is_empty()).then_some(base)
+            }
+            _ => None,
         };
         if let Some(qt) = clean_type {
             query_obj.insert("type".to_string(), json!(qt));
@@ -3151,19 +3139,21 @@ pub fn build_trade_query(
         // - Identified Rares (`hdr.base` non-empty)
         // - Normal items after stripping leading `"Superior "` / `"Exceptional "` / `"Synthesised "` / `"Corrupted "`
         // NEVER emit affixed Magic names like `"Fleet Expert Silk Slippers of the Fox"`.
-        let query_type: Option<&str> = if hdr.rarity.eq_ignore_ascii_case("rare") {
-            let base = hdr.base.trim();
-            (!base.is_empty()).then_some(base)
-        } else if hdr.rarity.eq_ignore_ascii_case("normal") {
-            let raw_base = if !hdr.base.trim().is_empty() {
-                hdr.base.trim()
-            } else {
-                features.base_type.trim()
-            };
-            let stripped = strip_item_base_prefixes(raw_base);
-            (!stripped.is_empty()).then_some(stripped)
-        } else {
-            None
+        let query_type: Option<&str> = match hdr.rarity {
+            ItemRarity::Rare => {
+                let base = hdr.base.trim();
+                (!base.is_empty()).then_some(base)
+            }
+            ItemRarity::Normal => {
+                let raw_base = if !hdr.base.trim().is_empty() {
+                    hdr.base.trim()
+                } else {
+                    features.base_type.trim()
+                };
+                let stripped = strip_item_base_prefixes(raw_base);
+                (!stripped.is_empty()).then_some(stripped)
+            }
+            _ => None,
         };
         if let Some(qt) = query_type {
             query_obj.insert("type".to_string(), json!(qt));
@@ -3180,7 +3170,9 @@ pub fn build_trade_query(
     }
     if is_unique {
         type_f.insert("rarity".to_string(), json!({ "option": "unique" }));
-    } else if hdr.rarity.eq_ignore_ascii_case("normal") && is_live_comp_equipment_category(&features.category) {
+    } else if hdr.rarity == ItemRarity::Normal
+        && is_live_comp_equipment_category(&features.category)
+    {
         // Crafting bases (`Rarity: Normal`, e.g. iLv 82 Stellar Amulet) must match Normal bases
         // on the exact base type rather than mixing with random Rares.
         type_f.insert("rarity".to_string(), json!({ "option": "normal" }));
@@ -3195,7 +3187,7 @@ pub fn build_trade_query(
                 query_obj.insert("type".to_string(), json!(stripped));
             }
         }
-    } else if is_equipment_nonunique_rarity(&hdr.rarity) || hdr.rarity.trim().is_empty() {
+    } else if hdr.rarity.is_craftable() || hdr.rarity == ItemRarity::Unknown {
         type_f.insert("rarity".to_string(), json!({ "option": "nonunique" }));
     }
 
@@ -4644,7 +4636,7 @@ pub(crate) fn fetch_live_comps_with_prefilters(
     // smart fallback POST so rapid inventory checks never trip GGG HTTP 429 cooldowns.
     if opts.custom_filters.is_none()
         && ids.len() < 3
-        && !is_unique_rarity(&hdr.rarity)
+        && !hdr.rarity.is_unique_like()
         && (opts.same_base || base_filters.iter().any(|f| f.enabled))
         && has_search_headroom(2)
     {

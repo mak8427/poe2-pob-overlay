@@ -1,4 +1,4 @@
-use crate::types::{GuideItemMatch, ItemMeta, RankedAffix};
+use crate::types::{AffixTier, AffixType, GuideItemMatch, ItemMeta, ModKind, RankedAffix};
 use std::collections::HashMap;
 
 #[inline]
@@ -378,22 +378,22 @@ fn is_caster_or_minion_skill_prefix_class(item_class: &str) -> bool {
         || contains_ascii_ci(c, "sceptre")
 }
 
-/// Classifies an explicit PoE 2 modifier line into Prefix (`"PRE"`), Suffix (`"SUF"`), or `"MOD"`.
+/// Classifies an explicit PoE 2 modifier line into Prefix (`PRE`), Suffix (`SUF`), or `MOD`.
 #[cfg(test)]
-pub fn classify_affix_type(line: &str) -> &'static str {
+pub fn classify_affix_type(line: &str) -> AffixType {
     let mut low = String::with_capacity(line.len());
     lowercase_into(line.trim(), &mut low);
-    classify_affix_type_with_kind("explicit", &low, "")
+    classify_affix_type_with_kind(ModKind::Explicit, &low, "")
 }
 
-/// Classifies an explicit PoE 2 modifier line into Prefix (`"PRE"`), Suffix (`"SUF"`), or `"MOD"`,
+/// Classifies an explicit PoE 2 modifier line into Prefix (`PRE`), Suffix (`SUF`), or `MOD`,
 /// accounting for item class rules (e.g., caster/minion `+Level of all ... Skills` on
-/// Wand / Staff / Focus / Sceptre are Prefixes `"PRE"`).
+/// Wand / Staff / Focus / Sceptre are Prefixes `PRE`).
 #[cfg(test)]
-pub fn classify_affix_type_for_class(line: &str, item_class: &str) -> &'static str {
+pub fn classify_affix_type_for_class(line: &str, item_class: &str) -> AffixType {
     let mut low = String::with_capacity(line.len());
     lowercase_into(line.trim(), &mut low);
-    classify_affix_type_with_kind("explicit", &low, item_class)
+    classify_affix_type_with_kind(ModKind::Explicit, &low, item_class)
 }
 
 #[inline]
@@ -412,26 +412,26 @@ fn is_unrevealed_desecrated_suffix_ci(l: &str) -> bool {
         || starts_with_ascii_ci(l, "unrevealed desecrated suffix ")
 }
 
-fn infer_kind_from_trailing_tags(line: &str) -> Option<&'static str> {
+fn infer_kind_from_trailing_tags(line: &str) -> Option<ModKind> {
     let mut s = line.trim();
     loop {
         if ends_with_ascii_ci(s, "(implicit)") {
-            return Some("implicit");
+            return Some(ModKind::Implicit);
         }
         if ends_with_ascii_ci(s, "(rune)") {
-            return Some("rune");
+            return Some(ModKind::Rune);
         }
         if ends_with_ascii_ci(s, "(enchant)") {
-            return Some("enchant");
+            return Some(ModKind::Enchant);
         }
         if ends_with_ascii_ci(s, "(fractured)") {
-            return Some("fractured");
+            return Some(ModKind::Fractured);
         }
         if ends_with_ascii_ci(s, "(forgemarked)") {
-            return Some("forgemarked");
+            return Some(ModKind::Forgemarked);
         }
         if ends_with_ascii_ci(s, "(crafted)") {
-            return Some("crafted");
+            return Some(ModKind::Crafted);
         }
         let mut stripped = false;
         for neutral in [
@@ -460,27 +460,27 @@ fn infer_kind_from_trailing_tags(line: &str) -> Option<&'static str> {
 
 /// Classifies a PoE 2 modifier line (already lowercased) with its mod kind and item class.
 /// Implicits, Runes, Enchants, Fractured, Forgemarked, Crafted keep their tag.
-fn classify_affix_type_with_kind(kind: &str, m: &str, item_class: &str) -> &'static str {
+fn classify_affix_type_with_kind(kind: ModKind, m: &str, item_class: &str) -> AffixType {
     match kind {
-        "implicit" => return "IMP",
-        "rune" => return "RUNE",
-        "enchant" => return "ENC",
-        "fractured" | "forgemarked" => return "FRAC",
-        "crafted" => return "CRAFT",
-        _ => {}
+        ModKind::Implicit => return AffixType::Implicit,
+        ModKind::Rune => return AffixType::Rune,
+        ModKind::Enchant => return AffixType::Enchant,
+        ModKind::Fractured | ModKind::Forgemarked => return AffixType::Fractured,
+        ModKind::Crafted => return AffixType::Crafted,
+        ModKind::Explicit => {}
     }
 
     // Unrevealed Desecrated Prefix / Suffix lines occupy a real Prefix / Suffix slot.
     if is_unrevealed_desecrated_prefix_ci(m) {
-        return "PRE";
+        return AffixType::Prefix;
     }
     if is_unrevealed_desecrated_suffix_ci(m) {
-        return "SUF";
+        return AffixType::Suffix;
     }
 
     // Stun and Block Recovery is always a utility Suffix, never a Shield Block Prefix
     if m.contains("stun and block recovery") || m.contains("block recovery") {
-        return "SUF";
+        return AffixType::Suffix;
     }
 
     // On Wand, Caster Staff, Focus, and Sceptre, caster/minion +Level of all ... Skills are Prefixes.
@@ -496,7 +496,7 @@ fn classify_affix_type_with_kind(kind: &str, m: &str, item_class: &str) -> &'sta
         && !m.contains("projectile")
         && !m.contains("attack")
     {
-        return "PRE";
+        return AffixType::Prefix;
     }
 
     // Check PoE 2 Prefixes that could otherwise collide with suffix substrings
@@ -505,7 +505,7 @@ fn classify_affix_type_with_kind(kind: &str, m: &str, item_class: &str) -> &'sta
         || m.contains("block")
         || m.contains("charm slot")
     {
-        return "PRE";
+        return AffixType::Prefix;
     }
 
     // Clear PoE 2 Suffixes
@@ -535,7 +535,7 @@ fn classify_affix_type_with_kind(kind: &str, m: &str, item_class: &str) -> &'sta
         || (m.contains("charm") && !m.contains("charm slot"))
         || m.contains("recoup")
     {
-        return "SUF";
+        return AffixType::Suffix;
     }
 
     // Clear PoE 2 Prefixes
@@ -560,10 +560,10 @@ fn classify_affix_type_with_kind(kind: &str, m: &str, item_class: &str) -> &'sta
         || m.contains("to energy shield")
         || m.contains("rarity of items")
     {
-        return "PRE";
+        return AffixType::Prefix;
     }
 
-    "MOD"
+    AffixType::Mod
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -576,12 +576,14 @@ enum AdvKindBucket {
 
 impl AdvKindBucket {
     #[inline]
-    fn from_kind(kind: &str) -> Self {
+    fn from_kind(kind: ModKind) -> Self {
         match kind {
-            "implicit" => Self::Implicit,
-            "enchant" => Self::Enchant,
-            "rune" => Self::Rune,
-            _ => Self::Explicit,
+            ModKind::Implicit => Self::Implicit,
+            ModKind::Enchant => Self::Enchant,
+            ModKind::Rune => Self::Rune,
+            ModKind::Explicit | ModKind::Fractured | ModKind::Forgemarked | ModKind::Crafted => {
+                Self::Explicit
+            }
         }
     }
 
@@ -825,9 +827,9 @@ fn parse_advanced_mod_info(candidate_raw: &str) -> HashMap<String, [Option<Advan
         }
 
         let line_bucket = match infer_kind_from_trailing_tags(l) {
-            Some("implicit") => AdvKindBucket::Implicit,
-            Some("enchant") => AdvKindBucket::Enchant,
-            Some("rune") => AdvKindBucket::Rune,
+            Some(ModKind::Implicit) => AdvKindBucket::Implicit,
+            Some(ModKind::Enchant) => AdvKindBucket::Enchant,
+            Some(ModKind::Rune) => AdvKindBucket::Rune,
             _ => cur_bucket,
         };
         let eff_prefix = if line_bucket == AdvKindBucket::Explicit {
@@ -1114,7 +1116,10 @@ fn base_affix_caps_inner(
             continue;
         }
         if let Some((dp, ds)) = parse_affix_cap_mod_line(l) {
-            if matches!(infer_kind_from_trailing_tags(l), Some("rune" | "enchant")) {
+            if matches!(
+                infer_kind_from_trailing_tags(l),
+                Some(ModKind::Rune | ModKind::Enchant)
+            ) {
                 extra_dp = extra_dp.saturating_add(dp);
                 extra_ds = extra_ds.saturating_add(ds);
             } else {
@@ -1195,23 +1200,23 @@ pub fn count_open_affixes(
     let mut suf: u8 = 0;
     let mut low_buf = String::new();
     for af in ranked {
-        match af.affix_type.as_str() {
-            "PRE" => pre = pre.saturating_add(1),
-            "SUF" => suf = suf.saturating_add(1),
-            "FRAC" | "CRAFT" => {
+        match af.affix_type {
+            AffixType::Prefix => pre = pre.saturating_add(1),
+            AffixType::Suffix => suf = suf.saturating_add(1),
+            AffixType::Fractured | AffixType::Crafted => {
                 // Fractured/crafted affixes still occupy a prefix or suffix slot!
                 lowercase_into(&af.text, &mut low_buf);
-                match classify_affix_type_with_kind("explicit", &low_buf, item_type) {
-                    "PRE" => pre = pre.saturating_add(1),
-                    "SUF" => suf = suf.saturating_add(1),
+                match classify_affix_type_with_kind(ModKind::Explicit, &low_buf, item_type) {
+                    AffixType::Prefix => pre = pre.saturating_add(1),
+                    AffixType::Suffix => suf = suf.saturating_add(1),
                     _ => return (None, None),
                 }
             }
-            "MOD" => {
+            AffixType::Mod => {
                 // Unclassified explicit modifier: avoid silently inflating open affix slots
                 return (None, None);
             }
-            _ => {}
+            AffixType::Implicit | AffixType::Rune | AffixType::Enchant => {}
         }
     }
     (
@@ -1276,8 +1281,7 @@ pub fn rank_item_affixes(
     let is_body = slot == "Body Armour";
     let is_helm = slot == "Helmet";
     let is_belt = slot == "Belt";
-    let is_unique_item = item_meta.rarity.eq_ignore_ascii_case("unique")
-        || item_meta.rarity.eq_ignore_ascii_case("relic");
+    let is_unique_item = item_meta.rarity.is_unique_like();
 
     let has_base_stats = !base_stats.is_empty();
     let hit_chance = stat_val(base_stats, "HitChance");
@@ -1308,18 +1312,18 @@ pub fn rank_item_affixes(
     let mut lookup_buf = String::new();
 
     for idx in 0..total_mods {
-        let (raw_line, raw_kind): (&str, &str) = if use_raw_mods {
+        let (raw_line, raw_kind): (&str, ModKind) = if use_raw_mods {
             let rm = &item_meta.props.raw_mods[idx];
-            (rm.line.as_str(), rm.kind.as_str())
+            (rm.line.as_str(), rm.kind)
         } else {
-            (item_meta.props.mods[idx].as_str(), "explicit")
+            (item_meta.props.mods[idx].as_str(), ModKind::Explicit)
         };
         let line_trimmed = raw_line.trim();
         if is_property_line(line_trimmed) {
             continue;
         }
-        let effective_kind: &str = if raw_kind == "explicit" {
-            infer_kind_from_trailing_tags(line_trimmed).unwrap_or("explicit")
+        let effective_kind = if raw_kind == ModKind::Explicit {
+            infer_kind_from_trailing_tags(line_trimmed).unwrap_or(ModKind::Explicit)
         } else {
             raw_kind
         };
@@ -1338,10 +1342,10 @@ pub fn rank_item_affixes(
                 .and_then(|slots| slots[adv_bucket.as_index()].as_ref())
         };
 
-        let affix_type_str: &'static str = if effective_kind == "explicit" {
+        let affix_type = if effective_kind == ModKind::Explicit {
             match adv.and_then(|a| a.is_prefix) {
-                Some(true) => "PRE",
-                Some(false) => "SUF",
+                Some(true) => AffixType::Prefix,
+                Some(false) => AffixType::Suffix,
                 None => classify_affix_type_with_kind(effective_kind, m, itype),
             }
         } else {
@@ -1701,19 +1705,19 @@ pub fn rank_item_affixes(
 
         // Map priority score -> PoE rarity importance color tier
         let tier = if score >= 90 {
-            "unique"
+            AffixTier::Unique
         } else if score >= 72 {
-            "rare"
+            AffixTier::Rare
         } else if score >= 45 {
-            "magic"
+            AffixTier::Magic
         } else {
-            "normal"
+            AffixTier::Normal
         };
 
         ranked.push(RankedAffix {
             text: line_trimmed.to_string(),
-            affix_type: affix_type_str.to_string(),
-            tier: tier.to_string(),
+            affix_type,
+            tier,
             priority: score,
             tag: tag.to_string(),
             mod_tier,
@@ -1723,19 +1727,9 @@ pub fn rank_item_affixes(
 
     // Order highest importance first; tie-break: PRE -> SUF -> FRAC -> CRAFT -> IMP -> RUNE
     ranked.sort_by(|a, b| {
-        b.priority.cmp(&a.priority).then_with(|| {
-            let ord = |t: &str| match t {
-                "PRE" => 0,
-                "SUF" => 1,
-                "FRAC" => 2,
-                "CRAFT" => 3,
-                "IMP" => 4,
-                "RUNE" => 5,
-                "ENC" => 6,
-                _ => 7,
-            };
-            ord(&a.affix_type).cmp(&ord(&b.affix_type))
-        })
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.affix_type.sort_order().cmp(&b.affix_type.sort_order()))
     });
 
     ranked
@@ -1942,8 +1936,7 @@ fn guide_affix_matches_mod(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::RawMod;
-    use crate::types::ItemProps;
+    use crate::types::{ItemProps, ItemRarity, RawMod};
 
     #[test]
     fn first_number_handles_negative_and_decimal() {
@@ -1955,20 +1948,20 @@ mod tests {
     #[test]
     fn downside_mods_are_penalized_not_promoted() {
         let meta = ItemMeta {
-            rarity: "Unique".into(),
+            rarity: ItemRarity::Unique,
             props: ItemProps {
                 raw_mods: vec![
                     RawMod {
                         line: "-20% to Fire Resistance".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                     RawMod {
                         line: "5% reduced Movement Speed".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                     RawMod {
                         line: "15% reduced Spirit Reservation".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                 ],
                 ..Default::default()
@@ -2002,16 +1995,16 @@ Iron Ring
 +40(36-41)% to Fire Resistance
 "#;
         let meta = ItemMeta {
-            rarity: "Rare".into(),
+            rarity: ItemRarity::Rare,
             props: ItemProps {
                 raw_mods: vec![
                     RawMod {
                         line: "+75 to maximum Life".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                     RawMod {
                         line: "+40% to Fire Resistance".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                 ],
                 ..Default::default()
@@ -2020,11 +2013,11 @@ Iron Ring
         };
         let ranked = rank_item_affixes("Ring 1", &meta, &HashMap::new(), &[], None, raw);
         let life = ranked.iter().find(|r| r.text.contains("Life")).unwrap();
-        assert_eq!(life.affix_type, "PRE");
+        assert_eq!(life.affix_type, AffixType::Prefix);
         assert_eq!(life.mod_tier, Some(1));
         assert_eq!(life.roll_pct, Some(50));
         let fire = ranked.iter().find(|r| r.text.contains("Fire")).unwrap();
-        assert_eq!(fire.affix_type, "SUF");
+        assert_eq!(fire.affix_type, AffixType::Suffix);
         assert_eq!(fire.mod_tier, Some(2));
         assert_eq!(fire.roll_pct, Some(80));
         assert_eq!(
@@ -2047,21 +2040,21 @@ Cultist Greathammer
 +44(41-45)% to Fire Resistance
 "#;
         let meta = ItemMeta {
-            rarity: "Rare".into(),
+            rarity: ItemRarity::Rare,
             item_type: "Two Hand Mace".into(),
             props: ItemProps {
                 raw_mods: vec![
                     RawMod {
                         line: "79% increased Physical Damage".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                     RawMod {
                         line: "+195 to Accuracy Rating".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                     RawMod {
                         line: "+44% to Fire Resistance".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                 ],
                 ..Default::default()
@@ -2077,16 +2070,16 @@ Cultist Greathammer
 
         // Non-advanced item with an unclassified "MOD" explicit line must not inflate open slots
         let unknown_meta = ItemMeta {
-            rarity: "Rare".into(),
+            rarity: ItemRarity::Rare,
             props: ItemProps {
                 raw_mods: vec![
                     RawMod {
                         line: "+60 to maximum Life".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                     RawMod {
                         line: "15% increased Projectile Speed".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                 ],
                 ..Default::default()
@@ -2094,7 +2087,7 @@ Cultist Greathammer
             ..Default::default()
         };
         let ranked_unknown = rank_item_affixes("Bow", &unknown_meta, &HashMap::new(), &[], None, "");
-        assert!(ranked_unknown.iter().any(|r| r.affix_type == "MOD"));
+        assert!(ranked_unknown.iter().any(|r| r.affix_type == AffixType::Mod));
         assert_eq!(
             count_open_affixes("Rare", "Bow", &ranked_unknown, ""),
             (None, None)
@@ -2116,71 +2109,71 @@ Cultist Greathammer
     fn poe2_prefix_suffix_classification() {
         assert_eq!(
             classify_affix_type("50% increased Physical Damage and +80 to Accuracy Rating"),
-            "PRE"
+            AffixType::Prefix
         );
         assert_eq!(
             classify_affix_type("24% increased Block Chance"),
-            "PRE"
+            AffixType::Prefix
         );
         assert_eq!(
-            classify_affix_type_with_kind("crafted", "+20% to fire resistance", ""),
-            "CRAFT"
+            classify_affix_type_with_kind(ModKind::Crafted, "+20% to fire resistance", ""),
+            AffixType::Crafted
         );
         assert_eq!(
             classify_affix_type("22% increased Stun and Block Recovery"),
-            "SUF"
+            AffixType::Suffix
         );
         // Caster / minion +Level of all ... Skills on Wand/Staff/Focus/Sceptre -> PRE;
         // Quarterstaff/Amulet/Bow -> SUF!
         assert_eq!(
             classify_affix_type_for_class("+4 to Level of all Fire Spell Skills", "Wand"),
-            "PRE"
+            AffixType::Prefix
         );
         assert_eq!(
             classify_affix_type_for_class("+5 to Level of all Cold Spell Skills", "Staves"),
-            "PRE"
+            AffixType::Prefix
         );
         assert_eq!(
             classify_affix_type_for_class("+2 to Level of all Spell Skills", "Foci"),
-            "PRE"
+            AffixType::Prefix
         );
         assert_eq!(
             classify_affix_type_for_class("+4 to Level of all Minion Skills", "Sceptre"),
-            "PRE"
+            AffixType::Prefix
         );
         assert_eq!(
             classify_affix_type_for_class("+5 to Level of all Melee Skills", "Quarterstaves"),
-            "SUF"
+            AffixType::Suffix
         );
         assert_eq!(
             classify_affix_type_for_class("+3 to Level of all Spell Skills", "Amulets"),
-            "SUF"
+            AffixType::Suffix
         );
         assert_eq!(
             classify_affix_type_for_class("+4 to Level of all Projectile Skills", "Bows"),
-            "SUF"
+            AffixType::Suffix
         );
     }
 
     #[test]
     fn stun_and_block_recovery_armour_break_and_downside_refinements() {
         let shield_meta = ItemMeta {
-            rarity: "Rare".into(),
+            rarity: ItemRarity::Rare,
             item_type: "Shield".into(),
             props: ItemProps {
                 block_chance: 26.0,
                 raw_mods: vec![
                     RawMod {
                         line: "22% increased Stun and Block Recovery".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                     RawMod {
                         line: "25% increased Armour Break".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                     RawMod {
                         line: "+40% to Fire Resistance".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                 ],
                 ..Default::default()
@@ -2196,7 +2189,7 @@ Cultist Greathammer
             .iter()
             .find(|r| r.text.contains("Stun and Block Recovery"))
             .unwrap();
-        assert_eq!(sbr.affix_type, "SUF");
+        assert_eq!(sbr.affix_type, AffixType::Suffix);
         assert_eq!(sbr.priority, 38);
         assert_ne!(sbr.tag, "Shield Core");
 
@@ -2216,19 +2209,19 @@ Cultist Greathammer
         // Spell / Elemental damage scoring & Requires: property line
         assert!(is_property_line("Requires: Level 65, 120 Str"));
         let wand_meta = ItemMeta {
-            rarity: "Rare".into(),
+            rarity: ItemRarity::Rare,
             item_type: "Wand".into(),
             props: ItemProps {
                 raw_mods: vec![RawMod {
                     line: "85% increased Spell Damage".into(),
-                    kind: "explicit".into(),
+                    kind: ModKind::Explicit,
                 }],
                 ..Default::default()
             },
             ..Default::default()
         };
         let wand_ranked = rank_item_affixes("Weapon 1", &wand_meta, &HashMap::new(), &[], None, "");
-        assert_eq!(wand_ranked[0].affix_type, "PRE");
+        assert_eq!(wand_ranked[0].affix_type, AffixType::Prefix);
         assert!(wand_ranked[0].priority >= 90);
         assert_eq!(wand_ranked[0].tag, "Weapon Core");
 
@@ -2244,20 +2237,20 @@ Cultist Greathammer
     #[test]
     fn dual_resist_lines_score_boost_uncapped_and_match_guide() {
         let meta = ItemMeta {
-            rarity: "Rare".into(),
+            rarity: ItemRarity::Rare,
             props: ItemProps {
                 raw_mods: vec![
                     RawMod {
                         line: "+18% to Fire and Cold Resistances".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                     RawMod {
                         line: "+18% to Fire and Chaos Resistances".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                     RawMod {
                         line: "+18% to Cold and Lightning Resistances".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                 ],
                 ..Default::default()
@@ -2280,7 +2273,7 @@ Cultist Greathammer
             .iter()
             .find(|r| r.text.contains("Fire and Cold"))
             .unwrap();
-        assert_eq!(fire_cold.affix_type, "SUF");
+        assert_eq!(fire_cold.affix_type, AffixType::Suffix);
         assert_eq!(fire_cold.tag, "Fixes Res");
         assert!(
             fire_cold.priority >= 95,
@@ -2292,7 +2285,7 @@ Cultist Greathammer
             .iter()
             .find(|r| r.text.contains("Fire and Chaos"))
             .unwrap();
-        assert_eq!(fire_chaos.affix_type, "SUF");
+        assert_eq!(fire_chaos.affix_type, AffixType::Suffix);
         assert_eq!(fire_chaos.tag, "Fixes Res");
         assert!(fire_chaos.priority >= 95);
 
@@ -2381,11 +2374,11 @@ Cultist Greathammer
 
         for &(guide_tag, mod_line) in cases {
             let meta = ItemMeta {
-                rarity: "Rare".into(),
+                rarity: ItemRarity::Rare,
                 props: ItemProps {
                     raw_mods: vec![RawMod {
                         line: mod_line.into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     }],
                     ..Default::default()
                 },
@@ -2409,24 +2402,24 @@ Cultist Greathammer
 
         // Negative guard: regular Armour must NOT match "Armour applies to Ele", and Minion mods must NOT match player Life/AtkSpd/Res!
         let neg_meta = ItemMeta {
-            rarity: "Rare".into(),
+            rarity: ItemRarity::Rare,
             props: ItemProps {
                 raw_mods: vec![
                     RawMod {
                         line: "+120 to Armour".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                     RawMod {
                         line: "Minions have +25% to Fire Resistance".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                     RawMod {
                         line: "Minions have +120 to maximum Life".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                     RawMod {
                         line: "Minions have 15% increased Attack Speed".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                 ],
                 ..Default::default()
@@ -2450,11 +2443,11 @@ Cultist Greathammer
 
         // Positive guard: "+3 to Level of all Skill Gems" matches specific "+Spell Skill Levels"
         let all_gems_meta = ItemMeta {
-            rarity: "Rare".into(),
+            rarity: ItemRarity::Rare,
             props: ItemProps {
                 raw_mods: vec![RawMod {
                     line: "+3 to Level of all Skill Gems".into(),
-                    kind: "explicit".into(),
+                    kind: ModKind::Explicit,
                 }],
                 ..Default::default()
             },
@@ -2648,25 +2641,25 @@ Penumbra Ring
         assert!(!is_property_line("Desecrated Suffix"));
 
         let meta = ItemMeta {
-            rarity: "Rare".into(),
+            rarity: ItemRarity::Rare,
             item_type: "Ring".into(),
             props: ItemProps {
                 raw_mods: vec![
                     RawMod {
                         line: "+90 to maximum Life".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                     RawMod {
                         line: "+120 to maximum Mana".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                     RawMod {
                         line: "Desecrated Prefix".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                     RawMod {
                         line: "+42% to Fire Resistance".into(),
-                        kind: "explicit".into(),
+                        kind: ModKind::Explicit,
                     },
                 ],
                 ..Default::default()
@@ -2674,7 +2667,7 @@ Penumbra Ring
             ..Default::default()
         };
         let ranked = rank_item_affixes("Ring 1", &meta, &HashMap::new(), &[], None, "");
-        assert!(ranked.iter().any(|r| r.text == "Desecrated Prefix" && r.affix_type == "PRE"));
+        assert!(ranked.iter().any(|r| r.text == "Desecrated Prefix" && r.affix_type == AffixType::Prefix));
         assert_eq!(
             count_open_affixes("Rare", "Ring", &ranked, ""),
             (Some(0), Some(2)),
@@ -2686,8 +2679,8 @@ Penumbra Ring
     fn count_open_affixes_respects_non_3_3_caps_magic_and_jewels() {
         let mk_affix = |text: &str, kind: &str| RankedAffix {
             text: text.into(),
-            affix_type: kind.into(),
-            tier: "rare".into(),
+            affix_type: AffixType::from_wire_str(kind),
+            tier: AffixTier::Rare,
             priority: 80,
             tag: String::new(),
             mod_tier: None,
@@ -2870,18 +2863,18 @@ Ruby Ring
         // 3. Plural quarterstaves / warstaves are NOT caster prefix classes
         assert_eq!(
             classify_affix_type_for_class("+3 to Level of all Skills", "Quarterstaves"),
-            "SUF"
+            AffixType::Suffix
         );
         assert_eq!(
             classify_affix_type_for_class("+3 to Level of all Skills", "Warstaves"),
-            "SUF"
+            AffixType::Suffix
         );
         assert_eq!(
             classify_affix_type("Gain 15% of Damage as Extra Lightning Damage"),
-            "PRE"
+            AffixType::Prefix
         );
-        assert_eq!(classify_affix_type("Unrevealed Desecrated Prefix"), "PRE");
-        assert_eq!(classify_affix_type("Unrevealed Desecrated Suffix"), "SUF");
+        assert_eq!(classify_affix_type("Unrevealed Desecrated Prefix"), AffixType::Prefix);
+        assert_eq!(classify_affix_type("Unrevealed Desecrated Suffix"), AffixType::Suffix);
 
         // 4. Bucketed Alt+Ctrl+C info: explicit does not overwrite identical implicit & implicit has no mod_tier
         let dup_raw = "\
@@ -2902,28 +2895,28 @@ Unrevealed Desecrated Suffix
 Note: ~price 10 div { Prefix Modifier \"Fake\" (Tier: 1) }
 ";
         let dup_meta = ItemMeta {
-            rarity: "Rare".into(),
+            rarity: ItemRarity::Rare,
             item_type: "Ring".into(),
             props: ItemProps {
                 raw_mods: vec![
-                    RawMod { line: "+25% to Fire Resistance (implicit)".into(), kind: "explicit".into() },
-                    RawMod { line: "+25% to Fire Resistance".into(), kind: "explicit".into() },
-                    RawMod { line: "+75 to maximum Life (forgemarked)".into(), kind: "explicit".into() },
-                    RawMod { line: "Unrevealed Desecrated Suffix".into(), kind: "explicit".into() },
+                    RawMod { line: "+25% to Fire Resistance (implicit)".into(), kind: ModKind::Explicit },
+                    RawMod { line: "+25% to Fire Resistance".into(), kind: ModKind::Explicit },
+                    RawMod { line: "+75 to maximum Life (forgemarked)".into(), kind: ModKind::Explicit },
+                    RawMod { line: "Unrevealed Desecrated Suffix".into(), kind: ModKind::Explicit },
                 ],
                 ..Default::default()
             },
             ..Default::default()
         };
         let ranked = rank_item_affixes("Ring 1", &dup_meta, &HashMap::new(), &[], None, dup_raw);
-        let imp = ranked.iter().find(|r| r.affix_type == "IMP").unwrap();
+        let imp = ranked.iter().find(|r| r.affix_type == AffixType::Implicit).unwrap();
         assert_eq!(imp.mod_tier, None, "implicit row must never receive explicit mod_tier");
         assert_eq!(imp.roll_pct, Some(50));
-        let exp = ranked.iter().find(|r| r.affix_type == "SUF" && r.text.contains("Fire")).unwrap();
+        let exp = ranked.iter().find(|r| r.affix_type == AffixType::Suffix && r.text.contains("Fire")).unwrap();
         assert_eq!(exp.mod_tier, Some(3));
         assert_eq!(exp.roll_pct, Some(100));
         let fm = ranked.iter().find(|r| r.text.contains("forgemarked")).unwrap();
-        assert_eq!(fm.affix_type, "FRAC");
+        assert_eq!(fm.affix_type, AffixType::Fractured);
         assert_eq!(fm.mod_tier, Some(1));
         assert_eq!(count_open_affixes("Rare", "Ring", &ranked, dup_raw), (Some(2), Some(1)));
 
@@ -2941,13 +2934,13 @@ Note: +2 Prefix Modifiers allowed
 
         // 6. Relic rarity treated like Unique, Gain as Extra = DPS Core, Minion lines guarded!
         let extra_meta = ItemMeta {
-            rarity: "Relic".into(),
+            rarity: ItemRarity::Relic,
             item_type: "Staves".into(),
             props: ItemProps {
                 raw_mods: vec![
-                    RawMod { line: "Gain 22% of Damage as Extra Cold Damage".into(), kind: "explicit".into() },
-                    RawMod { line: "Minions have +120 to maximum Life".into(), kind: "explicit".into() },
-                    RawMod { line: "Special Relic Power".into(), kind: "explicit".into() },
+                    RawMod { line: "Gain 22% of Damage as Extra Cold Damage".into(), kind: ModKind::Explicit },
+                    RawMod { line: "Minions have +120 to maximum Life".into(), kind: ModKind::Explicit },
+                    RawMod { line: "Special Relic Power".into(), kind: ModKind::Explicit },
                 ],
                 ..Default::default()
             },
@@ -2955,7 +2948,7 @@ Note: +2 Prefix Modifiers allowed
         };
         let er = rank_item_affixes("Weapon 1", &extra_meta, &HashMap::new(), &[], None, "");
         let extra = er.iter().find(|r| r.text.contains("Extra Cold")).unwrap();
-        assert_eq!(extra.affix_type, "PRE");
+        assert_eq!(extra.affix_type, AffixType::Prefix);
         assert_eq!(extra.tag, "DPS Core");
         let minion_life = er.iter().find(|r| r.text.contains("Minions have")).unwrap();
         assert!(minion_life.priority < 70, "minion life must not score as player Core life");
@@ -2994,18 +2987,18 @@ Adds 12(10-15) to 24(20-25) Physical Damage to Attacks
 +18(15-20) to Intelligence
 ";
         let meta = ItemMeta {
-            rarity: "Rare".into(),
+            rarity: ItemRarity::Rare,
             item_type: "Ring".into(),
             props: ItemProps {
                 raw_mods: vec![
-                    RawMod { line: "+25% to Fire Resistance (implicit)".into(), kind: "explicit".into() },
-                    RawMod { line: "+10% to Cold Resistance (enchant)".into(), kind: "explicit".into() },
-                    RawMod { line: "+15 to maximum Mana (rune)".into(), kind: "explicit".into() },
-                    RawMod { line: "+65 to maximum Mana".into(), kind: "explicit".into() },
-                    RawMod { line: "30% increased Mana Regeneration Rate".into(), kind: "explicit".into() },
-                    RawMod { line: "Adds 12 to 24 Physical Damage to Attacks".into(), kind: "explicit".into() },
-                    RawMod { line: "+45 to maximum Energy Shield".into(), kind: "explicit".into() },
-                    RawMod { line: "+18 to Intelligence".into(), kind: "explicit".into() },
+                    RawMod { line: "+25% to Fire Resistance (implicit)".into(), kind: ModKind::Explicit },
+                    RawMod { line: "+10% to Cold Resistance (enchant)".into(), kind: ModKind::Explicit },
+                    RawMod { line: "+15 to maximum Mana (rune)".into(), kind: ModKind::Explicit },
+                    RawMod { line: "+65 to maximum Mana".into(), kind: ModKind::Explicit },
+                    RawMod { line: "30% increased Mana Regeneration Rate".into(), kind: ModKind::Explicit },
+                    RawMod { line: "Adds 12 to 24 Physical Damage to Attacks".into(), kind: ModKind::Explicit },
+                    RawMod { line: "+45 to maximum Energy Shield".into(), kind: ModKind::Explicit },
+                    RawMod { line: "+18 to Intelligence".into(), kind: ModKind::Explicit },
                 ],
                 ..Default::default()
             },
@@ -3013,32 +3006,32 @@ Adds 12(10-15) to 24(20-25) Physical Damage to Attacks
         };
         let ranked = rank_item_affixes("Ring 1", &meta, &HashMap::new(), &[], None, adv_raw);
 
-        let imp = ranked.iter().find(|r| r.affix_type == "IMP").unwrap();
+        let imp = ranked.iter().find(|r| r.affix_type == AffixType::Implicit).unwrap();
         assert_eq!(imp.mod_tier, None);
-        let enc = ranked.iter().find(|r| r.affix_type == "ENC").unwrap();
+        let enc = ranked.iter().find(|r| r.affix_type == AffixType::Enchant).unwrap();
         assert_eq!(enc.mod_tier, None);
-        let rune = ranked.iter().find(|r| r.affix_type == "RUNE").unwrap();
+        let rune = ranked.iter().find(|r| r.affix_type == AffixType::Rune).unwrap();
         assert_eq!(rune.mod_tier, None);
 
         let enchanters = ranked.iter().find(|r| r.text == "+65 to maximum Mana").unwrap();
-        assert_eq!(enchanters.affix_type, "PRE");
+        assert_eq!(enchanters.affix_type, AffixType::Prefix);
         assert_eq!(enchanters.mod_tier, Some(1));
         assert_eq!(enchanters.roll_pct, Some(56));
 
         let of_enchanter = ranked.iter().find(|r| r.text.contains("Mana Regeneration")).unwrap();
-        assert_eq!(of_enchanter.affix_type, "SUF");
+        assert_eq!(of_enchanter.affix_type, AffixType::Suffix);
         assert_eq!(of_enchanter.mod_tier, Some(2));
 
         let trenchant = ranked.iter().find(|r| r.text.contains("Physical Damage")).unwrap();
-        assert_eq!(trenchant.affix_type, "PRE");
+        assert_eq!(trenchant.affix_type, AffixType::Prefix);
         assert_eq!(trenchant.mod_tier, Some(1));
 
         let eidolon = ranked.iter().find(|r| r.text.contains("Energy Shield")).unwrap();
-        assert_eq!(eidolon.affix_type, "PRE");
+        assert_eq!(eidolon.affix_type, AffixType::Prefix);
         assert_eq!(eidolon.mod_tier, Some(1));
 
         let of_enchanting = ranked.iter().find(|r| r.text.contains("Intelligence")).unwrap();
-        assert_eq!(of_enchanting.affix_type, "SUF");
+        assert_eq!(of_enchanting.affix_type, AffixType::Suffix);
         assert_eq!(of_enchanting.mod_tier, Some(3));
 
         // 2. Beneficial negative cost/delay mods & immunity "cannot" mods must NEVER regress to Downside

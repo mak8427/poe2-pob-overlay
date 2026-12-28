@@ -1,6 +1,6 @@
 use crate::affix::{contains_ascii_ci, ends_with_ascii_ci, is_property_line, lowercase_into};
 use crate::item_text::{clean_mod_line_fast, strip_ascii_suffix_ci};
-use crate::types::{ItemHeader, ItemMeta, ItemProps};
+use crate::types::{ItemHeader, ItemMeta, ItemProps, ItemRarity};
 use std::borrow::Cow;
 
 fn is_non_equippable_class(item_class: &str) -> bool {
@@ -110,7 +110,7 @@ pub fn parse_item_header(item_text: &str) -> ItemHeader {
         && next.starts_with("Rarity:")
     {
         if let Some((_, v)) = next.split_once(':') {
-            header.rarity = v.trim().to_string();
+            header.rarity = ItemRarity::from_str_lossy(v);
         }
         lines.next();
     }
@@ -337,8 +337,7 @@ fn is_pure_prose_unique_flavor_section(raw_sec: &str) -> bool {
 
 pub(crate) fn parse_lightweight_item_meta(raw_item: &str) -> ItemMeta {
     let hdr = parse_item_header(raw_item);
-    let is_unique = hdr.rarity.eq_ignore_ascii_case("unique")
-        || hdr.rarity.eq_ignore_ascii_case("relic");
+    let is_unique = hdr.rarity.is_unique_like();
     let mut props = ItemProps::default();
     let mut mods = Vec::new();
     let mut b_stack = [0u8; 256];
@@ -1663,7 +1662,7 @@ Note: ~b/o 10 ex";
         assert!(is_poe_item(bom_item));
         let hdr = parse_item_header(bom_item);
         assert_eq!(hdr.item_class, "Rings");
-        assert_eq!(hdr.rarity, "Rare");
+        assert_eq!(hdr.rarity, ItemRarity::Rare);
         assert_eq!(hdr.name, "Bom Band");
         assert_eq!(hdr.base, "Gold Ring");
 
@@ -1671,7 +1670,7 @@ Note: ~b/o 10 ex";
         assert!(is_poe_item(bom_headerless));
         let hdr2 = parse_item_header(bom_headerless);
         assert_eq!(hdr2.item_class, "");
-        assert_eq!(hdr2.rarity, "Unique");
+        assert_eq!(hdr2.rarity, ItemRarity::Unique);
         assert_eq!(hdr2.name, "Headhunter");
         assert_eq!(hdr2.base, "Heavy Belt");
     }

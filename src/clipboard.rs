@@ -192,7 +192,7 @@ pub(crate) fn copy_text_to_wayland_clipboard(text: &str) -> Result<(), Clipboard
 }
 
 fn is_valuable_drop_est(est: &PriceEstimate) -> bool {
-    if !est.ok || est.loading || est.source == crate::price::SOURCE_OFFLINE_MODEL {
+    if !est.ok || est.loading || est.source == crate::types::PriceSource::OfflineModel {
         return false;
     }
     let qty = est.stack_size.unwrap_or(1).max(1) as f64;
@@ -277,7 +277,7 @@ fn process_clipboard_text(
                     header.base.clone()
                 },
                 item_type: header.item_class.clone(),
-                rarity: header.rarity.clone(),
+                rarity: header.rarity,
                 ..Default::default()
             };
             let timestamp = SystemTime::now()
@@ -495,7 +495,7 @@ fn process_clipboard_text(
                     header.base.clone()
                 },
                 item_type: header.item_class.clone(),
-                rarity: header.rarity.clone(),
+                rarity: header.rarity,
                 ..Default::default()
             };
             let is_unidentified = raw.lines().any(|l| l.trim() == "Unidentified");

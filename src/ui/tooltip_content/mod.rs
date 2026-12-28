@@ -1187,9 +1187,9 @@ mod tests {
         // Zero-comp market index source KPI must not emit " 0%" or "0 unique sellers"
         let index_quote = PriceEstimate {
             ok: true,
-            source: "poe2scout".into(),
+            source: PriceSource::Poe2Scout,
             comp_count: 0,
-            confidence: String::new(),
+            confidence: PriceConfidence::None,
             confidence_pct: 0,
             ..Default::default()
         };
@@ -1208,12 +1208,12 @@ mod tests {
             price: Some(PriceEstimate {
                 ok: true,
                 loading: true,
-                source: crate::price::SOURCE_OFFLINE_MODEL.into(),
+                source: PriceSource::OfflineModel,
                 divine_ex_rate: 100.0,
                 quick_sell_ex: 80.0,
                 fair_ex: 140.0,
                 patient_ex: 240.0,
-                confidence: "LOW".into(),
+                confidence: PriceConfidence::Low,
                 confidence_pct: 32,
                 ..Default::default()
             }),
@@ -1764,14 +1764,14 @@ mod tests {
                     summary: "Drops Strength by 18 below Giant's Blood requirement and uncaps Cold Resist.".to_string(),
                     issues: vec![
                         BreakageIssue {
-                            kind: "attr".to_string(),
-                            severity: "hard".to_string(),
+                            kind: BreakageKind::Attr,
+                            severity: BreakageSeverity::Hard,
                             label: "Strength -18".to_string(),
                             detail: "Disables Level 19 Hammer of the Gods (requires 172 STR).".to_string(),
                         },
                         BreakageIssue {
-                            kind: "resist".to_string(),
-                            severity: "soft".to_string(),
+                            kind: BreakageKind::Resist,
+                            severity: BreakageSeverity::Soft,
                             label: "Cold Resist 66%".to_string(),
                             detail: "9% below 75% cap.".to_string(),
                         },
@@ -1867,8 +1867,8 @@ mod tests {
             (
                 "doctor_critical_stun",
                 explain_doctor_finding(&DoctorFinding {
-                    severity: "critical".to_string(),
-                    category: "stun_freeze".to_string(),
+                    severity: DoctorSeverity::Critical,
+                    category: DoctorCategory::StunFreeze,
                     title: "CI 1-Life Stun & Freeze Vulnerability".to_string(),
                     detail: "Chaos Inoculation sets Life to 1 with no ES-to-Stun conversion allocated.".to_string(),
                     cheapest_fix: Some("Anoint Icebreaker or slot Thawing + Stun Charms".to_string()),
@@ -1878,8 +1878,8 @@ mod tests {
             (
                 "doctor_warn_resists",
                 explain_doctor_finding(&DoctorFinding {
-                    severity: "warn".to_string(),
-                    category: "resists".to_string(),
+                    severity: DoctorSeverity::Warn,
+                    category: DoctorCategory::Resists,
                     title: "Low Chaos Resistance (8%)".to_string(),
                     detail: "Chaos hits are your lowest Max Hit in T15 Waystones.".to_string(),
                     cheapest_fix: Some("Socket Soul Core of Tacati".to_string()),
@@ -1889,8 +1889,8 @@ mod tests {
             (
                 "doctor_good_defense",
                 explain_doctor_finding(&DoctorFinding {
-                    severity: "good".to_string(),
-                    category: "defense".to_string(),
+                    severity: DoctorSeverity::Good,
+                    category: DoctorCategory::Defense,
                     title: "Physical Max Hit Healthy".to_string(),
                     detail: "Survives T15 boss slams with comfortable margin.".to_string(),
                     cheapest_fix: None,
@@ -1901,7 +1901,7 @@ mod tests {
                 "roi_slot_with_trade",
                 explain_upgrade_roi(&UpgradeRoiItem {
                     rank: 1,
-                    category: "slot".to_string(),
+                    category: RoiCategory::Slot,
                     title: "Upgrade Boots (20% → 35% MS + Chaos Res)".to_string(),
                     impact_label: "+15% Move Speed · +22% Chaos Max Hit".to_string(),
                     est_cost_ex: 45.0,
@@ -1914,7 +1914,7 @@ mod tests {
                 "roi_rune_free_nan",
                 explain_upgrade_roi(&UpgradeRoiItem {
                     rank: 0,
-                    category: "rune".to_string(),
+                    category: RoiCategory::Rune,
                     title: String::new(),
                     impact_label: "+12% Fire Resist".to_string(),
                     est_cost_ex: f64::NAN,
@@ -1983,7 +1983,7 @@ mod tests {
     fn wave3_maps_glossary_and_tooltips_are_clean_and_zero_slop() {
         use crate::maps::{
             MapSessionSnapshot, RegexMode, TabletMechanic, TabletRelicKind, TabletRelicModScore,
-            TabletRelicReport, rules_for_mode,
+            TabletRelicReport, TabletTier, TabletVerdict, rules_for_mode,
         };
 
         for key in [
@@ -2030,22 +2030,22 @@ mod tests {
             kind: TabletRelicKind::PrecursorTablet,
             name: "Bountiful Breach Precursor Tablet of the Hoard".into(),
             base: "Breach Precursor Tablet".into(),
-            rarity: "Magic".into(),
+            rarity: ItemRarity::Magic,
             mechanic: TabletMechanic::Breach,
             relic_shape: None,
             maps_in_range: Some(8),
             item_level: Some(82),
             unidentified: false,
             corrupted: false,
-            tier: "S".into(),
-            verdict: "KEEP / JUICE".into(),
+            tier: TabletTier::S,
+            verdict: TabletVerdict::KeepJuice,
             juice_score: 94,
             synergies: vec!["Combo: Quantity + Rarity across 8 maps".into()],
             plain_summary: "Breach Tablet (S-tier · 94/100) · Combo: Quantity + Rarity across 8 maps.".into(),
             mods: vec![TabletRelicModScore {
                 text: "7% increased Quantity of Items found in your Maps".into(),
                 tag: "Item Quantity".into(),
-                tier: "S".into(),
+                tier: TabletTier::S,
                 rolled_value: Some(7.0),
                 points: 46,
                 note: "Top Tower multiplier that directly scales raw currency and splinter drops.".into(),
@@ -2276,12 +2276,12 @@ mod tests {
         let green = explain_price_pill(
             &mk(PriceEstimate {
                 ok: true,
-                source: "trade2-comps".into(),
+                source: PriceSource::Trade2Comps,
                 divine_ex_rate: 345.0,
                 quick_sell_ex: 1.3,
                 fair_ex: 1.4,
                 patient_ex: 1.6,
-                confidence: "HIGH".into(),
+                confidence: PriceConfidence::High,
                 confidence_pct: 89,
                 comp_count: 19,
                 instant_count: 16,
@@ -2308,12 +2308,12 @@ mod tests {
         let yellow = explain_price_pill(
             &mk(PriceEstimate {
                 ok: true,
-                source: "trade2-comps".into(),
+                source: PriceSource::Trade2Comps,
                 divine_ex_rate: 345.0,
                 quick_sell_ex: 8.0,
                 fair_ex: 12.0,
                 patient_ex: 18.0,
-                confidence: "MEDIUM".into(),
+                confidence: PriceConfidence::Medium,
                 confidence_pct: 62,
                 comp_count: 4,
                 instant_count: 1,
@@ -2340,12 +2340,12 @@ mod tests {
         let red = explain_price_pill(
             &mk(PriceEstimate {
                 ok: true,
-                source: "trade2-comps".into(),
+                source: PriceSource::Trade2Comps,
                 divine_ex_rate: 345.0,
                 quick_sell_ex: 40.0,
                 fair_ex: 65.0,
                 patient_ex: 110.0,
-                confidence: "LOW".into(),
+                confidence: PriceConfidence::Low,
                 confidence_pct: 25,
                 comp_count: 1,
                 instant_count: 0,
@@ -2374,12 +2374,12 @@ mod tests {
         let orange = explain_price_pill(
             &mk(PriceEstimate {
                 ok: true,
-                source: "trade2-comps".into(),
+                source: PriceSource::Trade2Comps,
                 divine_ex_rate: 345.0,
                 quick_sell_ex: 18.0,
                 fair_ex: 20.0,
                 patient_ex: 24.0,
-                confidence: "HIGH".into(),
+                confidence: PriceConfidence::High,
                 confidence_pct: 84,
                 comp_count: 14,
                 instant_count: 11,
@@ -2411,12 +2411,12 @@ mod tests {
         let dead_floor = explain_price_pill(
             &mk(PriceEstimate {
                 ok: true,
-                source: "trade2-comps".into(),
+                source: PriceSource::Trade2Comps,
                 divine_ex_rate: 345.0,
                 quick_sell_ex: 0.95,
                 fair_ex: 1.0,
                 patient_ex: 1.1,
-                confidence: "HIGH".into(),
+                confidence: PriceConfidence::High,
                 confidence_pct: 94,
                 comp_count: 20,
                 instant_count: 15,
@@ -2437,7 +2437,7 @@ mod tests {
         let rate_ltd = explain_price_pill(
             &mk(PriceEstimate {
                 ok: true,
-                source: crate::price::SOURCE_OFFLINE_MODEL.into(),
+                source: PriceSource::OfflineModel,
                 divine_ex_rate: 345.0,
                 fair_ex: 55.0,
                 error: Some("GGG Trade rate-limited (retry in 12s)".into()),

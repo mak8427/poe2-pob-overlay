@@ -4,11 +4,12 @@ use super::{
     should_show_meta_demand,
 };
 use crate::craft::BuildCraftWorth;
-use crate::maps::{TabletRelicKind, TabletRelicReport};
+use crate::maps::{TabletRelicKind, TabletRelicReport, TabletTier, TabletVerdict};
 use crate::pob::archetypes::ItemDemandReport;
 use crate::pob::tiering;
 use crate::types::{
-    BaseCraftHint, PriceEstimate, SlotEvaluation, SummaryProfitSignal, WaystoneReport,
+    BaseCraftHint, PriceEstimate, SlotDecision, SlotEvaluation, SummaryProfitSignal,
+    WaystoneReport, WaystoneSeverity,
 };
 use crate::ui::OverlayUi;
 use crate::ui::assets::{
@@ -176,8 +177,16 @@ pub(crate) fn build_hero_kpis(container: &GtkBox, eval: &SlotEvaluation, tips: &
 }
 
 pub(crate) fn build_waystone_kpis(container: &GtkBox, ws: &WaystoneReport, tips: &TooltipManager) {
-    let bricks = ws.mods.iter().filter(|m| m.severity == "brick").count();
-    let warns = ws.mods.iter().filter(|m| m.severity == "warn").count();
+    let bricks = ws
+        .mods
+        .iter()
+        .filter(|m| m.severity == crate::types::WaystoneSeverity::Brick)
+        .count();
+    let warns = ws
+        .mods
+        .iter()
+        .filter(|m| m.severity == crate::types::WaystoneSeverity::Warn)
+        .count();
 
     let tier_b = make_kpi(
         "TIER",
@@ -233,10 +242,10 @@ pub(crate) fn build_tablet_relic_kpis(
     div_rate: f64,
     tips: &TooltipManager,
 ) {
-    let tier_tone = match tr.tier.as_str() {
-        "S" | "A" => "pos",
-        "B" => "",
-        _ => "warn",
+    let tier_tone = match tr.tier {
+        TabletTier::S | TabletTier::A => "pos",
+        TabletTier::B => "",
+        TabletTier::C => "warn",
     };
     let tier_k = make_kpi(
         "TIER",
@@ -282,17 +291,15 @@ pub(crate) fn build_tablet_relic_kpis(
     tips.attach(&reach_k, explain_tablet_relic_report(tr, div_rate));
     container.append(&reach_k);
 
-    let v_tone = if tr.verdict.contains("JUICE") || tr.verdict.contains("SELL") {
-        "pos"
-    } else if tr.verdict.contains("REFORGE") {
-        "warn"
-    } else {
-        ""
+    let v_tone = match tr.verdict {
+        TabletVerdict::KeepJuice | TabletVerdict::Sellable => "pos",
+        TabletVerdict::Reforge => "warn",
+        TabletVerdict::Solid | TabletVerdict::Craft => "",
     };
     let verdict_k = make_kpi(
         "ACTION",
-        &tr.verdict,
-        &tr.rarity,
+        tr.verdict.as_str(),
+        tr.rarity.as_str(),
         v_tone,
         false,
     );
@@ -333,7 +340,7 @@ pub(crate) fn build_summary_body(
     summary_profit: Option<&SummaryProfitSignal>,
     cached_craft_worth: Option<BuildCraftWorth>,
     tablet_relic: Option<&TabletRelicReport>,
-    sell_decision: Option<&str>,
+    sell_decision: Option<SlotDecision>,
     price: Option<&PriceEstimate>,
     sell_threshold_ex: f64,
     sell_hint: Option<&str>,
@@ -523,7 +530,7 @@ pub(crate) fn build_summary_body(
             astrip.append(&mw);
         }
         body.append(&astrip);
-    } else if eval.decision == "good"
+    } else if eval.decision == SlotDecision::Good
         && let Some(f) = eval.upgrade_focus.as_ref()
     {
         let fl = Label::new(Some(&format!("▸ Focus: {}", f.primary_axis)));
@@ -777,7 +784,12 @@ pub(crate) fn build_summary_body(
 
     // 4b. Cross-Build Meta Demand Strip (highlights combo-enablers & multi-build buyers)
     if let Some(demand) = item_demand.filter(|d| should_show_meta_demand(d)) {
-        build_meta_demand_strip(body, demand, sell_decision.unwrap_or(""), tips);
+        build_meta_demand_strip(
+            body,
+            demand,
+            sell_decision.map_or("", SlotDecision::as_str),
+            tips,
+        );
     }
 
     // 5. Guide fit (single line)
@@ -838,24 +850,16 @@ pub(crate) fn build_waystone_body(
     } else {
         // Group by severity: brick -> warn -> safe
         let mut ordered: Vec<&crate::types::WaystoneModRisk> = ws.mods.iter().collect();
-        ordered.sort_by_key(|m| match m.severity.as_str() {
-            "brick" => 0,
-            "warn" => 1,
-            _ => 2,
-        });
+        ordered.sort_by_key(|m| m.severity.sort_order());
 
         let mbox = GtkBox::new(Orientation::Vertical, 2);
         for m in ordered {
-            let sev = match m.severity.as_str() {
-                "brick" => "brick",
-                "warn" => "warn",
-                _ => "safe",
-            };
+            let sev = m.severity.as_str();
             let sev_cls = format!("sev-{sev}");
-            let sev_tag = match sev {
-                "brick" => "BRICK",
-                "warn" => "WARN",
-                _ => "SAFE",
+            let sev_tag = match m.severity {
+                WaystoneSeverity::Brick => "BRICK",
+                WaystoneSeverity::Warn => "WARN",
+                WaystoneSeverity::Safe => "SAFE",
             };
 
             let row = GtkBox::new(Orientation::Horizontal, 6);

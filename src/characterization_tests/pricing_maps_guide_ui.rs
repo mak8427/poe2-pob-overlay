@@ -26,7 +26,8 @@ use crate::maps::session::{
     parse_client_log_line, parse_poe_log_timestamp, parse_poe_log_timestamp_local,
 };
 use crate::maps::tablet::{
-    RelicShape, TabletMechanic, TabletRelicKind, evaluate_tablet_or_relic, is_tablet_or_relic,
+    RelicShape, TabletMechanic, TabletRelicKind, TabletTier, TabletVerdict,
+    evaluate_tablet_or_relic, is_tablet_or_relic,
 };
 use crate::pob::parse_item_header;
 use crate::price::economy::{
@@ -34,8 +35,8 @@ use crate::price::economy::{
     parse_poe2scout_uniques,
 };
 use crate::price::estimator::{
-    CurrencyRates, EstimatorParams, ItemFeatures, MarketListing, SOURCE_OFFLINE_MODEL,
-    estimate_market_price, estimate_offline_price, map_item_class_to_category,
+    CurrencyRates, EstimatorParams, ItemFeatures, MarketListing, estimate_market_price,
+    estimate_offline_price, map_item_class_to_category,
 };
 use crate::price::model_v3::evaluate_v3_from_clipboard;
 use crate::price::trade_api::{
@@ -46,8 +47,10 @@ use crate::price::wealth::{
     CharacterWealth, SellStrictness, compute_sell_threshold_ex, evaluate_sell_decision,
 };
 use crate::types::{
-    ComparisonResult, ItemMeta, ItemProps, PriceEstimate, PriceQueryOptions, RankedAffix, RawMod,
-    ReforgeEvInfo, SellabilityInfo, SlotEvaluation, StatDeltas, WaystoneModRisk, WaystoneReport,
+    AffixTier, AffixType, ComparisonResult, ItemMeta, ItemProps, ItemRarity, ModKind,
+    PriceConfidence, PriceEstimate, PriceQueryOptions, PriceSource, RankedAffix, RawMod,
+    ReforgeEvInfo, SellabilityInfo, SlotDecision, SlotEvaluation, SlotVerdict, StatDeltas,
+    WaystoneModRisk, WaystoneReport, WaystoneSeverity, WaystoneVerdict,
 };
 use crate::ui::format::{
     MarketLiquidity, PriceCertainty, classify_price_certainty, format_price_alt, format_price_ex,
@@ -469,7 +472,7 @@ Item Level: 81
     );
     let offline = estimate_offline_price(&rare_boots, &rates)
         .expect("identified Rare equipment must receive offline prior");
-    assert_eq!(offline.confidence, "LOW");
+    assert_eq!(offline.confidence, PriceConfidence::Low);
     assert!(offline.quick_sell_ex > 0.0 && offline.quick_sell_ex <= offline.fair_ex);
     assert!(offline.fair_ex <= offline.patient_ex);
 }
@@ -636,7 +639,7 @@ fn pricing_single_listing_unique_has_non_zero_iqr_protection() {
         out.fair_ex,
         out.patient_ex
     );
-    assert_eq!(out.confidence, "LOW");
+    assert_eq!(out.confidence, PriceConfidence::Low);
     assert!(out.confidence_pct <= 40);
 }
 
@@ -1418,7 +1421,7 @@ fn wealth_evaluate_sell_decision_strictness_tts_and_safety_guards() {
     let base_est = PriceEstimate {
         ok: true,
         loading: false,
-        source: "trade2-comps".to_string(),
+        source: PriceSource::Trade2Comps,
         divine_ex_rate: 100.0,
         quick_sell_ex: 100.0,
         fair_ex: 120.0,
@@ -1438,7 +1441,14 @@ fn wealth_evaluate_sell_decision_strictness_tts_and_safety_guards() {
             sell_strictness: preset.to_string(),
             ..PriceConfig::default()
         };
-        let dec = evaluate_sell_decision(false, Some("bad"), &base_est, Some(&wealth), &cfg, None);
+        let dec = evaluate_sell_decision(
+            false,
+            Some(SlotDecision::Bad),
+            &base_est,
+            Some(&wealth),
+            &cfg,
+            None,
+        );
         assert_eq!(
             dec.should_sell, expected_sell,
             "preset={preset} thresh={:.2} fair={:.2}",
@@ -1450,13 +1460,27 @@ fn wealth_evaluate_sell_decision_strictness_tts_and_safety_guards() {
 
     // Guard: price_only suppresses SELL!
     assert!(
-        !evaluate_sell_decision(true, Some("bad"), &base_est, Some(&wealth), &balanced_cfg, None)
-            .should_sell
+        !evaluate_sell_decision(
+            true,
+            Some(SlotDecision::Bad),
+            &base_est,
+            Some(&wealth),
+            &balanced_cfg,
+            None
+        )
+        .should_sell
     );
     // Guard: upgrade ("good") suppresses SELL!
     assert!(
-        !evaluate_sell_decision(false, Some("good"), &base_est, Some(&wealth), &balanced_cfg, None)
-            .should_sell
+        !evaluate_sell_decision(
+            false,
+            Some(SlotDecision::Good),
+            &base_est,
+            Some(&wealth),
+            &balanced_cfg,
+            None
+        )
+        .should_sell
     );
     // Guard: rate-limited error suppresses SELL!
     let mut rate_limited = base_est.clone();
@@ -1464,7 +1488,7 @@ fn wealth_evaluate_sell_decision_strictness_tts_and_safety_guards() {
     assert!(
         !evaluate_sell_decision(
             false,
-            Some("bad"),
+            Some(SlotDecision::Bad),
             &rate_limited,
             Some(&wealth),
             &balanced_cfg,
@@ -1476,8 +1500,15 @@ fn wealth_evaluate_sell_decision_strictness_tts_and_safety_guards() {
     let mut barren = base_est.clone();
     barren.comp_count = 2;
     assert!(
-        !evaluate_sell_decision(false, Some("bad"), &barren, Some(&wealth), &balanced_cfg, None)
-            .should_sell
+        !evaluate_sell_decision(
+            false,
+            Some(SlotDecision::Bad),
+            &barren,
+            Some(&wealth),
+            &balanced_cfg,
+            None
+        )
+        .should_sell
     );
     // Guard: below_trade_friction suppresses SELL!
     let mut friction = base_est.clone();
@@ -1488,18 +1519,25 @@ fn wealth_evaluate_sell_decision_strictness_tts_and_safety_guards() {
         ..Default::default()
     });
     assert!(
-        !evaluate_sell_decision(false, Some("bad"), &friction, Some(&wealth), &balanced_cfg, None)
-            .should_sell
+        !evaluate_sell_decision(
+            false,
+            Some(SlotDecision::Bad),
+            &friction,
+            Some(&wealth),
+            &balanced_cfg,
+            None
+        )
+        .should_sell
     );
     // Guard: offline model evaluates conservative Q25 (quick_sell_ex), not inflated fair_ex
     let mut offline_borderline = base_est.clone();
-    offline_borderline.source = SOURCE_OFFLINE_MODEL.to_string();
+    offline_borderline.source = PriceSource::OfflineModel;
     offline_borderline.quick_sell_ex = 20.0;
     offline_borderline.fair_ex = 120.0;
     assert!(
         !evaluate_sell_decision(
             false,
-            Some("bad"),
+            Some(SlotDecision::Bad),
             &offline_borderline,
             Some(&wealth),
             &balanced_cfg,
@@ -1834,8 +1872,8 @@ Affects 10 Maps in Range (implicit)
     assert_eq!(rep_s.kind, TabletRelicKind::PrecursorTablet);
     assert_eq!(rep_s.mechanic, TabletMechanic::Breach);
     assert_eq!(rep_s.maps_in_range, Some(10));
-    assert_eq!(rep_s.tier, "S");
-    assert_eq!(rep_s.verdict, "KEEP / JUICE");
+    assert_eq!(rep_s.tier, TabletTier::S);
+    assert_eq!(rep_s.verdict, TabletVerdict::KeepJuice);
     assert!(rep_s.juice_score >= 78);
 
     // 2. C-tier Hazard Precursor Tablet (`REFORGE 3:1`)
@@ -1852,8 +1890,8 @@ Maps have patches of Burning Ground
 10% increased Gold found in your Maps
 ";
     let rep_c = evaluate_tablet_or_relic(c_tablet, None).expect("must detect low Tablet");
-    assert_eq!(rep_c.tier, "C");
-    assert_eq!(rep_c.verdict, "REFORGE 3:1");
+    assert_eq!(rep_c.tier, TabletTier::C);
+    assert_eq!(rep_c.verdict, TabletVerdict::Reforge);
 
     // 3. Normal uncrafted Tablet (`CRAFT`)
     let norm_tablet = "\
@@ -1866,7 +1904,7 @@ Item Level: 79
 Affects 7 Maps in Range (implicit)
 ";
     let rep_norm = evaluate_tablet_or_relic(norm_tablet, None).expect("must detect normal Tablet");
-    assert_eq!(rep_norm.verdict, "CRAFT");
+    assert_eq!(rep_norm.verdict, TabletVerdict::Craft);
     assert_eq!(rep_norm.mechanic, TabletMechanic::Delirium);
 
     // 4. S-tier Compact Sekhema Urn Relic (`KEEP / JUICE`)
@@ -1883,8 +1921,8 @@ The Merchant has 2 additional Choices
     let rel_s = evaluate_tablet_or_relic(s_relic, None).expect("must detect Sekhema Relic");
     assert_eq!(rel_s.kind, TabletRelicKind::SekhemaRelic);
     assert_eq!(rel_s.relic_shape, Some(RelicShape::Urn));
-    assert_eq!(rel_s.tier, "S");
-    assert_eq!(rel_s.verdict, "KEEP / JUICE");
+    assert_eq!(rel_s.tier, TabletTier::S);
+    assert_eq!(rel_s.verdict, TabletVerdict::KeepJuice);
 
     // 5. A-tier Sekhema Amphora Relic (`SELLABLE`)
     let a_relic = "\
@@ -1899,8 +1937,8 @@ Item Level: 78
 ";
     let rel_a = evaluate_tablet_or_relic(a_relic, None).expect("must detect A-tier Relic");
     assert_eq!(rel_a.relic_shape, Some(RelicShape::Amphora));
-    assert_eq!(rel_a.tier, "A");
-    assert_eq!(rel_a.verdict, "SELLABLE");
+    assert_eq!(rel_a.tier, TabletTier::A);
+    assert_eq!(rel_a.verdict, TabletVerdict::Sellable);
 
     // 6. C-tier filler Sekhema Relic (`REFORGE 3:1`)
     let c_relic = "\
@@ -1913,8 +1951,8 @@ Item Level: 72
 5% increased Gold found from Monsters
 ";
     let rel_c = evaluate_tablet_or_relic(c_relic, None).expect("must detect C-tier Relic");
-    assert_eq!(rel_c.tier, "C");
-    assert_eq!(rel_c.verdict, "REFORGE 3:1");
+    assert_eq!(rel_c.tier, TabletTier::C);
+    assert_eq!(rel_c.verdict, TabletVerdict::Reforge);
 
     // 7. Chase Unique Relic (`The Last Flame`) -> S-tier, never REFORGE 3:1
     let unique_relic = "\
@@ -1928,8 +1966,8 @@ Item Level: 80
 Maximum Honour is 1
 ";
     let rel_u = evaluate_tablet_or_relic(unique_relic, None).expect("must detect Unique Relic");
-    assert_eq!(rel_u.tier, "S");
-    assert_eq!(rel_u.verdict, "KEEP / JUICE");
+    assert_eq!(rel_u.tier, TabletTier::S);
+    assert_eq!(rel_u.verdict, TabletVerdict::KeepJuice);
 }
 
 // =============================================================================
@@ -1939,19 +1977,19 @@ Maximum Honour is 1
 #[test]
 fn affix_classification_all_tags_importance_tiers_and_open_caps() {
     // Direct explicit classification (including item-class-aware +Spell Skills Prefix on Wand vs Suffix on Amulet)
-    assert_eq!(classify_affix_type("+75 to maximum Life"), "PRE");
-    assert_eq!(classify_affix_type("30% increased Movement Speed"), "PRE");
-    assert_eq!(classify_affix_type("+35% to Fire Resistance"), "SUF");
-    assert_eq!(classify_affix_type("18% increased Stun and Block Recovery"), "SUF");
-    assert_eq!(classify_affix_type("15% increased Block chance"), "PRE");
-    assert_eq!(classify_affix_type("Grants mysterious blessing"), "MOD");
+    assert_eq!(classify_affix_type("+75 to maximum Life"), AffixType::Prefix);
+    assert_eq!(classify_affix_type("30% increased Movement Speed"), AffixType::Prefix);
+    assert_eq!(classify_affix_type("+35% to Fire Resistance"), AffixType::Suffix);
+    assert_eq!(classify_affix_type("18% increased Stun and Block Recovery"), AffixType::Suffix);
+    assert_eq!(classify_affix_type("15% increased Block chance"), AffixType::Prefix);
+    assert_eq!(classify_affix_type("Grants mysterious blessing"), AffixType::Mod);
     assert_eq!(
         classify_affix_type_for_class("+4 to Level of all Spell Skills", "Wands"),
-        "PRE"
+        AffixType::Prefix
     );
     assert_eq!(
         classify_affix_type_for_class("+2 to Level of all Spell Skills", "Amulets"),
-        "SUF"
+        AffixType::Suffix
     );
 
     // Full rank_item_affixes covering PRE, SUF, IMP, RUNE, ENC, FRAC, CRAFT, MOD & all 4 importance tiers
@@ -1959,18 +1997,18 @@ fn affix_classification_all_tags_importance_tiers_and_open_caps() {
         item_name: "Gale Treads".to_string(),
         base_name: "Expert Silk Slippers".to_string(),
         item_type: "Boots".to_string(),
-        rarity: "Rare".to_string(),
+        rarity: ItemRarity::Rare,
         props: ItemProps {
             raw_mods: vec![
-                RawMod { line: "+10 to maximum Energy Shield".into(), kind: "implicit".into() },
-                RawMod { line: "+12% to Cold Resistance".into(), kind: "rune".into() },
-                RawMod { line: "8% increased Movement Speed".into(), kind: "enchant".into() },
-                RawMod { line: "30% increased Movement Speed".into(), kind: "fractured".into() },
-                RawMod { line: "+40% to Fire Resistance".into(), kind: "crafted".into() },
-                RawMod { line: "+65 to maximum Life".into(), kind: "explicit".into() },
-                RawMod { line: "+22 to Strength".into(), kind: "explicit".into() },
-                RawMod { line: "14% increased Light Radius".into(), kind: "explicit".into() },
-                RawMod { line: "Unusual mysterious modifier".into(), kind: "explicit".into() },
+                RawMod { line: "+10 to maximum Energy Shield".into(), kind: ModKind::Implicit },
+                RawMod { line: "+12% to Cold Resistance".into(), kind: ModKind::Rune },
+                RawMod { line: "8% increased Movement Speed".into(), kind: ModKind::Enchant },
+                RawMod { line: "30% increased Movement Speed".into(), kind: ModKind::Fractured },
+                RawMod { line: "+40% to Fire Resistance".into(), kind: ModKind::Crafted },
+                RawMod { line: "+65 to maximum Life".into(), kind: ModKind::Explicit },
+                RawMod { line: "+22 to Strength".into(), kind: ModKind::Explicit },
+                RawMod { line: "14% increased Light Radius".into(), kind: ModKind::Explicit },
+                RawMod { line: "Unusual mysterious modifier".into(), kind: ModKind::Explicit },
             ],
             ..Default::default()
         },
@@ -2006,10 +2044,10 @@ fn affix_classification_all_tags_importance_tiers_and_open_caps() {
     );
 
     let std_mods = vec![
-        RankedAffix { text: "+75 to maximum Life".into(), affix_type: "PRE".into(), ..Default::default() },
-        RankedAffix { text: "30% increased Movement Speed".into(), affix_type: "FRAC".into(), ..Default::default() },
-        RankedAffix { text: "+38% to Fire Resistance".into(), affix_type: "SUF".into(), ..Default::default() },
-        RankedAffix { text: "+12% to Cold Resistance".into(), affix_type: "RUNE".into(), ..Default::default() },
+        RankedAffix { text: "+75 to maximum Life".into(), affix_type: AffixType::Prefix, ..Default::default() },
+        RankedAffix { text: "30% increased Movement Speed".into(), affix_type: AffixType::Fractured, ..Default::default() },
+        RankedAffix { text: "+38% to Fire Resistance".into(), affix_type: AffixType::Suffix, ..Default::default() },
+        RankedAffix { text: "+12% to Cold Resistance".into(), affix_type: AffixType::Rune, ..Default::default() },
     ];
     // 2 prefixes used (1 PRE + 1 FRAC prefix) -> 1 open prefix; 1 suffix used -> 2 open suffixes; RUNE excluded
     assert_eq!(count_open_affixes("Rare", "Boots", &std_mods, ""), (Some(1), Some(2)));
@@ -2020,7 +2058,7 @@ fn affix_classification_all_tags_importance_tiers_and_open_caps() {
     // Unclassified explicit "MOD" returns (None, None) instead of inflating open slots
     let unknown_mods = vec![RankedAffix {
         text: "Unusual mysterious modifier".into(),
-        affix_type: "MOD".into(),
+        affix_type: AffixType::Mod,
         ..Default::default()
     }];
     assert_eq!(count_open_affixes("Rare", "Boots", &unknown_mods, ""), (None, None));
@@ -2161,7 +2199,7 @@ Implicits: 0
         item_name: "Storm Stride".into(),
         base_name: "Expert Boots".into(),
         item_type: "Boots".into(),
-        rarity: "Rare".into(),
+        rarity: ItemRarity::Rare,
         props: ItemProps {
             mods: vec![
                 "30% increased Movement Speed".into(),
@@ -2349,12 +2387,12 @@ fn ui_format_pure_sell_hint_key_changes_and_price_formatting_contracts() {
     // 4. Certainty classification & pill text
     let index_est = PriceEstimate {
         ok: true,
-        source: "poe.ninja".into(),
+        source: PriceSource::PoeNinja,
         divine_ex_rate: 100.0,
         quick_sell_ex: 96.0,
         fair_ex: 100.0,
         patient_ex: 104.0,
-        confidence: "HIGH".into(),
+        confidence: PriceConfidence::High,
         confidence_pct: 94,
         comp_count: 0,
         ..Default::default()
@@ -2366,7 +2404,7 @@ fn ui_format_pure_sell_hint_key_changes_and_price_formatting_contracts() {
     assert_eq!(format_price_pill_text(&index_est, false), "1 Div");
 
     let mut barren_est = index_est.clone();
-    barren_est.source = "trade2-comps".into();
+    barren_est.source = PriceSource::Trade2Comps;
     barren_est.comp_count = 2;
     assert_eq!(classify_price_certainty(&barren_est).level, PriceCertainty::Dead);
 
@@ -2441,18 +2479,18 @@ fn ui_tooltip_content_glossary_lookup_rich_specs_and_zero_em_dashes() {
 
     let sample_eval = SlotEvaluation {
         slot: "Body Armour".into(),
-        decision: "good".into(),
-        verdict: "UPGRADE".into(),
+        decision: SlotDecision::Good,
+        verdict: SlotVerdict::Upgrade,
         ..Default::default()
     };
     let sample_price = PriceEstimate {
         ok: true,
-        source: "trade2-comps".into(),
+        source: PriceSource::Trade2Comps,
         divine_ex_rate: 100.0,
         quick_sell_ex: 80.0,
         fair_ex: 100.0,
         patient_ex: 130.0,
-        confidence: "HIGH".into(),
+        confidence: PriceConfidence::High,
         confidence_pct: 84,
         comp_count: 10,
         instant_count: 7,
@@ -2468,11 +2506,11 @@ fn ui_tooltip_content_glossary_lookup_rich_specs_and_zero_em_dashes() {
         name: "Waystone (Tier 15)".into(),
         tier: 15,
         area_level: 79,
-        decision: "good".into(),
-        verdict: "SAFE TO RUN".into(),
+        decision: SlotDecision::Good,
+        verdict: WaystoneVerdict::SafeToRun,
         mods: vec![WaystoneModRisk {
             text: "25% increased Monster Pack Size".into(),
-            severity: "safe".into(),
+            severity: WaystoneSeverity::Safe,
             reason: "Bonus density".into(),
         }],
         ..Default::default()
@@ -2493,8 +2531,8 @@ fn ui_tooltip_content_glossary_lookup_rich_specs_and_zero_em_dashes() {
     };
     let sample_affix = RankedAffix {
         text: "+80 to maximum Life".into(),
-        affix_type: "PRE".into(),
-        tier: "rare".into(),
+        affix_type: AffixType::Prefix,
+        tier: AffixTier::Rare,
         priority: 85,
         tag: "Core".into(),
         mod_tier: Some(2),

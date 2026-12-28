@@ -23,5 +23,5 @@ pub use session::{
 };
 pub use tablet::{
     RelicShape, TabletMechanic, TabletRelicKind, TabletRelicModScore, TabletRelicReport,
-    evaluate_tablet_or_relic, is_tablet_or_relic,
+    TabletTier, TabletVerdict, evaluate_tablet_or_relic, is_tablet_or_relic,
 };

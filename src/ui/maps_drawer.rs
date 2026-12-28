@@ -9,8 +9,8 @@
 
 use crate::maps::{
     BuildRegexContext, CompiledRegex, MAX_POE2_REGEX_LEN, MapSessionSnapshot, RegexCategory,
-    RegexCompileRequest, RegexMode, RegexRule, TabletRelicKind, TabletRelicReport, compile_regex,
-    default_selection_for_build, rules_for_mode,
+    RegexCompileRequest, RegexMode, RegexRule, TabletRelicKind, TabletRelicReport, TabletTier,
+    TabletVerdict, compile_regex, default_selection_for_build, rules_for_mode,
 };
 use crate::ui::OverlayUi;
 use crate::ui::format::{clear_box, format_price_ex, rule, wrap_scroll_scaled};
@@ -185,27 +185,22 @@ fn short_mode_pill_label(mode: RegexMode) -> &'static str {
     }
 }
 
-fn tier_badge_class(tier: &str) -> &'static str {
-    match tier.trim().to_ascii_uppercase().as_str() {
-        "S" => "tier-s",
-        "A" => "tier-a",
-        "B" => "tier-b",
-        _ => "tier-c",
+fn tier_badge_class(tier: TabletTier) -> &'static str {
+    match tier {
+        TabletTier::S => "tier-s",
+        TabletTier::A => "tier-a",
+        TabletTier::B => "tier-b",
+        TabletTier::C => "tier-c",
     }
 }
 
-fn verdict_badge_parts(verdict: &str) -> (String, &'static str) {
-    let v = verdict.trim();
-    if v.contains("JUICE") {
-        ("★ JUICE".to_string(), "juice")
-    } else if v.contains("SELL") {
-        ("SELLABLE".to_string(), "sellable")
-    } else if v.contains("REFORGE") {
-        ("REFORGE 3:1".to_string(), "reforge")
-    } else if !v.is_empty() {
-        (v.to_string(), "solid")
-    } else {
-        ("SOLID".to_string(), "solid")
+fn verdict_badge_parts(verdict: TabletVerdict) -> (&'static str, &'static str) {
+    match verdict {
+        TabletVerdict::KeepJuice => ("★ JUICE", "juice"),
+        TabletVerdict::Sellable => ("SELLABLE", "sellable"),
+        TabletVerdict::Reforge => ("REFORGE 3:1", "reforge"),
+        TabletVerdict::Craft => ("CRAFT", "solid"),
+        TabletVerdict::Solid => ("SOLID", "solid"),
     }
 }
 
@@ -250,12 +245,12 @@ pub(crate) fn build_tablet_relic_scanner_card(
 
     let tier_l = Label::new(Some(&format!("{}-TIER", rep.tier)));
     tier_l.add_css_class("scanner-tier-badge");
-    tier_l.add_css_class(tier_badge_class(&rep.tier));
+    tier_l.add_css_class(tier_badge_class(rep.tier));
     tier_l.set_valign(Align::Center);
     top.append(&tier_l);
 
-    let (v_txt, v_cls) = verdict_badge_parts(&rep.verdict);
-    let verdict_l = Label::new(Some(&v_txt));
+    let (v_txt, v_cls) = verdict_badge_parts(rep.verdict);
+    let verdict_l = Label::new(Some(v_txt));
     verdict_l.add_css_class("scanner-verdict-badge");
     verdict_l.add_css_class(v_cls);
     verdict_l.set_valign(Align::Center);
@@ -298,9 +293,9 @@ pub(crate) fn build_tablet_relic_scanner_card(
         let row = GtkBox::new(Orientation::Horizontal, 6);
         row.add_css_class("drawer-row");
 
-        let m_tier = Label::new(Some(&m.tier));
+        let m_tier = Label::new(Some(m.tier.as_str()));
         m_tier.add_css_class("scanner-tier-badge");
-        m_tier.add_css_class(tier_badge_class(&m.tier));
+        m_tier.add_css_class(tier_badge_class(m.tier));
         m_tier.set_valign(Align::Center);
         row.append(&m_tier);
 

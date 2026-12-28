@@ -1,6 +1,7 @@
 use crate::config::cache_dir;
 use crate::platform::time::now_epoch_secs;
 use crate::platform::{AtomicWriteOptions, atomic_write_file_with};
+use crate::types::PriceSource;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -512,7 +513,7 @@ impl Default for EconomySnapshot {
 /// Result of a `<1 ms` local economy lookup.
 #[derive(Debug, Clone)]
 pub struct EconomyHit {
-    pub source: &'static str,
+    pub source: PriceSource,
     pub unit_price_ex: f64,
     pub total_price_ex: f64,
     pub trend_7d_pct: Option<f64>,
@@ -578,7 +579,7 @@ impl EconomySnapshot {
                 let u = picked?;
                 if u.price_ex.is_finite() && u.price_ex > 0.0 {
                     Some(EconomyHit {
-                        source: "poe2scout",
+                        source: PriceSource::Poe2Scout,
                         unit_price_ex: u.price_ex,
                         total_price_ex: u.price_ex,
                         trend_7d_pct: u.trend_7d_pct,
@@ -613,7 +614,7 @@ impl EconomySnapshot {
 
         if entry.price_ex.is_finite() && entry.price_ex > 0.0 {
             return Some(EconomyHit {
-                source: "poe.ninja",
+                source: PriceSource::PoeNinja,
                 unit_price_ex: entry.price_ex,
                 total_price_ex: entry.price_ex,
                 trend_7d_pct: entry.trend_7d_pct,
@@ -2374,7 +2375,7 @@ mod tests {
         let hit = snap
             .lookup_item("headhunter", "Heavy Belt", "Unique", "Belts")
             .expect("should match unique Headhunter");
-        assert_eq!(hit.source, "poe2scout");
+        assert_eq!(hit.source, PriceSource::Poe2Scout);
         assert!((hit.unit_price_ex - 12000.0).abs() < 1e-6);
         assert_eq!(hit.trend_7d_pct, Some(20.0));
 
@@ -2734,7 +2735,7 @@ mod tests {
             .lookup_item("Headhunter", "Heavy Belt", "Relic", "Belts")
             .expect("foil Relic unique should resolve in uniques table");
         assert!(hit.is_unique);
-        assert_eq!(hit.source, "poe2scout");
+        assert_eq!(hit.source, PriceSource::Poe2Scout);
         assert!((hit.unit_price_ex - 12000.0).abs() < 1e-6);
 
         // Missing foil Relic unique must NOT fall through to exchange_items.

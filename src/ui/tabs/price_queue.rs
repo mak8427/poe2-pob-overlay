@@ -142,7 +142,7 @@ impl PriceQueueUiState {
             } else if !ev.badge.trim().is_empty() {
                 ev.badge.trim().to_string()
             } else {
-                ev.verdict.trim().to_string()
+                ev.verdict.as_str().to_string()
             }
         } else if res.price_only {
             "MARKET".to_string()

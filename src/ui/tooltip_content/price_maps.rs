@@ -1,9 +1,11 @@
 //! Market pricing KPIs, comparables, histogram, Ange safety, waystones, and Maps suite tooltips.
 
 use super::{RichTooltip, explain_modifier_line};
+use crate::maps::{TabletTier, TabletVerdict};
 use crate::types::{
-    ComparableListing, ComparisonResult, PriceBucket, PriceEstimate, PriceFilterSpec,
-    SellabilityInfo, WaystoneModRisk, WaystoneReport,
+    ComparableListing, ComparisonResult, PriceBucket, PriceConfidence, PriceEstimate,
+    PriceFilterSpec, PriceSource, SellabilityInfo, WaystoneModRisk, WaystoneReport,
+    WaystoneSeverity,
 };
 use crate::ui::format::{
     MarketLiquidity, PriceCertainty, classify_price_certainty, format_age_hours, format_price_ex,
@@ -50,8 +52,16 @@ pub(crate) fn explain_waystone_kpi(kpi_label: &str, ws: &WaystoneReport) -> Rich
         .wiki("https://www.poe2wiki.net/wiki/Waystone")
         .keywords(&["waystone", "mapping_axis", "item_rarity"]),
         _ => {
-            let bricks = ws.mods.iter().filter(|m| m.severity == "brick").count();
-            let warns = ws.mods.iter().filter(|m| m.severity == "warn").count();
+            let bricks = ws
+                .mods
+                .iter()
+                .filter(|m| m.severity == WaystoneSeverity::Brick)
+                .count();
+            let warns = ws
+                .mods
+                .iter()
+                .filter(|m| m.severity == WaystoneSeverity::Warn)
+                .count();
             let summary = if bricks > 0 {
                 format!(
                     "Skip or reroll: **{bricks} brick mod(s)** hard-counter your build in this [[waystone|Waystone]]."
@@ -78,7 +88,7 @@ pub(crate) fn explain_waystone_kpi(kpi_label: &str, ws: &WaystoneReport) -> Rich
 pub(crate) fn explain_price_kpi(kpi_label: &str, p: &PriceEstimate) -> RichTooltip {
     let rate = p.divine_ex_rate;
     let lbl = kpi_label.to_ascii_uppercase();
-    let is_offline = p.source == crate::price::SOURCE_OFFLINE_MODEL;
+    let is_offline = p.source == PriceSource::OfflineModel;
     if lbl.starts_with("QUICK-SELL") {
         if is_offline {
             RichTooltip::new(
@@ -119,10 +129,10 @@ pub(crate) fn explain_price_kpi(kpi_label: &str, p: &PriceEstimate) -> RichToolt
             )
             .keywords(&["offline_estimate", "fair_value", "item_level"])
         } else if p.comp_count == 0 {
-            let src = if p.source.trim().is_empty() {
+            let src = if p.source == PriceSource::Unknown {
                 "League Market Index"
             } else {
-                p.source.trim()
+                p.source.as_str()
             };
             let title = if lbl.starts_with("UNIT VALUE") {
                 "Unit Market Value (League Index)"
@@ -226,10 +236,10 @@ pub(crate) fn explain_price_kpi(kpi_label: &str, p: &PriceEstimate) -> RichToolt
             )
             .keywords(&["offline_estimate", "fair_value", "confidence"])
         } else if p.comp_count == 0 {
-            let src = if p.source.trim().is_empty() {
+            let src = if p.source == PriceSource::Unknown {
                 "League Market Index"
             } else {
-                p.source.trim()
+                p.source.as_str()
             };
             RichTooltip::new(
                 format!("Market Price Source ({src})"),
@@ -243,8 +253,8 @@ pub(crate) fn explain_price_kpi(kpi_label: &str, p: &PriceEstimate) -> RichToolt
             )
             .keywords(&["fair_value", "divine_exalt_rate"])
         } else {
-            let conf_lbl = p.confidence.trim();
-            let title = if conf_lbl.is_empty() {
+            let conf_lbl = p.confidence.as_str();
+            let title = if p.confidence == PriceConfidence::None {
                 format!("Valuation Confidence ({}%)", p.confidence_pct)
             } else {
                 format!("Valuation Confidence ({conf_lbl} {}%)", p.confidence_pct)
@@ -265,7 +275,7 @@ pub(crate) fn explain_price_kpi(kpi_label: &str, p: &PriceEstimate) -> RichToolt
                 "pricing",
                 "Shows how tightly live PoE 2 Trade sellers agree on this item's [[confidence|price estimate]].",
             )
-            .badge(p.source.clone())
+            .badge(p.source.as_str())
             .section("Sample Breakdown", sample_body)
             .keywords(&["confidence", "instant_buyout", "in_person_trade"])
         }
@@ -316,18 +326,18 @@ pub(crate) fn explain_price_error(err: &str) -> RichTooltip {
 }
 
 pub(crate) fn explain_waystone_mod(m: &WaystoneModRisk) -> RichTooltip {
-    let (badge, practical, note) = match m.severity.as_str() {
-        "brick" => (
+    let (badge, practical, note) = match m.severity {
+        WaystoneSeverity::Brick => (
             "✕ BRICK · Reroll",
             "Avoid or reroll: this [[waystone|Waystone]] mod hard-counters your build's core defense, sustain, or damage.",
             "✕ Running a bricked Waystone risks losing the map and all Tower juice.",
         ),
-        "warn" => (
+        WaystoneSeverity::Warn => (
             "⚠ WARN · Caution",
             "Play carefully or reroll if pushing XP: this mod spikes incoming hits or slows clear.",
             "⚠ Check your [[max_hit|Max Hit]] and [[resistances]] before opening boss or Breach fights.",
         ),
-        _ => (
+        WaystoneSeverity::Safe => (
             "✓ SAFE · Low Impact",
             "Safe to run: minimal impact on your current defenses and recovery.",
             "✓ No reroll needed for this modifier alone.",
@@ -583,10 +593,10 @@ pub(crate) fn explain_price_pill(res: &ComparisonResult, is_sell: bool) -> RichT
                 ));
             }
             MarketLiquidity::LeagueIndex => {
-                let src = if p.source.trim().is_empty() {
+                let src = if p.source == PriceSource::Unknown {
                     "league index"
                 } else {
-                    p.source.trim()
+                    p.source.as_str()
                 };
                 signals.push(format!(
                     "✓ **Standardized market:** uniform quote from **{src}**."
@@ -724,7 +734,7 @@ pub(crate) fn explain_price_pill(res: &ComparisonResult, is_sell: bool) -> RichT
     };
 
     if p.loading {
-        if p.ok && p.source == crate::price::SOURCE_OFFLINE_MODEL {
+        if p.ok && p.source == PriceSource::OfflineModel {
             let mut tip = RichTooltip::new(
                 format!("Offline Estimate: ~{fair} (Checking Live…)"),
                 "pricing",
@@ -805,7 +815,7 @@ pub(crate) fn explain_price_pill(res: &ComparisonResult, is_sell: bool) -> RichT
         .keywords(&["roll_floor", "same_base"]);
     }
 
-    let is_offline = p.source == crate::price::SOURCE_OFFLINE_MODEL;
+    let is_offline = p.source == PriceSource::OfflineModel;
     let sell_info = p.sellability.as_ref();
     let title = if is_sell {
         format!("SELL! Worth {tilde}{fair}")
@@ -1563,15 +1573,15 @@ pub(crate) fn explain_tablet_relic_report(
         format!(
             "⚠ Unidentified {concept_link}: identify before running or [[reforge_3to1|3-to-1 reforging]]."
         )
-    } else if rep.verdict.eq_ignore_ascii_case("CRAFT") {
+    } else if rep.verdict == TabletVerdict::Craft {
         format!(
             "⚒ Uncrafted Normal {concept_link}: apply Transmutation and Augmentation before running or [[reforge_3to1|3-to-1 reforging]]."
         )
-    } else if rep.verdict.contains("REFORGE") {
+    } else if rep.verdict == TabletVerdict::Reforge {
         format!(
             "⚒ Low endgame value: combine **3** at the [[reforge_3to1|Reforging Bench]] to roll a fresh {concept_link}."
         )
-    } else if rep.verdict.contains("JUICE") {
+    } else if rep.verdict == TabletVerdict::KeepJuice {
         if is_tablet {
             format!("★ Top-tier {concept_link}: save for a high-reach Atlas Tower cluster.")
         } else {
@@ -1604,12 +1614,12 @@ pub(crate) fn explain_tablet_relic_mod(m: &crate::maps::TabletRelicModScore) -> 
     {
         "⚠ Downside or hazard mod that lowers this item's value (never [[reforge_3to1|3-to-1 reforge]] Uniques)."
     } else {
-        match m.tier.trim() {
-            "S" | "A" => {
+        match m.tier {
+            TabletTier::S | TabletTier::A => {
                 "★ High-value multiplier: keep for juiced [[precursor_tablet|Towers]] or [[sekhema_relic|Trial runs]]."
             }
-            "B" => "✓ Solid filler roll: usable alongside a stronger second modifier.",
-            _ => "⚒ Low-impact roll: strong candidate for the [[reforge_3to1|3-to-1 Reforging Bench]].",
+            TabletTier::B => "✓ Solid filler roll: usable alongside a stronger second modifier.",
+            TabletTier::C => "⚒ Low-impact roll: strong candidate for the [[reforge_3to1|3-to-1 Reforging Bench]].",
         }
     };
     RichTooltip::new(title, "waystone", summary)

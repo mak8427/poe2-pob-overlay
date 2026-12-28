@@ -1,7 +1,7 @@
 //! Practical modifier explainer, affix/slot/subtitle/header/column tooltips.
 
 use super::{RichTooltip, glossary_tooltip};
-use crate::types::{ComparisonResult, RankedAffix};
+use crate::types::{AffixType, ComparisonResult, RankedAffix};
 
 fn slot_has_local_defenses(slot_or_class: &str) -> bool {
     let l = slot_or_class.to_ascii_lowercase();
@@ -53,13 +53,17 @@ pub(crate) fn explain_modifier_line(
     let mut badge_parts: Vec<String> = Vec::new();
     if let Some(kind) = affix_type {
         let k = match kind {
-            "PRE" => "Prefix",
-            "SUF" => "Suffix",
-            "IMP" => "Implicit",
-            "ENC" => "Enchant",
-            "RUNE" => "Rune",
             "CORR" => "Corrupted",
-            other if !other.is_empty() => other,
+            other if !other.is_empty() => match AffixType::from_wire_str(other) {
+                AffixType::Prefix => "Prefix",
+                AffixType::Suffix => "Suffix",
+                AffixType::Implicit => "Implicit",
+                AffixType::Enchant => "Enchant",
+                AffixType::Rune => "Rune",
+                AffixType::Fractured => "Fractured",
+                AffixType::Crafted => "Crafted",
+                AffixType::Mod => other,
+            },
             _ => "",
         };
         if !k.is_empty() {

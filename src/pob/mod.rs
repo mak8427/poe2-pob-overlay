@@ -2109,14 +2109,14 @@ impl PobEngine {
                 .iter()
                 .enumerate()
                 .max_by(|(_, a), (_, b)| {
-                    let a_usable = a.decision != "unusable"
+                    let a_usable = a.decision != SlotDecision::Unusable
                         && a.tier_report
                             .as_ref()
-                            .is_none_or(|tr| tr.tier_code != "BLOCKED");
-                    let b_usable = b.decision != "unusable"
+                            .is_none_or(|tr| tr.tier_code != UpgradeTierCode::Blocked);
+                    let b_usable = b.decision != SlotDecision::Unusable
                         && b.tier_report
                             .as_ref()
-                            .is_none_or(|tr| tr.tier_code != "BLOCKED");
+                            .is_none_or(|tr| tr.tier_code != UpgradeTierCode::Blocked);
                     a_usable.cmp(&b_usable).then_with(|| {
                         let raw_a = a
                             .tier_report
@@ -2907,11 +2907,9 @@ impl PobEngine {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
-            rarity: raw
-                .get("rarity")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
+            rarity: ItemRarity::from_str_lossy(
+                raw.get("rarity").and_then(|v| v.as_str()).unwrap_or(""),
+            ),
             req_level: if raw_req_lvl > 0 {
                 raw_req_lvl
             } else {
@@ -3156,7 +3154,7 @@ impl PobEngine {
                     flat_mods.push(s.to_string());
                     raw_mods.push(RawMod {
                         line: s.to_string(),
-                        kind: "explicit".to_string(),
+                        kind: ModKind::Explicit,
                     });
                 } else if let Some(obj) = x.as_object() {
                     let line = obj
@@ -3164,12 +3162,10 @@ impl PobEngine {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    let kind = obj
-                        .get("kind")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("explicit")
-                        .to_string();
-                    if kind == "rune" {
+                    let kind = ModKind::from_wire_str(
+                        obj.get("kind").and_then(|v| v.as_str()).unwrap_or("explicit"),
+                    );
+                    if kind == ModKind::Rune {
                         rune_mod_count += 1;
                     }
                     if !line.is_empty() && !is_property_line(&line) {
@@ -3298,11 +3294,9 @@ impl PobEngine {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
-            rarity: raw
-                .get("rarity")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
+            rarity: ItemRarity::from_str_lossy(
+                raw.get("rarity").and_then(|v| v.as_str()).unwrap_or(""),
+            ),
             req_level: if raw_req_lvl > 0 {
                 raw_req_lvl
             } else {
@@ -3424,7 +3418,7 @@ impl PobEngine {
             // Fill open_prefixes / open_suffixes from classified affixes if Lua didn't provide them
             if item_meta.props.open_prefixes.is_none() && item_meta.props.open_suffixes.is_none() {
                 let (op, os) = count_open_affixes(
-                    &item_meta.rarity,
+                    item_meta.rarity.as_str(),
                     &item_meta.item_type,
                     &ranked_affixes,
                     item_text,
@@ -3562,14 +3556,14 @@ impl PobEngine {
             .iter()
             .enumerate()
             .max_by(|(_, a), (_, b)| {
-                let a_usable = a.decision != "unusable"
+                let a_usable = a.decision != SlotDecision::Unusable
                     && a.tier_report
                         .as_ref()
-                        .is_none_or(|tr| tr.tier_code != "BLOCKED");
-                let b_usable = b.decision != "unusable"
+                        .is_none_or(|tr| tr.tier_code != UpgradeTierCode::Blocked);
+                let b_usable = b.decision != SlotDecision::Unusable
                     && b.tier_report
                         .as_ref()
-                        .is_none_or(|tr| tr.tier_code != "BLOCKED");
+                        .is_none_or(|tr| tr.tier_code != UpgradeTierCode::Blocked);
                 a_usable.cmp(&b_usable).then_with(|| {
                     let raw_a = a
                         .tier_report
@@ -4477,7 +4471,7 @@ Unidentified";
         assert!(res.error.as_deref().unwrap_or("").contains("Unidentified"));
         assert_eq!(res.candidate_raw, unid_shield);
         assert_eq!(res.item_header.item_class, "Shields");
-        assert_eq!(res.item_header.rarity, "Rare");
+        assert_eq!(res.item_header.rarity, ItemRarity::Rare);
         assert_eq!(res.item_header.name, "Dusk Duty");
         assert_eq!(res.item_header.base, "Barricade Tower Shield");
         assert_eq!(res.build_file, build_path.to_string_lossy());
@@ -5099,13 +5093,13 @@ Item Level: 27
             "simulated socket notice must be a soft warning, not a '!' hard blocker"
         );
         assert_ne!(
-            sim_eval.decision, "unusable",
+            sim_eval.decision, SlotDecision::Unusable,
             "good simulated jewel must retain its real upgrade verdict, got: {}",
             sim_eval.decision
         );
         assert_ne!(
             sim_eval.tier_report.as_ref().unwrap().tier_code,
-            "BLOCKED",
+            UpgradeTierCode::Blocked,
             "soft simulated socket warning must not trigger BLOCKED tier"
         );
 
@@ -5696,8 +5690,16 @@ Item Level: 78
 
         let doc = eng.build_doctor_report(None, None, "Standard");
         assert!(doc.character_summary.contains("CI Spark"));
-        assert!(doc.findings.iter().any(|f| f.category == "stun_freeze"));
-        assert!(doc.upgrade_roi.iter().any(|u| u.category == "gem" && u.title.contains("Spark")));
+        assert!(
+            doc.findings
+                .iter()
+                .any(|f| f.category == crate::types::DoctorCategory::StunFreeze)
+        );
+        assert!(
+            doc.upgrade_roi
+                .iter()
+                .any(|u| u.category == crate::types::RoiCategory::Gem && u.title.contains("Spark"))
+        );
         assert!(!doc.weighted_trade_links.is_empty());
 
         // Reevaluating a ComparisonResult populates eval.breakage cleanly without Lua
@@ -5720,8 +5722,16 @@ Item Level: 78
             .as_ref()
             .expect("reevaluate_comparison_for_stage must populate breakage");
         assert!(brk.has_hard_break);
-        assert!(brk.issues.iter().any(|i| i.kind == "attr" && i.label == "-20 Int"));
-        assert!(brk.issues.iter().any(|i| i.kind == "resist" && i.label == "-17% Cold Res"));
+        assert!(
+            brk.issues
+                .iter()
+                .any(|i| i.kind == crate::types::BreakageKind::Attr && i.label == "-20 Int")
+        );
+        assert!(
+            brk.issues
+                .iter()
+                .any(|i| i.kind == crate::types::BreakageKind::Resist && i.label == "-17% Cold Res")
+        );
     }
 
     #[test]
@@ -5791,7 +5801,11 @@ Item Level: 78
             .as_ref()
             .expect("merged clipboard Str req must trigger hard breakage");
         assert!(brk.has_hard_break);
-        assert!(brk.issues.iter().any(|i| i.kind == "attr" && i.label == "-130 Str"));
+        assert!(
+            brk.issues
+                .iter()
+                .any(|i| i.kind == crate::types::BreakageKind::Attr && i.label == "-130 Str")
+        );
     }
 
     #[test]
@@ -6073,7 +6087,7 @@ Item Level: 78
             .expect("comparison succeeds");
         assert_eq!(res.item_meta.req_str, 112, "reduced Str req must not be clobbered to 160");
         assert_eq!(res.item_meta.req_dex, 0, "Jarngreipr converted Dex req must stay 0");
-        assert_ne!(res.slots[0].decision, "unusable");
+        assert_ne!(res.slots[0].decision, SlotDecision::Unusable);
         assert!(res.slots[0].breakage.is_none());
 
         // R07-07 + R07-04: Trimmed cached slot rehydrates in hydrate_cached_comparison AND
@@ -6092,7 +6106,7 @@ Item Level: 78
         trimmed_direct.base_stats = eng.last_base_stats.clone();
         eng.reevaluate_comparison_for_stage(&mut trimmed_direct);
         assert_eq!(trimmed_direct.slots[0].new_stats.get("TotalEHP"), Some(&20000.0));
-        assert_ne!(trimmed_direct.slots[0].decision, "unusable");
+        assert_ne!(trimmed_direct.slots[0].decision, SlotDecision::Unusable);
 
         // R07-02: clear_compare_cache wipes cache_stamp and last_active_comparison
         eng.last_active_comparison = Some((axe_text.to_string(), res.clone()));

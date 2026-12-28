@@ -571,17 +571,17 @@ pub(crate) fn evaluate_slot_with_rotation(
 
     let (verdict, badge) = if old_dps > 0.0 && new_dps == 0.0 {
         score = -999.0;
-        ("DOWNGRADE", "✕ INCOMPATIBLE")
+        (SlotVerdict::Downgrade, "✕ INCOMPATIBLE")
     } else if score >= 3.5 && eff_dps_pct >= -1.5 && ehp_pct >= -3.0 {
-        ("UPGRADE", "▲ UPGRADE")
+        (SlotVerdict::Upgrade, "▲ UPGRADE")
     } else if score <= -3.5 && eff_dps_pct <= 1.5 && ehp_pct <= 3.0 {
-        ("DOWNGRADE", "▼ DOWNGRADE")
+        (SlotVerdict::Downgrade, "▼ DOWNGRADE")
     } else if score.abs() < 2.5 {
-        ("SIDEGRADE", "◆ SIDEGRADE")
+        (SlotVerdict::Sidegrade, "◆ SIDEGRADE")
     } else if score > 0.0 {
-        ("MIXED_UP", "▲ TRADE-OFF UP")
+        (SlotVerdict::MixedUp, "▲ TRADE-OFF UP")
     } else {
-        ("MIXED_DOWN", "▼ TRADE-OFF DOWN")
+        (SlotVerdict::MixedDown, "▼ TRADE-OFF DOWN")
     };
 
     let advice = build_advice(
@@ -614,9 +614,9 @@ pub(crate) fn evaluate_slot_with_rotation(
         slot,
         equipped_name,
         score,
-        verdict: verdict.to_string(),
+        verdict,
         badge,
-        decision: decision.to_string(),
+        decision,
         blockers,
         deltas: d,
         skills,
@@ -650,10 +650,10 @@ fn classify_decision(
     d: &StatDeltas,
     old_caps: (f64, f64, f64),
     skills: &[SkillDelta],
-    verdict: &str,
+    verdict: SlotVerdict,
     raw_badge: &str,
     ignore_attr_reqs: bool,
-) -> (&'static str, String, Vec<String>) {
+) -> (SlotDecision, String, Vec<String>) {
     let mut hard: Vec<String> = Vec::new();
     let mut soft: Vec<String> = Vec::new();
 
@@ -751,18 +751,18 @@ fn classify_decision(
     let _ = slot;
 
     let (decision, badge) = if incompatible {
-        ("unusable", "✕ INCOMPATIBLE".to_string())
+        (SlotDecision::Unusable, "✕ INCOMPATIBLE".to_string())
     } else if !hard.is_empty() {
-        ("unusable", "✕ CAN'T EQUIP".to_string())
+        (SlotDecision::Unusable, "✕ CAN'T EQUIP".to_string())
     } else {
         match verdict {
-            "UPGRADE" if soft.is_empty() => ("good", "▲ UPGRADE".to_string()),
-            "UPGRADE" => ("analyze", "◆ UPGRADE · CHECK".to_string()),
-            "MIXED_UP" => ("analyze", "◆ TRADE-OFF".to_string()),
-            "SIDEGRADE" => ("analyze", "◆ SIDEGRADE".to_string()),
-            "MIXED_DOWN" => ("bad", "▼ MOSTLY WORSE".to_string()),
-            "DOWNGRADE" => ("bad", "▼ DOWNGRADE".to_string()),
-            _ => ("analyze", raw_badge.to_string()),
+            SlotVerdict::Upgrade if soft.is_empty() => (SlotDecision::Good, "▲ UPGRADE".to_string()),
+            SlotVerdict::Upgrade => (SlotDecision::Analyze, "◆ UPGRADE · CHECK".to_string()),
+            SlotVerdict::MixedUp => (SlotDecision::Analyze, "◆ TRADE-OFF".to_string()),
+            SlotVerdict::Sidegrade => (SlotDecision::Analyze, "◆ SIDEGRADE".to_string()),
+            SlotVerdict::MixedDown => (SlotDecision::Bad, "▼ MOSTLY WORSE".to_string()),
+            SlotVerdict::Downgrade => (SlotDecision::Bad, "▼ DOWNGRADE".to_string()),
+            _ => (SlotDecision::Analyze, raw_badge.to_string()),
         }
     };
 
@@ -781,7 +781,7 @@ fn build_advice(
     d: &StatDeltas,
     old_caps: (f64, f64, f64),
     skills: &[SkillDelta],
-    verdict: &str,
+    verdict: SlotVerdict,
     ignore_attr_reqs: bool,
 ) -> Vec<String> {
     let mut tips = Vec::new();
@@ -914,7 +914,7 @@ fn build_advice(
     // Headline verdict summary
     if !(d.old_dps > 0.0 && d.new_dps == 0.0) {
         match verdict {
-            "UPGRADE" => {
+            SlotVerdict::Upgrade => {
                 let mut reasons = Vec::new();
                 if d.rotation_dps_pct >= 2.0
                     && skills.iter().filter(|s| s.in_rotation).count() > 1
@@ -952,7 +952,7 @@ fn build_advice(
                 };
                 tips.insert(0, format!("Equip {target}: {why}."));
             }
-            "MIXED_UP" => {
+            SlotVerdict::MixedUp => {
                 let headline = if d.dps_pct > 0.5 && d.ehp_pct < -0.5 {
                     format!(
                         "DPS trade-off ({slot}): {:+.1}% DPS · {:+.1}% EHP.",
@@ -971,7 +971,7 @@ fn build_advice(
                 };
                 tips.insert(0, headline);
             }
-            "SIDEGRADE" => {
+            SlotVerdict::Sidegrade => {
                 tips.insert(
                     0,
                     format!(
@@ -992,7 +992,12 @@ fn build_advice(
     }
 
     // Crafting potential tip for uncorrupted viable items with open affixes or empty sockets
-    if !item_meta.props.corrupted && matches!(verdict, "UPGRADE" | "MIXED_UP" | "SIDEGRADE") {
+    if !item_meta.props.corrupted
+        && matches!(
+            verdict,
+            SlotVerdict::Upgrade | SlotVerdict::MixedUp | SlotVerdict::Sidegrade
+        )
+    {
         let mut craft_parts = Vec::new();
         if let Some(op) = item_meta.props.open_prefixes.filter(|&n| n > 0) {
             craft_parts.push(format!(
@@ -1070,10 +1075,10 @@ pub fn render_markdown(res: &ComparisonResult) -> String {
             ws.summary,
         );
         for m in &ws.mods {
-            let tag = match m.severity.as_str() {
-                "brick" => "[BRICK]",
-                "warn" => "[WARN]",
-                _ => "[SAFE]",
+            let tag = match m.severity {
+                WaystoneSeverity::Brick => "[BRICK]",
+                WaystoneSeverity::Warn => "[WARN]",
+                WaystoneSeverity::Safe => "[SAFE]",
             };
             if m.reason.is_empty() {
                 let _ = writeln!(md, "- {tag} {}", m.text);
@@ -1209,7 +1214,7 @@ mod tests {
         assert!(eval.deltas.new_ehp_inf);
         assert!(!eval.deltas.old_ehp_inf);
         assert_eq!(eval.deltas.ehp_pct, 100.0);
-        assert_eq!(eval.verdict, "UPGRADE");
+        assert_eq!(eval.verdict, SlotVerdict::Upgrade);
     }
 
     #[test]
@@ -1264,7 +1269,7 @@ mod tests {
             equipped_name: "Old Ring".into(),
             badge: "▲ UPGRADE".into(),
             tier_report: Some(UpgradeTierReport {
-                tier_code: "U3".into(),
+                tier_code: UpgradeTierCode::U3,
                 label: "▲▲ MAJOR UPGRADE".into(),
                 net_score: 15.2,
                 archetype: "Armour".into(),
@@ -1345,8 +1350,8 @@ mod tests {
         assert_eq!(eval_bad.deltas.dps_key, "AverageDamage");
         assert_eq!(eval_bad.deltas.old_dps, 45_000.0);
         assert_eq!(eval_bad.deltas.new_dps, 0.0);
-        assert_eq!(eval_bad.verdict, "DOWNGRADE");
-        assert_eq!(eval_bad.decision, "unusable");
+        assert_eq!(eval_bad.verdict, SlotVerdict::Downgrade);
+        assert_eq!(eval_bad.decision, SlotDecision::Unusable);
         assert_eq!(eval_bad.badge, "✕ INCOMPATIBLE");
         assert!(eval_bad.blockers.iter().any(|b| b.contains("Disables")));
 
@@ -1367,7 +1372,7 @@ mod tests {
             Vec::new(),
         );
         assert!((eval_up.deltas.dps_pct - 20.0).abs() < 1e-6);
-        assert_eq!(eval_up.verdict, "UPGRADE");
+        assert_eq!(eval_up.verdict, SlotVerdict::Upgrade);
     }
 
     #[test]

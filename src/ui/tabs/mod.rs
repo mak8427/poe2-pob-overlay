@@ -17,7 +17,10 @@ pub(crate) use summary::{
 
 use crate::craft::BuildCraftWorth;
 use crate::pob::archetypes::{ItemDemandReport, human_affix_label};
-use crate::types::{BaseCraftHint, RankedAffix, SlotEvaluation, SummaryProfitSignal};
+use crate::types::{
+    AffixTier, AffixType, BaseCraftHint, ItemRarity, RankedAffix, SlotEvaluation,
+    SummaryProfitSignal,
+};
 use crate::ui::OverlayUi;
 use crate::ui::craft_tab::CraftMoveGoal;
 use crate::ui::tooltip::TooltipManager;
@@ -65,22 +68,22 @@ fn append_affix_rows(
     let has_any_tier = affixes[..iter_len].iter().any(|a| a.mod_tier.is_some());
     let slot_rc: Option<Rc<str>> = slot_hint.map(Rc::from);
     for af in &affixes[..iter_len] {
-        let tier_cls = match af.tier.as_str() {
-            "unique" => "tier-unique",
-            "rare" => "tier-rare",
-            "magic" => "tier-magic",
-            _ => "tier-normal",
+        let tier_cls = match af.tier {
+            AffixTier::Unique => "tier-unique",
+            AffixTier::Rare => "tier-rare",
+            AffixTier::Magic => "tier-magic",
+            AffixTier::Normal => "tier-normal",
         };
         let row_w = GtkBox::new(Orientation::Horizontal, 6);
         row_w.add_css_class("affix-row");
         row_w.add_css_class(tier_cls);
 
-        let kind_l = Label::new(Some(&af.affix_type));
+        let kind_l = Label::new(Some(af.affix_type.as_str()));
         kind_l.add_css_class("affix-kind");
         // Trade-style prefix / suffix tint (P# red, S# blue in the `poe2` theme).
-        let side_cls = match af.affix_type.as_str() {
-            "PRE" => Some("affix-pre"),
-            "SUF" => Some("affix-suf"),
+        let side_cls = match af.affix_type {
+            AffixType::Prefix => Some("affix-pre"),
+            AffixType::Suffix => Some("affix-suf"),
             _ => None,
         };
         if let Some(c) = side_cls {
@@ -335,9 +338,9 @@ pub(crate) fn evaluate_summary_build_craft(
     }
 
     let open = hint.open_prefixes.saturating_add(hint.open_suffixes);
-    let open_tag = if hint.rarity == "Normal" {
+    let open_tag = if hint.rarity == ItemRarity::Normal {
         "blank base".to_string()
-    } else if hint.rarity == "Magic" {
+    } else if hint.rarity == ItemRarity::Magic {
         "Magic canvas".to_string()
     } else {
         format!("{}P/{}S open", hint.open_prefixes, hint.open_suffixes)
@@ -354,9 +357,9 @@ pub(crate) fn evaluate_summary_build_craft(
     if is_upgrade_or_sidegrade
         && no_hard_blockers
         && hint.ilvl >= min_ilvl
-        && (open > 0 || hint.rarity == "Magic" || hint.rarity == "Normal")
+        && (open > 0 || matches!(hint.rarity, ItemRarity::Magic | ItemRarity::Normal))
     {
-        let (short, detail) = if hint.rarity == "Magic" {
+        let (short, detail) = if hint.rarity == ItemRarity::Magic {
             (
                 format!("Magic {} · Greater Essence or Regal", eval.slot),
                 format!(
@@ -393,9 +396,9 @@ pub(crate) fn evaluate_summary_build_craft(
     let good_affixes = eval
         .ranked_affixes
         .iter()
-        .filter(|a| matches!(a.tier.as_str(), "great" | "good"))
+        .filter(|a| matches!(a.tier, AffixTier::Unique | AffixTier::Rare))
         .count();
-    if hint.rarity == "Rare"
+    if hint.rarity == ItemRarity::Rare
         && open >= 1
         && no_hard_blockers
         && hint.ilvl >= proj_min_ilvl
@@ -426,7 +429,8 @@ pub(crate) fn evaluate_summary_build_craft(
                 hint.badge.as_str(),
                 "FRACTURED BASE" | "EXCEPTIONAL BASE" | "MAGIC CANVAS"
             )
-            || (hint.badge == "CRAFT BASE!" && matches!(hint.rarity.as_str(), "Normal" | "Magic")))
+            || (hint.badge == "CRAFT BASE!"
+                && matches!(hint.rarity, ItemRarity::Normal | ItemRarity::Magic)))
     {
         let tag = if hint.badge.trim().is_empty() {
             "Endgame base"

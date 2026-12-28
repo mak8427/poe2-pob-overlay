@@ -7,7 +7,7 @@ pub mod wealth;
 pub use economy::EconomyError;
 pub use estimator::{
     CurrencyRates, EstimatorParams, ItemFeatures, MarketListing, OfflinePriceEstimate,
-    SOURCE_OFFLINE_MODEL, estimate_market_price, estimate_offline_price,
+    estimate_market_price, estimate_offline_price,
 };
 pub use trade_api::TradeApiError;
 #[allow(unused_imports)]
@@ -16,8 +16,8 @@ pub use wealth::{CharacterWealth, SellDecision, SellStrictness};
 use crate::config::PriceConfig;
 use crate::pob::parse_item_header;
 use crate::types::{
-    AngeSafetyInfo, ComparableListing, ItemHeader, PriceEstimate, PriceFilterSpec,
-    PriceQueryOptions,
+    AngeSafetyInfo, ComparableListing, ItemHeader, ItemRarity, PriceConfidence, PriceEstimate,
+    PriceFilterSpec, PriceQueryOptions, PriceSource, SlotDecision,
 };
 use economy::{
     EconomyHit, EconomySnapshot, detect_current_league, fetch_or_load_economy,
@@ -507,7 +507,7 @@ impl PriceService {
     pub fn evaluate_sell(
         &self,
         price_only: bool,
-        decision: Option<&str>,
+        decision: Option<SlotDecision>,
         estimate: &PriceEstimate,
         wealth: Option<&CharacterWealth>,
         cfg_override: Option<&PriceConfig>,
@@ -539,7 +539,7 @@ impl PriceService {
         self.build_economy_estimate_parts(
             name,
             base,
-            rarity,
+            ItemRarity::from_str_lossy(rarity),
             raw_text,
             &effective_league,
             &snap,
@@ -558,7 +558,7 @@ impl PriceService {
         self.build_economy_estimate_parts(
             &hdr.name,
             &hdr.base,
-            &hdr.rarity,
+            hdr.rarity,
             raw_text,
             effective_league,
             snap,
@@ -571,7 +571,7 @@ impl PriceService {
         &self,
         item_name: &str,
         item_base: &str,
-        rarity: &str,
+        rarity: ItemRarity,
         raw_text: &str,
         effective_league: &str,
         snap: &EconomySnapshot,
@@ -595,18 +595,18 @@ impl PriceService {
 
         let (confidence, confidence_pct) = if hit.is_unique {
             if hit.volume_or_qty >= 40.0 {
-                ("HIGH", 88u8)
+                (PriceConfidence::High, 88u8)
             } else if hit.volume_or_qty >= 8.0 {
-                ("MEDIUM", 68u8)
+                (PriceConfidence::Medium, 68u8)
             } else {
-                ("LOW", 42u8)
+                (PriceConfidence::Low, 42u8)
             }
         } else if hit.volume_or_qty >= 50.0 {
-            ("HIGH", 94u8)
+            (PriceConfidence::High, 94u8)
         } else if hit.volume_or_qty >= 5.0 {
-            ("HIGH", 82u8)
+            (PriceConfidence::High, 82u8)
         } else {
-            ("MEDIUM", 65u8)
+            (PriceConfidence::Medium, 65u8)
         };
 
         let base_name = if !item_base.is_empty() {
@@ -639,17 +639,17 @@ impl PriceService {
         let mut estimate = PriceEstimate {
             ok: true,
             loading: false,
-            source: hit.source.to_string(),
+            source: hit.source,
             league: effective_league.to_string(),
             item_name: item_name.to_string(),
             base_name,
-            rarity: rarity.to_string(),
+            rarity,
             divine_ex_rate: snap.divine_ex_rate,
             chaos_ex_rate: snap.chaos_ex_rate,
             quick_sell_ex,
             fair_ex,
             patient_ex,
-            confidence: confidence.to_string(),
+            confidence,
             confidence_pct,
             total_matches: hit.volume_or_qty.round().max(0.0) as u64,
             comp_count: 0,
@@ -706,9 +706,9 @@ impl PriceService {
             opts.custom_filters.as_deref(),
         );
         let mut cached = self.get_live_cache(&cache_key)?;
-        if cached.ok && cached.source != SOURCE_OFFLINE_MODEL {
+        if cached.ok && cached.source != PriceSource::OfflineModel {
             cached.loading = false;
-            cached.source = "cache".to_string();
+            cached.source = PriceSource::Cache;
             Some(cached)
         } else {
             None
@@ -777,7 +777,7 @@ impl PriceService {
         let is_fractured_probe = raw_text.contains("(fractured)")
             || raw_text.contains("Fractured Item");
         let is_high_craftable = probe.ilvl >= 75
-            || matches!(hdr.rarity.as_str(), "Magic" | "Normal")
+            || matches!(hdr.rarity, ItemRarity::Magic | ItemRarity::Normal)
             || is_fractured_probe;
         let base_opts = PriceQueryOptions {
             same_base: false,
@@ -956,7 +956,7 @@ impl PriceService {
         let probe_league_key = format!("__craft_probe__:{effective_league}");
         let cache_key = build_live_cache_key(&probe_league_key, raw_text, &opts);
         if let Some(cached) = self.get_live_cache(&cache_key) {
-            if cached.ok && cached.source != SOURCE_OFFLINE_MODEL && cached.comp_count >= 2 {
+            if cached.ok && cached.source != PriceSource::OfflineModel && cached.comp_count >= 2 {
                 return crate::craft::TradeProbeOutcome::Verified {
                     fair_ex: cached.fair_ex,
                     q25_ex: cached.quick_sell_ex,
@@ -1177,7 +1177,7 @@ impl PriceService {
                     let cached_est = PriceEstimate {
                         ok: true,
                         loading: false,
-                        source: "trade2-comps".to_string(),
+                        source: PriceSource::Trade2Comps,
                         league: effective_league,
                         item_name: hdr.name,
                         base_name: hdr.base,
@@ -1366,10 +1366,7 @@ impl PriceService {
         {
             return None;
         }
-        if features.is_unique
-            || hdr.rarity.eq_ignore_ascii_case("unique")
-            || hdr.rarity.eq_ignore_ascii_case("relic")
-        {
+        if features.is_unique || hdr.rarity.is_unique_like() {
             return None;
         }
         if validate_live_trade_target(hdr, features).is_err() {
@@ -1397,7 +1394,7 @@ impl PriceService {
         let mut estimate = PriceEstimate {
             ok: true,
             loading,
-            source: SOURCE_OFFLINE_MODEL.to_string(),
+            source: PriceSource::OfflineModel,
             league,
             item_name: hdr.name,
             base_name,
@@ -1407,7 +1404,7 @@ impl PriceService {
             quick_sell_ex: off.quick_sell_ex,
             fair_ex: off.fair_ex,
             patient_ex: off.patient_ex,
-            confidence: off.confidence.to_string(),
+            confidence: off.confidence,
             confidence_pct: off.confidence_pct,
             total_matches: 0,
             comp_count: 0,
@@ -1557,7 +1554,7 @@ impl PriceService {
         PriceEstimate {
             ok: false,
             loading: true,
-            source: "trade2-comps".to_string(),
+            source: PriceSource::Trade2Comps,
             league: effective_league,
             item_name: hdr.name,
             base_name,
@@ -1567,7 +1564,7 @@ impl PriceService {
             quick_sell_ex: 0.0,
             fair_ex: 0.0,
             patient_ex: 0.0,
-            confidence: "LOW".to_string(),
+            confidence: PriceConfidence::Low,
             confidence_pct: 0,
             total_matches: 0,
             comp_count: 0,
@@ -1606,7 +1603,7 @@ impl PriceService {
         PriceEstimate {
             ok: false,
             loading: false,
-            source: "trade2-comps".to_string(),
+            source: PriceSource::Trade2Comps,
             league,
             item_name: hdr.name,
             base_name,
@@ -1616,7 +1613,7 @@ impl PriceService {
             quick_sell_ex: 0.0,
             fair_ex: 0.0,
             patient_ex: 0.0,
-            confidence: "LOW".to_string(),
+            confidence: PriceConfidence::Low,
             confidence_pct: 0,
             total_matches: 0,
             comp_count: 0,
@@ -1694,8 +1691,8 @@ impl PriceService {
         // 1. Check 10-minute in-memory live result cache (up to 128 entries)
         let cache_key = build_live_cache_key(&effective_league, raw_text, &opts);
         if let Some(mut cached) = self.get_live_cache(&cache_key) {
-            if cached.source != SOURCE_OFFLINE_MODEL {
-                cached.source = "cache".to_string();
+            if cached.source != PriceSource::OfflineModel {
+                cached.source = PriceSource::Cache;
             }
             return Some(cached);
         }
@@ -1714,7 +1711,7 @@ impl PriceService {
         if let Some(hit) = snap.lookup_item_with_text(
             &hdr.name,
             &hdr.base,
-            &hdr.rarity,
+            hdr.rarity.as_str(),
             &hdr.item_class,
             raw_text,
         ) && !hit.is_unique
@@ -1823,9 +1820,9 @@ impl PriceService {
                     // `(est)` UI indicators remain active; never cache `live_weight == 0.0`
                     // or estimates valued with non-live fallback currency rates.
                     let source = if est.live_weight < 0.15 {
-                        SOURCE_OFFLINE_MODEL.to_string()
+                        PriceSource::OfflineModel
                     } else {
-                        "trade2-comps".to_string()
+                        PriceSource::Trade2Comps
                     };
                     let mut estimate = PriceEstimate {
                         ok: true,
@@ -1896,7 +1893,7 @@ impl PriceService {
                     Some(PriceEstimate {
                         ok: false,
                         loading: false,
-                        source: "trade2-comps".to_string(),
+                        source: PriceSource::Trade2Comps,
                         league: effective_league,
                         item_name: hdr.name,
                         base_name,
@@ -3187,15 +3184,13 @@ fn ange_safety_precheck(raw_text: &str, est: &PriceEstimate) -> bool {
     let (item_class, rarity, _name, _base) = parse_item_header_borrowed(raw_text);
     if rarity.eq_ignore_ascii_case("currency")
         || rarity.eq_ignore_ascii_case("gem")
-        || est.rarity.eq_ignore_ascii_case("currency")
-        || est.rarity.eq_ignore_ascii_case("gem")
+        || matches!(est.rarity, ItemRarity::Currency | ItemRarity::Gem)
     {
         return false;
     }
     let is_unique = rarity.eq_ignore_ascii_case("unique")
         || rarity.eq_ignore_ascii_case("relic")
-        || est.rarity.eq_ignore_ascii_case("unique")
-        || est.rarity.eq_ignore_ascii_case("relic");
+        || est.rarity.is_unique_like();
     let cat = estimator::map_item_class_to_category(item_class);
     is_unique || estimator::is_offline_model_category(cat)
 }
@@ -3234,7 +3229,7 @@ pub fn compute_ange_safety_with_features(
     } else {
         est.fair_ex * 0.85
     };
-    let is_low_conf = est.confidence.eq_ignore_ascii_case("LOW");
+    let is_low_conf = est.confidence == PriceConfidence::Low;
     let safe_floor_ex = if is_low_conf || is_meta_sleeper {
         est.fair_ex.max(quick)
     } else {
@@ -3357,7 +3352,7 @@ struct SnapshotBenchmarkOutput {
     quick_sell_ex: f64,
     fair_ex: f64,
     patient_ex: f64,
-    confidence: String,
+    confidence: PriceConfidence,
     confidence_pct: u8,
     comp_count: usize,
     instant_count: usize,
@@ -3550,11 +3545,11 @@ Item Level: 80
         let est = svc.build_loading_placeholder(clip, "Standard", &PriceQueryOptions::default());
         assert!(est.loading);
         assert!(est.ok, "rare gear should get an instant offline estimate");
-        assert_eq!(est.source, SOURCE_OFFLINE_MODEL);
+        assert_eq!(est.source, PriceSource::OfflineModel);
         assert!(est.quick_sell_ex > 0.0);
         assert!(est.quick_sell_ex <= est.fair_ex);
         assert!(est.fair_ex <= est.patient_ex);
-        assert_eq!(est.confidence, "LOW");
+        assert_eq!(est.confidence, PriceConfidence::Low);
         assert!(est.confidence_pct >= 20);
         assert!(!est.active_filters.is_empty());
         assert!(est.active_filters.iter().any(|f| f.is_anchor));
@@ -3573,7 +3568,7 @@ Unidentified
             svc.build_loading_placeholder(unid, "Standard", &PriceQueryOptions::default());
         assert!(unid_est.loading);
         assert!(!unid_est.ok);
-        assert_eq!(unid_est.source, "trade2-comps");
+        assert_eq!(unid_est.source, PriceSource::Trade2Comps);
 
         // Uniques must NEVER use the Rare offline model
         let uniq = "\
@@ -3590,7 +3585,7 @@ Item Level: 17
             svc.build_loading_placeholder(uniq, "Standard", &PriceQueryOptions::default());
         assert!(uniq_est.loading);
         assert!(!uniq_est.ok);
-        assert_eq!(uniq_est.source, "trade2-comps");
+        assert_eq!(uniq_est.source, PriceSource::Trade2Comps);
     }
 
     #[test]
@@ -3617,7 +3612,7 @@ Item Level: 80
             PriceEstimate {
                 ok: true,
                 loading: false,
-                source: SOURCE_OFFLINE_MODEL.to_string(),
+                source: PriceSource::OfflineModel,
                 fair_ex: 50.0,
                 ..Default::default()
             },
@@ -3630,7 +3625,7 @@ Item Level: 80
             PriceEstimate {
                 ok: true,
                 loading: false,
-                source: "trade2-comps".to_string(),
+                source: PriceSource::Trade2Comps,
                 fair_ex: 120.0,
                 comp_count: 9,
                 ..Default::default()
@@ -3641,7 +3636,7 @@ Item Level: 80
             .expect("live cache entry must hit immediately");
         assert!(hit.ok);
         assert!(!hit.loading);
-        assert_eq!(hit.source, "cache");
+        assert_eq!(hit.source, PriceSource::Cache);
         assert!((hit.fair_ex - 120.0).abs() < 1e-9);
     }
 
@@ -3688,14 +3683,15 @@ Item Level: 80
             divine_ex_rate: 100.0,
             ..Default::default()
         };
-        let sd_bal = svc.evaluate_sell(false, Some("bad"), &est, Some(&w1), None);
+        let sd_bal = svc.evaluate_sell(false, Some(SlotDecision::Bad), &est, Some(&w1), None);
         assert!(sd_bal.should_sell);
 
         let uber_cfg = PriceConfig {
             sell_strictness: "uber_strict".to_string(),
             ..Default::default()
         };
-        let sd_uber = svc.evaluate_sell(false, Some("bad"), &est, Some(&w1), Some(&uber_cfg));
+        let sd_uber =
+            svc.evaluate_sell(false, Some(SlotDecision::Bad), &est, Some(&w1), Some(&uber_cfg));
         assert!(!sd_uber.should_sell);
     }
 
@@ -3786,7 +3782,7 @@ Item Level: 80
             divine_ex_rate: 100.0,
             ..Default::default()
         };
-        let sd = svc.evaluate_sell(false, Some("bad"), &est, None, None);
+        let sd = svc.evaluate_sell(false, Some(SlotDecision::Bad), &est, None, None);
         assert_eq!(sd.strictness_label, "Uber Strict");
         assert!(!sd.should_sell);
     }
@@ -4125,7 +4121,7 @@ Item Level: 80
         let divine_clip = "Item Class: Stackable Currency\nRarity: Currency\nDivine Orb\n--------\nStack Size: 2/20\n";
         let div_est = svc.price_item_live(divine_clip, league, PriceQueryOptions::default());
         assert!(div_est.ok);
-        assert_eq!(div_est.source, "poe.ninja");
+        assert_eq!(div_est.source, PriceSource::PoeNinja);
         assert!((div_est.fair_ex - 250.0).abs() < 1e-6);
         assert_eq!(div_est.stack_size, Some(2));
 
@@ -4281,12 +4277,12 @@ Item Level: 78
         let est_hi = PriceEstimate {
             ok: true,
             loading: false,
-            rarity: "Rare".to_string(),
+            rarity: ItemRarity::Rare,
             divine_ex_rate: 100.0,
             quick_sell_ex: 60.0,
             fair_ex: 100.0,
             patient_ex: 110.0,
-            confidence: "HIGH".to_string(),
+            confidence: PriceConfidence::High,
             ..Default::default()
         };
         let info_hi = compute_ange_safety(boots, &est_hi).expect("gear gets ange safety");
@@ -4316,7 +4312,7 @@ Item Level: 78
 
         // Low-confidence rare raises floor conservatively to fair_ex.max(quick_sell_ex)
         let mut est_low = est_hi.clone();
-        est_low.confidence = "LOW".to_string();
+        est_low.confidence = PriceConfidence::Low;
         let info_low = compute_ange_safety(boots, &est_low).expect("low conf ange safety");
         assert!((info_low.safe_floor_ex - 100.0).abs() < 1e-6);
         assert!((info_low.patient_list_ex - 115.0).abs() < 1e-6);
@@ -4339,7 +4335,7 @@ Item Level: 78
         let est_curr = PriceEstimate {
             ok: true,
             loading: false,
-            rarity: "Currency".to_string(),
+            rarity: ItemRarity::Currency,
             fair_ex: 250.0,
             stack_size: Some(4),
             ..Default::default()
@@ -4356,7 +4352,7 @@ Item Level: 78
         let est_uniq = PriceEstimate {
             ok: true,
             loading: false,
-            rarity: "Unique".to_string(),
+            rarity: ItemRarity::Unique,
             fair_ex: 300.0,
             ..Default::default()
         };
@@ -4368,12 +4364,12 @@ Item Level: 78
         let base_est = PriceEstimate {
             ok: true,
             loading: false,
-            rarity: "Rare".to_string(),
+            rarity: ItemRarity::Rare,
             divine_ex_rate: 100.0,
             quick_sell_ex: 70.0,
             fair_ex: 100.0,
             patient_ex: 130.0,
-            confidence: "HIGH".to_string(),
+            confidence: PriceConfidence::High,
             ..Default::default()
         };
 
@@ -4540,12 +4536,12 @@ Item Level: 72
         let base_est = PriceEstimate {
             ok: true,
             loading: false,
-            rarity: "Rare".to_string(),
+            rarity: ItemRarity::Rare,
             divine_ex_rate: 100.0,
             quick_sell_ex: 70.0,
             fair_ex: 100.0,
             patient_ex: 130.0,
-            confidence: "HIGH".to_string(),
+            confidence: PriceConfidence::High,
             ..Default::default()
         };
         let is_sleeper = |clip: &str| {
@@ -4623,12 +4619,12 @@ Item Level: 80
         let est = PriceEstimate {
             ok: true,
             loading: false,
-            rarity: "Rare".to_string(),
+            rarity: ItemRarity::Rare,
             divine_ex_rate: 100.0,
             quick_sell_ex: 130.0,
             fair_ex: 150.0,
             patient_ex: 190.0,
-            confidence: "HIGH".to_string(),
+            confidence: PriceConfidence::High,
             instant_count: 2,
             filtered_outliers: 3,
             fixer_warning: Some("Filtered 2 likely price-fixer(s)".to_string()),
@@ -4693,12 +4689,12 @@ Item Level: 80
         let est_high_only = PriceEstimate {
             ok: true,
             loading: false,
-            rarity: "Rare".to_string(),
+            rarity: ItemRarity::Rare,
             divine_ex_rate: 100.0,
             quick_sell_ex: 130.0,
             fair_ex: 150.0,
             patient_ex: 190.0,
-            confidence: "HIGH".to_string(),
+            confidence: PriceConfidence::High,
             filtered_outliers: 2,
             fixer_warning: None,
             comps: vec![ComparableListing {
@@ -4720,12 +4716,12 @@ Item Level: 80
         let est_dedup = PriceEstimate {
             ok: true,
             loading: false,
-            rarity: "Rare".to_string(),
+            rarity: ItemRarity::Rare,
             divine_ex_rate: 100.0,
             quick_sell_ex: 130.0,
             fair_ex: 150.0,
             patient_ex: 190.0,
-            confidence: "HIGH".to_string(),
+            confidence: PriceConfidence::High,
             fixer_warning: Some(
                 "Collapsed 5 multi-listing duplicate(s) from same seller account".to_string(),
             ),
@@ -4762,7 +4758,7 @@ Item Level: 80
             quick_sell_ex: 40.0,
             fair_ex: 60.0,
             patient_ex: 90.0,
-            confidence: "LOW",
+            confidence: PriceConfidence::Low,
             confidence_pct: 30,
         };
         let final_off = PriceService::build_offline_estimate(
@@ -4959,7 +4955,7 @@ Spirit: 250 ~price 1 divine";
             svc_cv.build_loading_placeholder(bom_wand, "Standard", &PriceQueryOptions::default());
         assert_eq!(bom_est.item_name, "Storm Rod");
         assert_eq!(bom_est.base_name, "Attuned Wand");
-        assert_eq!(bom_est.rarity, "Rare");
+        assert_eq!(bom_est.rarity, ItemRarity::Rare);
         assert!(
             !svc_cv.last_parse.lock().unwrap().is_empty(),
             "build_loading_placeholder must populate last_parse cache"
@@ -5050,7 +5046,7 @@ Spirit: 250 ~price 1 divine";
         let live_est = svc.price_item_live(bom_currency, "Standard", PriceQueryOptions::default());
         assert!(live_est.ok, "BOM-prefixed currency must price cleanly");
         assert_eq!(live_est.item_name, "Divine Orb");
-        assert_eq!(live_est.rarity, "Currency");
+        assert_eq!(live_est.rarity, ItemRarity::Currency);
         assert!((live_est.fair_ex - 300.0).abs() < 1e-6);
     }
 
@@ -5079,7 +5075,7 @@ Item Level: 82
             &PriceQueryOptions::default(),
         );
         assert!(est.ok && est.loading);
-        assert_eq!(est.source, SOURCE_OFFLINE_MODEL);
+        assert_eq!(est.source, PriceSource::OfflineModel);
         assert!(
             (est.divine_ex_rate - expected_div).abs() < 1e-3,
             "uncached offline estimate should use model ref_divine_ex ({expected_div}), got {}",

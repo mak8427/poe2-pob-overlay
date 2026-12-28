@@ -19,7 +19,9 @@ use crate::types::{
 use crate::ui::craft_tab::{
     self, CraftMoveGoal, CraftPoolFilter, CraftSubTab, compute_expanded_scroll_max_height,
 };
-use crate::ui::format::{DEEP_TAB_MAX_H, canonical_decision, item_display_name, sell_decision_of};
+use crate::ui::format::{
+    DEEP_TAB_MAX_H, VisualDecision, canonical_decision, item_display_name, sell_decision_of,
+};
 use crate::ui::maps_drawer::build_maps_drawer;
 use crate::ui::scaling::scaled_scroll_max_height;
 use crate::ui::tabs::{DumpQueueSort, format_preset_display_name};
@@ -2725,7 +2727,7 @@ impl OverlayUi {
                     None
                 } else if is_equipped_here {
                     Some("done")
-                } else if canonical_decision(eval) == "good" {
+                } else if canonical_decision(eval) == VisualDecision::Good {
                     Some("primary")
                 } else {
                     None

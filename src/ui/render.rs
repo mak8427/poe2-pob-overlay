@@ -4,10 +4,11 @@ use super::{
 use gtk4_layer_shell::LayerShell;
 use crate::craft::WalletState;
 use crate::focus_watch;
-use crate::maps::{BuildRegexContext, TabletRelicKind};
+use crate::maps::{BuildRegexContext, TabletRelicKind, TabletTier};
 use crate::runtime::{Generation, PriceTag};
 use crate::types::{
-    ComparisonResult, GuideItemMatch, GuideProgress, PriceEstimate, SlotEvaluation,
+    ComparisonResult, GuideItemMatch, GuideProgress, ItemRarity, PriceEstimate, SlotDecision,
+    SlotEvaluation,
 };
 use crate::ui::assets::{
     ICON_CERT_GREEN, ICON_CERT_ORANGE, ICON_CERT_RED, ICON_CERT_YELLOW, ICON_PRICE, header_endcaps,
@@ -15,10 +16,10 @@ use crate::ui::assets::{
 };
 use crate::ui::craft_tab::{build_craft_body, compute_expanded_scroll_max_height};
 use crate::ui::format::{
-    DEEP_TAB_MAX_H, PriceCertainty, canonical_decision, classify_price_certainty, clear_box,
-    decision_of, diff_eval_vs_baseline, fmt_pct, format_price_pill_text, is_offline_estimate,
-    is_rate_limited_price, is_sell_callout_threshold, item_display_name, item_title_lines,
-    pct_delta, sell_decision_of, slot_family, slots_compatible, visual_decision,
+    DEEP_TAB_MAX_H, PriceCertainty, VisualDecision, canonical_decision, classify_price_certainty,
+    clear_box, decision_of, diff_eval_vs_baseline, fmt_pct, format_price_pill_text,
+    is_offline_estimate, is_rate_limited_price, is_sell_callout_threshold, item_display_name,
+    item_title_lines, pct_delta, sell_decision_of, slot_family, slots_compatible, visual_decision,
 };
 use crate::ui::scaling::{scale_px, scaled_scroll_max_height};
 use crate::ui::tabs::{
@@ -389,7 +390,7 @@ impl OverlayUi {
         self.reset_hide_timer();
     }
 
-    pub(super) fn set_decision_class(st: &mut UiState, decision: Option<&'static str>) {
+    pub(super) fn set_decision_class(st: &mut UiState, decision: Option<VisualDecision>) {
         if st.current_decision == decision {
             return;
         }
@@ -399,7 +400,7 @@ impl OverlayUi {
             st.badge_lbl.remove_css_class(c);
         }
         if let Some(d) = decision {
-            let cls = format!("d-{d}");
+            let cls = format!("d-{}", d.as_str());
             st.card.add_css_class(&cls);
             st.band.add_css_class(&cls);
             st.badge_lbl.add_css_class(&cls);
@@ -423,14 +424,17 @@ impl OverlayUi {
     }
 
     /// Rarity-colored title + header plate accent (`plate_override` e.g. `waystone`).
-    fn set_rarity_class(st: &mut UiState, rarity: &str, plate_override: Option<&'static str>) {
-        Self::set_plate_variant(st, plate_override.unwrap_or_else(|| plate_variant(rarity)));
-        let norm = match rarity.to_lowercase().as_str() {
-            "unique" => Some("unique"),
-            "rare" => Some("rare"),
-            "magic" => Some("magic"),
-            "currency" => Some("currency"),
-            "gem" => Some("gem"),
+    fn set_rarity_class(st: &mut UiState, rarity: ItemRarity, plate_override: Option<&'static str>) {
+        Self::set_plate_variant(
+            st,
+            plate_override.unwrap_or_else(|| plate_variant(rarity.as_str())),
+        );
+        let norm = match rarity {
+            ItemRarity::Unique => Some("unique"),
+            ItemRarity::Rare => Some("rare"),
+            ItemRarity::Magic => Some("magic"),
+            ItemRarity::Currency => Some("currency"),
+            ItemRarity::Gem => Some("gem"),
             _ => None,
         };
         if st.current_rarity.as_deref() == norm {
@@ -508,7 +512,7 @@ impl OverlayUi {
     pub(super) fn update_price_tab_sell_class(
         st: &UiState,
         res: &ComparisonResult,
-        active_decision: Option<&str>,
+        active_decision: Option<SlotDecision>,
     ) {
         let btn = &st.nav_tab_btns[4];
         let sell_thresh = res.sell_threshold_ex.unwrap_or(30.0);
@@ -545,7 +549,7 @@ impl OverlayUi {
                         &rep.item,
                         &rep.base_hint,
                         rep.craftable,
-                        Some(raw_decision),
+                        Some(raw_decision.as_str()),
                         Some(raw_eval.deltas.dps_pct),
                         Some(raw_eval.deltas.ehp_pct),
                     )
@@ -555,7 +559,7 @@ impl OverlayUi {
                 raw_eval,
                 res.base_craft_hint.as_ref(),
                 res.character.level,
-                raw_decision,
+                raw_decision.as_str(),
                 profit_sig,
                 cached_worth,
             )
@@ -1015,7 +1019,7 @@ impl OverlayUi {
                             &rep.item,
                             &rep.base_hint,
                             rep.craftable,
-                            Some(raw_decision),
+                            Some(raw_decision.as_str()),
                             Some(raw_eval.deltas.dps_pct),
                             Some(raw_eval.deltas.ehp_pct),
                         )
@@ -1028,7 +1032,7 @@ impl OverlayUi {
                             &panel,
                             eval,
                             res.character.level,
-                            raw_decision,
+                            raw_decision.as_str(),
                             res.item_demand.as_ref(),
                             res.base_craft_hint.as_ref(),
                             summary_profit.as_ref(),
@@ -1105,7 +1109,7 @@ impl OverlayUi {
     pub(super) fn update_price_pill(
         st: &mut UiState,
         res: &ComparisonResult,
-        active_decision: Option<&str>,
+        active_decision: Option<SlotDecision>,
     ) {
         let title_max_chars = if res.price.is_some() { 22 } else { 34 };
         st.title_lbl.set_max_width_chars(title_max_chars);
@@ -1416,28 +1420,22 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
 
         // ── Instant Waystone Risk Card ──
         if let Some(ws) = &res.waystone {
-            let ws_dec = match ws.decision.as_str() {
-                "good" => "good",
-                "analyze" => "analyze",
-                "bad" => "bad",
-                _ => "unusable",
+            let ws_dec = match ws.decision {
+                SlotDecision::Good => VisualDecision::Good,
+                SlotDecision::Analyze => VisualDecision::Analyze,
+                SlotDecision::Bad => VisualDecision::Bad,
+                SlotDecision::Unusable | SlotDecision::Unspecified => VisualDecision::Unusable,
             };
             Self::set_decision_class(&mut st, Some(ws_dec));
             let ws_badge = match (ws_dec, ws.verdict.as_str()) {
-                (_, v) if v.starts_with('▲') || v.starts_with('◆') || v.starts_with('✕') => {
-                    v.to_string()
-                }
-                ("good", v) if !v.is_empty() => format!("▲ {v}"),
-                ("analyze", v) if !v.is_empty() => format!("◆ {v}"),
-                (_, v) if !v.is_empty() => format!("✕ {v}"),
-                ("good", _) => "▲ SAFE TO RUN".to_string(),
-                ("analyze", _) => "◆ CAUTION".to_string(),
-                _ => "✕ BRICK / REROLL".to_string(),
+                (VisualDecision::Good, v) => format!("▲ {v}"),
+                (VisualDecision::Analyze, v) => format!("◆ {v}"),
+                (_, v) => format!("✕ {v}"),
             };
             st.badge_lbl.set_text(&ws_badge);
             let ws_hint = match ws_dec {
-                "good" => "safe map",
-                "analyze" => "check mods",
+                VisualDecision::Good => "safe map",
+                VisualDecision::Analyze => "check mods",
                 _ => "reroll",
             };
             st.hint_lbl.set_text(ws_hint);
@@ -1452,7 +1450,7 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
                 item_display_name(&res)
             };
             Self::set_title_lines(&mut st, &ws_title, None);
-            Self::set_rarity_class(&mut st, &res.item_header.rarity, Some("waystone"));
+            Self::set_rarity_class(&mut st, res.item_header.rarity, Some("waystone"));
             Self::update_price_pill(&mut st, &res, None);
 
             let ws_props = vec![
@@ -1518,11 +1516,11 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
         if let Some(ref tr) = tr_opt
             && res.slots.is_empty()
         {
-            let tr_dec = match tr.tier.as_str() {
-                "S" => "massive",
-                "A" => "good",
-                "B" => "analyze",
-                _ => "bad",
+            let tr_dec = match tr.tier {
+                TabletTier::S => VisualDecision::Massive,
+                TabletTier::A => VisualDecision::Good,
+                TabletTier::B => VisualDecision::Analyze,
+                TabletTier::C => VisualDecision::Bad,
             };
             Self::set_decision_class(&mut st, Some(tr_dec));
             st.badge_lbl.set_text(&format!("{}-TIER · {}", tr.tier, tr.verdict));
@@ -1542,7 +1540,7 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
                 tr.name.clone()
             };
             Self::set_title_lines(&mut st, &title, disp_base.as_deref());
-            Self::set_rarity_class(&mut st, &tr.rarity, Some("waystone"));
+            Self::set_rarity_class(&mut st, tr.rarity, Some("waystone"));
             Self::update_price_pill(&mut st, &res, None);
 
             let mut tr_props = Vec::new();
@@ -1625,7 +1623,14 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
                         || p.stack_size
                             .is_some_and(|s| s > 1 && p.fair_ex * s as f64 >= 20.0))
             });
-            Self::set_decision_class(&mut st, Some(if valuable { "good" } else { "analyze" }));
+            Self::set_decision_class(
+                &mut st,
+                Some(if valuable {
+                    VisualDecision::Good
+                } else {
+                    VisualDecision::Analyze
+                }),
+            );
             st.badge_lbl.set_text("MARKET");
             let hint_txt = match &res.price {
                 Some(p) if p.loading => "pricing…",
@@ -1639,12 +1644,12 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
 
             let cat = if !res.item_header.item_class.trim().is_empty() {
                 res.item_header.item_class.trim().to_uppercase()
-            } else if !res.item_header.rarity.trim().is_empty() {
-                res.item_header.rarity.trim().to_uppercase()
+            } else if res.item_header.rarity != ItemRarity::Unknown {
+                res.item_header.rarity.as_str().to_uppercase()
             } else if let Some(p) = &res.price
-                && !p.rarity.trim().is_empty()
+                && p.rarity != ItemRarity::Unknown
             {
-                p.rarity.trim().to_uppercase()
+                p.rarity.as_str().to_uppercase()
             } else {
                 "MARKET".to_string()
             };
@@ -1664,12 +1669,13 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
             };
             Self::set_title_lines(&mut st, &title, base.as_deref());
 
-            let rarity_str = if !res.item_header.rarity.is_empty() {
-                res.item_header.rarity.as_str()
+            let rarity = if res.item_header.rarity != ItemRarity::Unknown {
+                res.item_header.rarity
             } else {
-                res.price.as_ref().map_or("", |p| p.rarity.as_str())
+                res.price.as_ref().map_or(ItemRarity::Unknown, |p| p.rarity)
             };
-            Self::set_rarity_class(&mut st, rarity_str, None);
+            let rarity_str = rarity.as_str();
+            Self::set_rarity_class(&mut st, rarity, None);
             Self::update_price_pill(&mut st, &res, None);
 
             let mut prop_parts: Vec<String> = Vec::new();
@@ -1759,8 +1765,8 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
 
         // ── Error fallback ──
         if !res.ok || res.slots.is_empty() {
-            Self::set_decision_class(&mut st, Some("unusable"));
-            Self::set_rarity_class(&mut st, "", None);
+            Self::set_decision_class(&mut st, Some(VisualDecision::Unusable));
+            Self::set_rarity_class(&mut st, ItemRarity::Unknown, None);
             Self::update_price_pill(&mut st, &res, None);
             st.badge_lbl.set_text("PoB 2 ERROR");
             st.hint_lbl.set_text("");
@@ -1907,12 +1913,12 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
         // ── 1. Verdict band (PoB-Mechanics Multi-Axis Tiering when available) ──
         if matches!(vs_mode, VsMode::Active { .. }) {
             let vs_dec = decision_of(eval);
-            Self::set_decision_class(&mut st, Some(vs_dec));
+            Self::set_decision_class(&mut st, Some(VisualDecision::from_slot(vs_dec)));
             st.badge_lbl.set_text(&eval.badge);
             let vs_hint = match vs_dec {
-                "good" => "B beats A",
-                "analyze" => "close vs A",
-                "bad" => "keep A",
+                SlotDecision::Good => "B beats A",
+                SlotDecision::Analyze => "close vs A",
+                SlotDecision::Bad => "keep A",
                 _ => "",
             };
             st.hint_lbl.set_text(vs_hint);
@@ -1935,7 +1941,7 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
             st.hint_lbl.set_visible(!note_txt.is_empty());
         } else {
             let dec = decision_of(eval);
-            Self::set_decision_class(&mut st, Some(dec));
+            Self::set_decision_class(&mut st, Some(VisualDecision::from_slot(dec)));
             st.badge_lbl.set_text(&eval.badge);
             st.hint_lbl.set_text("");
             st.hint_lbl.set_visible(false);
@@ -1949,7 +1955,7 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
         // ── 2. Item identity (rarity colored, PoE 2 Trade tooltip header) ──
         let (title_name, title_base) = item_title_lines(&res);
         Self::set_title_lines(&mut st, &title_name, title_base.as_deref());
-        Self::set_rarity_class(&mut st, &res.item_header.rarity, None);
+        Self::set_rarity_class(&mut st, res.item_header.rarity, None);
         Self::update_price_pill(&mut st, &res, raw_sell_decision);
 
         let mut prop_parts = Vec::new();
@@ -2193,7 +2199,7 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
             None
         } else if is_equipped_here {
             Some("done")
-        } else if raw_decision == "good" {
+        } else if raw_decision == VisualDecision::Good {
             Some("primary")
         } else {
             None
@@ -2222,7 +2228,7 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
                     &rep.item,
                     &rep.base_hint,
                     rep.craftable,
-                    Some(raw_decision),
+                    Some(raw_decision.as_str()),
                     Some(raw_eval.deltas.dps_pct),
                     Some(raw_eval.deltas.ehp_pct),
                 )
@@ -2238,7 +2244,7 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
                     &panel,
                     eval,
                     res.character.level,
-                    raw_decision,
+                    raw_decision.as_str(),
                     res.item_demand.as_ref(),
                     res.base_craft_hint.as_ref(),
                     summary_profit.as_ref(),

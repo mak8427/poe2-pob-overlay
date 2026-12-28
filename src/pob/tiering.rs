@@ -2,7 +2,7 @@ use crate::affix::contains_ascii_ci;
 use crate::pob::scoring::INF_SENTINEL;
 use crate::types::{
     AxisGrade, CharacterInfo, EncounterBench, ItemMeta, PotentialSummary, SkillDelta,
-    SlotLeverage, StatDeltas, UpgradeTierReport,
+    SlotLeverage, StatDeltas, UpgradeTierCode, UpgradeTierReport,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -613,51 +613,37 @@ fn preset_axis_weights(preset: &str, baseline_slam_ratio: f64) -> (f64, f64, f64
 }
 
 /// Maps a finite net score onto the symmetric 8-tier ladder (`U4..=D3`).
-pub fn score_to_tier(net_score: f64) -> (&'static str, &'static str) {
+pub fn score_to_tier(net_score: f64) -> (UpgradeTierCode, &'static str) {
     if net_score >= 22.0 {
-        ("U4", "★ MASSIVE UPGRADE")
+        (UpgradeTierCode::U4, "★ MASSIVE UPGRADE")
     } else if net_score >= 12.0 {
-        ("U3", "▲▲ MAJOR UPGRADE")
+        (UpgradeTierCode::U3, "▲▲ MAJOR UPGRADE")
     } else if net_score >= 5.5 {
-        ("U2", "▲ UPGRADE")
+        (UpgradeTierCode::U2, "▲ UPGRADE")
     } else if net_score >= 2.0 {
-        ("U1", "↗ SLIGHT UPGRADE")
+        (UpgradeTierCode::U1, "↗ SLIGHT UPGRADE")
     } else if net_score > -2.0 {
-        ("SIDE", "⇄ SIDEGRADE")
+        (UpgradeTierCode::Side, "⇄ SIDEGRADE")
     } else if net_score > -5.5 {
-        ("D1", "↘ SLIGHT DOWNGRADE")
+        (UpgradeTierCode::D1, "↘ SLIGHT DOWNGRADE")
     } else if net_score > -12.0 {
-        ("D2", "▼ DOWNGRADE")
+        (UpgradeTierCode::D2, "▼ DOWNGRADE")
     } else {
-        ("D3", "▼▼ MAJOR DOWNGRADE")
+        (UpgradeTierCode::D3, "▼▼ MAJOR DOWNGRADE")
     }
 }
 
-fn tier_rank(code: &str) -> u8 {
+fn short_tier_name(code: UpgradeTierCode) -> &'static str {
     match code {
-        "D3" => 0,
-        "D2" => 1,
-        "D1" => 2,
-        "SIDE" => 3,
-        "U1" => 4,
-        "U2" => 5,
-        "U3" => 6,
-        "U4" => 7,
-        _ => 0,
-    }
-}
-
-fn short_tier_name(code: &str) -> &'static str {
-    match code {
-        "U4" => "MASSIVE",
-        "U3" => "MAJOR",
-        "U2" => "UPGRADE",
-        "U1" => "SLIGHT UP",
-        "SIDE" => "SIDEGRADE",
-        "D1" => "SLIGHT DOWN",
-        "D2" => "DOWNGRADE",
-        "D3" => "MAJOR DOWN",
-        _ => "UNUSABLE",
+        UpgradeTierCode::U4 => "MASSIVE",
+        UpgradeTierCode::U3 => "MAJOR",
+        UpgradeTierCode::U2 => "UPGRADE",
+        UpgradeTierCode::U1 => "SLIGHT UP",
+        UpgradeTierCode::Side => "SIDEGRADE",
+        UpgradeTierCode::D1 => "SLIGHT DOWN",
+        UpgradeTierCode::D2 => "DOWNGRADE",
+        UpgradeTierCode::D3 => "MAJOR DOWN",
+        UpgradeTierCode::Blocked | UpgradeTierCode::Unspecified => "UNUSABLE",
     }
 }
 
@@ -689,10 +675,10 @@ pub fn compute_potential_tier_label(
 ) -> Option<String> {
     // Never promote an item if the Q20/Rune potential version itself is BLOCKED (e.g. Req Lv / attrs)
     // or if the base item is fundamentally skill-incompatible (`✕ UNUSABLE` with severe negative score).
-    if pot_report.tier_code == "BLOCKED" {
+    if pot_report.tier_code == UpgradeTierCode::Blocked {
         return None;
     }
-    if base_report.tier_code == "BLOCKED"
+    if base_report.tier_code == UpgradeTierCode::Blocked
         && base_report.label == "✕ UNUSABLE"
         && base_report.net_score <= -40.0
     {
@@ -700,8 +686,8 @@ pub fn compute_potential_tier_label(
     }
     let (base_raw_code, _) = score_to_tier(base_report.net_score);
     let (pot_raw_code, _) = score_to_tier(pot_report.net_score);
-    if tier_rank(pot_raw_code) >= tier_rank("SIDE")
-        && tier_rank(pot_raw_code) > tier_rank(base_raw_code)
+    if pot_raw_code.rank() >= UpgradeTierCode::Side.rank()
+        && pot_raw_code.rank() > base_raw_code.rank()
     {
         let target = short_tier_name(pot_raw_code);
         let tag = concise_potential_tag(pot_label);
@@ -761,9 +747,9 @@ fn build_tradeoff_note(
     broken_caps: &[(&'static str, f64, f64)],
     move_speed_pct: f64,
     spirit_overflow: bool,
-    raw_tier_code: &str,
+    raw_tier_code: UpgradeTierCode,
 ) -> Option<String> {
-    let is_upgrade = matches!(raw_tier_code, "U4" | "U3" | "U2" | "U1");
+    let is_upgrade = raw_tier_code.is_upgrade();
 
     // Check strong axis divergence first (e.g. Boss ▲▲ vs Tank ▼▼)
     let axes = [
@@ -1302,17 +1288,17 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
         if let Some((incompatible, reason)) = hard_requirement_blocker(character, item_meta, d, blockers) {
             if incompatible {
                 net_score = net_score.min(-50.0);
-                ("BLOCKED".to_string(), "✕ UNUSABLE".to_string())
-            } else if matches!(raw_tier_code, "U4" | "U3") {
+                (UpgradeTierCode::Blocked, "✕ UNUSABLE".to_string())
+            } else if matches!(raw_tier_code, UpgradeTierCode::U4 | UpgradeTierCode::U3) {
                 (
-                    "BLOCKED".to_string(),
+                    UpgradeTierCode::Blocked,
                     format!("🔒 {} · {reason}", short_tier_name(raw_tier_code)),
                 )
             } else {
-                ("BLOCKED".to_string(), "✕ UNUSABLE".to_string())
+                (UpgradeTierCode::Blocked, "✕ UNUSABLE".to_string())
             }
         } else {
-            (raw_tier_code.to_string(), raw_label.to_string())
+            (raw_tier_code, raw_label.to_string())
         };
 
     let tradeoff_note = build_tradeoff_note(
@@ -1326,7 +1312,7 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
         if label.starts_with('🔒') {
             raw_tier_code
         } else {
-            &tier_code
+            tier_code
         },
     );
 
@@ -1411,8 +1397,7 @@ pub fn format_axis_focus_pill(
     focus: Option<&crate::pob::archetypes::UpgradeAxisFocus>,
 ) -> Option<String> {
     let focus = focus?;
-    let is_upgrade = matches!(tier.tier_code.as_str(), "U4" | "U3" | "U2" | "U1")
-        || tier.label.starts_with('🔒');
+    let is_upgrade = tier.tier_code.is_upgrade() || tier.label.starts_with('🔒');
     if !is_upgrade {
         return None;
     }
@@ -1680,7 +1665,7 @@ mod tests {
             Some(&bench),
             &lev,
         );
-        assert_eq!(rep_future.tier_code, "BLOCKED");
+        assert_eq!(rep_future.tier_code, UpgradeTierCode::Blocked);
         assert_eq!(
             rep_future.label, "🔒 MAJOR · Req Lv 26",
             "expected smart locked upgrade label, got {} (net={})",
@@ -1705,7 +1690,7 @@ mod tests {
             Some(&bench),
             &lev,
         );
-        assert_eq!(rep_brick.tier_code, "BLOCKED");
+        assert_eq!(rep_brick.tier_code, UpgradeTierCode::Blocked);
         assert_eq!(rep_brick.label, "✕ UNUSABLE");
     }
 
@@ -2034,13 +2019,13 @@ mod tests {
 
         // Potential promotion rejected when pot_report is BLOCKED
         let base_rep = UpgradeTierReport {
-            tier_code: "U1".into(),
+            tier_code: UpgradeTierCode::U1,
             label: "↗ SLIGHT UPGRADE".into(),
             net_score: 3.0,
             ..Default::default()
         };
         let blocked_pot = UpgradeTierReport {
-            tier_code: "BLOCKED".into(),
+            tier_code: UpgradeTierCode::Blocked,
             label: "🔒 MAJOR · Req Lv 50".into(),
             net_score: 18.0,
             ..Default::default()
@@ -2154,7 +2139,7 @@ mod tests {
             Some(&old),
             Some(&eval.new_stats),
         );
-        assert_eq!(rep.tier_code, "BLOCKED");
+        assert_eq!(rep.tier_code, UpgradeTierCode::Blocked);
         assert_eq!(rep.label, "✕ UNUSABLE");
         assert!(rep.net_score <= -50.0);
     }
@@ -2163,31 +2148,31 @@ mod tests {
     fn compute_potential_tier_label_never_emits_downgrade_promotions() {
         // D3 (-18.0) -> D2 (-8.0): still a downgrade -> MUST return None!
         let d3 = UpgradeTierReport {
-            tier_code: "D3".into(),
+            tier_code: UpgradeTierCode::D3,
             label: "▼▼ MAJOR DOWNGRADE".into(),
             net_score: -18.0,
             ..Default::default()
         };
         let d2 = UpgradeTierReport {
-            tier_code: "D2".into(),
+            tier_code: UpgradeTierCode::D2,
             label: "▼ DOWNGRADE".into(),
             net_score: -8.0,
             ..Default::default()
         };
         let d1 = UpgradeTierReport {
-            tier_code: "D1".into(),
+            tier_code: UpgradeTierCode::D1,
             label: "↘ SLIGHT DOWNGRADE".into(),
             net_score: -3.5,
             ..Default::default()
         };
         let side = UpgradeTierReport {
-            tier_code: "SIDE".into(),
+            tier_code: UpgradeTierCode::Side,
             label: "⇄ SIDEGRADE".into(),
             net_score: 0.0,
             ..Default::default()
         };
         let u2 = UpgradeTierReport {
-            tier_code: "U2".into(),
+            tier_code: UpgradeTierCode::U2,
             label: "▲ UPGRADE".into(),
             net_score: 8.0,
             ..Default::default()
@@ -2220,7 +2205,7 @@ mod tests {
             summary: "Scales Single-Target Boss DPS".into(),
         };
         let u3 = UpgradeTierReport {
-            tier_code: "U3".into(),
+            tier_code: UpgradeTierCode::U3,
             label: "▲▲ MAJOR UPGRADE".into(),
             ..Default::default()
         };
@@ -2230,7 +2215,7 @@ mod tests {
         );
 
         let locked = UpgradeTierReport {
-            tier_code: "BLOCKED".into(),
+            tier_code: UpgradeTierCode::Blocked,
             label: "🔒 MAJOR · Req Lv 78".into(),
             ..Default::default()
         };
@@ -2240,12 +2225,12 @@ mod tests {
         );
 
         let d2 = UpgradeTierReport {
-            tier_code: "D2".into(),
+            tier_code: UpgradeTierCode::D2,
             label: "▼ DOWNGRADE".into(),
             ..Default::default()
         };
         let unusable = UpgradeTierReport {
-            tier_code: "BLOCKED".into(),
+            tier_code: UpgradeTierCode::Blocked,
             label: "✕ UNUSABLE".into(),
             ..Default::default()
         };

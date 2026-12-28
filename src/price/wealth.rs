@@ -1,7 +1,7 @@
 use crate::config::PriceConfig;
 use crate::price::economy::EconomySnapshot;
-use crate::price::estimator::{ItemFeatures, SOURCE_OFFLINE_MODEL, format_price_ex};
-use crate::types::PriceEstimate;
+use crate::price::estimator::{ItemFeatures, format_price_ex};
+use crate::types::{PriceEstimate, PriceSource, SlotDecision};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -1654,7 +1654,7 @@ fn tts_threshold_multiplier(estimated_tts_hours: Option<f64>) -> f64 {
 /// Evaluates whether an item should trigger the wealth-calibrated `SELL!` callout.
 pub fn evaluate_sell_decision(
     price_only: bool,
-    decision: Option<&str>,
+    decision: Option<SlotDecision>,
     estimate: &PriceEstimate,
     wealth: Option<&CharacterWealth>,
     cfg: &PriceConfig,
@@ -1688,7 +1688,7 @@ pub fn evaluate_sell_decision(
     } else {
         0.0
     };
-    let is_offline = estimate.source == SOURCE_OFFLINE_MODEL;
+    let is_offline = estimate.source == PriceSource::OfflineModel;
     let is_rate_limited = estimate
         .error
         .as_deref()
@@ -1715,7 +1715,7 @@ pub fn evaluate_sell_decision(
     };
 
     let should_sell = !price_only
-        && matches!(decision, Some("bad" | "unusable"))
+        && matches!(decision, Some(SlotDecision::Bad | SlotDecision::Unusable))
         && estimate.ok
         && !estimate.loading
         && !is_rate_limited
@@ -1772,7 +1772,7 @@ pub fn evaluate_sell_decision(
         }
     } else if price_only {
         "Price-check only item".to_string()
-    } else if !matches!(decision, Some("bad" | "unusable")) {
+    } else if !matches!(decision, Some(SlotDecision::Bad | SlotDecision::Unusable)) {
         "Keep/evaluate for build (not a downgrade)".to_string()
     } else if !estimate.ok || estimate.loading {
         "Price estimate unavailable or loading".to_string()
@@ -2181,20 +2181,34 @@ mod tests {
             ..Default::default()
         };
 
-        let sd_bad = evaluate_sell_decision(false, Some("bad"), &est, Some(&wealth), &cfg, None);
+        let sd_bad =
+            evaluate_sell_decision(false, Some(SlotDecision::Bad), &est, Some(&wealth), &cfg, None);
         assert!(sd_bad.should_sell);
         assert!((sd_bad.threshold_ex - 2.5).abs() < 1e-6);
         assert!((sd_bad.wealth_share_pct - 40.0).abs() < 1e-6);
 
-        let sd_unusable =
-            evaluate_sell_decision(false, Some("unusable"), &est, Some(&wealth), &cfg, None);
+        let sd_unusable = evaluate_sell_decision(
+            false,
+            Some(SlotDecision::Unusable),
+            &est,
+            Some(&wealth),
+            &cfg,
+            None,
+        );
         assert!(sd_unusable.should_sell);
 
-        let sd_good = evaluate_sell_decision(false, Some("good"), &est, Some(&wealth), &cfg, None);
+        let sd_good = evaluate_sell_decision(
+            false,
+            Some(SlotDecision::Good),
+            &est,
+            Some(&wealth),
+            &cfg,
+            None,
+        );
         assert!(!sd_good.should_sell);
 
         let sd_price_only =
-            evaluate_sell_decision(true, Some("bad"), &est, Some(&wealth), &cfg, None);
+            evaluate_sell_decision(true, Some(SlotDecision::Bad), &est, Some(&wealth), &cfg, None);
         assert!(!sd_price_only.should_sell);
 
         // Strict preset (2.2x -> 5.5 Ex) suppresses a 4 Ex downgrade
@@ -2202,8 +2216,14 @@ mod tests {
             sell_strictness: "strict".to_string(),
             ..Default::default()
         };
-        let sd_strict =
-            evaluate_sell_decision(false, Some("bad"), &est, Some(&wealth), &strict_cfg, None);
+        let sd_strict = evaluate_sell_decision(
+            false,
+            Some(SlotDecision::Bad),
+            &est,
+            Some(&wealth),
+            &strict_cfg,
+            None,
+        );
         assert!(!sd_strict.should_sell);
         assert!((sd_strict.threshold_ex - 5.5).abs() < 1e-6);
     }
@@ -2682,7 +2702,7 @@ mod tests {
         let offline_est = PriceEstimate {
             ok: true,
             loading: false,
-            source: SOURCE_OFFLINE_MODEL.to_string(),
+            source: PriceSource::OfflineModel,
             divine_ex_rate: 100.0,
             quick_sell_ex: 80.0,
             fair_ex: 140.0,
@@ -2695,7 +2715,8 @@ mod tests {
             fixed_sell_threshold_ex: Some(30.0),
             ..Default::default()
         };
-        let sd_pass = evaluate_sell_decision(false, Some("bad"), &offline_est, None, &cfg_30, None);
+        let sd_pass =
+            evaluate_sell_decision(false, Some(SlotDecision::Bad), &offline_est, None, &cfg_30, None);
         assert!(sd_pass.should_sell);
         assert!(
             sd_pass.reason.contains("Offline estimate Q25"),
@@ -2706,7 +2727,7 @@ mod tests {
             sd_pass.should_sell,
             crate::ui::format::is_sell_callout_threshold(
                 false,
-                Some("bad"),
+                Some(SlotDecision::Bad),
                 &offline_est,
                 sd_pass.threshold_ex
             )
@@ -2717,8 +2738,14 @@ mod tests {
             fixed_sell_threshold_ex: Some(100.0),
             ..Default::default()
         };
-        let sd_fail =
-            evaluate_sell_decision(false, Some("bad"), &offline_est, None, &cfg_100, None);
+        let sd_fail = evaluate_sell_decision(
+            false,
+            Some(SlotDecision::Bad),
+            &offline_est,
+            None,
+            &cfg_100,
+            None,
+        );
         assert!(
             !sd_fail.should_sell,
             "offline model must gate SELL! on Q25 (80 < 100), not fair (140)"
@@ -2732,7 +2759,7 @@ mod tests {
             sd_fail.should_sell,
             crate::ui::format::is_sell_callout_threshold(
                 false,
-                Some("bad"),
+                Some(SlotDecision::Bad),
                 &offline_est,
                 sd_fail.threshold_ex
             )
@@ -2740,14 +2767,21 @@ mod tests {
 
         // Same item priced by live Trade2 comps uses fair_ex (140 >= 100) -> should_sell = true!
         let mut live_est = offline_est.clone();
-        live_est.source = "trade2-comps".to_string();
-        let sd_live = evaluate_sell_decision(false, Some("bad"), &live_est, None, &cfg_100, None);
+        live_est.source = PriceSource::Trade2Comps;
+        let sd_live = evaluate_sell_decision(
+            false,
+            Some(SlotDecision::Bad),
+            &live_est,
+            None,
+            &cfg_100,
+            None,
+        );
         assert!(sd_live.should_sell);
         assert_eq!(
             sd_live.should_sell,
             crate::ui::format::is_sell_callout_threshold(
                 false,
-                Some("bad"),
+                Some(SlotDecision::Bad),
                 &live_est,
                 sd_live.threshold_ex
             )
@@ -2765,15 +2799,25 @@ mod tests {
         };
         let cfg_bal = PriceConfig::default();
         for &price_only in &[false, true] {
-            for &decision in &[Some("bad"), Some("unusable"), Some("good"), Some("analyze"), None] {
-                for &source in &[SOURCE_OFFLINE_MODEL, "trade2-comps", "poe2scout"] {
+            for &decision in &[
+                Some(SlotDecision::Bad),
+                Some(SlotDecision::Unusable),
+                Some(SlotDecision::Good),
+                Some(SlotDecision::Analyze),
+                None,
+            ] {
+                for &source in &[
+                    PriceSource::OfflineModel,
+                    PriceSource::Trade2Comps,
+                    PriceSource::Poe2Scout,
+                ] {
                     for &loading in &[false, true] {
                         for &ok in &[true, false] {
                             for &(q25, fair) in &[(20.0, 60.0), (80.0, 140.0), (150.0, 220.0), (0.0, 120.0), (f64::NAN, 120.0)] {
                                 let est = PriceEstimate {
                                     ok,
                                     loading,
-                                    source: source.to_string(),
+                                    source,
                                     divine_ex_rate: 100.0,
                                     quick_sell_ex: q25,
                                     fair_ex: fair,

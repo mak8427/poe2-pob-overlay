@@ -6421,12 +6421,12 @@ Item Level: 82
         let mut est = crate::types::PriceEstimate {
             ok: true,
             loading: false,
-            source: "offline-model".to_string(),
+            source: crate::types::PriceSource::OfflineModel,
             fair_ex: 10.0,
             ..Default::default()
         };
         assert!(!est.is_live_market_price());
-        est.source = "trade2-comps".to_string();
+        est.source = crate::types::PriceSource::Trade2Comps;
         assert!(est.is_live_market_price());
     }
 

@@ -594,7 +594,7 @@ fn summary_price_signature_stable_for_non_sell_updates_and_changes_on_sell_flip(
         ok: true,
         sell_threshold_ex: Some(30.0),
         slots: vec![crate::types::SlotEvaluation {
-            decision: "bad".to_string(),
+            decision: crate::types::SlotDecision::Bad,
             ..Default::default()
         }],
         price: Some(PriceEstimate {
@@ -721,7 +721,8 @@ pub(super) fn check_drag_and_focus(app: &gtk4::Application, settle: impl Fn()) {
 fn gui_perf_benchmark() {
     use super::OverlayUi;
     use crate::types::{
-        AngeSafetyInfo, ItemHeader, ItemMeta, PriceBucket, PriceFilterSpec, StatDeltas,
+        AngeSafetyInfo, ItemHeader, ItemMeta, ItemRarity, PriceBucket, PriceConfidence,
+        PriceFilterSpec, PriceSource, SlotDecision, SlotVerdict, StatDeltas,
     };
     use gtk4::{GestureDrag, glib, prelude::*};
     use std::cell::RefCell;
@@ -782,22 +783,22 @@ Item Level: 82
             .into(),
         item_header: ItemHeader {
             item_class: "Body Armours".into(),
-            rarity: "Rare".into(),
+            rarity: ItemRarity::Rare,
             name: "Armageddon Salvation".into(),
             base: "Vagabond Armour".into(),
         },
         item_meta: ItemMeta {
             item_name: "Armageddon Salvation".into(),
             base_name: "Vagabond Armour".into(),
-            rarity: "Rare".into(),
+            rarity: ItemRarity::Rare,
             req_level: 72,
             ..Default::default()
         },
         slots: vec![SlotEvaluation {
             slot: "Body Armour".into(),
             equipped_name: "Grim Shell, Vagabond Armour".into(),
-            decision: "good".into(),
-            verdict: "UPGRADE".into(),
+            decision: SlotDecision::Good,
+            verdict: SlotVerdict::Upgrade,
             badge: "▲ UPGRADE".into(),
             score: 84.5,
             deltas: StatDeltas {
@@ -821,9 +822,9 @@ Item Level: 82
             quick_sell_ex: 140.0,
             patient_ex: 240.0,
             divine_ex_rate: 342.0,
-            confidence: "HIGH".into(),
+            confidence: PriceConfidence::High,
             confidence_pct: 88,
-            source: "trade2-comps".into(),
+            source: PriceSource::Trade2Comps,
             comp_count: 18,
             instant_count: 14,
             in_person_count: 4,

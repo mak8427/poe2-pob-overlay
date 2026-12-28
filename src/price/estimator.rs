@@ -4,7 +4,7 @@ use crate::item_text::clean_mod_line;
 use crate::item_text::{
     clean_mod_line_fast, first_signed_num as first_signed_number, strip_bracket_markup_fast,
 };
-use crate::types::{ComparableListing, ItemHeader, PriceBucket};
+use crate::types::{ComparableListing, ItemHeader, PriceBucket, PriceConfidence};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -85,16 +85,13 @@ fn parse_item_header_slices(item_text: &str) -> (&str, &str, &str, &str) {
     (item_class, rarity, name, base)
 }
 
-/// Canonical `PriceEstimate::source` value for the instant `<1 ms` pure-Rust offline model.
-pub const SOURCE_OFFLINE_MODEL: &str = "offline-model";
-
 /// Output of [`estimate_offline_price`]: `<1 ms` pure-Rust offline market prior + Split-CQR band.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OfflinePriceEstimate {
     pub quick_sell_ex: f64,
     pub fair_ex: f64,
     pub patient_ex: f64,
-    pub confidence: &'static str,
+    pub confidence: PriceConfidence,
     pub confidence_pct: u8,
 }
 
@@ -148,7 +145,7 @@ pub fn estimate_offline_price(
                 quick_sell_ex: quick_sell_ex.min(fair_ex),
                 fair_ex,
                 patient_ex: patient_ex.max(fair_ex),
-                confidence: "LOW",
+                confidence: PriceConfidence::Low,
                 confidence_pct,
             });
         }
@@ -194,7 +191,7 @@ pub fn estimate_offline_price(
         quick_sell_ex: quick_sell_ex.min(fair_ex),
         fair_ex,
         patient_ex: patient_ex.max(fair_ex),
-        confidence: "LOW",
+        confidence: PriceConfidence::Low,
         confidence_pct,
     })
 }
@@ -516,7 +513,14 @@ impl ItemFeatures {
     /// Extracts normalized features from raw PoE 2 clipboard item text reusing an already-parsed
     /// [`ItemHeader`] so `PriceService` avoids parsing the header twice on every `Ctrl+C`.
     pub(crate) fn from_clipboard_with_header(raw: &str, hdr: &ItemHeader) -> Self {
-        Self::from_clipboard_parts(raw, &hdr.item_class, &hdr.rarity, &hdr.name, &hdr.base, true)
+        Self::from_clipboard_parts(
+            raw,
+            &hdr.item_class,
+            hdr.rarity.as_str(),
+            &hdr.name,
+            &hdr.base,
+            true,
+        )
     }
 
     fn from_clipboard_parts(
@@ -2061,7 +2065,7 @@ pub struct EstimatorOutput {
     pub quick_sell_ex: f64,
     pub fair_ex: f64,
     pub patient_ex: f64,
-    pub confidence: String,
+    pub confidence: PriceConfidence,
     pub confidence_pct: u8,
     /// Effective live comparable blend weight `lam` (`0.0..=1.0`); values `< 0.15` indicate
     /// the estimate is dominated by the offline prior rather than live Trade2 comps.
@@ -2455,7 +2459,7 @@ pub fn estimate_market_price(
     if valid_count == 0 {
         return EstimatorOutput {
             ok: false,
-            confidence: "LOW".to_string(),
+            confidence: PriceConfidence::Low,
             confidence_pct: 0,
             ..Default::default()
         };
@@ -3202,7 +3206,7 @@ pub fn estimate_market_price(
     if inliers.is_empty() {
         return EstimatorOutput {
             ok: false,
-            confidence: "LOW".to_string(),
+            confidence: PriceConfidence::Low,
             confidence_pct: 0,
             filtered_outliers,
             fixer_warning,
@@ -3626,7 +3630,7 @@ pub fn estimate_market_price(
     if !q25_ln.is_finite() || !q50_ln.is_finite() || !q75_ln.is_finite() {
         return EstimatorOutput {
             ok: false,
-            confidence: "LOW".to_string(),
+            confidence: PriceConfidence::Low,
             confidence_pct: 0,
             filtered_outliers,
             fixer_warning,
@@ -3649,7 +3653,7 @@ pub fn estimate_market_price(
     {
         return EstimatorOutput {
             ok: false,
-            confidence: "LOW".to_string(),
+            confidence: PriceConfidence::Low,
             confidence_pct: 0,
             filtered_outliers,
             fixer_warning,
@@ -3689,13 +3693,12 @@ pub fn estimate_market_price(
     }
     let confidence_pct = conf_raw.round().clamp(5.0, 98.0) as u8;
     let confidence = if confidence_pct >= 72 {
-        "HIGH"
+        PriceConfidence::High
     } else if confidence_pct >= 45 {
-        "MEDIUM"
+        PriceConfidence::Medium
     } else {
-        "LOW"
-    }
-    .to_string();
+        PriceConfidence::Low
+    };
 
     // Compute first-principles Renewal Theory + McFadden discrete-choice sellability metrics
     // while `inliers` and `comps_inlier` are still 1-to-1 aligned (before sorting by price).
@@ -6316,7 +6319,7 @@ Item Level: 12
         assert!(est_good.quick_sell_ex > 0.0);
         assert!(est_good.quick_sell_ex <= est_good.fair_ex);
         assert!(est_good.fair_ex <= est_good.patient_ex);
-        assert_eq!(est_good.confidence, "LOW");
+        assert_eq!(est_good.confidence, PriceConfidence::Low);
         assert!((20..=42).contains(&est_good.confidence_pct));
         assert!(
             est_good.fair_ex > est_weak.fair_ex * 2.0,

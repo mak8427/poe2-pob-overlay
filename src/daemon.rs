@@ -408,7 +408,7 @@ pub(crate) fn attach_sell_policy(
     };
     let sd = price_svc.evaluate_sell(
         false,
-        Some("bad"),
+        Some(types::SlotDecision::Bad),
         &dummy_est,
         wealth.as_ref(),
         Some(price_cfg),
@@ -1013,7 +1013,7 @@ fn handle_control_connection(
                             header.base.clone()
                         },
                         item_type: header.item_class.clone(),
-                        rarity: header.rarity.clone(),
+                        rarity: header.rarity,
                         ..Default::default()
                     };
                     let res = ComparisonResult {

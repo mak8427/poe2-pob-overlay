@@ -20,7 +20,8 @@ use crate::craft::data::{
 };
 use crate::daemon::{default_price_options, is_valid_drawer_name, resolve_league_with_hint};
 use crate::maps::{
-    TabletMechanic, TabletRelicKind, TabletRelicModScore, TabletRelicReport,
+    TabletMechanic, TabletRelicKind, TabletRelicModScore, TabletRelicReport, TabletTier,
+    TabletVerdict,
 };
 use crate::pob::archetypes::{
     BuildArchetypeReport, ItemDemandFeatures, ItemDemandReport, UpgradeAxisFocus,
@@ -33,17 +34,20 @@ use crate::runtime::{
 };
 use crate::trade_http::{
     BOOKMARKLET_VER, DEFAULT_CHAOS_EXALT_RATE, DEFAULT_DIVINE_EXALT_RATE, DEFAULT_TRADE_HTTP_PORT,
-    TradeHttpState, parse_age_hours, parse_price_exalt_with_rates, resolve_chaos_exalt_rate,
-    resolve_divine_exalt_rate, resolve_port,
+    TradeHttpState, TradeTier, parse_age_hours, parse_price_exalt_with_rates,
+    resolve_chaos_exalt_rate, resolve_divine_exalt_rate, resolve_port,
 };
 use crate::types::{
-    AngeSafetyInfo, AnointOption, AutoFixOption, AxisGrade, BaseCraftHint, BreakageIssue,
-    BuildBreakageReport, BuildDoctorReport, CharacterInfo, ComparableListing, ComparisonEnvelope,
-    ComparisonResult, DoctorFinding, GuideItemMatch, GuidePassiveNode, GuideProgress,
-    GuideSkillCheck, GuideSkillGroupCheck, ItemHeader, ItemMeta, ItemProps, PotentialSummary,
-    PriceBucket, PriceEstimate, PriceFilterSpec, PriceQueryOptions, RankedAffix, RawMod,
-    ReforgeEvInfo, SellabilityInfo, SkillDelta, SlotEvaluation, SlotTradeLink, StatDeltas,
-    SyncInfo, UpgradeRoiItem, UpgradeTierReport, WaystoneModRisk, WaystoneReport,
+    AffixTier, AffixType, AngeSafetyInfo, AnointOption, AutoFixOption, AxisGrade, BaseCraftHint,
+    BreakageIssue, BreakageKind, BreakageSeverity, BuildBreakageReport, BuildDoctorReport,
+    CharacterInfo, ComparableListing, ComparisonEnvelope, ComparisonResult, DoctorCategory,
+    DoctorFinding, DoctorSeverity, GuideItemMatch, GuidePassiveNode, GuideProgress,
+    GuideSkillCheck, GuideSkillGroupCheck, ItemHeader, ItemMeta, ItemProps, ItemRarity, ModKind,
+    PotentialSummary, PriceBucket, PriceConfidence, PriceEstimate, PriceFilterSpec,
+    PriceQueryOptions, PriceSource, RankedAffix, RawMod, ReforgeEvInfo, RoiCategory,
+    SellabilityInfo, SkillDelta, SlotDecision, SlotEvaluation, SlotTradeLink, SlotVerdict,
+    StatDeltas, SyncInfo, UpgradeRoiItem, UpgradeTierCode, UpgradeTierReport, WaystoneModRisk,
+    WaystoneReport, WaystoneSeverity, WaystoneVerdict,
 };
 use crate::ui::css_cache_key;
 use crate::ui::theme::{base_css_cache_key, build_css, build_css_scaled, is_poe2_theme, is_t3_theme};
@@ -130,34 +134,49 @@ impl Drop for ScopedTempConfig {
 
 #[test]
 fn wire_raw_mod_and_ranked_affix_exact_fields_and_variants() {
-    for kind in [
-        "implicit",
-        "enchant",
-        "rune",
-        "explicit",
-        "fractured",
-        "crafted",
+    for (kind, wire_kind) in [
+        (ModKind::Implicit, "implicit"),
+        (ModKind::Enchant, "enchant"),
+        (ModKind::Rune, "rune"),
+        (ModKind::Explicit, "explicit"),
+        (ModKind::Fractured, "fractured"),
+        (ModKind::Forgemarked, "forgemarked"),
+        (ModKind::Crafted, "crafted"),
     ] {
         let m = RawMod {
             line: "+92 to maximum Life".to_string(),
-            kind: kind.to_string(),
+            kind,
         };
         let v = serde_json::to_value(&m).expect("serialize RawMod");
         let obj = v.as_object().expect("RawMod object");
         assert_eq!(obj.len(), 2);
         assert_eq!(obj["line"], "+92 to maximum Life");
-        assert_eq!(obj["kind"], kind);
+        assert_eq!(obj["kind"], wire_kind);
         let rt: RawMod = serde_json::from_value(v).expect("deserialize RawMod");
         assert_eq!(rt.line, "+92 to maximum Life");
         assert_eq!(rt.kind, kind);
     }
 
-    for affix_type in ["PRE", "SUF", "IMP", "RUNE", "ENC", "FRAC", "CRAFT", "MOD"] {
-        for tier in ["unique", "rare", "magic", "normal"] {
+    for (affix_type, wire_affix_type) in [
+        (AffixType::Prefix, "PRE"),
+        (AffixType::Suffix, "SUF"),
+        (AffixType::Implicit, "IMP"),
+        (AffixType::Rune, "RUNE"),
+        (AffixType::Enchant, "ENC"),
+        (AffixType::Fractured, "FRAC"),
+        (AffixType::Crafted, "CRAFT"),
+        (AffixType::Mod, "MOD"),
+    ] {
+        for (tier, wire_tier) in [
+            (AffixTier::Unique, "unique"),
+            (AffixTier::Rare, "rare"),
+            (AffixTier::Magic, "magic"),
+            (AffixTier::Normal, "normal"),
+        ] {
             let af = RankedAffix {
                 text: "+42% to Fire Resistance".to_string(),
-                affix_type: affix_type.to_string(),
-                tier: tier.to_string(),
+                affix_type,
+                tier,
                 priority: 85,
                 tag: "Fire Res".to_string(),
                 mod_tier: Some(1),
@@ -165,8 +184,8 @@ fn wire_raw_mod_and_ranked_affix_exact_fields_and_variants() {
             };
             let v = serde_json::to_value(&af).expect("serialize RankedAffix");
             assert_eq!(v["text"], "+42% to Fire Resistance");
-            assert_eq!(v["affix_type"], affix_type);
-            assert_eq!(v["tier"], tier);
+            assert_eq!(v["affix_type"], wire_affix_type);
+            assert_eq!(v["tier"], wire_tier);
             assert_eq!(v["priority"], 85);
             assert_eq!(v["tag"], "Fire Res");
             assert_eq!(v["mod_tier"], 1);
@@ -195,21 +214,26 @@ fn wire_raw_mod_and_ranked_affix_exact_fields_and_variants() {
 
 #[test]
 fn wire_slot_evaluation_verdicts_decisions_skip_empty_and_partial_defaults() {
-    for verdict in [
-        "UPGRADE",
-        "MIXED_UP",
-        "SIDEGRADE",
-        "MIXED_DOWN",
-        "DOWNGRADE",
+    for (verdict, wire_verdict) in [
+        (SlotVerdict::Upgrade, "UPGRADE"),
+        (SlotVerdict::MixedUp, "MIXED_UP"),
+        (SlotVerdict::Sidegrade, "SIDEGRADE"),
+        (SlotVerdict::MixedDown, "MIXED_DOWN"),
+        (SlotVerdict::Downgrade, "DOWNGRADE"),
     ] {
-        for decision in ["good", "analyze", "bad", "unusable"] {
+        for (decision, wire_decision) in [
+            (SlotDecision::Good, "good"),
+            (SlotDecision::Analyze, "analyze"),
+            (SlotDecision::Bad, "bad"),
+            (SlotDecision::Unusable, "unusable"),
+        ] {
             let mut ev = SlotEvaluation {
                 slot: "Weapon 1".to_string(),
                 equipped_name: "Iron Hammer".to_string(),
                 score: 14.5,
-                verdict: verdict.to_string(),
+                verdict,
                 badge: "▲ UPGRADE".to_string(),
-                decision: decision.to_string(),
+                decision,
                 blockers: vec!["!Needs Lv 78".to_string()],
                 advice: vec!["Higher phys DPS".to_string()],
                 unequips_offhand: Some("Tower Shield".to_string()),
@@ -220,8 +244,8 @@ fn wire_slot_evaluation_verdicts_decisions_skip_empty_and_partial_defaults() {
             ev.new_stats.insert("TotalDPS".to_string(), 125_000.0);
 
             let v_empty_base = serde_json::to_value(&ev).expect("serialize SlotEvaluation");
-            assert_eq!(v_empty_base["verdict"], verdict);
-            assert_eq!(v_empty_base["decision"], decision);
+            assert_eq!(v_empty_base["verdict"], wire_verdict);
+            assert_eq!(v_empty_base["decision"], wire_decision);
             assert!(
                 v_empty_base.get("slot_base_stats").is_none(),
                 "slot_base_stats must be omitted when empty"
@@ -265,7 +289,7 @@ fn wire_slot_evaluation_verdicts_decisions_skip_empty_and_partial_defaults() {
     let parsed: SlotEvaluation =
         serde_json::from_value(minimal).expect("deserialize partial SlotEvaluation");
     assert_eq!(parsed.slot, "Ring 1");
-    assert!(parsed.decision.is_empty());
+    assert_eq!(parsed.decision, SlotDecision::Unspecified);
     assert!(parsed.blockers.is_empty());
     assert!(parsed.ranked_affixes.is_empty());
     assert!(parsed.slot_base_stats.is_empty());
@@ -280,11 +304,21 @@ fn wire_slot_evaluation_verdicts_decisions_skip_empty_and_partial_defaults() {
 
 #[test]
 fn wire_upgrade_tier_report_all_codes_and_partial_defaults() {
-    let expected_codes = ["U4", "U3", "U2", "U1", "SIDE", "D1", "D2", "D3", "BLOCKED"];
-    for code in expected_codes {
+    let expected_codes = [
+        (UpgradeTierCode::U4, "U4"),
+        (UpgradeTierCode::U3, "U3"),
+        (UpgradeTierCode::U2, "U2"),
+        (UpgradeTierCode::U1, "U1"),
+        (UpgradeTierCode::Side, "SIDE"),
+        (UpgradeTierCode::D1, "D1"),
+        (UpgradeTierCode::D2, "D2"),
+        (UpgradeTierCode::D3, "D3"),
+        (UpgradeTierCode::Blocked, "BLOCKED"),
+    ];
+    for (code, wire_code) in expected_codes {
         let rep = UpgradeTierReport {
-            tier_code: code.to_string(),
-            label: format!("Badge {code}"),
+            tier_code: code,
+            label: format!("Badge {wire_code}"),
             potential_tier_label: Some("→ MAJOR w/ Q20+Runes".to_string()),
             net_score: 18.5,
             mapping: AxisGrade {
@@ -312,7 +346,7 @@ fn wire_upgrade_tier_report_all_codes_and_partial_defaults() {
             tradeoff_note: Some("Loses 10% Fire Res".to_string()),
         };
         let v = serde_json::to_value(&rep).expect("serialize UpgradeTierReport");
-        assert_eq!(v["tier_code"], code);
+        assert_eq!(v["tier_code"], wire_code);
         assert_eq!(v["mapping"]["grade"], "A");
         assert_eq!(v["mana_warning"], true);
         let rt: UpgradeTierReport =
@@ -324,14 +358,14 @@ fn wire_upgrade_tier_report_all_codes_and_partial_defaults() {
 
     // Verify score_to_tier covers the entire U4..=D3 wire ladder
     let ladder = [
-        (25.0, "U4"),
-        (15.0, "U3"),
-        (8.0, "U2"),
-        (3.0, "U1"),
-        (0.0, "SIDE"),
-        (-3.0, "D1"),
-        (-8.0, "D2"),
-        (-15.0, "D3"),
+        (25.0, UpgradeTierCode::U4),
+        (15.0, UpgradeTierCode::U3),
+        (8.0, UpgradeTierCode::U2),
+        (3.0, UpgradeTierCode::U1),
+        (0.0, UpgradeTierCode::Side),
+        (-3.0, UpgradeTierCode::D1),
+        (-8.0, UpgradeTierCode::D2),
+        (-15.0, UpgradeTierCode::D3),
     ];
     for (score, expected_code) in ladder {
         let (code, _label) = score_to_tier(score);
@@ -341,7 +375,7 @@ fn wire_upgrade_tier_report_all_codes_and_partial_defaults() {
     // #[serde(default)] on UpgradeTierReport tolerates empty object
     let empty: UpgradeTierReport =
         serde_json::from_str("{}").expect("empty UpgradeTierReport defaults");
-    assert!(empty.tier_code.is_empty());
+    assert_eq!(empty.tier_code, UpgradeTierCode::Unspecified);
     assert!(!empty.mana_warning);
     assert!(empty.potential_tier_label.is_none());
 }
@@ -349,10 +383,10 @@ fn wire_upgrade_tier_report_all_codes_and_partial_defaults() {
 #[test]
 fn wire_waystone_breakage_and_doctor_reports_roundtrip() {
     // WaystoneReport & WaystoneModRisk
-    for (decision, verdict) in [
-        ("good", "SAFE TO RUN"),
-        ("analyze", "CAUTION"),
-        ("unusable", "BRICK / REROLL"),
+    for (decision, wire_decision, verdict, wire_verdict) in [
+        (SlotDecision::Good, "good", WaystoneVerdict::SafeToRun, "SAFE TO RUN"),
+        (SlotDecision::Analyze, "analyze", WaystoneVerdict::Caution, "CAUTION"),
+        (SlotDecision::Unusable, "unusable", WaystoneVerdict::BrickReroll, "BRICK / REROLL"),
     ] {
         let ws = WaystoneReport {
             name: "Waystone (Tier 15)".to_string(),
@@ -361,31 +395,31 @@ fn wire_waystone_breakage_and_doctor_reports_roundtrip() {
             item_rarity_pct: 95,
             pack_size_pct: 36,
             waystone_drop_pct: 260,
-            decision: decision.to_string(),
-            verdict: verdict.to_string(),
+            decision,
+            verdict,
             summary: "T15 summary".to_string(),
             mods: vec![
                 WaystoneModRisk {
                     text: "Players have 60% less Recovery Rate of Life and Energy Shield"
                         .to_string(),
-                    severity: "brick".to_string(),
+                    severity: WaystoneSeverity::Brick,
                     reason: "Bricks recovery".to_string(),
                 },
                 WaystoneModRisk {
                     text: "Monsters deal 30% extra Physical Damage as Cold".to_string(),
-                    severity: "warn".to_string(),
+                    severity: WaystoneSeverity::Warn,
                     reason: "Cold spike".to_string(),
                 },
                 WaystoneModRisk {
                     text: "25% increased Magic Monsters".to_string(),
-                    severity: "safe".to_string(),
+                    severity: WaystoneSeverity::Safe,
                     reason: "Pure juice".to_string(),
                 },
             ],
         };
         let v = serde_json::to_value(&ws).expect("serialize WaystoneReport");
-        assert_eq!(v["decision"], decision);
-        assert_eq!(v["verdict"], verdict);
+        assert_eq!(v["decision"], wire_decision);
+        assert_eq!(v["verdict"], wire_verdict);
         assert_eq!(v["mods"][0]["severity"], "brick");
         assert_eq!(v["mods"][1]["severity"], "warn");
         assert_eq!(v["mods"][2]["severity"], "safe");
@@ -400,26 +434,26 @@ fn wire_waystone_breakage_and_doctor_reports_roundtrip() {
         summary: "-18 Str, -12% Cold Res, -20 Spirit, disables Slam".to_string(),
         issues: vec![
             BreakageIssue {
-                kind: "attr".to_string(),
-                severity: "hard".to_string(),
+                kind: BreakageKind::Attr,
+                severity: BreakageSeverity::Hard,
                 label: "-18 Str".to_string(),
                 detail: "Str drops below 150".to_string(),
             },
             BreakageIssue {
-                kind: "resist".to_string(),
-                severity: "soft".to_string(),
+                kind: BreakageKind::Resist,
+                severity: BreakageSeverity::Soft,
                 label: "-12% Cold Res".to_string(),
                 detail: "Cold Res 63%/75%".to_string(),
             },
             BreakageIssue {
-                kind: "spirit".to_string(),
-                severity: "hard".to_string(),
+                kind: BreakageKind::Spirit,
+                severity: BreakageSeverity::Hard,
                 label: "-20 Spirit".to_string(),
                 detail: "Over-reserved Spirit".to_string(),
             },
             BreakageIssue {
-                kind: "skill".to_string(),
-                severity: "hard".to_string(),
+                kind: BreakageKind::Skill,
+                severity: BreakageSeverity::Hard,
                 label: "Earthshatter disabled".to_string(),
                 detail: "Wrong weapon class".to_string(),
             },
@@ -461,24 +495,24 @@ fn wire_waystone_breakage_and_doctor_reports_roundtrip() {
         divine_ex_rate: 120.0,
         findings: vec![
             DoctorFinding {
-                severity: "critical".to_string(),
-                category: "resists".to_string(),
+                severity: DoctorSeverity::Critical,
+                category: DoctorCategory::Resists,
                 title: "Uncapped Cold Res".to_string(),
                 detail: "61% / 75%".to_string(),
                 cheapest_fix: Some("2× Glacial Rune".to_string()),
                 fix_cost_ex: Some(2.0),
             },
             DoctorFinding {
-                severity: "warn".to_string(),
-                category: "stun_freeze".to_string(),
+                severity: DoctorSeverity::Warn,
+                category: DoctorCategory::StunFreeze,
                 title: "Low Stun Threshold".to_string(),
                 detail: "Below pinnacle threshold".to_string(),
                 cheapest_fix: None,
                 fix_cost_ex: None,
             },
             DoctorFinding {
-                severity: "good".to_string(),
-                category: "defense".to_string(),
+                severity: DoctorSeverity::Good,
+                category: DoctorCategory::Defense,
                 title: "Healthy Armour".to_string(),
                 detail: "18k Armour".to_string(),
                 cheapest_fix: None,
@@ -488,7 +522,7 @@ fn wire_waystone_breakage_and_doctor_reports_roundtrip() {
         upgrade_roi: vec![
             UpgradeRoiItem {
                 rank: 1,
-                category: "slot".to_string(),
+                category: RoiCategory::Slot,
                 title: "Upgrade Ring 2".to_string(),
                 impact_label: "+14% DPS / +12% EHP".to_string(),
                 est_cost_ex: 25.0,
@@ -500,7 +534,7 @@ fn wire_waystone_breakage_and_doctor_reports_roundtrip() {
             },
             UpgradeRoiItem {
                 rank: 2,
-                category: "anoint".to_string(),
+                category: RoiCategory::Anoint,
                 title: "Instill Heavy Buffer".to_string(),
                 impact_label: "+18% EHP".to_string(),
                 est_cost_ex: 12.0,
@@ -565,32 +599,38 @@ fn wire_waystone_breakage_and_doctor_reports_roundtrip() {
     assert!(partial_doc.weighted_trade_links.is_empty());
 
     // Exhaustive DoctorFinding categories & UpgradeRoiItem categories round-trip
-    for cat in [
-        "defense",
-        "resists",
-        "stun_freeze",
-        "spirit",
-        "campaign",
-        "sockets",
+    for (cat, wire_cat) in [
+        (DoctorCategory::Defense, "defense"),
+        (DoctorCategory::Resists, "resists"),
+        (DoctorCategory::StunFreeze, "stun_freeze"),
+        (DoctorCategory::Spirit, "spirit"),
+        (DoctorCategory::Campaign, "campaign"),
+        (DoctorCategory::Sockets, "sockets"),
     ] {
         let f = DoctorFinding {
-            severity: "warn".to_string(),
-            category: cat.to_string(),
-            title: format!("Check {cat}"),
+            severity: DoctorSeverity::Warn,
+            category: cat,
+            title: format!("Check {wire_cat}"),
             detail: "detail".to_string(),
             cheapest_fix: None,
             fix_cost_ex: None,
         };
         let fv = serde_json::to_value(&f).expect("serialize DoctorFinding");
-        assert_eq!(fv["category"], cat);
+        assert_eq!(fv["category"], wire_cat);
         let frt: DoctorFinding = serde_json::from_value(fv).expect("deserialize DoctorFinding");
         assert_eq!(frt.category, cat);
     }
-    for cat in ["slot", "anoint", "gem", "rune", "jewel"] {
+    for (cat, wire_cat) in [
+        (RoiCategory::Slot, "slot"),
+        (RoiCategory::Anoint, "anoint"),
+        (RoiCategory::Gem, "gem"),
+        (RoiCategory::Rune, "rune"),
+        (RoiCategory::Jewel, "jewel"),
+    ] {
         let item = UpgradeRoiItem {
             rank: 1,
-            category: cat.to_string(),
-            title: format!("Upgrade {cat}"),
+            category: cat,
+            title: format!("Upgrade {wire_cat}"),
             impact_label: "+5% DPS".to_string(),
             est_cost_ex: 10.0,
             roi_score: 5.0,
@@ -598,7 +638,7 @@ fn wire_waystone_breakage_and_doctor_reports_roundtrip() {
             trade_url: None,
         };
         let iv = serde_json::to_value(&item).expect("serialize UpgradeRoiItem");
-        assert_eq!(iv["category"], cat);
+        assert_eq!(iv["category"], wire_cat);
         let irt: UpgradeRoiItem = serde_json::from_value(iv).expect("deserialize UpgradeRoiItem");
         assert_eq!(irt.category, cat);
     }
@@ -609,17 +649,17 @@ fn wire_price_estimate_contract_listing_url_and_is_live_market_price() {
     let est = PriceEstimate {
         ok: true,
         loading: false,
-        source: "trade2-comps".to_string(),
+        source: PriceSource::Trade2Comps,
         league: "Dawn of the Hunt".to_string(),
         item_name: "Gloom Band".to_string(),
         base_name: "Ruby Ring".to_string(),
-        rarity: "RARE".to_string(),
+        rarity: ItemRarity::Rare,
         divine_ex_rate: 120.0,
         chaos_ex_rate: 4.0,
         quick_sell_ex: 18.0,
         fair_ex: 25.0,
         patient_ex: 34.0,
-        confidence: "HIGH".to_string(),
+        confidence: PriceConfidence::High,
         confidence_pct: 88,
         total_matches: 142,
         comp_count: 18,
@@ -726,17 +766,22 @@ fn wire_price_estimate_contract_listing_url_and_is_live_market_price() {
     assert!((rt.options.min_roll_ratio - 0.85).abs() < 1e-9);
 
     // Exhaustive `is_live_market_price()` contract across live, offline, legacy, and invalid states
-    for live_source in ["poe.ninja", "poe2scout", "trade2-comps", "cache"] {
+    for live_source in [
+        PriceSource::PoeNinja,
+        PriceSource::Poe2Scout,
+        PriceSource::Trade2Comps,
+        PriceSource::Cache,
+    ] {
         let mut p = est.clone();
-        p.source = live_source.to_string();
+        p.source = live_source;
         assert!(
             p.is_live_market_price(),
             "source '{live_source}' must be recognized as live market price"
         );
     }
-    for offline_source in ["offline-model", "v3-offline"] {
+    for offline_source in [PriceSource::OfflineModel, PriceSource::LegacyV3Offline] {
         let mut p = est.clone();
-        p.source = offline_source.to_string();
+        p.source = offline_source;
         assert!(
             !p.is_live_market_price(),
             "source '{offline_source}' must NOT be treated as live market price"
@@ -761,11 +806,15 @@ fn wire_price_estimate_contract_listing_url_and_is_live_market_price() {
     }
 
     // Confidence wire values round-trip cleanly
-    for conf in ["HIGH", "MEDIUM", "LOW"] {
+    for (conf, wire_conf) in [
+        (PriceConfidence::High, "HIGH"),
+        (PriceConfidence::Medium, "MEDIUM"),
+        (PriceConfidence::Low, "LOW"),
+    ] {
         let mut p = est.clone();
-        p.confidence = conf.to_string();
+        p.confidence = conf;
         let pv = serde_json::to_value(&p).expect("serialize PriceEstimate");
-        assert_eq!(pv["confidence"], conf);
+        assert_eq!(pv["confidence"], wire_conf);
     }
 
     // Partial PriceEstimate omitting all #[serde(default)] fields deserializes cleanly
@@ -831,48 +880,59 @@ fn wire_lua_uppercase_rarities_partial_json_and_comparison_envelope_roundtrip() 
     assert!(empty_ch.class_name.is_empty());
 
     // Lua pob_bridge.lua uppercase rarity strings ("RARE", "UNIQUE", "MAGIC", "NORMAL", "RELIC")
-    for rarity in ["RARE", "UNIQUE", "MAGIC", "NORMAL", "RELIC"] {
-        let hdr: ItemHeader = serde_json::from_value(json!({
-            "item_class": "Rings",
-            "rarity": rarity,
-            "name": "Test Item",
-            "base": "Ruby Ring"
-        }))
-        .expect("deserialize ItemHeader");
-        assert_eq!(hdr.rarity, rarity);
+    // AND Title Case clipboard strings both deserialize into typed `ItemRarity` variants
+    // and serialize canonically as Title Case.
+    for (lua_upper, title_case, expected_rarity) in [
+        ("RARE", "Rare", ItemRarity::Rare),
+        ("UNIQUE", "Unique", ItemRarity::Unique),
+        ("MAGIC", "Magic", ItemRarity::Magic),
+        ("NORMAL", "Normal", ItemRarity::Normal),
+        ("RELIC", "Relic", ItemRarity::Relic),
+    ] {
+        for wire_rarity in [lua_upper, title_case] {
+            let hdr: ItemHeader = serde_json::from_value(json!({
+                "item_class": "Rings",
+                "rarity": wire_rarity,
+                "name": "Test Item",
+                "base": "Ruby Ring"
+            }))
+            .expect("deserialize ItemHeader");
+            assert_eq!(hdr.rarity, expected_rarity);
+            assert_eq!(serde_json::to_value(&hdr).unwrap()["rarity"], title_case);
 
-        // Partial ItemProps omitting #[serde(default)] fields
-        let meta: ItemMeta = serde_json::from_value(json!({
-            "item_name": "Test Item",
-            "base_name": "Ruby Ring",
-            "item_type": "Ring",
-            "rarity": rarity,
-            "req_level": 60,
-            "req_str": 0,
-            "req_dex": 0,
-            "req_int": 0,
-            "props": {
-                "quality": 0,
-                "armour": 0.0,
-                "evasion": 0.0,
-                "energy_shield": 0.0,
-                "block_chance": 0.0,
-                "phys_dps": 0.0,
-                "ele_dps": 0.0,
-                "chaos_dps": 0.0,
-                "total_dps": 0.0,
-                "sockets": 0,
-                "mods": ["+80 to maximum Life"]
-            }
-        }))
-        .expect("deserialize partial ItemMeta");
-        assert_eq!(meta.rarity, rarity);
-        assert!(meta.props.raw_mods.is_empty());
-        assert!(!meta.props.corrupted);
-        assert_eq!(meta.props.item_level, 0);
-        assert_eq!(meta.props.open_prefixes, None);
-        assert_eq!(meta.props.open_suffixes, None);
-        assert_eq!(meta.props.empty_sockets, 0);
+            // Partial ItemProps omitting #[serde(default)] fields
+            let meta: ItemMeta = serde_json::from_value(json!({
+                "item_name": "Test Item",
+                "base_name": "Ruby Ring",
+                "item_type": "Ring",
+                "rarity": wire_rarity,
+                "req_level": 60,
+                "req_str": 0,
+                "req_dex": 0,
+                "req_int": 0,
+                "props": {
+                    "quality": 0,
+                    "armour": 0.0,
+                    "evasion": 0.0,
+                    "energy_shield": 0.0,
+                    "block_chance": 0.0,
+                    "phys_dps": 0.0,
+                    "ele_dps": 0.0,
+                    "chaos_dps": 0.0,
+                    "total_dps": 0.0,
+                    "sockets": 0,
+                    "mods": ["+80 to maximum Life"]
+                }
+            }))
+            .expect("deserialize partial ItemMeta");
+            assert_eq!(meta.rarity, expected_rarity);
+            assert!(meta.props.raw_mods.is_empty());
+            assert!(!meta.props.corrupted);
+            assert_eq!(meta.props.item_level, 0);
+            assert_eq!(meta.props.open_prefixes, None);
+            assert_eq!(meta.props.open_suffixes, None);
+            assert_eq!(meta.props.empty_sockets, 0);
+        }
     }
 
     // Partial SkillDelta omitting `in_rotation` and partial StatDeltas omitting dynamic caps/inf flags
@@ -917,7 +977,7 @@ fn wire_lua_uppercase_rarities_partial_json_and_comparison_envelope_roundtrip() 
         character: ch,
         item_header: ItemHeader {
             item_class: "Rings".to_string(),
-            rarity: "RARE".to_string(),
+            rarity: ItemRarity::Rare,
             name: "Gloom Band".to_string(),
             base: "Ruby Ring".to_string(),
         },
@@ -925,7 +985,7 @@ fn wire_lua_uppercase_rarities_partial_json_and_comparison_envelope_roundtrip() 
             item_name: "Gloom Band".to_string(),
             base_name: "Ruby Ring".to_string(),
             item_type: "Ring".to_string(),
-            rarity: "RARE".to_string(),
+            rarity: ItemRarity::Rare,
             req_level: 64,
             props: ItemProps {
                 item_level: 82,
@@ -933,7 +993,7 @@ fn wire_lua_uppercase_rarities_partial_json_and_comparison_envelope_roundtrip() 
                 open_suffixes: Some(0),
                 raw_mods: vec![RawMod {
                     line: "+95 to maximum Life".to_string(),
-                    kind: "explicit".to_string(),
+                    kind: ModKind::Explicit,
                 }],
                 ..Default::default()
             },
@@ -945,9 +1005,9 @@ fn wire_lua_uppercase_rarities_partial_json_and_comparison_envelope_roundtrip() 
             slot: "Ring 1".to_string(),
             equipped_name: "Old Ring".to_string(),
             score: 12.4,
-            verdict: "UPGRADE".to_string(),
+            verdict: SlotVerdict::Upgrade,
             badge: "▲ UPGRADE".to_string(),
-            decision: "good".to_string(),
+            decision: SlotDecision::Good,
             skills: vec![SkillDelta {
                 index: 1,
                 name: "Earthshatter".to_string(),
@@ -1047,15 +1107,15 @@ fn wire_lua_uppercase_rarities_partial_json_and_comparison_envelope_roundtrip() 
             open_prefixes: 1,
             open_suffixes: 0,
             is_craftable: true,
-            rarity: "Rare".to_string(),
+            rarity: ItemRarity::Rare,
         }),
     };
     let cmp_json = serde_json::to_string(&cmp).expect("serialize ComparisonResult");
     let cmp_rt: ComparisonResult =
         serde_json::from_str(&cmp_json).expect("deserialize ComparisonResult");
     assert!(cmp_rt.ok);
-    assert_eq!(cmp_rt.item_meta.rarity, "RARE");
-    assert_eq!(cmp_rt.slots[0].decision, "good");
+    assert_eq!(cmp_rt.item_meta.rarity, ItemRarity::Rare);
+    assert_eq!(cmp_rt.slots[0].decision, SlotDecision::Good);
     assert_eq!(cmp_rt.sell_strictness.as_deref(), Some("balanced"));
     assert_eq!(cmp_rt.base_craft_hint.as_ref().map(|h| h.ilvl), Some(82));
 
@@ -1102,22 +1162,22 @@ fn wire_lua_uppercase_rarities_partial_json_and_comparison_envelope_roundtrip() 
             kind: TabletRelicKind::PrecursorTablet,
             name: "Breach Precursor Tablet".to_string(),
             base: "Breach Precursor Tablet".to_string(),
-            rarity: "Rare".to_string(),
+            rarity: ItemRarity::Rare,
             mechanic: TabletMechanic::Breach,
             relic_shape: None,
             maps_in_range: Some(10),
             item_level: Some(80),
             unidentified: false,
             corrupted: false,
-            tier: "A".to_string(),
-            verdict: "KEEP / JUICE".to_string(),
+            tier: TabletTier::A,
+            verdict: TabletVerdict::KeepJuice,
             juice_score: 78,
             synergies: vec!["Extra Splinters".to_string()],
             plain_summary: "Strong Breach tablet".to_string(),
             mods: vec![TabletRelicModScore {
                 text: "20% increased Breach Splinters".to_string(),
                 tag: "Splinters".to_string(),
-                tier: "A".to_string(),
+                tier: TabletTier::A,
                 rolled_value: Some(20.0),
                 points: 25,
                 note: "High value".to_string(),
@@ -1128,11 +1188,261 @@ fn wire_lua_uppercase_rarities_partial_json_and_comparison_envelope_roundtrip() 
     let v_some = serde_json::to_value(&env_some).expect("serialize ComparisonEnvelope Some");
     assert_eq!(v_some["ok"], true);
     assert_eq!(v_some["tablet_relic"]["verdict"], "KEEP / JUICE");
+    assert_eq!(v_some["tablet_relic"]["tier"], "A");
+    assert_eq!(v_some["tablet_relic"]["mods"][0]["tier"], "A");
     let env_rt: ComparisonEnvelope =
         serde_json::from_value(v_some).expect("deserialize ComparisonEnvelope");
     assert_eq!(
-        env_rt.tablet_relic.as_ref().map(|t| t.verdict.as_str()),
-        Some("KEEP / JUICE")
+        env_rt.tablet_relic.as_ref().map(|t| t.verdict),
+        Some(TabletVerdict::KeepJuice)
+    );
+}
+
+#[test]
+fn wire_all_domain_enums_exact_roundtrip_aliases_and_unknown_fallback() {
+    fn assert_enum_wire<T>(cases: &[(T, &str)], fallback: T)
+    where
+        T: Copy + PartialEq + std::fmt::Debug + serde::Serialize + for<'de> serde::Deserialize<'de>,
+    {
+        for &(variant, expected_wire) in cases {
+            let v = serde_json::to_value(variant).expect("serialize enum variant");
+            assert_eq!(
+                v,
+                Value::String(expected_wire.to_string()),
+                "serialize mismatch for {variant:?}"
+            );
+            let rt: T = serde_json::from_value(v).expect("deserialize enum variant");
+            assert_eq!(rt, variant, "round-trip mismatch for wire {expected_wire:?}");
+        }
+        let unknown: T = serde_json::from_value(Value::String("__future_wire_variant__".into()))
+            .expect("unknown future wire string must fall back via #[serde(other)]");
+        assert_eq!(unknown, fallback, "unexpected #[serde(other)] fallback");
+    }
+
+    assert_enum_wire(
+        &[
+            (ModKind::Implicit, "implicit"),
+            (ModKind::Enchant, "enchant"),
+            (ModKind::Rune, "rune"),
+            (ModKind::Explicit, "explicit"),
+            (ModKind::Fractured, "fractured"),
+            (ModKind::Forgemarked, "forgemarked"),
+            (ModKind::Crafted, "crafted"),
+        ],
+        ModKind::Explicit,
+    );
+    assert_enum_wire(
+        &[
+            (AffixType::Prefix, "PRE"),
+            (AffixType::Suffix, "SUF"),
+            (AffixType::Implicit, "IMP"),
+            (AffixType::Rune, "RUNE"),
+            (AffixType::Enchant, "ENC"),
+            (AffixType::Fractured, "FRAC"),
+            (AffixType::Crafted, "CRAFT"),
+            (AffixType::Mod, "MOD"),
+        ],
+        AffixType::Mod,
+    );
+    assert_enum_wire(
+        &[
+            (AffixTier::Unique, "unique"),
+            (AffixTier::Rare, "rare"),
+            (AffixTier::Magic, "magic"),
+            (AffixTier::Normal, "normal"),
+        ],
+        AffixTier::Normal,
+    );
+    assert_enum_wire(
+        &[
+            (ItemRarity::Normal, "Normal"),
+            (ItemRarity::Magic, "Magic"),
+            (ItemRarity::Rare, "Rare"),
+            (ItemRarity::Unique, "Unique"),
+            (ItemRarity::Relic, "Relic"),
+            (ItemRarity::Currency, "Currency"),
+            (ItemRarity::Gem, "Gem"),
+            (ItemRarity::DivinationCard, "Divination Card"),
+            (ItemRarity::Unknown, ""),
+        ],
+        ItemRarity::Unknown,
+    );
+    // ItemRarity Lua uppercase & lowercase deserialization aliases
+    for (alias, expected) in [
+        ("NORMAL", ItemRarity::Normal),
+        ("normal", ItemRarity::Normal),
+        ("MAGIC", ItemRarity::Magic),
+        ("magic", ItemRarity::Magic),
+        ("RARE", ItemRarity::Rare),
+        ("rare", ItemRarity::Rare),
+        ("UNIQUE", ItemRarity::Unique),
+        ("unique", ItemRarity::Unique),
+        ("RELIC", ItemRarity::Relic),
+        ("relic", ItemRarity::Relic),
+        ("CURRENCY", ItemRarity::Currency),
+        ("currency", ItemRarity::Currency),
+        ("GEM", ItemRarity::Gem),
+        ("gem", ItemRarity::Gem),
+        ("DIVINATION CARD", ItemRarity::DivinationCard),
+        ("divination card", ItemRarity::DivinationCard),
+    ] {
+        let parsed: ItemRarity =
+            serde_json::from_value(Value::String(alias.to_string())).expect("alias ItemRarity");
+        assert_eq!(parsed, expected, "alias {alias:?}");
+    }
+    assert_enum_wire(
+        &[
+            (SlotDecision::Good, "good"),
+            (SlotDecision::Analyze, "analyze"),
+            (SlotDecision::Bad, "bad"),
+            (SlotDecision::Unusable, "unusable"),
+            (SlotDecision::Unspecified, ""),
+        ],
+        SlotDecision::Unspecified,
+    );
+    assert_enum_wire(
+        &[
+            (WaystoneVerdict::SafeToRun, "SAFE TO RUN"),
+            (WaystoneVerdict::Caution, "CAUTION"),
+            (WaystoneVerdict::BrickReroll, "BRICK / REROLL"),
+            (WaystoneVerdict::Unidentified, "UNIDENTIFIED"),
+        ],
+        WaystoneVerdict::Unidentified,
+    );
+    assert_enum_wire(
+        &[
+            (SlotVerdict::Upgrade, "UPGRADE"),
+            (SlotVerdict::MixedUp, "MIXED_UP"),
+            (SlotVerdict::Sidegrade, "SIDEGRADE"),
+            (SlotVerdict::MixedDown, "MIXED_DOWN"),
+            (SlotVerdict::Downgrade, "DOWNGRADE"),
+            (SlotVerdict::SafeToRun, "SAFE TO RUN"),
+            (SlotVerdict::Caution, "CAUTION"),
+            (SlotVerdict::BrickReroll, "BRICK / REROLL"),
+            (SlotVerdict::Unidentified, "UNIDENTIFIED"),
+            (SlotVerdict::ParseError, "PARSE ERROR"),
+            (SlotVerdict::Unspecified, ""),
+        ],
+        SlotVerdict::Unspecified,
+    );
+    assert_enum_wire(
+        &[
+            (UpgradeTierCode::U4, "U4"),
+            (UpgradeTierCode::U3, "U3"),
+            (UpgradeTierCode::U2, "U2"),
+            (UpgradeTierCode::U1, "U1"),
+            (UpgradeTierCode::Side, "SIDE"),
+            (UpgradeTierCode::D1, "D1"),
+            (UpgradeTierCode::D2, "D2"),
+            (UpgradeTierCode::D3, "D3"),
+            (UpgradeTierCode::Blocked, "BLOCKED"),
+            (UpgradeTierCode::Unspecified, ""),
+        ],
+        UpgradeTierCode::Unspecified,
+    );
+    assert_enum_wire(
+        &[
+            (PriceConfidence::High, "HIGH"),
+            (PriceConfidence::Medium, "MEDIUM"),
+            (PriceConfidence::Low, "LOW"),
+            (PriceConfidence::None, ""),
+        ],
+        PriceConfidence::None,
+    );
+    assert_enum_wire(
+        &[
+            (PriceSource::PoeNinja, "poe.ninja"),
+            (PriceSource::Poe2Scout, "poe2scout"),
+            (PriceSource::Trade2Comps, "trade2-comps"),
+            (PriceSource::Cache, "cache"),
+            (PriceSource::OfflineModel, "offline-model"),
+            (PriceSource::LegacyV3Offline, "v3-offline"),
+            (PriceSource::Unknown, ""),
+        ],
+        PriceSource::Unknown,
+    );
+    assert_enum_wire(
+        &[
+            (WaystoneSeverity::Brick, "brick"),
+            (WaystoneSeverity::Warn, "warn"),
+            (WaystoneSeverity::Safe, "safe"),
+        ],
+        WaystoneSeverity::Safe,
+    );
+    assert_enum_wire(
+        &[
+            (BreakageKind::Attr, "attr"),
+            (BreakageKind::Resist, "resist"),
+            (BreakageKind::Spirit, "spirit"),
+            (BreakageKind::Skill, "skill"),
+        ],
+        BreakageKind::Attr,
+    );
+    assert_enum_wire(
+        &[
+            (BreakageSeverity::Hard, "hard"),
+            (BreakageSeverity::Soft, "soft"),
+        ],
+        BreakageSeverity::Soft,
+    );
+    assert_enum_wire(
+        &[
+            (DoctorSeverity::Critical, "critical"),
+            (DoctorSeverity::Warn, "warn"),
+            (DoctorSeverity::Good, "good"),
+        ],
+        DoctorSeverity::Good,
+    );
+    assert_enum_wire(
+        &[
+            (DoctorCategory::Defense, "defense"),
+            (DoctorCategory::Resists, "resists"),
+            (DoctorCategory::StunFreeze, "stun_freeze"),
+            (DoctorCategory::Spirit, "spirit"),
+            (DoctorCategory::Campaign, "campaign"),
+            (DoctorCategory::Sockets, "sockets"),
+        ],
+        DoctorCategory::Defense,
+    );
+    assert_enum_wire(
+        &[
+            (RoiCategory::Slot, "slot"),
+            (RoiCategory::Anoint, "anoint"),
+            (RoiCategory::Gem, "gem"),
+            (RoiCategory::Rune, "rune"),
+            (RoiCategory::Jewel, "jewel"),
+        ],
+        RoiCategory::Slot,
+    );
+    assert_enum_wire(
+        &[
+            (TradeTier::God, "GOD"),
+            (TradeTier::S, "S"),
+            (TradeTier::A, "A"),
+            (TradeTier::B, "B"),
+            (TradeTier::C, "C"),
+            (TradeTier::Skip, "SKIP"),
+        ],
+        TradeTier::Skip,
+    );
+    assert_enum_wire(
+        &[
+            (TabletTier::S, "S"),
+            (TabletTier::A, "A"),
+            (TabletTier::B, "B"),
+            (TabletTier::C, "C"),
+        ],
+        TabletTier::C,
+    );
+    assert_enum_wire(
+        &[
+            (TabletVerdict::KeepJuice, "KEEP / JUICE"),
+            (TabletVerdict::Sellable, "SELLABLE"),
+            (TabletVerdict::Solid, "SOLID"),
+            (TabletVerdict::Craft, "CRAFT"),
+            (TabletVerdict::Reforge, "REFORGE 3:1"),
+        ],
+        TabletVerdict::Solid,
     );
 }
 

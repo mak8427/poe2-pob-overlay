@@ -1,5 +1,638 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt;
+
+macro_rules! impl_display_from_as_str {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl fmt::Display for $ty {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str(self.as_str())
+                }
+            }
+        )*
+    };
+}
+
+/// Modifier source kind attached to `RawMod.kind` (wire values match `lua/pob_bridge.lua`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModKind {
+    Implicit,
+    Enchant,
+    Rune,
+    Fractured,
+    Forgemarked,
+    Crafted,
+    #[default]
+    #[serde(other)]
+    Explicit,
+}
+
+impl ModKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Implicit => "implicit",
+            Self::Enchant => "enchant",
+            Self::Rune => "rune",
+            Self::Explicit => "explicit",
+            Self::Fractured => "fractured",
+            Self::Forgemarked => "forgemarked",
+            Self::Crafted => "crafted",
+        }
+    }
+
+    pub fn from_wire_str(s: &str) -> Self {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("implicit") {
+            Self::Implicit
+        } else if t.eq_ignore_ascii_case("enchant") {
+            Self::Enchant
+        } else if t.eq_ignore_ascii_case("rune") {
+            Self::Rune
+        } else if t.eq_ignore_ascii_case("fractured") {
+            Self::Fractured
+        } else if t.eq_ignore_ascii_case("forgemarked") {
+            Self::Forgemarked
+        } else if t.eq_ignore_ascii_case("crafted") {
+            Self::Crafted
+        } else {
+            Self::Explicit
+        }
+    }
+}
+
+/// Classified affix slot/source badge for `RankedAffix.affix_type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum AffixType {
+    #[serde(rename = "PRE")]
+    Prefix,
+    #[serde(rename = "SUF")]
+    Suffix,
+    #[serde(rename = "IMP")]
+    Implicit,
+    #[serde(rename = "RUNE")]
+    Rune,
+    #[serde(rename = "ENC")]
+    Enchant,
+    #[serde(rename = "FRAC")]
+    Fractured,
+    #[serde(rename = "CRAFT")]
+    Crafted,
+    #[default]
+    #[serde(rename = "MOD", other)]
+    Mod,
+}
+
+impl AffixType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Prefix => "PRE",
+            Self::Suffix => "SUF",
+            Self::Implicit => "IMP",
+            Self::Rune => "RUNE",
+            Self::Enchant => "ENC",
+            Self::Fractured => "FRAC",
+            Self::Crafted => "CRAFT",
+            Self::Mod => "MOD",
+        }
+    }
+
+    pub const fn sort_order(self) -> u8 {
+        match self {
+            Self::Prefix => 0,
+            Self::Suffix => 1,
+            Self::Fractured => 2,
+            Self::Crafted => 3,
+            Self::Implicit => 4,
+            Self::Rune => 5,
+            Self::Enchant => 6,
+            Self::Mod => 7,
+        }
+    }
+
+    pub fn from_wire_str(s: &str) -> Self {
+        match s.trim() {
+            "PRE" => Self::Prefix,
+            "SUF" => Self::Suffix,
+            "IMP" => Self::Implicit,
+            "RUNE" => Self::Rune,
+            "ENC" => Self::Enchant,
+            "FRAC" => Self::Fractured,
+            "CRAFT" => Self::Crafted,
+            _ => Self::Mod,
+        }
+    }
+}
+
+/// PoE rarity importance tier for `RankedAffix.tier`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AffixTier {
+    Unique,
+    Rare,
+    Magic,
+    #[default]
+    #[serde(other)]
+    Normal,
+}
+
+impl AffixTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unique => "unique",
+            Self::Rare => "rare",
+            Self::Magic => "magic",
+            Self::Normal => "normal",
+        }
+    }
+}
+
+/// Canonical PoE 2 item rarity (Title Case on wire, accepting Lua uppercase and lowercase aliases).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ItemRarity {
+    #[serde(alias = "NORMAL", alias = "normal")]
+    Normal,
+    #[serde(alias = "MAGIC", alias = "magic")]
+    Magic,
+    #[serde(alias = "RARE", alias = "rare")]
+    Rare,
+    #[serde(alias = "UNIQUE", alias = "unique")]
+    Unique,
+    #[serde(alias = "RELIC", alias = "relic")]
+    Relic,
+    #[serde(alias = "CURRENCY", alias = "currency")]
+    Currency,
+    #[serde(alias = "GEM", alias = "gem")]
+    Gem,
+    #[serde(
+        rename = "Divination Card",
+        alias = "DIVINATION CARD",
+        alias = "divination card"
+    )]
+    DivinationCard,
+    #[default]
+    #[serde(rename = "", other)]
+    Unknown,
+}
+
+impl ItemRarity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Magic => "Magic",
+            Self::Rare => "Rare",
+            Self::Unique => "Unique",
+            Self::Relic => "Relic",
+            Self::Currency => "Currency",
+            Self::Gem => "Gem",
+            Self::DivinationCard => "Divination Card",
+            Self::Unknown => "",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("normal") {
+            Self::Normal
+        } else if t.eq_ignore_ascii_case("magic") {
+            Self::Magic
+        } else if t.eq_ignore_ascii_case("rare") {
+            Self::Rare
+        } else if t.eq_ignore_ascii_case("unique") {
+            Self::Unique
+        } else if t.eq_ignore_ascii_case("relic") {
+            Self::Relic
+        } else if t.eq_ignore_ascii_case("currency") {
+            Self::Currency
+        } else if t.eq_ignore_ascii_case("gem") {
+            Self::Gem
+        } else if t.eq_ignore_ascii_case("divination card") {
+            Self::DivinationCard
+        } else {
+            Self::Unknown
+        }
+    }
+
+    pub const fn is_unique_like(self) -> bool {
+        matches!(self, Self::Unique | Self::Relic)
+    }
+
+    pub const fn is_craftable(self) -> bool {
+        matches!(self, Self::Normal | Self::Magic | Self::Rare)
+    }
+}
+
+/// 0.5-second loot/waystone/trade decision tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SlotDecision {
+    #[serde(rename = "good")]
+    Good,
+    #[serde(rename = "analyze")]
+    Analyze,
+    #[serde(rename = "bad")]
+    Bad,
+    #[serde(rename = "unusable")]
+    Unusable,
+    #[default]
+    #[serde(rename = "", other)]
+    Unspecified,
+}
+
+impl SlotDecision {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Good => "good",
+            Self::Analyze => "analyze",
+            Self::Bad => "bad",
+            Self::Unusable => "unusable",
+            Self::Unspecified => "",
+        }
+    }
+
+    pub const fn is_specified(self) -> bool {
+        !matches!(self, Self::Unspecified)
+    }
+}
+
+/// Waystone run-safety verdict for `WaystoneReport.verdict`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum WaystoneVerdict {
+    #[serde(rename = "SAFE TO RUN")]
+    SafeToRun,
+    #[serde(rename = "CAUTION")]
+    Caution,
+    #[serde(rename = "BRICK / REROLL")]
+    BrickReroll,
+    #[default]
+    #[serde(rename = "UNIDENTIFIED", other)]
+    Unidentified,
+}
+
+impl WaystoneVerdict {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SafeToRun => "SAFE TO RUN",
+            Self::Caution => "CAUTION",
+            Self::BrickReroll => "BRICK / REROLL",
+            Self::Unidentified => "UNIDENTIFIED",
+        }
+    }
+}
+
+/// Slot evaluation / ranked trade item verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SlotVerdict {
+    #[serde(rename = "UPGRADE")]
+    Upgrade,
+    #[serde(rename = "MIXED_UP")]
+    MixedUp,
+    #[serde(rename = "SIDEGRADE")]
+    Sidegrade,
+    #[serde(rename = "MIXED_DOWN")]
+    MixedDown,
+    #[serde(rename = "DOWNGRADE")]
+    Downgrade,
+    #[serde(rename = "SAFE TO RUN")]
+    SafeToRun,
+    #[serde(rename = "CAUTION")]
+    Caution,
+    #[serde(rename = "BRICK / REROLL")]
+    BrickReroll,
+    #[serde(rename = "UNIDENTIFIED")]
+    Unidentified,
+    #[serde(rename = "PARSE ERROR")]
+    ParseError,
+    #[default]
+    #[serde(rename = "", other)]
+    Unspecified,
+}
+
+impl SlotVerdict {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Upgrade => "UPGRADE",
+            Self::MixedUp => "MIXED_UP",
+            Self::Sidegrade => "SIDEGRADE",
+            Self::MixedDown => "MIXED_DOWN",
+            Self::Downgrade => "DOWNGRADE",
+            Self::SafeToRun => "SAFE TO RUN",
+            Self::Caution => "CAUTION",
+            Self::BrickReroll => "BRICK / REROLL",
+            Self::Unidentified => "UNIDENTIFIED",
+            Self::ParseError => "PARSE ERROR",
+            Self::Unspecified => "",
+        }
+    }
+}
+
+impl From<WaystoneVerdict> for SlotVerdict {
+    fn from(v: WaystoneVerdict) -> Self {
+        match v {
+            WaystoneVerdict::SafeToRun => Self::SafeToRun,
+            WaystoneVerdict::Caution => Self::Caution,
+            WaystoneVerdict::BrickReroll => Self::BrickReroll,
+            WaystoneVerdict::Unidentified => Self::Unidentified,
+        }
+    }
+}
+
+/// Symmetric 8-tier upgrade ladder + hard-blocked code for `UpgradeTierReport.tier_code`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum UpgradeTierCode {
+    #[serde(rename = "U4")]
+    U4,
+    #[serde(rename = "U3")]
+    U3,
+    #[serde(rename = "U2")]
+    U2,
+    #[serde(rename = "U1")]
+    U1,
+    #[serde(rename = "SIDE")]
+    Side,
+    #[serde(rename = "D1")]
+    D1,
+    #[serde(rename = "D2")]
+    D2,
+    #[serde(rename = "D3")]
+    D3,
+    #[serde(rename = "BLOCKED")]
+    Blocked,
+    #[default]
+    #[serde(rename = "", other)]
+    Unspecified,
+}
+
+impl UpgradeTierCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::U4 => "U4",
+            Self::U3 => "U3",
+            Self::U2 => "U2",
+            Self::U1 => "U1",
+            Self::Side => "SIDE",
+            Self::D1 => "D1",
+            Self::D2 => "D2",
+            Self::D3 => "D3",
+            Self::Blocked => "BLOCKED",
+            Self::Unspecified => "",
+        }
+    }
+
+    pub const fn rank(self) -> Option<u8> {
+        match self {
+            Self::D3 => Some(0),
+            Self::D2 => Some(1),
+            Self::D1 => Some(2),
+            Self::Side => Some(3),
+            Self::U1 => Some(4),
+            Self::U2 => Some(5),
+            Self::U3 => Some(6),
+            Self::U4 => Some(7),
+            Self::Blocked | Self::Unspecified => None,
+        }
+    }
+
+    pub const fn is_upgrade(self) -> bool {
+        matches!(self, Self::U4 | Self::U3 | Self::U2 | Self::U1)
+    }
+
+    pub const fn to_decision(self) -> SlotDecision {
+        match self {
+            Self::U4 | Self::U3 | Self::U2 => SlotDecision::Good,
+            Self::U1 | Self::Side => SlotDecision::Analyze,
+            Self::D1 | Self::D2 | Self::D3 => SlotDecision::Bad,
+            Self::Blocked => SlotDecision::Unusable,
+            Self::Unspecified => SlotDecision::Unspecified,
+        }
+    }
+}
+
+/// Price estimate confidence bucket for `PriceEstimate.confidence`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PriceConfidence {
+    #[serde(rename = "HIGH")]
+    High,
+    #[serde(rename = "MEDIUM")]
+    Medium,
+    #[serde(rename = "LOW")]
+    Low,
+    #[default]
+    #[serde(rename = "", other)]
+    None,
+}
+
+impl PriceConfidence {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "HIGH",
+            Self::Medium => "MEDIUM",
+            Self::Low => "LOW",
+            Self::None => "",
+        }
+    }
+}
+
+/// Origin of a `PriceEstimate` (`PriceEstimate.source`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PriceSource {
+    #[serde(rename = "poe.ninja")]
+    PoeNinja,
+    #[serde(rename = "poe2scout")]
+    Poe2Scout,
+    #[serde(rename = "trade2-comps")]
+    Trade2Comps,
+    #[serde(rename = "cache")]
+    Cache,
+    #[serde(rename = "offline-model")]
+    OfflineModel,
+    #[serde(rename = "v3-offline")]
+    LegacyV3Offline,
+    #[default]
+    #[serde(rename = "", other)]
+    Unknown,
+}
+
+impl PriceSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PoeNinja => "poe.ninja",
+            Self::Poe2Scout => "poe2scout",
+            Self::Trade2Comps => "trade2-comps",
+            Self::Cache => "cache",
+            Self::OfflineModel => "offline-model",
+            Self::LegacyV3Offline => "v3-offline",
+            Self::Unknown => "",
+        }
+    }
+
+    pub const fn is_offline(self) -> bool {
+        matches!(self, Self::OfflineModel | Self::LegacyV3Offline)
+    }
+}
+
+/// Risk level for a single waystone modifier (`WaystoneModRisk.severity`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WaystoneSeverity {
+    Brick,
+    Warn,
+    #[default]
+    #[serde(other)]
+    Safe,
+}
+
+impl WaystoneSeverity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Brick => "brick",
+            Self::Warn => "warn",
+            Self::Safe => "safe",
+        }
+    }
+
+    pub const fn sort_order(self) -> u8 {
+        match self {
+            Self::Brick => 0,
+            Self::Warn => 1,
+            Self::Safe => 2,
+        }
+    }
+}
+
+/// Category of a pre-equip / pre-buy breakage (`BreakageIssue.kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BreakageKind {
+    Resist,
+    Spirit,
+    Skill,
+    #[default]
+    #[serde(other)]
+    Attr,
+}
+
+impl BreakageKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Attr => "attr",
+            Self::Resist => "resist",
+            Self::Spirit => "spirit",
+            Self::Skill => "skill",
+        }
+    }
+}
+
+/// Severity of a pre-equip / pre-buy breakage (`BreakageIssue.severity`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BreakageSeverity {
+    Hard,
+    #[default]
+    #[serde(other)]
+    Soft,
+}
+
+impl BreakageSeverity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hard => "hard",
+            Self::Soft => "soft",
+        }
+    }
+}
+
+/// Severity of a Build Doctor diagnostic finding (`DoctorFinding.severity`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DoctorSeverity {
+    Critical,
+    Warn,
+    #[default]
+    #[serde(other)]
+    Good,
+}
+
+impl DoctorSeverity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Critical => "critical",
+            Self::Warn => "warn",
+            Self::Good => "good",
+        }
+    }
+}
+
+/// Domain category of a Build Doctor finding (`DoctorFinding.category`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorCategory {
+    Resists,
+    StunFreeze,
+    Spirit,
+    Campaign,
+    Sockets,
+    #[default]
+    #[serde(other)]
+    Defense,
+}
+
+impl DoctorCategory {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Defense => "defense",
+            Self::Resists => "resists",
+            Self::StunFreeze => "stun_freeze",
+            Self::Spirit => "spirit",
+            Self::Campaign => "campaign",
+            Self::Sockets => "sockets",
+        }
+    }
+}
+
+/// Upgrade lever category for `UpgradeRoiItem.category`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoiCategory {
+    Anoint,
+    Gem,
+    Rune,
+    Jewel,
+    #[default]
+    #[serde(other)]
+    Slot,
+}
+
+impl RoiCategory {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Slot => "slot",
+            Self::Anoint => "anoint",
+            Self::Gem => "gem",
+            Self::Rune => "rune",
+            Self::Jewel => "jewel",
+        }
+    }
+}
+
+impl_display_from_as_str!(
+    ModKind,
+    AffixType,
+    AffixTier,
+    ItemRarity,
+    SlotDecision,
+    WaystoneVerdict,
+    SlotVerdict,
+    UpgradeTierCode,
+    PriceConfidence,
+    PriceSource,
+    WaystoneSeverity,
+    BreakageKind,
+    BreakageSeverity,
+    DoctorSeverity,
+    DoctorCategory,
+    RoiCategory,
+);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CharacterInfo {
@@ -22,7 +655,7 @@ pub struct CharacterInfo {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ItemHeader {
     pub item_class: String,
-    pub rarity: String,
+    pub rarity: ItemRarity,
     pub name: String,
     pub base: String,
 }
@@ -30,16 +663,16 @@ pub struct ItemHeader {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RawMod {
     pub line: String,
-    pub kind: String,
+    pub kind: ModKind,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RankedAffix {
     pub text: String,
-    /// "PRE", "SUF", "IMP", "RUNE", "ENC", "FRAC", "CRAFT"
-    pub affix_type: String,
-    /// PoE rarity importance tier: "unique" (S), "rare" (A), "magic" (B), "normal" (C)
-    pub tier: String,
+    /// `"PRE"`, `"SUF"`, `"IMP"`, `"RUNE"`, `"ENC"`, `"FRAC"`, `"CRAFT"`, `"MOD"`
+    pub affix_type: AffixType,
+    /// PoE rarity importance tier: `"unique"` (S), `"rare"` (A), `"magic"` (B), `"normal"` (C)
+    pub tier: AffixTier,
     pub priority: i32,
     pub tag: String,
     #[serde(default)]
@@ -82,7 +715,7 @@ pub struct ItemMeta {
     pub item_name: String,
     pub base_name: String,
     pub item_type: String,
-    pub rarity: String,
+    pub rarity: ItemRarity,
     pub req_level: i64,
     pub req_str: i64,
     pub req_dex: i64,
@@ -379,7 +1012,7 @@ pub struct PotentialSummary {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WaystoneModRisk {
     pub text: String,
-    pub severity: String, // "brick" | "warn" | "safe"
+    pub severity: WaystoneSeverity, // "brick" | "warn" | "safe"
     pub reason: String,
 }
 
@@ -391,8 +1024,8 @@ pub struct WaystoneReport {
     pub item_rarity_pct: i64,
     pub pack_size_pct: i64,
     pub waystone_drop_pct: i64,
-    pub decision: String, // "good" | "analyze" | "unusable"
-    pub verdict: String,  // "SAFE TO RUN" | "CAUTION" | "BRICK / REROLL"
+    pub decision: SlotDecision, // "good" | "analyze" | "unusable"
+    pub verdict: WaystoneVerdict, // "SAFE TO RUN" | "CAUTION" | "BRICK / REROLL" | "UNIDENTIFIED"
     pub summary: String,
     pub mods: Vec<WaystoneModRisk>,
 }
@@ -436,7 +1069,7 @@ pub struct AxisGrade {
 #[serde(default)]
 pub struct UpgradeTierReport {
     /// "U4" | "U3" | "U2" | "U1" | "SIDE" | "D1" | "D2" | "D3" | "BLOCKED"
-    pub tier_code: String,
+    pub tier_code: UpgradeTierCode,
     /// Headline badge, e.g. "★ MASSIVE UPGRADE", "▲▲ MAJOR UPGRADE", "🔒 MAJOR · Req Lv 26", "✕ UNUSABLE"
     pub label: String,
     /// Populated when Q20 + Iron Runes promotes the item up at least 1 tier, e.g. "→ MAJOR w/ Q20+Runes"
@@ -457,11 +1090,11 @@ pub struct SlotEvaluation {
     pub slot: String,
     pub equipped_name: String,
     pub score: f64,
-    pub verdict: String,
+    pub verdict: SlotVerdict,
     pub badge: String,
     /// 0.5-second loot decision tier: "good" | "analyze" | "bad" | "unusable"
     #[serde(default)]
-    pub decision: String,
+    pub decision: SlotDecision,
     /// Hard blockers ("!" prefix = can't equip / incompatible) and soft cautions
     /// (cap drops, spirit overflow, attribute shortfalls, move-speed loss).
     #[serde(default)]
@@ -501,9 +1134,9 @@ pub struct SlotEvaluation {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BreakageIssue {
     /// "attr" | "resist" | "spirit" | "skill"
-    pub kind: String,
+    pub kind: BreakageKind,
     /// "hard" | "soft"
-    pub severity: String,
+    pub severity: BreakageSeverity,
     pub label: String,
     pub detail: String,
 }
@@ -573,9 +1206,9 @@ pub struct SellabilityInfo {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DoctorFinding {
     /// "critical" | "warn" | "good"
-    pub severity: String,
+    pub severity: DoctorSeverity,
     /// "defense" | "resists" | "stun_freeze" | "spirit" | "campaign" | "sockets"
-    pub category: String,
+    pub category: DoctorCategory,
     pub title: String,
     pub detail: String,
     #[serde(default)]
@@ -589,7 +1222,7 @@ pub struct DoctorFinding {
 pub struct UpgradeRoiItem {
     pub rank: usize,
     /// "slot" | "anoint" | "gem" | "rune" | "jewel"
-    pub category: String,
+    pub category: RoiCategory,
     pub title: String,
     pub impact_label: String,
     pub est_cost_ex: f64,
@@ -682,9 +1315,9 @@ pub struct BaseCraftHint {
     /// True when the item is modifiable (Normal/Magic/Rare and not Corrupted/Mirrored/Sanctified).
     #[serde(default)]
     pub is_craftable: bool,
-    /// Parsed rarity name (`"Normal"`, `"Magic"`, `"Rare"`, `"Unique"`, etc.).
+    /// Parsed rarity (`Normal`, `Magic`, `Rare`, `Unique`, etc.).
     #[serde(default)]
-    pub rarity: String,
+    pub rarity: ItemRarity,
 }
 
 /// Verified / high-confidence market-profit craft signal surfaced on the Summary tab.
@@ -771,19 +1404,19 @@ impl Default for PriceQueryOptions {
 pub struct PriceEstimate {
     pub ok: bool,
     pub loading: bool,
-    /// "poe.ninja" | "poe2scout" | "trade2-comps" | "cache"
-    pub source: String,
+    /// "poe.ninja" | "poe2scout" | "trade2-comps" | "cache" | "offline-model" | "v3-offline"
+    pub source: PriceSource,
     pub league: String,
     pub item_name: String,
     pub base_name: String,
-    pub rarity: String,
+    pub rarity: ItemRarity,
     pub divine_ex_rate: f64,
     pub chaos_ex_rate: f64,
     pub quick_sell_ex: f64,
     pub fair_ex: f64,
     pub patient_ex: f64,
     /// "HIGH" | "MEDIUM" | "LOW"
-    pub confidence: String,
+    pub confidence: PriceConfidence,
     pub confidence_pct: u8,
     pub total_matches: u64,
     pub comp_count: usize,
@@ -826,8 +1459,7 @@ impl PriceEstimate {
             && !self.loading
             && self.fair_ex.is_finite()
             && self.fair_ex > 0.0
-            && self.source != "offline-model"
-            && self.source != "v3-offline"
+            && !self.source.is_offline()
     }
 }
 

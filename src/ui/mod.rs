@@ -36,6 +36,7 @@ use crate::ui::build_drawer::BuildDoctorUiState;
 use crate::ui::craft_tab::CraftUiState;
 use crate::ui::format::{
     diff_eval_vs_baseline, is_sell_callout_threshold, item_display_name, sell_decision_of,
+    VisualDecision,
     slots_compatible,
 };
 use crate::ui::maps_drawer::{MapsDrawerHandles, MapsDrawerUiState};
@@ -298,7 +299,7 @@ struct UiState {
     baseline_a: Option<(Rc<ComparisonResult>, usize)>,
     equipped_slot: Option<String>,
     status_override: Option<(String, bool)>,
-    current_decision: Option<&'static str>,
+    current_decision: Option<VisualDecision>,
     current_rarity: Option<String>,
     owner_focus: Option<FocusContext>,
     hidden_by_focus_loss: bool,
@@ -1126,7 +1127,7 @@ impl OverlayUi {
                 let st = state_rc.try_borrow().ok()?;
                 let res = st.current_result.as_ref()?;
                 Some(explain_item_plate(
-                    &res.item_header.rarity,
+                    res.item_header.rarity.as_str(),
                     res.waystone.is_some(),
                 ))
             });

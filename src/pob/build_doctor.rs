@@ -15,8 +15,8 @@ use crate::pob::breakage::price_resist_socketable;
 use crate::pob::trade_gen::{TradeUrlContext, build_weighted_sum_trade_url_with_context};
 use crate::price::economy::EconomySnapshot;
 use crate::types::{
-    AnointOption, BuildDoctorReport, CharacterInfo, DoctorFinding, SlotLeverage, SlotTradeLink,
-    UpgradeRoiItem,
+    AnointOption, BuildDoctorReport, CharacterInfo, DoctorCategory, DoctorFinding, DoctorSeverity,
+    RoiCategory, SlotLeverage, SlotTradeLink, UpgradeRoiItem,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -391,13 +391,13 @@ fn run_diagnostic_checks(
             let extra_dmg_pct = ((100.0 - worst.1) / (100.0 - worst.2).max(1.0) - 1.0) * 100.0;
             // Soften early-campaign leveling builds (Lv 1..44) from critical to warn
             let severity = if level > 0 && level < 45 {
-                "warn"
+                DoctorSeverity::Warn
             } else {
-                "critical"
+                DoctorSeverity::Critical
             };
             findings.push(DoctorFinding {
-                severity: severity.to_string(),
-                category: "resists".to_string(),
+                severity,
+                category: DoctorCategory::Resists,
                 title: format!("Uncapped Elemental Resistances ({})", summary_parts.join(", ")),
                 detail: format!(
                     "Taking {:.0}% more {} hit damage ({:.0}% vs {:.0}% cap).",
@@ -428,8 +428,8 @@ fn run_diagnostic_checks(
                 let (rname, cnt, grant, cost) =
                     price_resist_socketable(low_elem, (15.0 - min_oc).ceil() as i64, input.economy);
                 findings.push(DoctorFinding {
-                    severity: "warn".to_string(),
-                    category: "resists".to_string(),
+                    severity: DoctorSeverity::Warn,
+                    category: DoctorCategory::Resists,
                     title: format!("Low Elemental Overcap ({low_elem} +{min_oc:.0}% / 15%+ target)"),
                     detail: format!(
                         "Exposure and Elemental Weakness strip 15–20% resist in T15 maps. Overcaps: Fire +{f_oc:.0}% · Cold +{c_oc:.0}% · Light +{l_oc:.0}%."
@@ -439,8 +439,8 @@ fn run_diagnostic_checks(
                 });
             } else {
                 findings.push(DoctorFinding {
-                    severity: "good".to_string(),
-                    category: "resists".to_string(),
+                    severity: DoctorSeverity::Good,
+                    category: DoctorCategory::Resists,
                     title: "Elemental Resistances Capped".to_string(),
                     detail: if has_overcap {
                         format!("Fire {fire_r:.0}% (+{f_oc:.0}%) · Cold {cold_r:.0}% (+{c_oc:.0}%) · Light {light_r:.0}% (+{l_oc:.0}%).")
@@ -457,8 +457,8 @@ fn run_diagnostic_checks(
     // --- Check 2: Chaos Resistance (CI-aware) ---
     if ci {
         findings.push(DoctorFinding {
-            severity: "good".to_string(),
-            category: "resists".to_string(),
+            severity: DoctorSeverity::Good,
+            category: DoctorCategory::Resists,
             title: "Chaos Immune (Chaos Inoculation)".to_string(),
             detail: "Full immunity to Chaos hits and Poison via Chaos Inoculation.".to_string(),
             cheapest_fix: None,
@@ -470,8 +470,8 @@ fn run_diagnostic_checks(
             let need = (25.0 - chaos_r).ceil() as i64;
             let (cname, cnt, grant, cost) = price_resist_socketable("Chaos", need.min(22), input.economy);
             findings.push(DoctorFinding {
-                severity: "critical".to_string(),
-                category: "resists".to_string(),
+                severity: DoctorSeverity::Critical,
+                category: DoctorCategory::Resists,
                 title: format!("Negative Chaos Resistance ({chaos_r:.0}%)"),
                 detail: "Instant-death risk: Ritual, Delirium, and Volatile Plants hit with heavy Chaos bursts.".to_string(),
                 cheapest_fix: Some(format!(
@@ -483,8 +483,8 @@ fn run_diagnostic_checks(
             let (cname, cnt, grant, cost) =
                 price_resist_socketable("Chaos", (35.0 - chaos_r).ceil() as i64, input.economy);
             findings.push(DoctorFinding {
-                severity: "warn".to_string(),
-                category: "resists".to_string(),
+                severity: DoctorSeverity::Warn,
+                category: DoctorCategory::Resists,
                 title: format!("Low Chaos Resistance ({chaos_r:.0}% / 35%+ target)"),
                 detail: "T15 maps and Pinnacle bosses mix Chaos into ground pools and projectiles.".to_string(),
                 cheapest_fix: Some(format!("Add Chaos Res suffix on Ring/Belt or {cnt}× {cname} (+{grant}% Chaos)")),
@@ -492,8 +492,8 @@ fn run_diagnostic_checks(
             });
         } else if chaos_r >= 35.0 {
             findings.push(DoctorFinding {
-                severity: "good".to_string(),
-                category: "resists".to_string(),
+                severity: DoctorSeverity::Good,
+                category: DoctorCategory::Resists,
                 title: format!("Solid Chaos Resistance ({chaos_r:.0}%)"),
                 detail: "Above the 35% T15 floor for Chaos volatiles and ground pools.".to_string(),
                 cheapest_fix: None,
@@ -556,8 +556,12 @@ fn run_diagnostic_checks(
         let is_critical = (low_stun_trap && low_ailment_trap && ci)
             || (neither_notable && (ci || min_trapped_th.is_some_and(|m| m < 400.0)));
         findings.push(DoctorFinding {
-            severity: if is_critical { "critical" } else { "warn" }.to_string(),
-            category: "stun_freeze".to_string(),
+            severity: if is_critical {
+                DoctorSeverity::Critical
+            } else {
+                DoctorSeverity::Warn
+            },
+            category: DoctorCategory::StunFreeze,
             title: title.to_string(),
             detail: format!(
                 "Micro-stun and Freeze lock risk: Stun ({stun_th:.0}) and Ailment ({ail_th:.0}) thresholds scale off Life, not your {es:.0} ES. Convert ES via Abasement, Icebreaker, Hallowed, or Eldritch Will, or run Stone + Thawing Charms."
@@ -567,8 +571,8 @@ fn run_diagnostic_checks(
         });
     } else if (ci || es > 2.5 * life.max(1.0)) && es >= 500.0 {
         findings.push(DoctorFinding {
-            severity: "good".to_string(),
-            category: "stun_freeze".to_string(),
+            severity: DoctorSeverity::Good,
+            category: DoctorCategory::StunFreeze,
             title: "ES Stun & Ailment Thresholds Covered".to_string(),
             detail: format!("Stun {stun_th:.0} · Ailment {ail_th:.0} scales cleanly with {es:.0} ES."),
             cheapest_fix: None,
@@ -607,11 +611,11 @@ fn run_diagnostic_checks(
             flagged_max_hit = true;
             findings.push(DoctorFinding {
                 severity: if phys_max < phys_crit_floor {
-                    "critical".to_string()
+                    DoctorSeverity::Critical
                 } else {
-                    "warn".to_string()
+                    DoctorSeverity::Warn
                 },
-                category: "defense".to_string(),
+                category: DoctorCategory::Defense,
                 title: format!("Low Physical Max Hit ({phys_max:.0})"),
                 detail: format!("Boss slam one-shot risk ({phys_max:.0} Phys Max Hit): Armour falls off against giant hits. Stack Life/ES, Block, or Phys taken as Ele."),
                 cheapest_fix: Some("Upgrade Body Armour / Shield base or stack flat Life/ES + Phys-taken-as-Ele".to_string()),
@@ -634,8 +638,8 @@ fn run_diagnostic_checks(
             if max_h.1 > 0.0 && min_h.1 < max_h.1 * 0.55 && !min_already_uncapped {
                 flagged_max_hit = true;
                 findings.push(DoctorFinding {
-                    severity: "warn".to_string(),
-                    category: "defense".to_string(),
+                    severity: DoctorSeverity::Warn,
+                    category: DoctorCategory::Defense,
                     title: format!(
                         "{} Max Hit Lags Behind ({:.0} vs {:.0} {})",
                         min_h.0, min_h.1, max_h.1, max_h.0
@@ -663,8 +667,8 @@ fn run_diagnostic_checks(
         {
             flagged_max_hit = true;
             findings.push(DoctorFinding {
-                severity: "warn".to_string(),
-                category: "defense".to_string(),
+                severity: DoctorSeverity::Warn,
+                category: DoctorCategory::Defense,
                 title: format!("Physical Max Hit Lags Behind ({phys_max:.0} vs {min_ele:.0} Ele)"),
                 detail: format!(
                     "Biggest one-shot risk: Physical Max Hit ({phys_max:.0}) is only {:.0}% of your Elemental Max Hit ({min_ele:.0}).",
@@ -676,8 +680,8 @@ fn run_diagnostic_checks(
         }
         if !flagged_max_hit && level >= 75 && phys_max >= 5000.0 && min_ele >= 8000.0 {
             findings.push(DoctorFinding {
-                severity: "good".to_string(),
-                category: "defense".to_string(),
+                severity: DoctorSeverity::Good,
+                category: DoctorCategory::Defense,
                 title: format!("Balanced Endgame Max Hits (Phys {phys_max:.0}, Ele {min_ele:.0})"),
                 detail: format!("Phys ({phys_max:.0}) and Elemental ({min_ele:.0}) Max Hits are well balanced for T15 maps."),
                 cheapest_fix: None,
@@ -693,8 +697,8 @@ fn run_diagnostic_checks(
     if has_spirit {
         if spirit_unres < -0.5 {
             findings.push(DoctorFinding {
-                severity: "critical".to_string(),
-                category: "spirit".to_string(),
+                severity: DoctorSeverity::Critical,
+                category: DoctorCategory::Spirit,
                 title: format!("Spirit Deficit ({spirit_unres:.0} Unreserved)"),
                 detail: format!("Persistent aura or Herald turned off: reservations exceed total Spirit by {:.0}.", spirit_unres.abs()),
                 cheapest_fix: Some("Add +Spirit on Amulet / Body Armour or turn off lowest-priority buff".to_string()),
@@ -702,8 +706,8 @@ fn run_diagnostic_checks(
             });
         } else if spirit_unres >= 30.0 {
             findings.push(DoctorFinding {
-                severity: "warn".to_string(),
-                category: "spirit".to_string(),
+                severity: DoctorSeverity::Warn,
+                category: DoctorCategory::Spirit,
                 title: format!("{spirit_unres:.0} Unused Spirit"),
                 detail: format!("{spirit_unres:.0} free Spirit sitting idle. Add a Herald, Wind Dancer, Ghost Dance, or Scavenged Plating."),
                 cheapest_fix: Some("Socket a 30-Spirit buff gem or Vitality / Clarity support".to_string()),
@@ -711,8 +715,8 @@ fn run_diagnostic_checks(
             });
         } else if spirit_total > 0.0 {
             findings.push(DoctorFinding {
-                severity: "good".to_string(),
-                category: "spirit".to_string(),
+                severity: DoctorSeverity::Good,
+                category: DoctorCategory::Spirit,
                 title: format!(
                     "Spirit Efficiently Used ({:.0}/{:.0})",
                     (spirit_total - spirit_unres).max(0.0),
@@ -730,8 +734,8 @@ fn run_diagnostic_checks(
         let expected_spirit = if level >= 65 { 100.0 } else { 60.0 };
         if bs.contains_key("Spirit") && spirit_total > 0.0 && spirit_total < expected_spirit {
             findings.push(DoctorFinding {
-                severity: "warn".to_string(),
-                category: "campaign".to_string(),
+                severity: DoctorSeverity::Warn,
+                category: DoctorCategory::Campaign,
                 title: format!("Missed Spirit? ({spirit_total:.0}/{expected_spirit:.0})"),
                 detail: if level >= 65 {
                     "Campaign bosses grant 100 base Spirit: Act 1 King in the Mists (+30), Act 3 Ignagduk in Azak Bog (+30), and Acts 4–6 Spirit bosses (+40). Gear or uniques can shift this total.".to_string()
@@ -754,8 +758,8 @@ fn run_diagnostic_checks(
             let expected_passives = (level - 1 + expected_quest).max(0) as usize;
             if points_used + 4 < expected_passives {
                 findings.push(DoctorFinding {
-                    severity: "warn".to_string(),
-                    category: "campaign".to_string(),
+                    severity: DoctorSeverity::Warn,
+                    category: DoctorCategory::Campaign,
                     title: format!("Missed Passives? ({points_used}/~{expected_passives})"),
                     detail: "PoE 2 has no /passives command. Check Acts 1–6 World Map skull icons for missed Book of Specialisation bosses (+2 Passives each).".to_string(),
                     cheapest_fix: Some("Complete remaining skull boss quests for +2 Passive books (0 Ex)".to_string()),
@@ -802,11 +806,11 @@ fn run_diagnostic_checks(
         if hit_chance < 90.0 {
             findings.push(DoctorFinding {
                 severity: if hit_chance < 80.0 {
-                    "critical".to_string()
+                    DoctorSeverity::Critical
                 } else {
-                    "warn".to_string()
+                    DoctorSeverity::Warn
                 },
-                category: "sockets".to_string(),
+                category: DoctorCategory::Sockets,
                 title: format!("Low Attack Hit Chance ({hit_chance:.1}%)"),
                 detail: format!("Missing attacks cuts DPS, leech, and ailment buildup ({hit_chance:.1}% vs 95–100% target)."),
                 cheapest_fix: Some("Add flat Accuracy on Gloves/Ring/Helmet or socket Precision support".to_string()),
@@ -814,8 +818,8 @@ fn run_diagnostic_checks(
             });
         } else if hit_chance >= 95.0 {
             findings.push(DoctorFinding {
-                severity: "good".to_string(),
-                category: "sockets".to_string(),
+                severity: DoctorSeverity::Good,
+                category: DoctorCategory::Sockets,
                 title: format!("Accuracy Solid ({hit_chance:.1}% Hit)"),
                 detail: format!("Main attack Hit Chance is at or near cap ({hit_chance:.1}%)."),
                 cheapest_fix: None,
@@ -860,8 +864,8 @@ fn run_diagnostic_checks(
         {
             let spell_only = main_is_spell && !main_is_attack;
             findings.push(DoctorFinding {
-                severity: "warn".to_string(),
-                category: "sockets".to_string(),
+                severity: DoctorSeverity::Warn,
+                category: DoctorCategory::Sockets,
                 title: format!(
                     "Mana Sustain Deficit ({mana_cost_ps:.0}/s cost vs {mana_recovery:.0}/s recovery)"
                 ),
@@ -881,10 +885,10 @@ fn run_diagnostic_checks(
     }
 
     // Order: critical -> warn -> good
-    findings.sort_by_key(|f| match f.severity.as_str() {
-        "critical" => 0u8,
-        "warn" => 1u8,
-        _ => 2u8,
+    findings.sort_by_key(|f| match f.severity {
+        DoctorSeverity::Critical => 0u8,
+        DoctorSeverity::Warn => 1u8,
+        DoctorSeverity::Good => 2u8,
     });
     findings
 }
@@ -1601,12 +1605,12 @@ fn build_upgrade_roi(
     let eff_div = div_rate.max(1.0);
 
     // 1. Cheapest critical/warn defensive fix from Build Doctor findings
-    if let Some(top_fix) = findings
-        .iter()
-        .find(|f| (f.severity == "critical" || f.severity == "warn") && f.cheapest_fix.is_some())
-    {
+    if let Some(top_fix) = findings.iter().find(|f| {
+        matches!(f.severity, DoctorSeverity::Critical | DoctorSeverity::Warn)
+            && f.cheapest_fix.is_some()
+    }) {
         let cost = top_fix.fix_cost_ex.unwrap_or(2.0).max(0.5);
-        let base_power = if top_fix.severity == "critical" {
+        let base_power = if top_fix.severity == DoctorSeverity::Critical {
             42.0
         } else {
             22.0
@@ -1614,9 +1618,9 @@ fn build_upgrade_roi(
         let roi = round2(base_power / (cost / eff_div + 0.08));
         items.push(UpgradeRoiItem {
             rank: 0,
-            category: "rune".to_string(),
+            category: RoiCategory::Rune,
             title: format!("Fix: {}", top_fix.title),
-            impact_label: if top_fix.severity == "critical" {
+            impact_label: if top_fix.severity == DoctorSeverity::Critical {
                 "Critical survivability fix".to_string()
             } else {
                 "High-value survivability fix".to_string()
@@ -1657,7 +1661,7 @@ fn build_upgrade_roi(
         let roi = round2(base_power / (cost / eff_div + 0.12));
         items.push(UpgradeRoiItem {
             rank: 0,
-            category: "anoint".to_string(),
+            category: RoiCategory::Anoint,
             title: format!("Anoint: {}", top_anoint.notable),
             impact_label: top_anoint.note.clone(),
             est_cost_ex: round1(cost),
@@ -1713,7 +1717,7 @@ fn build_upgrade_roi(
             let missing_lvls = (target_gem_lvl - gem_lvl).max(0);
             items.push(UpgradeRoiItem {
                 rank: 0,
-                category: "gem".to_string(),
+                category: RoiCategory::Gem,
                 title: format!("{gem_name} (Lv {gem_lvl}→{target_gem_lvl}, {gem_qual}%Q)"),
                 impact_label: "Guaranteed skill scaling".to_string(),
                 est_cost_ex: round1(est_cost),
@@ -1777,7 +1781,7 @@ fn build_upgrade_roi(
         };
         items.push(UpgradeRoiItem {
             rank: 0,
-            category: "slot".to_string(),
+            category: RoiCategory::Slot,
             title: format!("Upgrade {slot}"),
             impact_label,
             est_cost_ex: round1(cost),
@@ -1791,13 +1795,13 @@ fn build_upgrade_roi(
     }
 
     // Fallback: if slot_leverage wasn't populated yet, include top 2 trade link slots
-    if !items.iter().any(|i| i.category == "slot") {
+    if !items.iter().any(|i| i.category == RoiCategory::Slot) {
         for link in trade_links.iter().take(2) {
             let cost = link.budget_ex.max(10.0);
             let roi = round2(15.0 / (cost / eff_div + 0.25));
             items.push(UpgradeRoiItem {
                 rank: 0,
-                category: "slot".to_string(),
+                category: RoiCategory::Slot,
                 title: format!("Upgrade {}", link.slot),
                 impact_label: "Weighted-sum Trade2 search ready".to_string(),
                 est_cost_ex: round1(cost),
@@ -1978,14 +1982,14 @@ mod tests {
 
         // Must flag CI Stun/Freeze Trap critically and mark Chaos Immune as good
         assert!(
-            rep.findings.iter().any(|f| f.category == "stun_freeze" && f.severity == "critical"),
+            rep.findings.iter().any(|f| f.category == DoctorCategory::StunFreeze && f.severity == DoctorSeverity::Critical),
             "CI build with 1 StunThreshold must trigger critical stun_freeze finding: {:?}",
             rep.findings
         );
         assert!(
             rep.findings
                 .iter()
-                .any(|f| f.category == "resists" && f.severity == "good" && f.title.contains("Chaos Immune")),
+                .any(|f| f.category == DoctorCategory::Resists && f.severity == DoctorSeverity::Good && f.title.contains("Chaos Immune")),
             "CI build must not warn on Chaos Res"
         );
         // Must exclude already-allocated notable and rank Icebreaker #1 with exact 11.0 Ex recipe cost
@@ -2083,13 +2087,13 @@ mod tests {
             league: "Conquerors of Wraeclast",
         });
 
-        assert!(rep.findings.iter().any(|f| f.category == "resists" && f.severity == "critical" && f.title.contains("Cold 57%")));
-        assert!(rep.findings.iter().any(|f| f.category == "resists" && f.severity == "critical" && f.title.contains("Negative Chaos")));
-        assert!(rep.findings.iter().any(|f| f.category == "campaign" && f.title.contains("Missed Spirit?")));
-        assert!(rep.findings.iter().any(|f| f.category == "campaign" && f.title.contains("Missed Passives?")));
-        assert!(rep.findings.iter().any(|f| f.category == "spirit" && f.title.contains("Unused Spirit")));
-        assert!(rep.findings.iter().any(|f| f.category == "defense" && f.title.contains("Physical Max Hit")));
-        assert!(rep.findings.iter().any(|f| f.category == "sockets" && f.title.contains("Hit Chance")));
+        assert!(rep.findings.iter().any(|f| f.category == DoctorCategory::Resists && f.severity == DoctorSeverity::Critical && f.title.contains("Cold 57%")));
+        assert!(rep.findings.iter().any(|f| f.category == DoctorCategory::Resists && f.severity == DoctorSeverity::Critical && f.title.contains("Negative Chaos")));
+        assert!(rep.findings.iter().any(|f| f.category == DoctorCategory::Campaign && f.title.contains("Missed Spirit?")));
+        assert!(rep.findings.iter().any(|f| f.category == DoctorCategory::Campaign && f.title.contains("Missed Passives?")));
+        assert!(rep.findings.iter().any(|f| f.category == DoctorCategory::Spirit && f.title.contains("Unused Spirit")));
+        assert!(rep.findings.iter().any(|f| f.category == DoctorCategory::Defense && f.title.contains("Physical Max Hit")));
+        assert!(rep.findings.iter().any(|f| f.category == DoctorCategory::Sockets && f.title.contains("Hit Chance")));
 
         // Live-priced anoint ranking: Budget Crit (3.4 Ex) must outrank Hyper Expensive Crit (6600 Ex)
         assert_eq!(rep.anoint_options[0].notable, "Budget Crit");
@@ -2101,13 +2105,13 @@ mod tests {
             assert!(w[0].roi_score >= w[1].roi_score);
         }
         assert_eq!(rep.upgrade_roi[0].rank, 1);
-        assert!(rep.upgrade_roi.iter().any(|u| u.category == "rune"));
-        assert!(rep.upgrade_roi.iter().any(|u| u.category == "anoint"));
-        assert!(rep.upgrade_roi.iter().any(|u| u.category == "gem"));
+        assert!(rep.upgrade_roi.iter().any(|u| u.category == RoiCategory::Rune));
+        assert!(rep.upgrade_roi.iter().any(|u| u.category == RoiCategory::Anoint));
+        assert!(rep.upgrade_roi.iter().any(|u| u.category == RoiCategory::Gem));
         let ring_roi = rep
             .upgrade_roi
             .iter()
-            .find(|u| u.category == "slot" && u.title.contains("Ring 1"))
+            .find(|u| u.category == RoiCategory::Slot && u.title.contains("Ring 1"))
             .expect("weakest slot Ring 1 must be in Upgrade ROI");
         assert!(ring_roi.trade_url.as_deref().is_some_and(|u| u.contains("trade2/search/poe2/")));
         // Weapon 2 omitted for 2H Mace with empty offhand
@@ -2166,13 +2170,13 @@ mod tests {
             league: "Standard",
         });
 
-        assert!(rep.findings.iter().any(|f| f.category == "resists" && f.severity == "warn" && f.title.contains("Overcap")));
-        assert!(rep.findings.iter().any(|f| f.category == "sockets" && f.severity == "warn" && f.title.contains("Mana Sustain")));
-        assert!(rep.findings.iter().any(|f| f.severity == "good" && f.title.contains("Chaos Resistance")));
-        assert!(rep.findings.iter().any(|f| f.severity == "good" && f.title.contains("Spirit Efficiently")));
-        assert!(rep.findings.iter().any(|f| f.severity == "good" && f.title.contains("Accuracy Solid")));
+        assert!(rep.findings.iter().any(|f| f.category == DoctorCategory::Resists && f.severity == DoctorSeverity::Warn && f.title.contains("Overcap")));
+        assert!(rep.findings.iter().any(|f| f.category == DoctorCategory::Sockets && f.severity == DoctorSeverity::Warn && f.title.contains("Mana Sustain")));
+        assert!(rep.findings.iter().any(|f| f.severity == DoctorSeverity::Good && f.title.contains("Chaos Resistance")));
+        assert!(rep.findings.iter().any(|f| f.severity == DoctorSeverity::Good && f.title.contains("Spirit Efficiently")));
+        assert!(rep.findings.iter().any(|f| f.severity == DoctorSeverity::Good && f.title.contains("Accuracy Solid")));
         assert!(
-            rep.findings.iter().any(|f| f.severity == "good" && f.title.contains("Balanced Endgame Max Hits")),
+            rep.findings.iter().any(|f| f.severity == DoctorSeverity::Good && f.title.contains("Balanced Endgame Max Hits")),
             "Healthy 6000 Phys / 12000 Ele build must emit Balanced Endgame Max Hits, got: {:?}",
             rep.findings
         );
@@ -2250,11 +2254,11 @@ mod tests {
         });
 
         // Icebreaker equipped exempts CI Stun & Freeze trap and excludes Icebreaker from suggestions
-        assert!(!rep_anointed.findings.iter().any(|f| f.category == "stun_freeze" && f.severity == "critical"));
+        assert!(!rep_anointed.findings.iter().any(|f| f.category == DoctorCategory::StunFreeze && f.severity == DoctorSeverity::Critical));
         assert!(!rep_anointed.anoint_options.iter().any(|a| a.notable == "Icebreaker"));
         // ROI for swapping an already-equipped anoint must be significantly lower than un-anointed
-        let roi_un = rep_unanointed.upgrade_roi.iter().find(|u| u.category == "anoint").unwrap().roi_score;
-        let roi_an = rep_anointed.upgrade_roi.iter().find(|u| u.category == "anoint").unwrap().roi_score;
+        let roi_un = rep_unanointed.upgrade_roi.iter().find(|u| u.category == RoiCategory::Anoint).unwrap().roi_score;
+        let roi_an = rep_anointed.upgrade_roi.iter().find(|u| u.category == RoiCategory::Anoint).unwrap().roi_score;
         assert!(roi_an < roi_un * 0.6, "already-anointed ROI ({roi_an}) must be scaled down vs un-anointed ({roi_un})");
     }
 
@@ -2315,8 +2319,8 @@ mod tests {
         // Lv 50 with 60 Spirit must NOT trigger Campaign Spirit warning (tier is 60 for Lv 45..64)
         assert!(!rep50.findings.iter().any(|f| f.title.contains("Missed Spirit?")));
         // Absent AilmentThreshold must NOT escalate non-CI StunThreshold=900 to critical
-        let stun_f = rep50.findings.iter().find(|f| f.category == "stun_freeze").unwrap();
-        assert_eq!(stun_f.severity, "warn");
+        let stun_f = rep50.findings.iter().find(|f| f.category == DoctorCategory::StunFreeze).unwrap();
+        assert_eq!(stun_f.severity, DoctorSeverity::Warn);
         // Pure spell build skips HitChance check; Blood Magic skips Mana Sustain check
         assert!(!rep50.findings.iter().any(|f| f.title.contains("Hit Chance")));
         assert!(!rep50.findings.iter().any(|f| f.title.contains("Mana Sustain")));
@@ -2460,7 +2464,7 @@ mod tests {
 
         // StunAvoidChance=100 & FreezeAvoidChance=100 must exempt CI Stun/Freeze trap!
         assert!(
-            !rep.findings.iter().any(|f| f.category == "stun_freeze" && f.severity == "critical"),
+            !rep.findings.iter().any(|f| f.category == DoctorCategory::StunFreeze && f.severity == DoctorSeverity::Critical),
             "100% StunAvoidChance + FreezeAvoidChance must exempt CI Stun/Freeze trap: {:?}",
             rep.findings
         );
@@ -2483,12 +2487,12 @@ mod tests {
         let ring3_roi = rep
             .upgrade_roi
             .iter()
-            .find(|u| u.category == "slot" && u.title == "Upgrade Ring 3")
+            .find(|u| u.category == RoiCategory::Slot && u.title == "Upgrade Ring 3")
             .expect("Ring 3 must appear in Upgrade ROI");
         let wep_roi = rep
             .upgrade_roi
             .iter()
-            .find(|u| u.category == "slot" && u.title == "Upgrade Weapon 1 Swap")
+            .find(|u| u.category == RoiCategory::Slot && u.title == "Upgrade Weapon 1 Swap")
             .expect("Weapon 1 Swap must appear in Upgrade ROI");
         assert!(
             ring3_roi.roi_score > wep_roi.roi_score,
@@ -2592,8 +2596,8 @@ mod tests {
             league: "Standard",
         });
         // Abasement covered Stun, leaving only Freeze/Ailment trap as warn
-        let sf = rep.findings.iter().find(|f| f.category == "stun_freeze").expect("ailment trap remains");
-        assert_eq!(sf.severity, "warn");
+        let sf = rep.findings.iter().find(|f| f.category == DoctorCategory::StunFreeze).expect("ailment trap remains");
+        assert_eq!(sf.severity, DoctorSeverity::Warn);
         assert!(sf.title.contains("Freeze"));
         // Crossbow omits Weapon 2
         assert!(!rep.weighted_trade_links.iter().any(|l| l.slot == "Weapon 2"));
@@ -2601,7 +2605,7 @@ mod tests {
         assert!(!rep.findings.iter().any(|f| f.title.contains("Hit Chance")));
         assert!(!rep.findings.iter().any(|f| f.title.contains("Mana Sustain")));
         // Lv 80 target_gem_lvl = 18; 0% -> 20% Q costs 4 GCPs (4 * 3 = 12 Ex), NOT 20 GCPs (60 Ex)!
-        let gem_roi = rep.upgrade_roi.iter().find(|u| u.category == "gem").expect("gem quality roi");
+        let gem_roi = rep.upgrade_roi.iter().find(|u| u.category == RoiCategory::Gem).expect("gem quality roi");
         assert!(
             gem_roi.title.contains("Lv 18→18") && gem_roi.title.contains("0%Q"),
             "got {}",

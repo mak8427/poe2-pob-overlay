@@ -2,7 +2,9 @@ use crate::config::{AppConfig, ScoringWeights};
 use crate::pob::{PobEngine, is_poe_item};
 use crate::price::PriceService;
 use crate::runtime::{DaemonRuntime, PermitCounter, PermitGuard};
-use crate::types::{ComparisonResult, SlotEvaluation};
+use crate::types::{
+    ComparisonResult, ItemRarity, SlotDecision, SlotEvaluation, SlotVerdict, WaystoneSeverity,
+};
 use crate::{
     PriceDispatcher, UiEvent, attach_sell_policy, default_price_options, lock_engine,
     reload_config_and_notify_ui, resolve_active_league, resolve_league_with_hint,
@@ -292,11 +294,48 @@ struct BaseScoreParts {
     combo_dps_pct: f64,
 }
 
+/// Tier rank assigned to Trade Ranker items (`RankedTradeItem.tier`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum TradeTier {
+    #[serde(rename = "GOD")]
+    God,
+    #[serde(rename = "S")]
+    S,
+    #[serde(rename = "A")]
+    A,
+    #[serde(rename = "B")]
+    B,
+    #[serde(rename = "C")]
+    C,
+    #[default]
+    #[serde(rename = "SKIP", other)]
+    Skip,
+}
+
+impl TradeTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::God => "GOD",
+            Self::S => "S",
+            Self::A => "A",
+            Self::B => "B",
+            Self::C => "C",
+            Self::Skip => "SKIP",
+        }
+    }
+}
+
+impl std::fmt::Display for TradeTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct TradeSlotOption {
     slot: String,
-    decision: String,
-    verdict: String,
+    decision: SlotDecision,
+    verdict: SlotVerdict,
     life_diff: f64,
     res_summary: String,
     guide_pct: Option<f64>,
@@ -312,12 +351,12 @@ struct TradeSlotOption {
 struct RankedTradeItem {
     id: String,
     rank: usize,
-    tier: String,
+    tier: TradeTier,
     score: f64,
     value_score: f64,
     name: String,
     base: String,
-    rarity: String,
+    rarity: ItemRarity,
     slot: String,
     price_text: String,
     price_exalt: Option<f64>,
@@ -326,8 +365,8 @@ struct RankedTradeItem {
     age_hours: Option<f64>,
     freshness: String,
     online_status: String,
-    decision: String,
-    verdict: String,
+    decision: SlotDecision,
+    verdict: SlotVerdict,
     focus_label: String,
     dps_old: f64,
     dps_new: f64,
@@ -1633,12 +1672,12 @@ fn handle_rank_batch(
             ranked.push(RankedTradeItem {
                 id: item.id,
                 rank: 0,
-                tier: "SKIP".to_string(),
+                tier: TradeTier::Skip,
                 score: -1000.0,
                 value_score: -1000.0,
                 name: item.name,
                 base: item.base,
-                rarity: String::new(),
+                rarity: ItemRarity::Unknown,
                 slot: String::new(),
                 price_exalt,
                 price_text: item.price_text,
@@ -1647,8 +1686,8 @@ fn handle_rank_batch(
                 age_hours,
                 freshness: freshness.clone(),
                 online_status: item.online_status,
-                decision: "unusable".to_string(),
-                verdict: "PARSE ERROR".to_string(),
+                decision: SlotDecision::Unusable,
+                verdict: SlotVerdict::ParseError,
                 focus_label: focus_label.clone(),
                 dps_old: 0.0,
                 dps_new: 0.0,
@@ -1721,8 +1760,8 @@ fn handle_rank_batch(
 
     // Display order uses pure power score + gentle freshness tiebreaker
     ranked.sort_by(|a, b| {
-        let a_ok = a.ok && a.decision != "unusable";
-        let b_ok = b.ok && b.decision != "unusable";
+        let a_ok = a.ok && a.decision != SlotDecision::Unusable;
+        let b_ok = b.ok && b.decision != SlotDecision::Unusable;
         b_ok.cmp(&a_ok).then_with(|| {
             let key_a = sort_key(a, &sort_by);
             let key_b = sort_key(b, &sort_by);
@@ -1829,7 +1868,7 @@ fn is_hard_equip_blocker(b: &str) -> bool {
 }
 
 fn slot_usable_for_focus(ev: &SlotEvaluation, focus_skill: Option<&str>) -> bool {
-    if ev.decision != "unusable" {
+    if ev.decision != SlotDecision::Unusable {
         return true;
     }
     if let Some(focus) = focus_skill
@@ -1917,7 +1956,7 @@ struct ItemParsedSignals {
 
 struct ScoredSlotCandidate {
     option: TradeSlotOption,
-    effective_decision: String,
+    effective_decision: SlotDecision,
     focus_label: String,
     dps_old: f64,
     dps_new: f64,
@@ -2100,11 +2139,11 @@ fn score_slot_candidate(
     }
 
     let effective_decision = if hard_unusable {
-        "unusable".to_string()
-    } else if ev.decision == "unusable" {
-        "analyze".to_string()
+        SlotDecision::Unusable
+    } else if ev.decision == SlotDecision::Unusable {
+        SlotDecision::Analyze
     } else {
-        ev.decision.clone()
+        ev.decision
     };
 
     let mut skills: Vec<TradeSkillSnap> = Vec::with_capacity(ev.skills.len());
@@ -2136,7 +2175,7 @@ fn score_slot_candidate(
             ehp: w_ehp,
             max_hit: w_max_hit,
         },
-        unusable: ev.decision == "unusable",
+        unusable: ev.decision == SlotDecision::Unusable,
         hard_equip_blocked,
         freshness: signals.freshness.to_string(),
         age_hours: signals.age_hours,
@@ -2166,8 +2205,8 @@ fn score_slot_candidate(
 
     let option = TradeSlotOption {
         slot: ev.slot.clone(),
-        decision: ev.decision.clone(),
-        verdict: ev.verdict.clone(),
+        decision: ev.decision,
+        verdict: ev.verdict,
         life_diff,
         res_summary,
         guide_pct: ev.guide_match.as_ref().map(|g| g.match_pct as f64),
@@ -2235,14 +2274,14 @@ fn score_waystone_trade_item(
     let mut blockers: Vec<String> = Vec::new();
     let mut warn_count = 0usize;
     for m in &ws.mods {
-        if m.severity == "brick" {
+        if m.severity == WaystoneSeverity::Brick {
             let entry = if !m.reason.is_empty() {
                 format!("{} ({})", m.text, m.reason)
             } else {
                 m.text.clone()
             };
             blockers.push(entry);
-        } else if m.severity == "warn" {
+        } else if m.severity == WaystoneSeverity::Warn {
             warn_count += 1;
             if blockers.len() < 4 {
                 blockers.push(m.text.clone());
@@ -2267,7 +2306,7 @@ fn score_waystone_trade_item(
         highlights.push(ws.summary.clone());
     }
 
-    let unusable = ws.decision == "unusable";
+    let unusable = ws.decision == SlotDecision::Unusable;
     let blocker_penalty = if unusable {
         (blockers.len().max(1) as f64) * 10.0
     } else {
@@ -2277,7 +2316,7 @@ fn score_waystone_trade_item(
         + (ws.pack_size_pct as f64) * 0.55
         + (ws.waystone_drop_pct as f64) * 0.08
         + (ws.tier.max(0) as f64) * 1.2
-        + if ws.decision == "good" { 15.0 } else { 0.0 }
+        + if ws.decision == SlotDecision::Good { 15.0 } else { 0.0 }
         - blocker_penalty;
     let score = if unusable {
         -1000.0
@@ -2318,12 +2357,12 @@ fn score_waystone_trade_item(
     RankedTradeItem {
         id: item.id,
         rank: 0,
-        tier: String::new(),
+        tier: TradeTier::Skip,
         score,
         value_score,
         name: display_name,
         base: display_base,
-        rarity: cmp.item_meta.rarity.clone(),
+        rarity: cmp.item_meta.rarity,
         slot,
         price_text: item.price_text,
         price_exalt,
@@ -2332,8 +2371,8 @@ fn score_waystone_trade_item(
         age_hours,
         freshness: freshness.clone(),
         online_status: item.online_status,
-        decision: ws.decision.clone(),
-        verdict: ws.verdict.clone(),
+        decision: ws.decision,
+        verdict: ws.verdict.into(),
         focus_label: "Waystone".to_string(),
         dps_old: 0.0,
         dps_new: 0.0,
@@ -2457,12 +2496,12 @@ fn score_trade_item(
     RankedTradeItem {
         id: item.id,
         rank: 0,
-        tier: String::new(),
+        tier: TradeTier::Skip,
         score: best.score,
         value_score: best.value_score,
         name: display_name,
         base: display_base,
-        rarity: cmp.item_meta.rarity.clone(),
+        rarity: cmp.item_meta.rarity,
         slot: best.option.slot,
         price_text: item.price_text,
         price_exalt,
@@ -2557,9 +2596,9 @@ fn assign_tiers(items: &mut [RankedTradeItem], sort_by: &str) {
     let mut viable: Vec<(usize, f64)> = Vec::new();
     for (i, it) in items.iter_mut().enumerate() {
         it.rank = i + 1;
-        it.tier = "SKIP".to_string();
+        it.tier = TradeTier::Skip;
         let k = tier_key(it, sort_by);
-        if it.ok && it.decision != "unusable" && k > min_viable_key {
+        if it.ok && it.decision != SlotDecision::Unusable && k > min_viable_key {
             viable.push((i, k));
         }
     }
@@ -2611,15 +2650,15 @@ fn assign_tiers(items: &mut [RankedTradeItem], sort_by: &str) {
         let power_idx = pos + 1;
         let it = &mut items[idx];
         if qualifies_god_tier(it, power_idx, k, top_key, runner_up_key, sort_by) {
-            it.tier = "GOD".to_string();
+            it.tier = TradeTier::God;
         } else if power_idx <= s_cap && k >= s_floor {
-            it.tier = "S".to_string();
+            it.tier = TradeTier::S;
         } else if power_idx <= a_cap && k >= 0.0 {
-            it.tier = "A".to_string();
+            it.tier = TradeTier::A;
         } else if power_idx <= b_cap {
-            it.tier = "B".to_string();
+            it.tier = TradeTier::B;
         } else {
-            it.tier = "C".to_string();
+            it.tier = TradeTier::C;
         }
     }
 }
@@ -3737,12 +3776,12 @@ mod tests {
         let make_item = |id: &str, score: f64, freshness: &str| RankedTradeItem {
             id: id.to_string(),
             rank: 0,
-            tier: String::new(),
+            tier: TradeTier::Skip,
             score,
             value_score: score,
             name: id.to_string(),
             base: "Ring".to_string(),
-            rarity: "Rare".to_string(),
+            rarity: ItemRarity::Rare,
             slot: "Ring 1".to_string(),
             price_text: "1 Exalted Orb".to_string(),
             price_exalt: Some(1.0),
@@ -3751,8 +3790,8 @@ mod tests {
             age_hours: Some(1.0),
             freshness: freshness.to_string(),
             online_status: "Online".to_string(),
-            decision: "good".to_string(),
-            verdict: "UPGRADE".to_string(),
+            decision: SlotDecision::Good,
+            verdict: SlotVerdict::Upgrade,
             focus_label: "Main".to_string(),
             dps_old: 100.0,
             dps_new: 150.0,
@@ -3809,7 +3848,7 @@ mod tests {
         assign_tiers(&mut items, "overall");
         assert_eq!(items[0].id, "afk_bis");
         assert_eq!(
-            items[0].tier, "GOD",
+            items[0].tier, TradeTier::God,
             "dominant 80-score BiS outlier earns GOD tier"
         );
 
@@ -3830,7 +3869,7 @@ mod tests {
             "freshness tiebreak puts AFK item after slightly lower INSTANT items in display order"
         );
         assert_eq!(
-            afk_entry.tier, "GOD",
+            afk_entry.tier, TradeTier::God,
             "AFK #1 pure-power item must keep GOD tier even when display rank > 2"
         );
 
@@ -3842,8 +3881,8 @@ mod tests {
         ];
         modest.sort_by(|a, b| sort_key(b, "overall").total_cmp(&sort_key(a, "overall")));
         assign_tiers(&mut modest, "overall");
-        assert_eq!(modest[0].tier, "S");
-        assert!(modest.iter().all(|it| it.tier != "GOD"));
+        assert_eq!(modest[0].tier, TradeTier::S);
+        assert!(modest.iter().all(|it| it.tier != TradeTier::God));
     }
 
     #[test]
@@ -4069,7 +4108,7 @@ mod tests {
 
         // slot_usable_for_focus excludes "ehp"
         let mut un_ev = SlotEvaluation {
-            decision: "unusable".into(),
+            decision: SlotDecision::Unusable,
             ..Default::default()
         };
         un_ev.deltas.old_dps = 100.0;
@@ -4094,12 +4133,12 @@ mod tests {
         let mk_val = |id: &str, score: f64, val: f64, dps_pct: f64| RankedTradeItem {
             id: id.into(),
             rank: 0,
-            tier: String::new(),
+            tier: TradeTier::Skip,
             score,
             value_score: val,
             name: id.into(),
             base: "Ring".into(),
-            rarity: "Rare".into(),
+            rarity: ItemRarity::Rare,
             slot: "Ring 1".into(),
             price_text: "5 Divine Orb".into(),
             price_exalt: Some(500.0),
@@ -4108,8 +4147,8 @@ mod tests {
             age_hours: Some(1.0),
             freshness: "HOT".into(),
             online_status: "Online".into(),
-            decision: "good".into(),
-            verdict: "UPGRADE".into(),
+            decision: SlotDecision::Good,
+            verdict: SlotVerdict::Upgrade,
             focus_label: "Main".into(),
             dps_old: 100.0,
             dps_new: 100.0 + dps_pct,
@@ -4165,13 +4204,13 @@ mod tests {
             mk_val("unpriced", 40.0, -1000.0, 20.0),
         ];
         assign_tiers(&mut high_div, "value");
-        assert_eq!(high_div[0].tier, "S", "5+ Div top_key < 1.0 must earn S tier");
-        assert_eq!(high_div[3].tier, "SKIP", "unpriced item excluded in Value/Ex");
+        assert_eq!(high_div[0].tier, TradeTier::S, "5+ Div top_key < 1.0 must earn S tier");
+        assert_eq!(high_div[3].tier, TradeTier::Skip, "unpriced item excluded in Value/Ex");
 
         // Negative overall score with huge dps_pct must NEVER earn GOD on dps sort
         let mut neg_score_dps = vec![mk_val("glass", -10.0, -10.0, 45.0)];
         assign_tiers(&mut neg_score_dps, "dps");
-        assert_ne!(neg_score_dps[0].tier, "GOD");
+        assert_ne!(neg_score_dps[0].tier, TradeTier::God);
 
         // All negative items must never earn S or A tier
         let mut all_neg = vec![
@@ -4179,7 +4218,7 @@ mod tests {
             mk_val("n2", -3.0, -3.0, -3.0),
         ];
         assign_tiers(&mut all_neg, "overall");
-        assert!(all_neg.iter().all(|it| it.tier != "GOD" && it.tier != "S" && it.tier != "A"));
+        assert!(all_neg.iter().all(|it| !matches!(it.tier, TradeTier::God | TradeTier::S | TradeTier::A)));
     }
 
     #[test]
@@ -4269,12 +4308,14 @@ mod tests {
 
     #[test]
     fn ranked_trade_item_serializes_breakage_when_present_and_omits_when_none() {
-        use crate::types::{AutoFixOption, BreakageIssue, BuildBreakageReport};
+        use crate::types::{
+            AutoFixOption, BreakageIssue, BreakageKind, BreakageSeverity, BuildBreakageReport,
+        };
 
         let mut ev = SlotEvaluation {
             slot: "Ring 1".into(),
-            decision: "analyze".into(),
-            verdict: "MIXED_UP".into(),
+            decision: SlotDecision::Analyze,
+            verdict: SlotVerdict::MixedUp,
             ..Default::default()
         };
         ev.deltas.old_dps = 10_000.0;
@@ -4284,8 +4325,8 @@ mod tests {
             has_hard_break: true,
             summary: "-24 Int, -18% Cold Res · Fix: 2× Glacial Rune (~2 Ex)".into(),
             issues: vec![BreakageIssue {
-                kind: "attr".into(),
-                severity: "hard".into(),
+                kind: BreakageKind::Attr,
+                severity: BreakageSeverity::Hard,
                 label: "-24 Int".into(),
                 detail: "Drops Int to 76/100".into(),
             }],
@@ -4337,8 +4378,8 @@ mod tests {
             ok: true,
             slots: vec![SlotEvaluation {
                 slot: "Ring 1".into(),
-                decision: "good".into(),
-                verdict: "UPGRADE".into(),
+                decision: SlotDecision::Good,
+                verdict: SlotVerdict::Upgrade,
                 ..Default::default()
             }],
             ..Default::default()
@@ -4461,7 +4502,7 @@ mod tests {
             item_meta: crate::types::ItemMeta {
                 item_name: "Waystone (Tier 15)".into(),
                 base_name: "Waystone (Tier 15)".into(),
-                rarity: "RARE".into(),
+                rarity: ItemRarity::Rare,
                 ..Default::default()
             },
             waystone: Some(crate::types::WaystoneReport {
@@ -4471,8 +4512,8 @@ mod tests {
                 item_rarity_pct: 80,
                 pack_size_pct: 32,
                 waystone_drop_pct: 240,
-                decision: "good".into(),
-                verdict: "SAFE TO RUN".into(),
+                decision: SlotDecision::Good,
+                verdict: crate::types::WaystoneVerdict::SafeToRun,
                 summary: "Safe T15 juice".into(),
                 mods: Vec::new(),
             }),
@@ -4504,8 +4545,8 @@ mod tests {
             &rctx,
         );
         assert!(ws_ranked.ok);
-        assert_eq!(ws_ranked.decision, "good");
-        assert_eq!(ws_ranked.verdict, "SAFE TO RUN");
+        assert_eq!(ws_ranked.decision, SlotDecision::Good);
+        assert_eq!(ws_ranked.verdict, SlotVerdict::SafeToRun);
         assert_eq!(ws_ranked.slot, "Waystone T15");
         assert!(ws_ranked.score > 0.0);
     }

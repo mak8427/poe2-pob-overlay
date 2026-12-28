@@ -8,15 +8,24 @@ use crate::pob::archetypes::{
     WeaponSetAudit, human_affix_label,
 };
 use crate::types::{
-    ComparisonResult, GuideItemMatch, GuidePassiveNode, GuideSkillGroupCheck, SkillDelta,
-    SlotEvaluation,
+    BreakageSeverity, ComparisonResult, DoctorCategory, DoctorSeverity, GuideItemMatch,
+    GuidePassiveNode, GuideSkillGroupCheck, RoiCategory, SkillDelta, SlotEvaluation,
+    UpgradeTierCode, WaystoneSeverity,
 };
 use crate::ui::format::{fmt_inf, fmt_num, fmt_pct, res_cap};
 
 pub(crate) fn explain_verdict(res: &ComparisonResult, eval: Option<&SlotEvaluation>) -> RichTooltip {
     if let Some(ws) = &res.waystone {
-        let bricks = ws.mods.iter().filter(|m| m.severity == "brick").count();
-        let warns = ws.mods.iter().filter(|m| m.severity == "warn").count();
+        let bricks = ws
+            .mods
+            .iter()
+            .filter(|m| m.severity == WaystoneSeverity::Brick)
+            .count();
+        let warns = ws
+            .mods
+            .iter()
+            .filter(|m| m.severity == WaystoneSeverity::Warn)
+            .count();
         let summary = if bricks > 0 {
             format!(
                 "Skip or reroll this T{} [[waystone|Waystone]]: **{} brick mod(s)** counter your build.",
@@ -91,17 +100,17 @@ pub(crate) fn explain_verdict(res: &ComparisonResult, eval: Option<&SlotEvaluati
             if tr.label.starts_with('🔒') {
                 "★ Future upgrade: beats your equipped gear once you meet its level or stat requirement.\n✓ Stash it now instead of vendoring."
             } else {
-                match tr.tier_code.as_str() {
-                    "U4" | "U3" | "U2" => {
+                match tr.tier_code {
+                    UpgradeTierCode::U4 | UpgradeTierCode::U3 | UpgradeTierCode::U2 => {
                         "✓ Clear upgrade for your build: equip it.\n⚒ Check [[item_potential|Q20 & Rune Potential]] to see its full ceiling."
                     }
-                    "U1" | "SIDE" => {
+                    UpgradeTierCode::U1 | UpgradeTierCode::Side => {
                         "⚠ Close tradeoff between offense and defense.\n• Check Key Changes and the Map, Boss, and Tank chips before swapping."
                     }
-                    "D1" | "D2" | "D3" => {
+                    UpgradeTierCode::D1 | UpgradeTierCode::D2 | UpgradeTierCode::D3 => {
                         "✕ Worse than your equipped gear.\n◈ Check the Price pill or [[sell_callout|SELL!]] banner before vendoring in case other builds buy it."
                     }
-                    _ => {
+                    UpgradeTierCode::Blocked | UpgradeTierCode::Unspecified => {
                         "✕ Cannot be equipped right now.\n⚠ Breaks a hard Level, [[attributes|Attribute]], Weapon Type, or [[spirit]] requirement."
                     }
                 }
@@ -1229,7 +1238,7 @@ pub(crate) fn explain_build_breakage(rep: &crate::types::BuildBreakageReport) ->
     let hard_cnt = rep
         .issues
         .iter()
-        .filter(|i| i.severity.eq_ignore_ascii_case("hard"))
+        .filter(|i| i.severity == BreakageSeverity::Hard)
         .count();
     let soft_cnt = rep.issues.len().saturating_sub(hard_cnt);
 
@@ -1291,7 +1300,7 @@ pub(crate) fn explain_build_breakage(rep: &crate::types::BuildBreakageReport) ->
             .issues
             .iter()
             .map(|iss| {
-                let (sym, sev) = if iss.severity.eq_ignore_ascii_case("hard") {
+                let (sym, sev) = if iss.severity == BreakageSeverity::Hard {
                     ("✕", "HARD")
                 } else {
                     ("⚠", "SOFT")
@@ -1348,17 +1357,14 @@ pub(crate) fn explain_build_breakage(rep: &crate::types::BuildBreakageReport) ->
 }
 
 pub(crate) fn explain_doctor_finding(f: &crate::types::DoctorFinding) -> RichTooltip {
-    let sev_low = f.severity.trim().to_ascii_lowercase();
-    let cat_low = f.category.trim().to_ascii_lowercase();
-
     let (tip_cat, wiki, kws): (&'static str, Option<&'static str>, &'static [&'static str]) =
-        match cat_low.as_str() {
-            "defense" => (
+        match f.category {
+            DoctorCategory::Defense => (
                 "defense",
                 Some("https://www.poe2wiki.net/wiki/Armour"),
                 &["max_hit", "ehp", "weakest_vector", "life", "energy_shield"],
             ),
-            "resists" => (
+            DoctorCategory::Resists => (
                 "defense",
                 Some("https://www.poe2wiki.net/wiki/Resistance"),
                 &[
@@ -1368,7 +1374,7 @@ pub(crate) fn explain_doctor_finding(f: &crate::types::DoctorFinding) -> RichToo
                     "resistances",
                 ],
             ),
-            "stun_freeze" => (
+            DoctorCategory::StunFreeze => (
                 "defense",
                 Some("https://www.poe2wiki.net/wiki/Stun"),
                 &[
@@ -1378,31 +1384,27 @@ pub(crate) fn explain_doctor_finding(f: &crate::types::DoctorFinding) -> RichToo
                     "chaos_inoculation",
                 ],
             ),
-            "spirit" => (
+            DoctorCategory::Spirit => (
                 "mechanic",
                 Some("https://www.poe2wiki.net/wiki/Spirit"),
                 &["spirit", "build_breakage"],
             ),
-            "sockets" => (
+            DoctorCategory::Sockets => (
                 "mechanic",
                 Some("https://www.poe2wiki.net/wiki/Rune"),
                 &["sockets_runes", "quality", "resistance_cap"],
             ),
-            _ => (
+            DoctorCategory::Campaign => (
                 "build",
                 None,
                 &["max_hit", "resistance_cap", "spirit", "ci_stun_freeze"],
             ),
         };
 
-    let badge = if sev_low == "critical" {
-        "✕ Critical"
-    } else if sev_low == "warn" {
-        "⚠ Watch"
-    } else if sev_low == "good" {
-        "✓ Healthy"
-    } else {
-        "Build Audit"
+    let badge = match f.severity {
+        DoctorSeverity::Critical => "✕ Critical",
+        DoctorSeverity::Warn => "⚠ Watch",
+        DoctorSeverity::Good => "✓ Healthy",
     };
 
     let title = if f.title.trim().is_empty() {
@@ -1438,37 +1440,40 @@ pub(crate) fn explain_doctor_finding(f: &crate::types::DoctorFinding) -> RichToo
         tip = tip.section("Cheapest Fix", lines.join("\n"));
     }
 
-    let note = if sev_low == "critical" {
-        "✕ Fix this before pushing higher [[waystone|Waystone]] tiers to avoid sudden one-shots or stalled clears."
-    } else if sev_low == "warn" {
-        "⚠ Easy weakness to fix on your next Rune swap, passive respec, or gear upgrade."
-    } else {
-        "✓ This defensive layer is healthy for your current level and map tier."
+    let note = match f.severity {
+        DoctorSeverity::Critical => {
+            "✕ Fix this before pushing higher [[waystone|Waystone]] tiers to avoid sudden one-shots or stalled clears."
+        }
+        DoctorSeverity::Warn => {
+            "⚠ Easy weakness to fix on your next Rune swap, passive respec, or gear upgrade."
+        }
+        DoctorSeverity::Good => {
+            "✓ This defensive layer is healthy for your current level and map tier."
+        }
     };
     tip.note(note)
 }
 
 pub(crate) fn explain_upgrade_roi(u: &crate::types::UpgradeRoiItem) -> RichTooltip {
     let rank = u.rank.max(1);
-    let cat_low = u.category.trim().to_ascii_lowercase();
-    let (cat_lbl, mut kws): (&'static str, Vec<&'static str>) = match cat_low.as_str() {
-        "anoint" => (
+    let (cat_lbl, mut kws): (&'static str, Vec<&'static str>) = match u.category {
+        RoiCategory::Anoint => (
             "Amulet Anoint",
             vec!["amulet_anoint", "notable", "weighted_sum_trade", "max_hit"],
         ),
-        "gem" => (
+        RoiCategory::Gem => (
             "Skill Gem",
             vec!["skill_level", "combo_dps", "mana_cost", "weighted_sum_trade"],
         ),
-        "rune" => (
+        RoiCategory::Rune => (
             "Rune / Socket",
             vec!["sockets_runes", "resistance_cap", "quality", "max_hit"],
         ),
-        "jewel" => (
+        RoiCategory::Jewel => (
             "Jewel Slot",
             vec!["weighted_sum_trade", "ehp", "max_hit", "ci_stun_freeze"],
         ),
-        _ => (
+        RoiCategory::Slot => (
             "Gear Slot",
             vec!["weighted_sum_trade", "build_breakage", "ehp", "max_hit"],
         ),

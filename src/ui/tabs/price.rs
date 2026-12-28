@@ -3,7 +3,8 @@ use super::price_queue::{
 };
 use super::{format_price_meta_demand_line, should_show_meta_demand};
 use crate::types::{
-    ComparableListing, ComparisonResult, PriceEstimate, PriceFilterSpec, PriceQueryOptions,
+    ComparableListing, ComparisonResult, PriceConfidence, PriceEstimate, PriceFilterSpec,
+    PriceQueryOptions, PriceSource,
 };
 use crate::ui::OverlayUi;
 use crate::ui::assets::{
@@ -122,27 +123,27 @@ pub(super) fn visible_filter_indices(filters: &[PriceFilterSpec], expanded: bool
     picked
 }
 
-fn short_confidence(conf: &str) -> &'static str {
-    match conf.trim().to_ascii_uppercase().as_str() {
-        "HIGH" => "HIGH",
-        "MEDIUM" | "MED" => "MED",
-        _ => "LOW",
+fn short_confidence(conf: PriceConfidence) -> &'static str {
+    match conf {
+        PriceConfidence::High => "HIGH",
+        PriceConfidence::Medium => "MED",
+        PriceConfidence::Low | PriceConfidence::None => "LOW",
     }
 }
 
-fn confidence_badge_class(conf: &str) -> &'static str {
-    match conf.trim().to_ascii_uppercase().as_str() {
-        "HIGH" => "conf-high",
-        "MEDIUM" | "MED" => "conf-med",
-        _ => "conf-low",
+fn confidence_badge_class(conf: PriceConfidence) -> &'static str {
+    match conf {
+        PriceConfidence::High => "conf-high",
+        PriceConfidence::Medium => "conf-med",
+        PriceConfidence::Low | PriceConfidence::None => "conf-low",
     }
 }
 
-fn confidence_kpi_tone(conf: &str) -> &'static str {
-    match conf.trim().to_ascii_uppercase().as_str() {
-        "HIGH" => "pos",
-        "MEDIUM" | "MED" => "warn",
-        _ => "neg",
+fn confidence_kpi_tone(conf: PriceConfidence) -> &'static str {
+    match conf {
+        PriceConfidence::High => "pos",
+        PriceConfidence::Medium => "warn",
+        PriceConfidence::Low | PriceConfidence::None => "neg",
     }
 }
 
@@ -474,10 +475,10 @@ pub(crate) fn build_price_kpis(
     }
 
     if !p.ok {
-        let sub = if p.source.is_empty() {
+        let sub = if p.source == PriceSource::Unknown {
             "check trade"
         } else {
-            &p.source
+            p.source.as_str()
         };
         let b = make_kpi("VALUATION", "No match", sub, "warn", true);
         tips.attach(&b, explain_price_kpi("VALUATION", p));
@@ -599,16 +600,16 @@ pub(crate) fn build_price_kpis(
     }
 
     if !spread {
-        let src = if p.source.is_empty() {
+        let src = if p.source == PriceSource::Unknown {
             "market"
         } else {
-            &p.source
+            p.source.as_str()
         };
         let (val, sub, tone) = if p.confidence_pct > 0 {
             (
-                format!("{} {}%", short_confidence(&p.confidence), p.confidence_pct),
+                format!("{} {}%", short_confidence(p.confidence), p.confidence_pct),
                 src,
-                confidence_kpi_tone(&p.confidence),
+                confidence_kpi_tone(p.confidence),
             )
         } else {
             (
@@ -646,16 +647,16 @@ pub(crate) fn build_price_kpis(
             tips.attach(&st_b, explain_price_kpi("STACK", p));
             container.append(&st_b);
         } else if p.confidence_pct > 0 {
-            let src = if p.source.is_empty() {
+            let src = if p.source == PriceSource::Unknown {
                 "trade"
             } else {
-                &p.source
+                p.source.as_str()
             };
             let cf_b = make_kpi(
                 "CONFIDENCE",
-                &format!("{} {}%", short_confidence(&p.confidence), p.confidence_pct),
+                &format!("{} {}%", short_confidence(p.confidence), p.confidence_pct),
                 src,
-                confidence_kpi_tone(&p.confidence),
+                confidence_kpi_tone(p.confidence),
                 false,
             );
             tips.attach(&cf_b, explain_price_kpi("CONFIDENCE", p));
@@ -1202,11 +1203,11 @@ pub(crate) fn build_price_body(
     } else if p.ok || p.confidence_pct > 0 {
         let conf_lbl = Label::new(Some(&format!(
             "{} {}%",
-            short_confidence(&p.confidence),
+            short_confidence(p.confidence),
             p.confidence_pct
         )));
         conf_lbl.add_css_class("price-conf-badge");
-        conf_lbl.add_css_class(confidence_badge_class(&p.confidence));
+        conf_lbl.add_css_class(confidence_badge_class(p.confidence));
         conf_lbl.set_valign(Align::Center);
         meta_row.append(&conf_lbl);
     }
@@ -1225,15 +1226,17 @@ pub(crate) fn build_price_body(
         if p.total_matches > p.comp_count as u64 {
             s.push_str(&format!(" ({} total)", p.total_matches));
         }
-        if !p.source.is_empty() && p.source != "trade2-comps" {
+        if p.source != crate::types::PriceSource::Unknown
+            && p.source != crate::types::PriceSource::Trade2Comps
+        {
             s = format!("{} · {s}", p.source);
         }
         s
-    } else if !p.source.is_empty() {
+    } else if p.source != crate::types::PriceSource::Unknown {
         if !p.league.is_empty() {
             format!("{} · {}", p.source, p.league)
         } else {
-            p.source.clone()
+            p.source.as_str().to_string()
         }
     } else {
         p.league.clone()

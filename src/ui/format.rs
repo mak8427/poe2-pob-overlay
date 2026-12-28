@@ -1,5 +1,8 @@
 use crate::price::SellDecision;
-use crate::types::{ComparisonResult, PriceEstimate, SkillDelta, SlotEvaluation, StatDeltas};
+use crate::types::{
+    ComparisonResult, PriceConfidence, PriceEstimate, PriceSource, SkillDelta, SlotDecision,
+    SlotEvaluation, SlotVerdict, StatDeltas, UpgradeTierCode,
+};
 use crate::ui::tooltip::TooltipManager;
 use crate::ui::tooltip_content::{explain_section_header, explain_table_column};
 use gtk4::pango::EllipsizeMode;
@@ -277,12 +280,44 @@ pub(crate) fn format_price_range(quick_ex: f64, patient_ex: f64, divine_ex_rate:
     }
 }
 
+/// UI-only visual verdict class (extends wire [`SlotDecision`] with antique-gold `Massive`
+/// styling for `U4` and locked future upgrades without polluting wire JSON).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum VisualDecision {
+    Massive,
+    Good,
+    Analyze,
+    Bad,
+    Unusable,
+}
+
+impl VisualDecision {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Massive => "massive",
+            Self::Good => "good",
+            Self::Analyze => "analyze",
+            Self::Bad => "bad",
+            Self::Unusable => "unusable",
+        }
+    }
+
+    pub(crate) const fn from_slot(d: SlotDecision) -> Self {
+        match d {
+            SlotDecision::Good => Self::Good,
+            SlotDecision::Analyze | SlotDecision::Unspecified => Self::Analyze,
+            SlotDecision::Bad => Self::Bad,
+            SlotDecision::Unusable => Self::Unusable,
+        }
+    }
+}
+
 /// True when an equippable item is bad/unusable for the user's build yet valuable (`>= 30 Ex`),
 /// triggering the prominent `💰 SELL!` callout so it isn't accidentally vendored.
 #[cfg(test)]
 pub(crate) fn is_sell_callout(
     price_only: bool,
-    decision: Option<&str>,
+    decision: Option<SlotDecision>,
     p: &PriceEstimate,
 ) -> bool {
     is_sell_callout_threshold(price_only, decision, p, 30.0)
@@ -291,7 +326,7 @@ pub(crate) fn is_sell_callout(
 /// True when this price estimate comes from the `<1 ms` embedded offline pricing model
 /// (either while live Trade2 comps are still loading or as an offline fallback).
 pub(crate) fn is_offline_estimate(p: &PriceEstimate) -> bool {
-    p.ok && p.source == crate::price::SOURCE_OFFLINE_MODEL
+    p.ok && p.source == PriceSource::OfflineModel
 }
 
 /// True when the live GGG Trade2 query was rate-limited (HTTP 429 or local burst guard),
@@ -407,7 +442,6 @@ pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyRepor
     }
 
     let offline = is_offline_estimate(p);
-    let conf_upper = p.confidence.trim().to_ascii_uppercase();
     let trend_abs = p
         .trend_7d_pct
         .filter(|v| v.is_finite())
@@ -416,7 +450,8 @@ pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyRepor
 
     if offline {
         let huge_spread = iqr_ratio.is_some_and(|r| r >= 3.0);
-        let low_conf = conf_upper == "LOW" || (p.confidence_pct > 0 && p.confidence_pct < 45);
+        let low_conf = p.confidence == PriceConfidence::Low
+            || (p.confidence_pct > 0 && p.confidence_pct < 45);
         let (level, badge_label) = if huge_spread || low_conf {
             (PriceCertainty::Weak, "Uncertain · Offline")
         } else {
@@ -450,7 +485,7 @@ pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyRepor
                 badge_label: "Volatile Market",
             };
         }
-        if conf_upper == "LOW" || (p.confidence_pct > 0 && p.confidence_pct < 50) {
+        if p.confidence == PriceConfidence::Low || (p.confidence_pct > 0 && p.confidence_pct < 50) {
             return PriceCertaintyReport {
                 level: PriceCertainty::Weak,
                 liquidity: MarketLiquidity::LeagueIndex,
@@ -463,7 +498,9 @@ pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyRepor
                 badge_label: "Low Index Certainty",
             };
         }
-        if conf_upper == "MEDIUM" || (p.confidence_pct > 0 && p.confidence_pct < 70) {
+        if p.confidence == PriceConfidence::Medium
+            || (p.confidence_pct > 0 && p.confidence_pct < 70)
+        {
             return PriceCertaintyReport {
                 level: PriceCertainty::Moderate,
                 liquidity: MarketLiquidity::LeagueIndex,
@@ -574,7 +611,9 @@ pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyRepor
         (PriceCertainty::Weak, "Very Wide Spread")
     } else if afk_share.is_some_and(|s| s >= 0.50) {
         (PriceCertainty::Weak, "Mostly AFK")
-    } else if conf_upper == "LOW" || (p.confidence_pct > 0 && p.confidence_pct < 45) {
+    } else if p.confidence == PriceConfidence::Low
+        || (p.confidence_pct > 0 && p.confidence_pct < 45)
+    {
         (PriceCertainty::Weak, "Low Certainty")
     } else if liquidity == MarketLiquidity::Thin {
         (PriceCertainty::Moderate, "Thin Market")
@@ -596,7 +635,9 @@ pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyRepor
         (PriceCertainty::Moderate, "Fixer Bait Filtered")
     } else if trend_abs >= 25.0 {
         (PriceCertainty::Moderate, "Volatile Market")
-    } else if conf_upper == "MEDIUM" || (p.confidence_pct > 0 && p.confidence_pct < 70) {
+    } else if p.confidence == PriceConfidence::Medium
+        || (p.confidence_pct > 0 && p.confidence_pct < 70)
+    {
         (PriceCertainty::Moderate, "Moderate Certainty")
     } else {
         (PriceCertainty::High, "Solid Market")
@@ -664,7 +705,7 @@ pub(crate) fn format_price_pill_text(p: &PriceEstimate, is_sell: bool) -> String
 /// flash false `SELL!` alerts while genuinely high-value drops still warn the player.
 pub(crate) fn is_sell_callout_threshold(
     price_only: bool,
-    decision: Option<&str>,
+    decision: Option<SlotDecision>,
     p: &PriceEstimate,
     threshold_ex: f64,
 ) -> bool {
@@ -694,7 +735,7 @@ pub(crate) fn is_sell_callout_threshold(
         p.fair_ex
     };
     !price_only
-        && matches!(decision, Some("bad" | "unusable"))
+        && matches!(decision, Some(SlotDecision::Bad | SlotDecision::Unusable))
         && p.ok
         && !p.loading
         && effective_ex.is_finite()
@@ -743,16 +784,16 @@ pub(crate) fn format_wait_hours(hours: f64) -> String {
     }
 }
 
-pub(crate) fn decision_of(eval: &SlotEvaluation) -> &'static str {
-    match eval.decision.as_str() {
-        "good" => "good",
-        "analyze" => "analyze",
-        "bad" => "bad",
-        "unusable" => "unusable",
-        _ => match eval.verdict.as_str() {
-            "UPGRADE" => "good",
-            "DOWNGRADE" | "MIXED_DOWN" => "bad",
-            _ => "analyze",
+pub(crate) fn decision_of(eval: &SlotEvaluation) -> SlotDecision {
+    match eval.decision {
+        SlotDecision::Good => SlotDecision::Good,
+        SlotDecision::Analyze => SlotDecision::Analyze,
+        SlotDecision::Bad => SlotDecision::Bad,
+        SlotDecision::Unusable => SlotDecision::Unusable,
+        SlotDecision::Unspecified => match eval.verdict {
+            SlotVerdict::Upgrade => SlotDecision::Good,
+            SlotVerdict::Downgrade | SlotVerdict::MixedDown => SlotDecision::Bad,
+            _ => SlotDecision::Analyze,
         },
     }
 }
@@ -768,41 +809,43 @@ pub(crate) fn is_locked_future_upgrade(eval: &SlotEvaluation) -> bool {
 /// Canonical UI decision derived from `tier_report` when present (single source of truth across
 /// verdict band colors, `Equip` highlight, and `SELL!` eligibility), falling back to
 /// `decision_of(eval)` when `tier_report` is absent (e.g. `[VS]` diff mode).
-pub(crate) fn canonical_decision(eval: &SlotEvaluation) -> &'static str {
+pub(crate) fn canonical_decision(eval: &SlotEvaluation) -> VisualDecision {
     if let Some(tr) = &eval.tier_report {
         if tr.label.starts_with('🔒') {
-            return "massive";
+            return VisualDecision::Massive;
         }
-        return match tr.tier_code.as_str() {
-            "U4" | "U3" | "U2" => "good",
-            "U1" | "SIDE" => "analyze",
-            "D1" | "D2" | "D3" => "bad",
-            "BLOCKED" => "unusable",
-            _ => decision_of(eval),
-        };
+        let d = tr.tier_code.to_decision();
+        if d.is_specified() {
+            return VisualDecision::from_slot(d);
+        }
     }
-    decision_of(eval)
+    VisualDecision::from_slot(decision_of(eval))
 }
 
 /// Visual CSS decision class suffix for the verdict band (`U4` and locked future upgrades `🔒`
 /// get antique-gold `massive`; all other tiers follow `canonical_decision`).
-pub(crate) fn visual_decision(eval: &SlotEvaluation) -> &'static str {
+pub(crate) fn visual_decision(eval: &SlotEvaluation) -> VisualDecision {
     if let Some(tr) = &eval.tier_report
-        && (tr.label.starts_with('🔒') || tr.tier_code == "U4")
+        && (tr.label.starts_with('🔒') || tr.tier_code == UpgradeTierCode::U4)
     {
-        return "massive";
+        return VisualDecision::Massive;
     }
     canonical_decision(eval)
 }
 
 /// Decision passed into `SELL!` callout checks: always derived from the item's own `raw_eval`
 /// (never from a `[VS]` diff), and suppressed (`None`) on locked future upgrades (`🔒`).
-pub(crate) fn sell_decision_of(raw_eval: &SlotEvaluation) -> Option<&'static str> {
+pub(crate) fn sell_decision_of(raw_eval: &SlotEvaluation) -> Option<SlotDecision> {
     if is_locked_future_upgrade(raw_eval) {
-        None
-    } else {
-        Some(canonical_decision(raw_eval))
+        return None;
     }
+    if let Some(tr) = &raw_eval.tier_report {
+        let d = tr.tier_code.to_decision();
+        if d.is_specified() {
+            return Some(d);
+        }
+    }
+    Some(decision_of(raw_eval))
 }
 
 /// The few stat changes (beyond the 4 KPIs) that matter for a loot decision,
@@ -1194,30 +1237,28 @@ pub(crate) fn diff_eval_vs_baseline(
     };
 
     let score_diff = eval_b.score - eval_a.score;
-    let a_unusable = decision_of(eval_a) == "unusable" || canonical_decision(eval_a) == "unusable";
-    let b_unusable = decision_of(eval_b) == "unusable" || canonical_decision(eval_b) == "unusable";
+    let a_unusable = decision_of(eval_a) == SlotDecision::Unusable
+        || canonical_decision(eval_a) == VisualDecision::Unusable;
+    let b_unusable = decision_of(eval_b) == SlotDecision::Unusable
+        || canonical_decision(eval_b) == VisualDecision::Unusable;
     let (decision, verdict, badge) = if b_unusable {
-        (
-            "unusable".to_string(),
-            eval_b.verdict.clone(),
-            eval_b.badge.clone(),
-        )
+        (SlotDecision::Unusable, eval_b.verdict, eval_b.badge.clone())
     } else if a_unusable || score_diff > 1.5 {
         (
-            "good".to_string(),
-            "UPGRADE".to_string(),
+            SlotDecision::Good,
+            SlotVerdict::Upgrade,
             "▲ B WINS".to_string(),
         )
     } else if score_diff < -1.5 {
         (
-            "bad".to_string(),
-            "DOWNGRADE".to_string(),
+            SlotDecision::Bad,
+            SlotVerdict::Downgrade,
             "▼ A WINS".to_string(),
         )
     } else {
         (
-            "analyze".to_string(),
-            "SIDEGRADE".to_string(),
+            SlotDecision::Analyze,
+            SlotVerdict::Sidegrade,
             "◆ EVEN / TRADE".to_string(),
         )
     };
@@ -1256,33 +1297,33 @@ pub(crate) fn diff_eval_vs_baseline(
             parts.push(format!("Res {}", fmt_diff(res_sum, "%", None)));
         }
     }
-    let takeaway = match decision.as_str() {
-        "unusable" if a_unusable => {
+    let takeaway = match decision {
+        SlotDecision::Unusable if a_unusable => {
             format!("Neither B nor A ({a_label}) can be equipped")
         }
-        "unusable" => format!("B cannot be equipped: keep {a_label}"),
-        "good" if a_unusable => {
+        SlotDecision::Unusable => format!("B cannot be equipped: keep {a_label}"),
+        SlotDecision::Good if a_unusable => {
             if parts.is_empty() {
                 format!("B beats A ({a_label} is unusable)")
             } else {
                 format!("B beats A ({a_label} is unusable): {}", parts.join(", "))
             }
         }
-        "good" => {
+        SlotDecision::Good => {
             if parts.is_empty() {
                 format!("B beats A ({a_label})")
             } else {
                 format!("B beats A ({a_label}): {}", parts.join(", "))
             }
         }
-        "bad" => {
+        SlotDecision::Bad => {
             if parts.is_empty() {
                 format!("A beats B: keep {a_label}")
             } else {
                 format!("A beats B: keep {a_label} ({})", parts.join(", "))
             }
         }
-        _ => {
+        SlotDecision::Analyze | SlotDecision::Unspecified => {
             if parts.is_empty() {
                 format!("Even with {a_label} (minimal stat change)")
             } else {
@@ -1627,43 +1668,47 @@ mod tests {
     #[test]
     fn canonical_decision_and_sell_eligibility_follow_tier_report() {
         use crate::types::UpgradeTierReport;
-        let mk = |legacy: &str, code: &str, label: &str| SlotEvaluation {
-            decision: legacy.into(),
+        let mk = |legacy: SlotDecision, code: UpgradeTierCode, label: &str| SlotEvaluation {
+            decision: legacy,
             tier_report: Some(UpgradeTierReport {
-                tier_code: code.into(),
+                tier_code: code,
                 label: label.into(),
                 ..Default::default()
             }),
             ..Default::default()
         };
-        let u4 = mk("bad", "U4", "★ MASSIVE UPGRADE");
-        assert_eq!(canonical_decision(&u4), "good");
-        assert_eq!(visual_decision(&u4), "massive");
-        assert_eq!(sell_decision_of(&u4), Some("good"));
+        let u4 = mk(SlotDecision::Bad, UpgradeTierCode::U4, "★ MASSIVE UPGRADE");
+        assert_eq!(canonical_decision(&u4), VisualDecision::Good);
+        assert_eq!(visual_decision(&u4), VisualDecision::Massive);
+        assert_eq!(sell_decision_of(&u4), Some(SlotDecision::Good));
 
-        let u2 = mk("bad", "U2", "▲ UPGRADE");
-        assert_eq!(canonical_decision(&u2), "good");
-        assert_eq!(visual_decision(&u2), "good");
+        let u2 = mk(SlotDecision::Bad, UpgradeTierCode::U2, "▲ UPGRADE");
+        assert_eq!(canonical_decision(&u2), VisualDecision::Good);
+        assert_eq!(visual_decision(&u2), VisualDecision::Good);
 
-        let side = mk("good", "SIDE", "◆ SIDEGRADE");
-        assert_eq!(canonical_decision(&side), "analyze");
-        assert_eq!(visual_decision(&side), "analyze");
+        let side = mk(SlotDecision::Good, UpgradeTierCode::Side, "◆ SIDEGRADE");
+        assert_eq!(canonical_decision(&side), VisualDecision::Analyze);
+        assert_eq!(visual_decision(&side), VisualDecision::Analyze);
 
-        let d1 = mk("good", "D1", "▼ DOWNGRADE");
-        assert_eq!(canonical_decision(&d1), "bad");
-        assert_eq!(visual_decision(&d1), "bad");
-        assert_eq!(sell_decision_of(&d1), Some("bad"));
+        let d1 = mk(SlotDecision::Good, UpgradeTierCode::D1, "▼ DOWNGRADE");
+        assert_eq!(canonical_decision(&d1), VisualDecision::Bad);
+        assert_eq!(visual_decision(&d1), VisualDecision::Bad);
+        assert_eq!(sell_decision_of(&d1), Some(SlotDecision::Bad));
 
-        let locked = mk("unusable", "BLOCKED", "🔒 MAJOR · Req Lv 78");
-        assert_eq!(canonical_decision(&locked), "massive");
-        assert_eq!(visual_decision(&locked), "massive");
+        let locked = mk(
+            SlotDecision::Unusable,
+            UpgradeTierCode::Blocked,
+            "🔒 MAJOR · Req Lv 78",
+        );
+        assert_eq!(canonical_decision(&locked), VisualDecision::Massive);
+        assert_eq!(visual_decision(&locked), VisualDecision::Massive);
         assert!(is_locked_future_upgrade(&locked));
         assert_eq!(sell_decision_of(&locked), None);
 
-        let blocked = mk("bad", "BLOCKED", "✕ UNUSABLE");
-        assert_eq!(canonical_decision(&blocked), "unusable");
-        assert_eq!(visual_decision(&blocked), "unusable");
-        assert_eq!(sell_decision_of(&blocked), Some("unusable"));
+        let blocked = mk(SlotDecision::Bad, UpgradeTierCode::Blocked, "✕ UNUSABLE");
+        assert_eq!(canonical_decision(&blocked), VisualDecision::Unusable);
+        assert_eq!(visual_decision(&blocked), VisualDecision::Unusable);
+        assert_eq!(sell_decision_of(&blocked), Some(SlotDecision::Unusable));
     }
 
     #[test]
@@ -1672,8 +1717,8 @@ mod tests {
         let eval_a = SlotEvaluation {
             slot: "Ring 1".into(),
             score: 50.0,
-            decision: "unusable".into(),
-            verdict: "UNUSABLE".into(),
+            decision: SlotDecision::Unusable,
+            verdict: SlotVerdict::Downgrade,
             badge: "✕ UNUSABLE".into(),
             blockers: vec!["!Needs Lv 85".into()],
             ..Default::default()
@@ -1681,22 +1726,22 @@ mod tests {
         let eval_b = SlotEvaluation {
             slot: "Ring 1".into(),
             score: 5.0,
-            decision: "good".into(),
-            verdict: "UPGRADE".into(),
+            decision: SlotDecision::Good,
+            verdict: SlotVerdict::Upgrade,
             badge: "▲ UPGRADE".into(),
             blockers: vec![
                 "!Needs 100 Str".into(),
                 "Drops Fire Res below cap".into(),
             ],
             tier_report: Some(UpgradeTierReport {
-                tier_code: "U2".into(),
+                tier_code: UpgradeTierCode::U2,
                 label: "▲ UPGRADE".into(),
                 ..Default::default()
             }),
             ..Default::default()
         };
         let diff = diff_eval_vs_baseline(&eval_b, &eval_a, "High-Lv Ring");
-        assert_eq!(diff.decision, "good", "unusable A cannot beat usable B");
+        assert_eq!(diff.decision, SlotDecision::Good, "unusable A cannot beat usable B");
         assert_eq!(diff.badge, "▲ B WINS");
         assert!(diff.advice[0].contains("High-Lv Ring is unusable"));
         assert!(diff.tier_report.is_none());
@@ -1708,8 +1753,8 @@ mod tests {
         let mut eval_a = SlotEvaluation {
             slot: "Weapon 1".into(),
             score: 10.0,
-            decision: "good".into(),
-            verdict: "UPGRADE".into(),
+            decision: SlotDecision::Good,
+            verdict: SlotVerdict::Upgrade,
             badge: "▲ UPGRADE".into(),
             ..Default::default()
         };
@@ -1732,8 +1777,8 @@ mod tests {
         let mut eval_b = SlotEvaluation {
             slot: "Weapon 1".into(),
             score: 18.0,
-            decision: "good".into(),
-            verdict: "UPGRADE".into(),
+            decision: SlotDecision::Good,
+            verdict: SlotVerdict::Upgrade,
             badge: "▲ UPGRADE".into(),
             advice: vec!["Downgrade vs currently equipped weapon".into()],
             potential: Some(crate::types::PotentialSummary {
@@ -1760,7 +1805,7 @@ mod tests {
         });
 
         let diff = diff_eval_vs_baseline(&eval_b, &eval_a, "Iron Cleaver");
-        assert_eq!(diff.decision, "good");
+        assert_eq!(diff.decision, SlotDecision::Good);
         assert_eq!(diff.badge, "▲ B WINS");
         assert!(diff.potential.is_none());
         assert_eq!(diff.advice.len(), 1);
@@ -1791,7 +1836,7 @@ mod tests {
             let mut ev = SlotEvaluation {
                 slot: "Body Armour".into(),
                 score,
-                decision: "good".into(),
+                decision: SlotDecision::Good,
                 ..Default::default()
             };
             ev.deltas.new_ehp = ehp;
@@ -1894,11 +1939,11 @@ mod tests {
             fair_ex: 45.0,
             ..Default::default()
         };
-        assert!(is_sell_callout(false, Some("bad"), &valuable));
-        assert!(is_sell_callout(false, Some("unusable"), &valuable));
-        assert!(!is_sell_callout(false, Some("good"), &valuable));
-        assert!(!is_sell_callout(false, Some("analyze"), &valuable));
-        assert!(!is_sell_callout(true, Some("bad"), &valuable));
+        assert!(is_sell_callout(false, Some(SlotDecision::Bad), &valuable));
+        assert!(is_sell_callout(false, Some(SlotDecision::Unusable), &valuable));
+        assert!(!is_sell_callout(false, Some(SlotDecision::Good), &valuable));
+        assert!(!is_sell_callout(false, Some(SlotDecision::Analyze), &valuable));
+        assert!(!is_sell_callout(true, Some(SlotDecision::Bad), &valuable));
 
         let cheap = PriceEstimate {
             ok: true,
@@ -1906,9 +1951,9 @@ mod tests {
             fair_ex: 15.0,
             ..Default::default()
         };
-        assert!(!is_sell_callout(false, Some("bad"), &cheap));
-        assert!(is_sell_callout_threshold(false, Some("bad"), &cheap, 10.0));
-        assert!(!is_sell_callout_threshold(false, Some("bad"), &cheap, 20.0));
+        assert!(!is_sell_callout(false, Some(SlotDecision::Bad), &cheap));
+        assert!(is_sell_callout_threshold(false, Some(SlotDecision::Bad), &cheap, 10.0));
+        assert!(!is_sell_callout_threshold(false, Some(SlotDecision::Bad), &cheap, 20.0));
 
         let hint = format_sell_threshold_hint(
             &SellDecision {
@@ -1941,7 +1986,7 @@ mod tests {
         let stage0_offline = PriceEstimate {
             ok: true,
             loading: true,
-            source: crate::price::SOURCE_OFFLINE_MODEL.to_string(),
+            source: PriceSource::OfflineModel,
             divine_ex_rate: 100.0,
             quick_sell_ex: 80.0,
             fair_ex: 140.0,
@@ -1953,7 +1998,7 @@ mod tests {
         // Never trigger SELL! while live comps are still loading
         assert!(!is_sell_callout_threshold(
             false,
-            Some("bad"),
+            Some(SlotDecision::Bad),
             &stage0_offline,
             30.0
         ));
@@ -1964,13 +2009,13 @@ mod tests {
         // Conservative Q25 gating: Q25=80 Ex clears 30 Ex -> SELL!, does not clear 100 Ex
         assert!(is_sell_callout_threshold(
             false,
-            Some("bad"),
+            Some(SlotDecision::Bad),
             &offline_final,
             30.0
         ));
         assert!(!is_sell_callout_threshold(
             false,
-            Some("bad"),
+            Some(SlotDecision::Bad),
             &offline_final,
             100.0
         ));
@@ -1982,7 +2027,7 @@ mod tests {
         let repricing_live = PriceEstimate {
             ok: true,
             loading: true,
-            source: "trade2-comps".to_string(),
+            source: PriceSource::Trade2Comps,
             divine_ex_rate: 100.0,
             fair_ex: 140.0,
             ..Default::default()
@@ -1999,12 +2044,12 @@ mod tests {
         // Certainty traffic-light classifier & compact pill formatting (no inline range clutter)
         let deep_tight = PriceEstimate {
             ok: true,
-            source: "trade2-comps".to_string(),
+            source: PriceSource::Trade2Comps,
             divine_ex_rate: 345.0,
             quick_sell_ex: 1.3,
             fair_ex: 1.4,
             patient_ex: 1.6,
-            confidence: "HIGH".to_string(),
+            confidence: PriceConfidence::High,
             confidence_pct: 89,
             total_matches: 4122,
             comp_count: 19,
@@ -2023,7 +2068,7 @@ mod tests {
             comp_count: 3,
             instant_count: 2,
             total_matches: 3,
-            confidence: "MEDIUM".to_string(),
+            confidence: PriceConfidence::Medium,
             confidence_pct: 60,
             ..deep_tight.clone()
         };
@@ -2037,7 +2082,7 @@ mod tests {
             comp_count: 1,
             instant_count: 0,
             total_matches: 1,
-            confidence: "LOW".to_string(),
+            confidence: PriceConfidence::Low,
             confidence_pct: 25,
             ..deep_tight.clone()
         };
@@ -2069,7 +2114,7 @@ mod tests {
 
         let league_quote = PriceEstimate {
             ok: true,
-            source: "poe.ninja".to_string(),
+            source: PriceSource::PoeNinja,
             divine_ex_rate: 345.0,
             fair_ex: 345.0,
             ..Default::default()
@@ -2148,7 +2193,7 @@ mod tests {
         assert_eq!(c_dead.badge_label, "Almost Unsellable");
         assert!(!is_sell_callout_threshold(
             false,
-            Some("bad"),
+            Some(SlotDecision::Bad),
             &dead_floor,
             0.5
         ));
@@ -2170,7 +2215,7 @@ mod tests {
         // Rate-limited offline fallback must show "Rate Ltd" (never a misleading ~55 Ex guess)
         let rate_limited_off = PriceEstimate {
             ok: true,
-            source: crate::price::SOURCE_OFFLINE_MODEL.to_string(),
+            source: PriceSource::OfflineModel,
             divine_ex_rate: 345.0,
             quick_sell_ex: 35.0,
             fair_ex: 55.0,
@@ -2186,7 +2231,7 @@ mod tests {
         );
         assert!(!is_sell_callout_threshold(
             false,
-            Some("bad"),
+            Some(SlotDecision::Bad),
             &rate_limited_off,
             10.0
         ));

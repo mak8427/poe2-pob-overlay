@@ -1116,9 +1116,9 @@ pub(crate) fn explain_summary_craft_callout(
     if let Some(h) = hint {
         let mut base_lines = Vec::new();
         if h.ilvl > 0 {
-            let slots = if h.rarity == "Normal" {
+            let slots = if h.rarity == crate::types::ItemRarity::Normal {
                 "Normal white base".to_string()
-            } else if h.rarity == "Magic" {
+            } else if h.rarity == crate::types::ItemRarity::Magic {
                 format!("Magic · {}P / {}S open", h.open_prefixes, h.open_suffixes)
             } else {
                 format!("{}P / {}S open", h.open_prefixes, h.open_suffixes)

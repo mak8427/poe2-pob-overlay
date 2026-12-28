@@ -10,45 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ItemRarity {
-    Normal,
-    Magic,
-    Rare,
-    Unique,
-    Currency,
-    Unknown,
-}
-
-impl ItemRarity {
-    pub fn from_str_lossy(s: &str) -> Self {
-        let t = s.trim();
-        if t.eq_ignore_ascii_case("normal") {
-            Self::Normal
-        } else if t.eq_ignore_ascii_case("magic") {
-            Self::Magic
-        } else if t.eq_ignore_ascii_case("rare") {
-            Self::Rare
-        } else if t.eq_ignore_ascii_case("unique") {
-            Self::Unique
-        } else if t.eq_ignore_ascii_case("currency") {
-            Self::Currency
-        } else {
-            Self::Unknown
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Normal => "Normal",
-            Self::Magic => "Magic",
-            Self::Rare => "Rare",
-            Self::Unique => "Unique",
-            Self::Currency => "Currency",
-            Self::Unknown => "Unknown",
-        }
-    }
-}
+pub use crate::types::ItemRarity;
 
 /// Resolved explicit modifier on an item being evaluated for crafting.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -793,10 +755,7 @@ impl CraftItemState {
             && !self.mirrored
             && !self.sanctified
             && !self.unidentified
-            && matches!(
-                self.rarity,
-                ItemRarity::Normal | ItemRarity::Magic | ItemRarity::Rare
-            )
+            && self.rarity.is_craftable()
     }
 
     pub fn lock_reason(&self) -> Option<&'static str> {
@@ -808,7 +767,7 @@ impl CraftItemState {
             Some("Mirrored (cannot be modified)")
         } else if self.unidentified {
             Some("Unidentified (identify with Scroll of Wisdom first)")
-        } else if self.rarity == ItemRarity::Unique {
+        } else if self.rarity.is_unique_like() {
             Some("Unique item (standard orbs do not apply)")
         } else {
             None
@@ -1438,7 +1397,7 @@ fn is_flavour_or_reminder_section(
     }) {
         return true;
     }
-    if rarity == ItemRarity::Unique
+    if rarity.is_unique_like()
         && (unidentified
             || (saw_explicit_section
                 && !has_mod_like_lines(sec)

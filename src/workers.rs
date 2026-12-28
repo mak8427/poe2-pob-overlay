@@ -510,7 +510,7 @@ pub(crate) fn record_session_drop_if_valuable(
     client_log: Option<&Path>,
     ui: &UiDispatcher,
 ) -> bool {
-    if !est.ok || est.loading || est.source == crate::price::SOURCE_OFFLINE_MODEL {
+    if !est.ok || est.loading || est.source == crate::types::PriceSource::OfflineModel {
         return false;
     }
     let qty = est.stack_size.unwrap_or(1).max(1) as f64;
@@ -2283,7 +2283,7 @@ pub(crate) fn spawn_ui_action_worker(
                     };
                     let sd = price_svc.evaluate_sell(
                         false,
-                        Some("bad"),
+                        Some(crate::types::SlotDecision::Bad),
                         &dummy_est,
                         wealth.as_ref(),
                         Some(&price_cfg),

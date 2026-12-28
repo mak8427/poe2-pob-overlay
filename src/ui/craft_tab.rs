@@ -184,10 +184,13 @@ impl CraftEvalContext {
             return Self::default();
         };
         let dec = match decision_of(ev) {
-            "good" => Some("upgrade"),
-            "analyze" => Some("sidegrade"),
-            "bad" | "unusable" => Some("downgrade"),
-            _ => None,
+            crate::types::SlotDecision::Good => Some("upgrade"),
+            crate::types::SlotDecision::Analyze | crate::types::SlotDecision::Unspecified => {
+                Some("sidegrade")
+            }
+            crate::types::SlotDecision::Bad | crate::types::SlotDecision::Unusable => {
+                Some("downgrade")
+            }
         };
         let dps_pct = if ev.deltas.rotation_old_dps > 0.0 {
             ev.deltas.rotation_dps_pct
@@ -2090,7 +2093,7 @@ fn build_compact_diag_strip(
             let rar_lbl = match report.item.rarity {
                 ItemRarity::Magic => "Magic (blue)",
                 ItemRarity::Normal => "Normal (white)",
-                ItemRarity::Unique => "Unique",
+                ItemRarity::Unique | ItemRarity::Relic => "Unique",
                 _ => "non-Rare",
             };
             tips.attach(&left, explain_whittling_requires_rare(rar_lbl));
@@ -4460,7 +4463,7 @@ fn build_plan_and_risk_subtab(
             let rar_lbl = match report.item.rarity {
                 ItemRarity::Magic => "Magic (blue)",
                 ItemRarity::Normal => "Normal (white)",
-                ItemRarity::Unique => "Unique",
+                ItemRarity::Unique | ItemRarity::Relic => "Unique",
                 _ => "non-Rare",
             };
             tips.attach(&strip, explain_whittling_requires_rare(rar_lbl));

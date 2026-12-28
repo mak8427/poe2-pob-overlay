@@ -52,17 +52,12 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
         None
     };
 
-    let rarity_str = state.rarity.as_str().to_string();
-
     // Never call out Unique / Currency / Corrupted / Mirrored / Sanctified items as craft bases,
     // and return `drop_tier_note: None` when corrupted / mirrored / sanctified.
     if state.corrupted
         || state.mirrored
         || state.sanctified
-        || matches!(
-            state.rarity,
-            ItemRarity::Unique | ItemRarity::Currency | ItemRarity::Unknown
-        )
+        || !state.rarity.is_craftable()
     {
         return BaseCraftHint {
             badge: String::new(),
@@ -79,7 +74,7 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
             open_prefixes: state.open_prefixes,
             open_suffixes: state.open_suffixes,
             is_craftable: false,
-            rarity: rarity_str,
+            rarity: state.rarity,
         };
     }
 
@@ -199,7 +194,7 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
             open_prefixes: state.open_prefixes,
             open_suffixes: state.open_suffixes,
             is_craftable: true,
-            rarity: rarity_str,
+            rarity: state.rarity,
         };
     }
 
@@ -309,7 +304,7 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
         open_prefixes: state.open_prefixes,
         open_suffixes: state.open_suffixes,
         is_craftable: true,
-        rarity: rarity_str,
+        rarity: state.rarity,
     }
 }
 

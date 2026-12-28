@@ -12,7 +12,8 @@
 
 use crate::price::economy::EconomySnapshot;
 use crate::types::{
-    AutoFixOption, BreakageIssue, BuildBreakageReport, ItemMeta, SlotEvaluation, StatDeltas,
+    AutoFixOption, BreakageIssue, BreakageKind, BreakageSeverity, BuildBreakageReport, ItemMeta,
+    SlotEvaluation, StatDeltas,
 };
 use std::collections::HashMap;
 
@@ -328,8 +329,8 @@ fn analyze_slot_breakage_inner(
                         )
                     };
                     issues.push(BreakageIssue {
-                        kind: "attr".to_string(),
-                        severity: "hard".to_string(),
+                        kind: BreakageKind::Attr,
+                        severity: BreakageSeverity::Hard,
                         label: format!("-{shortfall} {attr}"),
                         detail,
                     });
@@ -350,8 +351,8 @@ fn analyze_slot_breakage_inner(
             if !disabled_skills.iter().any(|x| x.eq_ignore_ascii_case(&nm)) {
                 disabled_skills.push(nm.clone());
                 issues.push(BreakageIssue {
-                    kind: "skill".to_string(),
-                    severity: "hard".to_string(),
+                    kind: BreakageKind::Skill,
+                    severity: BreakageSeverity::Hard,
                     label: format!("Disables {nm}"),
                     detail: format!("Disables {nm} (DPS drops from {:.0} to 0)", sk.base_dps),
                 });
@@ -361,8 +362,8 @@ fn analyze_slot_breakage_inner(
     if disabled_skills.is_empty() && d.old_dps > 0.0 && d.new_dps <= 0.0 {
         disabled_skills.push("Main Skill".to_string());
         issues.push(BreakageIssue {
-            kind: "skill".to_string(),
-            severity: "hard".to_string(),
+            kind: BreakageKind::Skill,
+            severity: BreakageSeverity::Hard,
             label: "Disables Main Skill".to_string(),
             detail: format!("Disables Main Skill (DPS drops from {:.0} to 0)", d.old_dps),
         });
@@ -378,8 +379,8 @@ fn analyze_slot_breakage_inner(
     {
         let miss = (-new_spirit_unres).ceil() as i64;
         issues.push(BreakageIssue {
-            kind: "spirit".to_string(),
-            severity: "hard".to_string(),
+            kind: BreakageKind::Spirit,
+            severity: BreakageSeverity::Hard,
             label: format!("-{miss} Spirit"),
             detail: format!(
                 "Persistent buff turns off: free Spirit drops from {old_spirit_unres:.0} to {new_spirit_unres:.0}"
@@ -446,8 +447,8 @@ fn analyze_slot_breakage_inner(
                 let verb = if uncapped_from_cap { "Uncaps" } else { "Cuts" };
                 resist_deficits.push((elem, missing));
                 issues.push(BreakageIssue {
-                    kind: "resist".to_string(),
-                    severity: "soft".to_string(),
+                    kind: BreakageKind::Resist,
+                    severity: BreakageSeverity::Soft,
                     label: format!("-{missing}% {short_elem} Res"),
                     detail: format!(
                         "{verb} {elem} Res: {old_res:.0}% to {new_res:.0}% (cap {new_cap:.0}%)"
@@ -473,8 +474,8 @@ fn analyze_slot_breakage_inner(
             if missing > 0 {
                 resist_deficits.push(("Chaos", missing));
                 issues.push(BreakageIssue {
-                    kind: "resist".to_string(),
-                    severity: "soft".to_string(),
+                    kind: BreakageKind::Resist,
+                    severity: BreakageSeverity::Soft,
                     label: format!("-{missing}% Chaos Res"),
                     detail: format!(
                         "Cuts Chaos Res: {old_chaos:.0}% to {new_chaos:.0}% (endgame bursts hit harder)"
@@ -488,7 +489,7 @@ fn analyze_slot_breakage_inner(
         return None;
     }
 
-    let has_hard_break = issues.iter().any(|i| i.severity == "hard");
+    let has_hard_break = issues.iter().any(|i| i.severity == BreakageSeverity::Hard);
     let fixes = solve_cheapest_fixes(
         &eval.slot,
         &attr_shortfalls,
@@ -826,7 +827,7 @@ fn solve_cheapest_fixes(
 fn build_summary_line(issues: &[BreakageIssue], fixes: &[AutoFixOption]) -> String {
     // Hard issues first, then soft resists; cap at 3 concise labels
     let mut labels: Vec<&str> = Vec::with_capacity(3);
-    for sev in ["hard", "soft"] {
+    for sev in [BreakageSeverity::Hard, BreakageSeverity::Soft] {
         for is in issues.iter().filter(|i| i.severity == sev) {
             if labels.len() < 3 {
                 labels.push(is.label.as_str());
@@ -911,8 +912,8 @@ mod tests {
         let rep = analyze_slot_breakage(&eval, &base, None).expect("must detect breakage");
         assert!(rep.has_hard_break);
         assert_eq!(rep.issues.len(), 2);
-        assert!(rep.issues.iter().any(|i| i.kind == "attr" && i.severity == "hard" && i.label == "-24 Int"));
-        assert!(rep.issues.iter().any(|i| i.kind == "resist" && i.severity == "soft" && i.label == "-18% Cold Res"));
+        assert!(rep.issues.iter().any(|i| i.kind == BreakageKind::Attr && i.severity == BreakageSeverity::Hard && i.label == "-24 Int"));
+        assert!(rep.issues.iter().any(|i| i.kind == BreakageKind::Resist && i.severity == BreakageSeverity::Soft && i.label == "-18% Cold Res"));
         assert!(!rep.fixes.is_empty() && rep.fixes.len() <= 3);
         // Cheapest option uses gold-only travel nodes + 2× Glacial Rune (~2 Ex)
         assert_eq!(rep.fixes[0].estimated_ex, 2.0);
@@ -971,8 +972,8 @@ mod tests {
 
         let rep = analyze_slot_breakage(&eval, &base, None).expect("must detect spirit + skill");
         assert!(rep.has_hard_break);
-        assert!(rep.issues.iter().any(|i| i.kind == "spirit" && i.label == "-25 Spirit"));
-        assert!(rep.issues.iter().any(|i| i.kind == "skill" && i.label == "Disables Herald of Ash"));
+        assert!(rep.issues.iter().any(|i| i.kind == BreakageKind::Spirit && i.label == "-25 Spirit"));
+        assert!(rep.issues.iter().any(|i| i.kind == BreakageKind::Skill && i.label == "Disables Herald of Ash"));
         assert!(rep.fixes.iter().any(|f| f.label.contains("Spirit")));
     }
 
@@ -981,7 +982,7 @@ mod tests {
         let (mut eval, mut base) = mk_clean_eval();
         eval.new_stats.insert("ChaosResist".into(), 20.0); // 45% -> 20% (-25%)
         let life_rep = analyze_slot_breakage(&eval, &base, None).expect("life build chaos drop");
-        assert!(life_rep.issues.iter().any(|i| i.kind == "resist" && i.label == "-25% Chaos Res"));
+        assert!(life_rep.issues.iter().any(|i| i.kind == BreakageKind::Resist && i.label == "-25% Chaos Res"));
 
         // CI build ignores Chaos Resistance changes cleanly
         base.insert("Life".into(), 1.0);
@@ -1038,7 +1039,7 @@ mod tests {
         let rep = analyze_slot_breakage(&eval, &base, None)
             .expect("zero-baseline ReqStr=0.0 must flag caused shortfall");
         assert!(rep.has_hard_break);
-        assert!(rep.issues.iter().any(|i| i.kind == "attr" && i.label == "-98 Str"));
+        assert!(rep.issues.iter().any(|i| i.kind == BreakageKind::Attr && i.label == "-98 Str"));
 
         // 2. analyze_slot_breakage_with_meta flags direct item_meta.req_str > new_have
         //    even if Lua's build ReqStr wasn't bumped
@@ -1051,7 +1052,7 @@ mod tests {
         let rep2 = analyze_slot_breakage_with_meta(&eval2, &meta, &base2, None)
             .expect("direct item_meta req_str must flag hard breakage");
         assert!(rep2.has_hard_break);
-        assert!(rep2.issues.iter().any(|i| i.kind == "attr" && i.label == "-45 Str"));
+        assert!(rep2.issues.iter().any(|i| i.kind == BreakageKind::Attr && i.label == "-45 Str"));
 
         // 3. IgnoreAttributeRequirements cleanly suppresses attr breakage
         eval2.new_stats.insert("IgnoreAttributeRequirements".into(), 1.0);
@@ -1102,7 +1103,7 @@ mod tests {
         eval_u.new_stats.insert("FireResist".into(), 42.0); // -26% drop!
         let rep_u = analyze_slot_breakage(&eval_u, &base_u, None)
             .expect("large uncapped ele res drop must be flagged");
-        assert!(rep_u.issues.iter().any(|i| i.kind == "resist" && i.label == "-26% Fire Res"));
+        assert!(rep_u.issues.iter().any(|i| i.kind == BreakageKind::Resist && i.label == "-26% Fire Res"));
     }
 
     #[test]
@@ -1113,7 +1114,7 @@ mod tests {
         eval.new_stats.insert("Int".into(), 60.0); // ReqInt = 100 -> -40 Int!
         let rep_rm = analyze_slot_breakage(&eval, &base, None)
             .expect("removing IgnoreAttributeRequirements item must flag attribute shortage");
-        assert!(rep_rm.issues.iter().any(|i| i.kind == "attr" && i.label == "-40 Int"));
+        assert!(rep_rm.issues.iter().any(|i| i.kind == BreakageKind::Attr && i.label == "-40 Int"));
 
         // Fallback to base_stats still applies ONLY when new_stats is empty
         let mut eval_empty = eval.clone();
@@ -1135,7 +1136,7 @@ mod tests {
         eval_abs.new_stats.insert("ReqStr".into(), 120.0); // newly introduced req!
         let rep_abs = analyze_slot_breakage(&eval_abs, &base_abs, None)
             .expect("absent ReqStr on populated base_stats must catch newly introduced -98 Str");
-        assert!(rep_abs.issues.iter().any(|i| i.kind == "attr" && i.label == "-98 Str"));
+        assert!(rep_abs.issues.iter().any(|i| i.kind == BreakageKind::Attr && i.label == "-98 Str"));
 
         // R08-08 (P2): Non-weapon Spirit deficit disabling Herald must NOT emit "Check weapon compatibility"
         let (mut eval_sp, base_sp) = mk_clean_eval();
