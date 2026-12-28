@@ -20,7 +20,7 @@ anyhow = "1.0"
 opt-level = 3
 lto = "thin"
 codegen-units = 16
-panic = "abort"
+panic = "unwind"
 strip = true
 
 # Optional maximum-optimization profile for official distribution tarballs.

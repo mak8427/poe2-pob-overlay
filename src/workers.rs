@@ -296,15 +296,35 @@ pub(crate) fn spawn_price_worker(
                             return;
                         }
                     }
-                    let est = price_svc.price_item_live(&job.candidate_raw, &job.league, job.options);
-                    record_session_drop_if_valuable(
-                        &map_session,
-                        &price_svc,
-                        &job.league,
+                    let is_cancelled = || {
+                        SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+                            || worker_state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .generation
+                                != job.generation
+                    };
+                    let Some(est) = price_svc.price_item_live_cancellable(
                         &job.candidate_raw,
-                        &est,
-                        None,
-                    );
+                        &job.league,
+                        job.options,
+                        &is_cancelled,
+                    ) else {
+                        if let Some(should_cancel) = check_price_superseded(
+                            &worker_state,
+                            job.generation,
+                            &job.candidate_raw,
+                        ) && should_cancel
+                        {
+                            dispatch_ui(UiEvent::PriceCancelled {
+                                candidate_raw: job.candidate_raw,
+                                generation: job.generation,
+                            });
+                        }
+                        return;
+                    };
+                    // Check supersession BEFORE persisting `map_session` so rapid stash sweeps
+                    // never waste disk I/O or block newer generations on obsolete items.
                     if let Some(should_cancel) =
                         check_price_superseded(&worker_state, job.generation, &job.candidate_raw)
                     {
@@ -316,6 +336,14 @@ pub(crate) fn spawn_price_worker(
                         }
                         return;
                     }
+                    record_session_drop_if_valuable(
+                        &map_session,
+                        &price_svc,
+                        &job.league,
+                        &job.candidate_raw,
+                        &est,
+                        None,
+                    );
                     dispatch_ui(UiEvent::PriceUpdate {
                         candidate_raw: job.candidate_raw,
                         estimate: Box::new(est),

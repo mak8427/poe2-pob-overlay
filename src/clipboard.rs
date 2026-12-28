@@ -238,6 +238,9 @@ fn process_clipboard_text(
 
     // 2. Equippable PoE 2 Gear / Jewel / Waystone evaluation
     if is_gear || is_poe_item(raw) {
+        // Warm cached economy snapshot from disk BEFORE taking the global `PobEngine` mutex
+        // so cold disk reads never stall PoB worker threads.
+        let _ = price_svc.cached_snapshot("");
         let (mut res, price_cfg, league, pending_guide) = {
             let mut eng = lock_engine(engine);
             reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));

@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const STATS_CACHE_TTL_SECS: u64 = 24 * 3600;
+pub(crate) const TRADE_CANCELLED_ERR: &str = "__TRADE_CANCELLED__";
 const TRADE_UA: &str = concat!(
     "poe2-pob-overlay/",
     env!("CARGO_PKG_VERSION"),
@@ -1094,6 +1095,7 @@ pub(crate) fn is_live_comp_equipment_category(category: &str) -> bool {
         || category.starts_with("accessory.")
         || category == "jewel"
         || category == "flask"
+        || category.starts_with("flask.")
 }
 
 fn is_equipment_nonunique_rarity(rarity: &str) -> bool {
@@ -2759,7 +2761,16 @@ pub fn build_default_filters(
         } else {
             format!("{raw_label} (implicit)")
         };
-        let min_v = scaled_filter_min(val, ratio);
+        let is_chase_charm_slots = low.contains("charm slot") && val >= 2.0;
+        let min_v = if is_chase_charm_slots {
+            val.floor()
+        } else {
+            scaled_filter_min(val, ratio)
+        };
+        let auto_enable = is_chase_charm_slots && enabled_count < MAX_AUTO_ENABLED;
+        if auto_enable {
+            enabled_count += 1;
+        }
         push_filter(
             &mut filters,
             PriceFilterSpec {
@@ -2767,10 +2778,14 @@ pub fn build_default_filters(
                 label,
                 item_value: val,
                 min_value: Some(min_v),
-                enabled: false,
-                is_anchor: false,
+                enabled: auto_enable,
+                is_anchor: auto_enable,
             },
         );
+        if auto_enable && filters.len() > 1 {
+            let promoted = filters.pop().unwrap();
+            filters.insert(0, promoted);
+        }
     }
 
     // Remaining pseudo totals present on the item (unchecked) so the user can toggle e.g.
@@ -2872,6 +2887,8 @@ fn explicit_mod_market_priority(low: &str) -> i32 {
     } else if low.contains("critical hit chance")
         || low.contains("critical strike chance")
         || low.contains("critical damage bonus")
+        || low.contains("increased maximum energy shield")
+        || low.contains("increased maximum life")
     {
         84
     } else if low.contains("mana on kill")
@@ -4120,6 +4137,20 @@ fn trade_http_request(
     url: &str,
     json_body: Option<&str>,
 ) -> Result<HttpResponse, String> {
+    trade_http_request_cancellable(limiter, bucket, method, url, json_body, None)
+}
+
+fn trade_http_request_cancellable(
+    limiter: &Mutex<TradeRateLimiter>,
+    bucket: &str,
+    method: &str,
+    url: &str,
+    json_body: Option<&str>,
+    is_cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<HttpResponse, String> {
+    if is_cancelled.is_some_and(|f| f()) {
+        return Err(TRADE_CANCELLED_ERR.to_string());
+    }
     let started_at = Instant::now();
     {
         let mut lim = limiter.lock().unwrap_or_else(|e| e.into_inner());
@@ -4161,33 +4192,84 @@ fn trade_http_request(
             "--data-binary",
             "@-",
         ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    }
-    cmd.arg("--").arg(url);
-
-    let out = if let Some(payload) = json_body {
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to launch curl for Trade API: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(payload.as_bytes());
-        }
-        child
-            .wait_with_output()
-            .map_err(|e| format!("Trade API request failed: {e}"))?
+        .stdin(Stdio::piped());
     } else {
-        cmd.output()
-            .map_err(|e| format!("Trade API request failed: {e}"))?
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .arg("--")
+        .arg(url);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to launch curl for Trade API: {e}"))?;
+    if let Some(payload) = json_body
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let _ = stdin.write_all(payload.as_bytes());
+    }
+
+    let (status_res, stdout_bytes, stderr_bytes, cancelled) = if let Some(cancel_fn) = is_cancelled {
+        let mut child_out = child.stdout.take();
+        let mut child_err = child.stderr.take();
+        std::thread::scope(|s| {
+            let t_out = s.spawn(move || {
+                let mut buf = Vec::with_capacity(8192);
+                if let Some(ref mut r) = child_out {
+                    let _ = r.read_to_end(&mut buf);
+                }
+                buf
+            });
+            let t_err = s.spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(ref mut r) = child_err {
+                    let _ = r.read_to_end(&mut buf);
+                }
+                buf
+            });
+            let mut was_cancelled = false;
+            let st_res = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break Ok(st),
+                    Ok(None) => {
+                        if cancel_fn() {
+                            was_cancelled = true;
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break Err(TRADE_CANCELLED_ERR.to_string());
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(e) => break Err(format!("Trade API request failed: {e}")),
+                }
+            };
+            let out_b = t_out.join().unwrap_or_default();
+            let err_b = t_err.join().unwrap_or_default();
+            (st_res, out_b, err_b, was_cancelled)
+        })
+    } else {
+        match child.wait_with_output() {
+            Ok(o) => (Ok(o.status), o.stdout, o.stderr, false),
+            Err(e) => (
+                Err(format!("Trade API request failed: {e}")),
+                Vec::new(),
+                Vec::new(),
+                false,
+            ),
+        }
     };
 
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+    if cancelled {
+        return Err(TRADE_CANCELLED_ERR.to_string());
+    }
+    let exit_status = status_res?;
+    if !exit_status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(format!("GGG Trade request failed: {}", stderr.trim()));
     }
 
-    let parsed = parse_curl_http_response(&out.stdout)?;
+    let parsed = parse_curl_http_response(&stdout_bytes)?;
     let cooldown_429_secs = {
         let now = Instant::now();
         let mut lim = limiter.lock().unwrap_or_else(|e| e.into_inner());
@@ -4312,6 +4394,7 @@ pub struct TradeSearchContext<'a> {
     pub divine_ex: f64,
     pub stats_idx: &'a TradeStatsIndex,
     pub limiter: &'a Mutex<TradeRateLimiter>,
+    pub is_cancelled: Option<&'a (dyn Fn() -> bool + Sync)>,
 }
 
 pub struct LiveTradeComps {
@@ -4422,12 +4505,13 @@ pub(crate) fn fetch_live_comps_with_prefilters(
     let payload_0_str = serde_json::to_string(&payload_0)
         .map_err(|e| format!("Failed to build GGG Trade query: {e}"))?;
 
-    let resp_0 = trade_http_request(
+    let resp_0 = trade_http_request_cancellable(
         ctx.limiter,
         "search",
         "POST",
         &search_url,
         Some(&payload_0_str),
+        ctx.is_cancelled,
     )?;
     if resp_0.status != 200 {
         let ggg_msg = serde_json::from_str::<Value>(&resp_0.body)
@@ -4499,12 +4583,14 @@ pub(crate) fn fetch_live_comps_with_prefilters(
         };
         let payload_rel = build_trade_query(hdr, target_features, query_filters, opts, step_code);
         if let Ok(payload_rel_str) = serde_json::to_string(&payload_rel)
-            && let Ok(resp_rel) = trade_http_request(
+            && !ctx.is_cancelled.is_some_and(|f| f())
+            && let Ok(resp_rel) = trade_http_request_cancellable(
                 ctx.limiter,
                 "search",
                 "POST",
                 &search_url,
                 Some(&payload_rel_str),
+                ctx.is_cancelled,
             )
             && resp_rel.status == 200
             && let Ok((qid_r, ids_r, total_r)) = parse_trade_search_body(&resp_rel.body)
@@ -4555,13 +4641,20 @@ pub(crate) fn fetch_live_comps_with_prefilters(
         lim.has_burst_headroom_at("fetch", 2, Instant::now())
     };
 
+    if ctx.is_cancelled.is_some_and(|f| f()) {
+        return Err(TRADE_CANCELLED_ERR.to_string());
+    }
+
     let responses: Vec<Result<HttpResponse, String>> = if can_parallel_fetch {
         let lim = ctx.limiter;
+        let cancel_opt = ctx.is_cancelled;
         let url0 = fetch_urls[0].as_str();
         let url1 = fetch_urls[1].as_str();
         std::thread::scope(|scope| {
-            let h1 = scope.spawn(move || trade_http_request(lim, "fetch", "GET", url1, None));
-            let r0 = trade_http_request(lim, "fetch", "GET", url0, None);
+            let h1 = scope.spawn(move || {
+                trade_http_request_cancellable(lim, "fetch", "GET", url1, None, cancel_opt)
+            });
+            let r0 = trade_http_request_cancellable(lim, "fetch", "GET", url0, None, cancel_opt);
             let r1 = h1
                 .join()
                 .unwrap_or_else(|_| Err("GGG Trade fetch interrupted unexpectedly".to_string()));
@@ -4570,7 +4663,17 @@ pub(crate) fn fetch_live_comps_with_prefilters(
     } else {
         let mut out = Vec::with_capacity(fetch_urls.len());
         for url in &fetch_urls {
-            let res = trade_http_request(ctx.limiter, "fetch", "GET", url, None);
+            if ctx.is_cancelled.is_some_and(|f| f()) {
+                return Err(TRADE_CANCELLED_ERR.to_string());
+            }
+            let res = trade_http_request_cancellable(
+                ctx.limiter,
+                "fetch",
+                "GET",
+                url,
+                None,
+                ctx.is_cancelled,
+            );
             let stop = !matches!(&res, Ok(r) if r.status == 200);
             out.push(res);
             if stop {
@@ -4579,6 +4682,9 @@ pub(crate) fn fetch_live_comps_with_prefilters(
         }
         out
     };
+    if ctx.is_cancelled.is_some_and(|f| f()) {
+        return Err(TRADE_CANCELLED_ERR.to_string());
+    }
 
     let mut listings: Vec<MarketListing> = Vec::with_capacity(20);
     let mut any_ok = false;
@@ -6931,6 +7037,7 @@ Item Level: 82
             divine_ex: 100.0,
             stats_idx: &idx,
             limiter: &limiter,
+            is_cancelled: None,
         };
         let opts = PriceQueryOptions::default();
 

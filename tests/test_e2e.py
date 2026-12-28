@@ -750,6 +750,27 @@ def main():
     )
     print("\nALL E2E TESTS PASSED!")
 
+    # Optional dataset-backed live GGG Trade2 filtering & pricing E2E suite:
+    # Opt-in via `--live-pricing`, `--live-pricing-if-changed [BASE_REF]`, or
+    # `POE2_RUN_LIVE_PRICING=1|auto` so normal UI/non-pricing edits stay fast & offline.
+    env_live = (os.environ.get("POE2_RUN_LIVE_PRICING") or "").strip().lower()
+    want_live = "--live-pricing" in sys.argv or env_live in ("1", "true", "yes", "full", "quick")
+    want_if_changed = "--live-pricing-if-changed" in sys.argv or env_live == "auto"
+    if want_live or want_if_changed:
+        live_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_live_pricing_e2e.py")
+        cmd = [sys.executable, live_script, "--sock", SOCK]
+        if "--live-pricing-quick" in sys.argv or env_live == "quick":
+            cmd.extend(["--subset", "quick"])
+        if want_if_changed and not want_live:
+            cmd.append("--if-changed")
+            if "--live-pricing-if-changed" in sys.argv:
+                idx = sys.argv.index("--live-pricing-if-changed")
+                if idx + 1 < len(sys.argv) and not sys.argv[idx + 1].startswith("-"):
+                    cmd.append(sys.argv[idx + 1])
+        print(f"\n=== 8. Optional Live Trade2 Pricing & Filtering E2E ({' '.join(cmd[2:])}) ===")
+        rc = subprocess.run(cmd, check=False).returncode
+        assert rc == 0, f"Live pricing E2E suite failed with rc={rc}"
+
 
 if __name__ == "__main__":
     main()

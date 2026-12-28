@@ -1,0 +1,723 @@
+{
+  "schema_version": 1,
+  "description": "Explanatory real-dataset & edge-case suite for live GGG Trade2 filtering and pricing E2E verification. Drawn from market_benchmark_merged.json (7,107 real PoE 2 listings) plus targeted regression fixtures.",
+  "dataset_league": "Conquerors of Wraeclast",
+  "dataset_divine_ex": 301.3,
+  "watched_paths": [
+    "src/price/",
+    "src/craft/profit.rs",
+    "src/types.rs",
+    "assets/pricing/",
+    "tests/fixtures/live_pricing_dataset_cases.json",
+    "tests/test_live_pricing_e2e.py"
+  ],
+  "cases": [
+    {
+      "id": "campaign_chest_armageddon_salvation_runes",
+      "tier": "quick",
+      "category": "armour.chest",
+      "source": "regression_screenshot",
+      "dataset_ref_ex": 1.0,
+      "why": "User's exact Lv 17 / iLv 32 Armageddon Salvation chest with 2 socketed runes (+10% Fire/Lightning Res). Guards against the 1.9 Div overpricing bug: runes MUST be excluded from filters, campaign req.lvl_max MUST be active, and fair price MUST stay near 1 Ex (<= 15 Ex) with >= 50 live matches.",
+      "item_text": "Item Class: Body Armours\nRarity: Rare\nArmageddon Salvation\nVagabond Armour\n--------\nQuality: +9% (augmented)\nArmour: 111 (augmented)\nEvasion Rating: 95 (augmented)\n--------\nRequirements:\nLevel: 17\nStr: 17\nDex: 17\n--------\nSockets: S S\n--------\nItem Level: 32\n--------\n+10% to Fire Resistance (rune)\n+10% to Lightning Resistance (rune)\n--------\n23% increased Armour and Evasion\n+85 to maximum Life\n+11% to Fire Resistance\n1.1 Life Regeneration per second\n+10 to Strength\n",
+      "assertions": {
+        "expect_ok": true,
+        "expect_source_in": [
+          "trade2-comps",
+          "cache"
+        ],
+        "max_enabled_stat_filters": 3,
+        "expect_req_lvl_max": true,
+        "min_total_matches": 50,
+        "min_comps": 5,
+        "price_min_ex": 0.1,
+        "price_max_ex": 15.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "boots_campaign_low_ilvl_runes",
+      "tier": "quick",
+      "category": "armour.boots",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "93811933bbcb3593615b5350362cd1f76dccae111033abf6cc68f2716f268615",
+      "dataset_ref_ex": 1.0,
+      "dataset_base": "Stone Greaves",
+      "dataset_ilvl": 42,
+      "why": "Low-iLv campaign boots with socketed runes (1 Ex dataset item): guards against rune inflation, verifies campaign req.lvl_max cap, and ensures cheap leveling boots stay near the 1-20 Ex floor.",
+      "item_text": "Item Class: Boots\nRarity: Rare\nViper Stride\nStone Greaves\n--------\nArmour: 133\n--------\nSockets: S\n--------\nItem Level: 42\n--------\n+10% to Cold Resistance (rune)\nBonded: +20 to maximum Life (rune)\nBonded: +20 to maximum Mana (rune)\n--------\n2.7 Life Regeneration per second\n20% increased Movement Speed\n+38 to maximum Life\n+13 to maximum Mana\n+17 to Strength\n+19% to Cold Resistance\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "expect_req_lvl_max": true,
+        "price_max_ex": 40.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "boots_endgame_ms_mid",
+      "tier": "quick",
+      "category": "armour.boots",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "31a236de2bec3083f8ff398456a731f09f4c9bf9f163aa6cc6b97c9f9395c6f0",
+      "dataset_ref_ex": 80.0,
+      "dataset_base": "Pious Leggings",
+      "dataset_ilvl": 82,
+      "why": "Endgame iLv 82 Movement Speed boots (~80 Ex dataset item): verifies Movement Speed is auto-enabled as top anchor filter and live Trade2 returns real comparable listings.",
+      "item_text": "Item Class: Boots\nRarity: Rare\nGale Greaves\nPious Leggings\n--------\nArmour: 175 (augmented)\nEnergy Shield: 49 (augmented)\n--------\nItem Level: 82\n--------\n30% increased Movement Speed\n39% increased Armour and Energy Shield\n+40 to maximum Life\n+27% to Cold Resistance\n+11% to Lightning Resistance\n+27% to Chaos Resistance\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "must_enable_any_filter_substr": [
+          "movement speed"
+        ],
+        "price_min_ex": 0.5,
+        "price_max_ex": 1200.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "chest_endgame_runes_corrupted",
+      "tier": "full",
+      "category": "armour.chest",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "2c93f7d285c06b34a57f0fdf52f556c698d5199e08f05086981135475a196eb4",
+      "dataset_ref_ex": 100.03,
+      "dataset_base": "Vile Robe",
+      "dataset_ilvl": 80,
+      "why": "Endgame iLv 80 Body Armour with 3 socketed runes & Corrupted (~100 Ex): guards against rune mods leaking into explicit stat filters or double-counting defence.",
+      "item_text": "Item Class: Body Armours\nRarity: Rare\nWraith Shroud\nVile Robe\n--------\nQuality: +20% (augmented)\nEnergy Shield: 627 (augmented)\n--------\nSockets: S S S\n--------\nItem Level: 80\n--------\n54% increased Armour, Evasion and Energy Shield (rune)\nBonded: +60 to maximum Life (rune)\nBonded: +60 to maximum Mana (rune)\n--------\n58% reduced Duration of Bleeding on You\n+25 to maximum Energy Shield\n38% increased Energy Shield\n+249 to maximum Life\n+37% to Fire Resistance\n+76 to maximum Energy Shield\n+33% to Cold Resistance\n--------\nCorrupted\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "price_min_ex": 0.5,
+        "price_max_ex": 1800.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "chest_endgame_high_div_chase",
+      "tier": "quick",
+      "category": "armour.chest",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "9f0ba7022a9993ec90ca06a3f8665d035dc328c68f5baafdda23aead90b05cef",
+      "dataset_ref_ex": 1506.5,
+      "dataset_base": "Corsair Coat",
+      "dataset_ilvl": 82,
+      "why": "High-end iLv 82 multi-Divine Body Armour (~5 Div / 1500 Ex): verifies strong endgame defence+life+res armour is NOT crushed down to 1 Ex trash floor.",
+      "item_text": "Item Class: Body Armours\nRarity: Rare\nEmpyrean Carapace\nCorsair Coat\n--------\nQuality: +20% (augmented)\nEvasion Rating: 1782 (augmented)\n--------\nSockets: S S\n--------\nItem Level: 82\n--------\n36% increased Armour, Evasion and Energy Shield (rune)\nBonded: +40 to maximum Life (rune)\nBonded: +40 to maximum Mana (rune)\n--------\n5% increased Movement Speed (implicit)\n--------\n+215 to Evasion Rating\n87% increased Evasion Rating\n+198 to maximum Life\n+44% to Lightning Resistance\nGain Deflection Rating equal to 16% of Evasion Rating\n+31% to Cold Resistance\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "price_min_ex": 15.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "gloves_endgame_plus_skills",
+      "tier": "full",
+      "category": "armour.gloves",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "2ecd4ade52efce47a6e3fdfd2613e37975df954dc51d8f5103c0d9a473113ce2",
+      "dataset_ref_ex": 250.0,
+      "dataset_base": "Hardened Bracers",
+      "dataset_ilvl": 65,
+      "why": "Endgame +Level of Skills Gloves with runes (~250 Ex): verifies +Skills anchor priority and rune exclusion on gloves.",
+      "item_text": "Item Class: Gloves\nRarity: Rare\nBlood Clutches\nHardened Bracers\n--------\nEvasion Rating: 176 (augmented)\n--------\nSockets: S\n--------\nItem Level: 65\n--------\n14% increased Armour, Evasion and Energy Shield (rune)\nBonded: +20 to maximum Life (rune)\nBonded: +20 to maximum Mana (rune)\n--------\n28% increased Evasion Rating\n+58 to maximum Life\n30% reduced Attribute Requirements\n+1 to Level of all Melee Skills\n15% increased Attack Speed\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "must_enable_any_filter_substr": [
+          "level of all",
+          "attack speed",
+          "life"
+        ],
+        "price_min_ex": 1.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "helmet_endgame_runes_mid",
+      "tier": "full",
+      "category": "armour.helmet",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "bcb9e90f57ffed3edd51f0fb8099a36734a1bd6d96e7950d039f1cefdba41ebb",
+      "dataset_ref_ex": 125.0,
+      "dataset_base": "Gladiatorial Helm",
+      "dataset_ilvl": 82,
+      "why": "Endgame iLv 82 Helmet with 3 runes (~125 Ex): verifies helmet category routing, rune stripping, and defence/life/res filtering.",
+      "item_text": "Item Class: Helmets\nRarity: Rare\nDread Visor\nGladiatorial Helm\n--------\nArmour: 206\nEvasion Rating: 187\n--------\nSockets: S\n--------\nItem Level: 82\n--------\nRegenerate 0.45% of maximum Life per second (rune)\nBonded: +20 to maximum Life (rune)\nBonded: +20 to maximum Mana (rune)\n--------\n+166 to maximum Life\n+39 to maximum Mana\n30% reduced Attribute Requirements\n+28 to Strength\n10.4 Life Regeneration per second\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "price_min_ex": 0.5,
+        "price_max_ex": 2500.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "shield_endgame_tower_mid",
+      "tier": "full",
+      "category": "armour.shield",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "4fad7ad3863714a9fdcffd2399e0dfa56cf50317636f0a8992f82fff57592966",
+      "dataset_ref_ex": 130.0,
+      "dataset_base": "Royal Tower Shield",
+      "dataset_ilvl": 79,
+      "why": "Endgame Tower Shield (~130 Ex): verifies armour.shield category slug and defensive stat filter selection.",
+      "item_text": "Item Class: Shields\nRarity: Rare\nBastion Bulwark\nRoyal Tower Shield\n--------\nBlock chance: 26%\nArmour: 458 (augmented)\n--------\nItem Level: 79\n--------\n+255 to Armour\n+187 to maximum Life\n+38% to Fire Resistance\n+28% to Lightning Resistance\n+181 to Stun Threshold\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "price_min_ex": 0.5,
+        "price_max_ex": 2500.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "buckler_endgame_poe2_class",
+      "tier": "full",
+      "category": "armour.buckler",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "91bbe3015dc3a0b7127f988478e3ccd65a567aeeebfe356817d5e8acce424edb",
+      "dataset_ref_ex": 161.46,
+      "dataset_base": "Array Buckler",
+      "dataset_ilvl": 81,
+      "why": "PoE 2-exclusive Buckler (armour.buckler, ~160 Ex): ensures official GGG category slug armour.buckler succeeds with HTTP 200 and real comps.",
+      "item_text": "Item Class: Bucklers\nRarity: Rare\nTempest Buckler\nArray Buckler\n--------\nBlock chance: 20%\nEvasion Rating: 761 (augmented)\n--------\nSockets: S\n--------\nItem Level: 81\n--------\n+236 to Evasion Rating\n+22% to Fire Resistance\n+25% to Cold Resistance\nGain Deflection Rating equal to 22% of Evasion Rating\n28% increased Evasion Rating\n+45 to Stun Threshold\n77% increased Evasion Rating\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "price_min_ex": 0.5,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "focus_caster_plus_skills",
+      "tier": "quick",
+      "category": "armour.focus",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "9d7f5f2fb1017e29c1e3f169d9c93dcdf56df47ef0ccc6812d1cc67c96179269",
+      "dataset_ref_ex": 298.6,
+      "dataset_base": "Sacred Focus",
+      "dataset_ilvl": 79,
+      "why": "PoE 2-exclusive Caster Focus (armour.focus, +Spell Skills, ~300 Ex): guards Wave-3 offensive slot filter ordering (prioritize +Skills/Spell/ES before generic attrs/res).",
+      "item_text": "Item Class: Foci\nRarity: Rare\nAether Grimoire\nSacred Focus\n--------\nEnergy Shield: 128 (augmented)\n--------\nItem Level: 79\n--------\n58% increased Energy Shield\n+119 to maximum Mana\n+1 to Level of all Spell Skills\n19% increased Cast Speed\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "must_enable_any_filter_substr": [
+          "level of all",
+          "spell",
+          "energy shield"
+        ],
+        "price_min_ex": 2.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "quiver_bow_proj_skills",
+      "tier": "quick",
+      "category": "armour.quiver",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "667f232ca21ea845db4e53a08b7d44ce13fee428dfd55531b8ee511ef6a6d28e",
+      "dataset_ref_ex": 301.3,
+      "dataset_base": "Volant Quiver",
+      "dataset_ilvl": 70,
+      "why": "Endgame +Projectile Skills Quiver (~300 Ex): verifies offensive quiver prioritizes +Skills / Bow Damage / Flat Attack Damage before generic attributes or resists.",
+      "item_text": "Item Class: Quivers\nRarity: Rare\nRaptor Fletching\nVolant Quiver\n--------\nItem Level: 70\n--------\n24% increased Arrow Speed (implicit)\n--------\nAdds 5 to 8 Physical Damage to Attacks\nAdds 2 to 34 Lightning damage to Attacks\n+1 to Level of all Projectile Skills\n8% increased Attack Speed\nGain 41 Life per enemy killed\nIncreases and Reductions to Projectile Speed also apply to Damage with Bows\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "must_enable_any_filter_substr": [
+          "level of all",
+          "bow",
+          "projectile",
+          "damage"
+        ],
+        "price_min_ex": 2.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "bow_endgame_high_pdps_runes",
+      "tier": "quick",
+      "category": "weapon.bow",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "f92802194a5b864c25154414ce23354c4d913d43a86b9f6c4d371542c6340dbb",
+      "dataset_ref_ex": 1205.2,
+      "dataset_base": "Fanatic Bow",
+      "dataset_ilvl": 80,
+      "why": "High-pDPS endgame Bow with runes & enchant (~4 Div / 1200 Ex): verifies martial weapon DPS filtering, rune handling, and high-tier weapon valuation.",
+      "item_text": "Item Class: Bows\nRarity: Rare\nSolaris Longbow\nFanatic Bow\n--------\nQuality: +20% (augmented)\nPhysical Damage: 139-231 (augmented)\nElemental Damage: 34-54, 3-118 (augmented)\nChaos Damage: 28-64 (augmented)\nCritical Hit Chance: 6.50%\nAttacks per Second: 1.39 (augmented)\n--------\nSockets: S S\n--------\nItem Level: 80\n--------\n25% increased Elemental Damage with Attacks (enchant)\n--------\nAdds 2 to 60 Lightning Damage (rune)\nBonded: 60% increased Magnitude of Shock you inflict (rune)\n--------\n157% increased Physical Damage\nAdds 34 to 54 Cold Damage\nAdds 1 to 58 Lightning Damage\nLeeches 8.27% of Physical Damage as Life\n16% increased Attack Speed\nCompanions have 18% increased Attack Speed\n+2 to Level of all Attack Skills\n--------\nCorrupted\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "must_enable_any_filter_substr": [
+          "dps",
+          "damage",
+          "level of all",
+          "arrow",
+          "critical"
+        ],
+        "price_min_ex": 10.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "bow_low_tier_floor",
+      "tier": "full",
+      "category": "weapon.bow",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "eea931028567234386fffb0698b6d9b693192735f480896e11d8aabd0b6158da",
+      "dataset_ref_ex": 2.0,
+      "dataset_base": "Heavy Bow",
+      "dataset_ilvl": 62,
+      "why": "Low-tier 2 Ex Bow: guards against low-DPS weapons being over-valued into multi-Divine territory.",
+      "item_text": "Item Class: Bows\nRarity: Rare\nCracked Recurve\nHeavy Bow\n--------\nPhysical Damage: 82-137 (augmented)\nElemental Damage: 4-10, 8-13 (augmented)\nCritical Hit Chance: 6.00% (augmented)\nAttacks per Second: 1.15\n--------\nSockets: S S\n--------\nItem Level: 62\n--------\nMark Skills have +1 to Limit (implicit)\n--------\n82% increased Physical Damage\nAdds 4 to 10 Fire Damage\nAdds 8 to 13 Cold Damage\nLeeches 6.65% of Physical Damage as Life\nGrants 4 Life per Enemy Hit\n20% increased Critical Hit Chance\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "price_max_ex": 120.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "crossbow_hybrid_skills",
+      "tier": "full",
+      "category": "weapon.crossbow",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "277e6e61a2845af131ae048f06c89058a3cbb8b4b158709e1b63da13438dd062",
+      "dataset_ref_ex": 301.3,
+      "dataset_base": "Desolate Crossbow",
+      "dataset_ilvl": 82,
+      "why": "PoE 2 Crossbow (weapon.crossbow) with +Skills (~300 Ex): verifies crossbow category slug and Wave-3 hybrid weapon +Skills anchor.",
+      "item_text": "Item Class: Crossbows\nRarity: Rare\nSiege Arbalest\nDesolate Crossbow\n--------\nPhysical Damage: 43-173 (augmented)\nLightning Damage: 1-123 (augmented)\nCritical Hit Chance: 5.00%\nAttacks per Second: 1.55\nReload Time: 1.00\n--------\nSockets: S S\n--------\nItem Level: 82\n--------\n16% increased Cooldown Recovery Rate (implicit)\n--------\n53% increased Physical Damage\nAdds 1 to 123 Lightning Damage\n+113 to Accuracy Rating\n+4 to Level of all Projectile Skills\nGain 33 Mana per enemy killed\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "must_enable_any_filter_substr": [
+          "dps",
+          "level of all",
+          "bolt",
+          "damage"
+        ],
+        "price_min_ex": 1.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "wand_caster_high_skills",
+      "tier": "quick",
+      "category": "weapon.wand",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "d6d4dafa7171d7804de0791716777a36e18622e2934392c1318aebbeb69d02bb",
+      "dataset_ref_ex": 594.0,
+      "dataset_base": "Dueling Wand",
+      "dataset_ilvl": 81,
+      "why": "Endgame +Skills Caster Wand (~2 Div / 594 Ex): verifies caster wand prioritizes +Spell Skills & Spell Damage BEFORE generic mana/attributes.",
+      "item_text": "Item Class: Wands\nRarity: Rare\nOblivion Calling\nDueling Wand\n--------\nItem Level: 81\n--------\n+25 to Intelligence\n53% increased Freeze Buildup\nGain 25% of Damage as Extra Lightning Damage\n+4 to Level of all Cold Spell Skills\n51% increased Critical Hit Chance for Spells\n35% more Spell Damage\nMinions deal 63% increased Damage\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "must_enable_any_filter_substr": [
+          "level of all",
+          "spell"
+        ],
+        "price_min_ex": 5.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "staff_caster_skills",
+      "tier": "full",
+      "category": "weapon.staff",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "1350d95238a1369a084b199bd844833aa4685da5230decccf6c84f8cdbec86be",
+      "dataset_ref_ex": 322.93,
+      "dataset_base": "Ashen Staff",
+      "dataset_ilvl": 80,
+      "why": "Two-Handed Caster Staff (weapon.staff, ~320 Ex): verifies weapon.staff vs weapon.warstaff split and caster +Skills filtering.",
+      "item_text": "Item Class: Staves\nRarity: Rare\nArchon Spire\nAshen Staff\n--------\nItem Level: 80\n--------\nGain 59% of Damage as Extra Lightning Damage\nGain 53% of Damage as Extra Cold Damage\n+3 to Level of all Spell Skills\n+26 to Intelligence\n83% increased Mana Regeneration Rate\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "must_enable_any_filter_substr": [
+          "level of all",
+          "spell"
+        ],
+        "price_min_ex": 2.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "warstaff_quarterstaff_martial",
+      "tier": "full",
+      "category": "weapon.warstaff",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "6b967ef55b74a6bb6f90b80bd6d0ab9a5f66ce84eb03fcb3ddfb275b936a02b7",
+      "dataset_ref_ex": 301.3,
+      "dataset_base": "Razor Quarterstaff",
+      "dataset_ilvl": 81,
+      "why": "PoE 2 Quarterstaff (weapon.warstaff, ~300 Ex): verifies Quarterstaves map to weapon.warstaff (NOT caster staff) and filter on martial DPS/Crit.",
+      "item_text": "Item Class: Quarterstaves\nRarity: Rare\nMonk's Tempest\nRazor Quarterstaff\n--------\nPhysical Damage: 92-155 (augmented)\nLightning Damage: 2-301 (augmented)\nCritical Hit Chance: 10.00%\nAttacks per Second: 1.35\n--------\nItem Level: 81\n--------\nFissures Branch an additional time (implicit)\n--------\n49% increased Physical Damage\nAdds 2 to 301 Lightning Damage\n+118 to Accuracy Rating\n+12% to Critical Damage Bonus\nGain 39 Life per enemy killed\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "must_enable_any_filter_substr": [
+          "dps",
+          "critical",
+          "attack",
+          "level of all"
+        ],
+        "price_min_ex": 2.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "sceptre_spirit_minion",
+      "tier": "quick",
+      "category": "weapon.sceptre",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "549a4f6fdd7fa08e088205f05eb5eeb461aff73493698cb24185c4ace75347a9",
+      "dataset_ref_ex": 301.3,
+      "dataset_base": "Omen Sceptre",
+      "dataset_ilvl": 79,
+      "why": "PoE 2 Spirit/Minion Sceptre (weapon.sceptre, ~300 Ex): verifies Sceptre prioritizes Spirit / +Minion Skills / Ally aura mods.",
+      "item_text": "Item Class: Sceptres\nRarity: Rare\nSovereign Baton\nOmen Sceptre\n--------\nSpirit: 128 (augmented)\n--------\nItem Level: 79\n--------\n28% increased Spirit\n+35 to maximum Mana\nAllies in your Presence deal 8 to 15 added Attack Physical Damage\nAllies in your Presence have 16% increased Attack Speed\n59% increased Mana Regeneration Rate\n60% increased Presence Area of Effect\n+1 to Level of all Minion Skills\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "must_enable_any_filter_substr": [
+          "spirit",
+          "minion",
+          "allies",
+          "level of all"
+        ],
+        "price_min_ex": 2.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "spear_endgame_poe2_class",
+      "tier": "full",
+      "category": "weapon.spear",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "cd630b5e3aabc89a726400c8ff5759e74e06b21dcfbaab8fb399421028d32fcf",
+      "dataset_ref_ex": 120.0,
+      "dataset_base": "Soaring Spear",
+      "dataset_ilvl": 81,
+      "why": "PoE 2-exclusive Spear (weapon.spear, ~120 Ex): validates official weapon.spear slug and martial DPS filter generation.",
+      "item_text": "Item Class: Spears\nRarity: Rare\nValkyrie Pike\nSoaring Spear\n--------\nPhysical Damage: 53-103 (augmented)\nLightning Damage: 7-119 (augmented)\nCritical Hit Chance: 5.00%\nAttacks per Second: 1.60\n--------\nSockets: S\n--------\nItem Level: 81\n--------\nAdds 16 to 34 Physical Damage\nAdds 7 to 119 Lightning Damage\n75% increased Elemental Damage with Attacks\n+2 to Level of all Melee Skills\nGain 21 Life per enemy killed\nLeeches 7.66% of Physical Damage as Mana\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "price_min_ex": 0.5,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "talisman_endgame_poe2_class",
+      "tier": "full",
+      "category": "weapon.talisman",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "ec7aaa684e3f8c878ca0e2694e2c6a125ff590a08b55be898860b8c1189da609",
+      "dataset_ref_ex": 322.93,
+      "dataset_base": "Spiny Talisman",
+      "dataset_ilvl": 80,
+      "why": "PoE 2-exclusive Talisman weapon (weapon.talisman, ~320 Ex): validates official weapon.talisman slug works live on GGG Trade2.",
+      "item_text": "Item Class: Talismans\nRarity: Rare\nPrimal Fang\nSpiny Talisman\n--------\nPhysical Damage: 77-134 (augmented)\nElemental Damage: 93-151, 44-68 (augmented)\nCritical Hit Chance: 18.04% (augmented)\nAttacks per Second: 1.25\n--------\nItem Level: 80\n--------\nAdds 16 to 33 Physical Damage\nAdds 93 to 151 Fire Damage\nAdds 44 to 68 Cold Damage\n+33 to Strength\nGain 37 Mana per enemy killed\n64% increased Critical Hit Chance\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "price_min_ex": 1.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "twomace_endgame_phys",
+      "tier": "full",
+      "category": "weapon.twomace",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "a898d8225edcb27d1e09fdbc69708500dfb3313ddd06e9e6e5125d01a1cac3f5",
+      "dataset_ref_ex": 594.2,
+      "dataset_base": "Ironwood Greathammer",
+      "dataset_ilvl": 82,
+      "why": "Endgame Two-Handed Mace (~2 Div / 594 Ex): validates 2H melee weapon DPS + skills filtering and valuation.",
+      "item_text": "Item Class: Two Hand Maces\nRarity: Rare\nTitan Crusher\nIronwood Greathammer\n--------\nPhysical Damage: 115-204 (augmented)\nFire Damage: 98-151 (augmented)\nCritical Hit Chance: 5.00%\nAttacks per Second: 1.31 (augmented)\n--------\nItem Level: 82\n--------\nCauses 42% increased Stun Buildup (implicit)\n--------\nAdds 25 to 36 Physical Damage\nAdds 98 to 151 Fire Damage\n109% increased Elemental Damage with Attacks\n25% increased Attack Speed\nGain 64 Life per enemy killed\nWarcries Empower an additional Attack\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "must_enable_any_filter_substr": [
+          "dps",
+          "level of all",
+          "damage"
+        ],
+        "price_min_ex": 2.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "onemace_endgame_mid",
+      "tier": "full",
+      "category": "weapon.onemace",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "cd61b8ecad955f26eeb1776ee0f13c81e6a78203fe96c390679141fed8d21754",
+      "dataset_ref_ex": 119.17,
+      "dataset_base": "Fortified Hammer",
+      "dataset_ilvl": 80,
+      "why": "Endgame One-Handed Mace (~120 Ex): validates 1H martial weapon category and DPS/skills filtering.",
+      "item_text": "Item Class: One Hand Maces\nRarity: Rare\nSkull Breaker\nFortified Hammer\n--------\nQuality: +20% (augmented)\nPhysical Damage: 206-253 (augmented)\nElemental Damage: 18-31, 3-72 (augmented)\nCritical Hit Chance: 5.00%\nAttacks per Second: 1.45 (augmented)\n--------\nItem Level: 80\n--------\n25% chance for Slam Skills to create Jagged Ground (implicit)\n--------\n145% increased Physical Damage\nAdds 18 to 31 Cold Damage\nAdds 3 to 72 Lightning Damage\n+41 to Accuracy Rating\n11% increased Attack Speed\n15% increased Light Radius\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "price_min_ex": 0.5,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "dagger_endgame_crit",
+      "tier": "full",
+      "category": "weapon.dagger",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "266f837feaea1d7313d4d472bb81071aa97b66a1fb45c427d97ef6ccbe92a6aa",
+      "dataset_ref_ex": 298.6,
+      "dataset_base": "Spectral Kris",
+      "dataset_ilvl": 81,
+      "why": "Endgame Dagger (weapon.dagger, ~300 Ex): validates dagger category slug and crit/DPS/spell filter selection.",
+      "item_text": "Item Class: Daggers\nRarity: Rare\nNightblade Fang\nSpectral Kris\n--------\nPhysical Damage: 18-55\nElemental Damage: 14-21, 4-105 (augmented)\nCritical Hit Chance: 15.00%\nAttacks per Second: 1.75\n--------\nItem Level: 81\n--------\n+5 to Maximum Darkness (implicit)\n--------\nAdds 14 to 21 Cold Damage\nAdds 4 to 105 Lightning Damage\n94% increased Elemental Damage with Attacks\n30% reduced Attribute Requirements\n+2 to Level of all Melee Skills\nGain 12 Mana per enemy killed\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "price_min_ex": 1.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "ring_endgame_life_res",
+      "tier": "quick",
+      "category": "accessory.ring",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "8f56c0f56857b094273cedb8a6dda74e1a11c41e1f5e23d6130b58ff3858692c",
+      "dataset_ref_ex": 195.0,
+      "dataset_base": "Sapphire Ring",
+      "dataset_ilvl": 81,
+      "why": "Endgame Sapphire Ring (~195 Ex): validates ring pseudo-resistance / life / damage filter selection and liquid market matching.",
+      "item_text": "Item Class: Rings\nRarity: Rare\nEntropy Band\nSapphire Ring\n--------\nItem Level: 81\n--------\n+21% to Cold Resistance (implicit)\n--------\nAdds 2 to 3 Physical Damage to Attacks\nAdds 12 to 20 Fire damage to Attacks\n34% increased Fire Damage\n+30% to Fire Resistance\n43% increased Mana Regeneration Rate\nGain 18 Mana per enemy killed\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "price_min_ex": 1.0,
+        "price_max_ex": 3000.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "amulet_skills_anointed",
+      "tier": "quick",
+      "category": "accessory.amulet",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "1baa329308e7ce27e8b8ff048264a7dec9b7bf565ddc1d196029bc1f5feb3889",
+      "dataset_ref_ex": 297.7,
+      "dataset_base": "Jade Amulet",
+      "dataset_ilvl": 75,
+      "why": "Anointed +Skills Amulet (~300 Ex, Corrupted + Allocates enchant): verifies +Skills prioritization and clean handling of enchant/anoint lines without breaking search.",
+      "item_text": "Item Class: Amulets\nRarity: Rare\nAstral Pendant\nJade Amulet\n--------\nItem Level: 75\n--------\n+14 to Strength (enchant)\n--------\n+11 to Dexterity (implicit)\n--------\n47% increased Armour\n+56 to maximum Energy Shield\n16% increased Rarity of Items found\n+2 to Level of all Minion Skills\n+25% to Lightning Resistance\n36% increased Mana Regeneration Rate\n--------\nCorrupted\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "must_enable_any_filter_substr": [
+          "level of all",
+          "spirit",
+          "life",
+          "energy shield"
+        ],
+        "price_min_ex": 2.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "belt_charm_slots",
+      "tier": "full",
+      "category": "accessory.belt",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "4b7bc6f14e57cac2cc83fd384fcb454694351251cc2f281c241debdc6ae9d837",
+      "dataset_ref_ex": 301.3,
+      "dataset_base": "Utility Belt",
+      "dataset_ilvl": 79,
+      "why": "Endgame Belt with Charm Slots (~300 Ex): validates Wave-3 chase priority on Charm Slots and clean belt matching.",
+      "item_text": "Item Class: Belts\nRarity: Rare\nGoliath Sash\nUtility Belt\n--------\nItem Level: 79\n--------\nHas 2 Charm Slots (implicit)\n20% of Flask Recovery applied Instantly (implicit)\n--------\n+298 to Armour\n+108 to maximum Life\n30% increased Charm Effect Duration\n+14 to Strength\n+223 to Stun Threshold\n24% increased Charm Charges gained\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "must_enable_any_filter_substr": [
+          "charm slot"
+        ],
+        "price_min_ex": 1.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "jewel_max_es_or_life",
+      "tier": "quick",
+      "category": "jewel",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "sapphire_max_es_ilvl80",
+      "dataset_ref_ex": 297.1,
+      "dataset_base": "Sapphire",
+      "dataset_ilvl": 80,
+      "why": "Endgame Sapphire Jewel with 12% increased maximum Energy Shield (~297 Ex): guards Wave-2 Jewel % max ES parsing and auto-enabling '% increased maximum Energy Shield' on Jewels.",
+      "item_text": "Item Class: Jewels\nRarity: Rare\nFoul Shard\nSapphire\n--------\nItem Level: 80\n--------\n12% increased maximum Energy Shield\n15% faster start of Energy Shield Recharge\n7% increased Duration of Damaging Ailments on Enemies\nMinions have 4% increased Attack and Cast Speed\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "must_enable_any_filter_substr": [
+          "maximum energy shield"
+        ],
+        "price_min_ex": 1.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "jewel_corrupted_endgame",
+      "tier": "full",
+      "category": "jewel",
+      "source": "market_benchmark_merged.json",
+      "dataset_id": "e5c1729e518cac474a6fb7f857bd1420e78fcfee3b0c83fb4009cf75121d21fd",
+      "dataset_ref_ex": 297.1,
+      "dataset_base": "Emerald",
+      "dataset_ilvl": 82,
+      "why": "Corrupted endgame Jewel (~300 Ex): validates corrupted jewel filtering and Trade2 jewel category lookup.",
+      "item_text": "Item Class: Jewels\nRarity: Rare\nBlight Prism\nEmerald\n--------\nItem Level: 82\n--------\n11% increased Charm Effect Duration\n2% increased Attack Speed\n9% increased Projectile Damage\nDamage Penetrates 6% Lightning Resistance\n17% increased Magnitude of Damaging Ailments you inflict with Critical Hits\n--------\nCorrupted\n",
+      "assertions": {
+        "expect_ok": true,
+        "max_enabled_stat_filters": 3,
+        "price_min_ex": 0.5,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "base_normal_ilvl82_vile_robe",
+      "tier": "quick",
+      "category": "armour.chest",
+      "source": "edge_case",
+      "dataset_ref_ex": null,
+      "why": "Rarity: Normal iLv 82 crafting base (Vile Robe): guards Wave-3 Normal base handling \u2014 query MUST set rarity='normal', exact type='Vile Robe', and auto-enable type.ilvl >= 82 without emitting bogus explicit mod filters.",
+      "item_text": "Item Class: Body Armours\nRarity: Normal\nVile Robe\n--------\nEnergy Shield: 162\n--------\nRequirements:\nLevel: 78\nInt: 145\n--------\nItem Level: 82\n",
+      "assertions": {
+        "expect_ok": true,
+        "expect_query_rarity": "normal",
+        "expect_query_type": "Vile Robe",
+        "expect_ilvl_filter": true,
+        "expect_valid_trade_url": true
+      }
+    },
+    {
+      "id": "unique_ring_dream_fragments_live",
+      "tier": "full",
+      "category": "accessory.ring",
+      "source": "edge_case",
+      "dataset_ref_ex": null,
+      "why": "Unique Ring (Dream Fragments) queried live on Trade2 (options.same_base=true): guards Unique name+type query encoding, single-listing IQR protection, and per-listing URL encoding Unique name.",
+      "options": {
+        "same_base": true,
+        "instant_only": false,
+        "match_corrupted": false,
+        "min_roll_ratio": 0.85
+      },
+      "item_text": "Item Class: Rings\nRarity: Unique\nDream Fragments\nSapphire Ring\n--------\nRequirements:\nLevel: 12\n--------\nItem Level: 45\n--------\n+24% to Cold Resistance (implicit)\n--------\n20% increased maximum Mana\n44% increased Mana Regeneration Rate\nYou cannot be Chilled\nYou cannot be Frozen\n",
+      "assertions": {
+        "expect_ok": true,
+        "expect_source_in": [
+          "trade2-comps",
+          "cache"
+        ],
+        "expect_query_name": "Dream Fragments",
+        "min_total_matches": 1,
+        "price_min_ex": 0.2,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "flask_charm_thawing_charm",
+      "tier": "full",
+      "category": "flask.charm",
+      "source": "edge_case",
+      "dataset_ref_ex": null,
+      "why": "PoE 2 Magic Charm (Thawing Charm): guards Wave-3 split of map_item_class_to_category into official GGG slug 'flask.charm' (previously sent invalid 'flask' or wrong slug).",
+      "item_text": "Item Class: Charms\nRarity: Magic\nThawing Charm of the Bear\n--------\nLasts 3.00 Seconds\nConsumes 40 of 80 Charges on use\nCurrently has 80 Charges\n--------\nItem Level: 68\n--------\nUsed when you become Frozen (implicit)\n--------\n22% increased Duration\n",
+      "assertions": {
+        "expect_ok": true,
+        "expect_query_category": "flask.charm",
+        "expect_valid_trade_url": true
+      }
+    },
+    {
+      "id": "economy_currency_divine_orb_stack",
+      "tier": "quick",
+      "category": "currency",
+      "source": "edge_case",
+      "dataset_ref_ex": null,
+      "why": "Stackable Divine Orb (Stack Size: 3/20): verifies instant local economy routing (poe.ninja) without burning GGG Trade2 search quota, valid live divine_ex_rate, and stack_size=3.",
+      "item_text": "Item Class: Stackable Currency\nRarity: Currency\nDivine Orb\n--------\nStack Size: 3/20\n--------\nRandomises the numeric values of the random modifiers on an item\n",
+      "assertions": {
+        "expect_ok": true,
+        "expect_source_in": [
+          "poe.ninja",
+          "poe2scout"
+        ],
+        "expect_stack_size": 3,
+        "price_min_ex": 20.0,
+        "expect_valid_trade_url": true
+      }
+    },
+    {
+      "id": "economy_socketable_iron_rune",
+      "tier": "full",
+      "category": "currency",
+      "source": "edge_case",
+      "dataset_ref_ex": null,
+      "why": "Stackable Iron Rune: verifies Socketable currency routes directly to local economy snapshot rather than firing a broken Trade2 equipment search.",
+      "item_text": "Item Class: Socketable\nRarity: Currency\nIron Rune\n--------\nStack Size: 5/20\n--------\nMartial Weapons: 20% increased Physical Damage\nArmour: 20% increased Armour, Evasion and Energy Shield\n",
+      "assertions": {
+        "expect_ok": true,
+        "expect_source_in": [
+          "poe.ninja",
+          "poe2scout"
+        ],
+        "expect_stack_size": 5,
+        "price_min_ex": 0.01,
+        "expect_valid_trade_url": true
+      }
+    }
+  ]
+}

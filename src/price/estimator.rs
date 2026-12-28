@@ -2088,6 +2088,8 @@ struct WeightedInlier {
     ln_price: f64,
     price_ex: f64,
     weight: f64,
+    evidence_mass: f64,
+    ceiling_mass: f64,
     quality: f64,
     h_score: f64,
     sim_display: f64,
@@ -2383,6 +2385,10 @@ fn clean_age_hours(age_hours: f64, cap: f64) -> f64 {
     } else {
         4.0f64.min(cap)
     }
+}
+
+pub(crate) fn warm_learned_metric_model() {
+    let _ = learned_metric_model();
 }
 
 fn learned_metric_model() -> Option<&'static LearnedMetricModel> {
@@ -2845,10 +2851,10 @@ pub fn estimate_market_price(
                 &mut scratch.sort_buf,
                 &mut scratch.dev_buf,
             );
-            // Require strong sample support (>= 10 surviving comps), meaningful quality-price
-            // slope (bq2 > 0.20), AND `sl_q` decisively beating `sl_h` so sparse noisy pools
-            // never abandon ML shrinkage on 5 points.
-            scratch.idx_a.len() >= 10
+            // Require solid sample support (>= 7 surviving comps), meaningful quality-price
+            // slope (bq2 > 0.20), AND `sl_q` decisively beating `sl_h` so tiny 5–6 comp pools
+            // never abandon ML shrinkage on noise while shifted-economy regimes adapt cleanly.
+            scratch.idx_a.len() >= 7
                 && bq2 > 0.20
                 && sl_q < 0.72 * sl_h
                 && sl_q < (0.45 * prior_sigma).min(0.88)
@@ -3148,15 +3154,41 @@ pub fn estimate_market_price(
         };
 
         let weight = (w_bind * w_survival * sim_weight).max(1e-9);
-        // Only treat fresh binding listings (Instant <= 96h or fresh online non-AFK <= 24h) as
-        // fresh market consensus so 14-day-old stale dump-tab listings cannot trigger prior overrides.
+        // No-arbitrage asymmetric evidence mass (separate from sharp relative ranking `weight`):
+        // - `evidence_mass` (for upward pulls above prior): fresh Instant Buyout listings (<= 72h)
+        //   carry full evidence (`1.0`), decaying exponentially once stale (> 3d: `0.51` at 4d,
+        //   `0.26` at 5d, `0.009` at 10d) because an Instant Buyout sitting unsold for 10+ days
+        //   at an inflated ask is strong proof that nobody is paying that price.
+        // - `ceiling_mass` (for downward ceilings below prior): a binding Instant Buyout sitting
+        //   unsold at a *lower* price is buyable right now — age does not erase an available
+        //   substitute ceiling! (Offline/AFK listings still carry tiny ceiling mass.)
+        let bind_age_evidence = if l.is_instant {
+            (-((age - 72.0).max(0.0) / 36.0)).exp()
+        } else if l.is_online && !l.is_afk {
+            0.75 * (-(age / 48.0)).exp()
+        } else {
+            0.12 / (1.0 + (age / 24.0).powi(2))
+        };
+        let bind_ceiling_evidence = if l.is_instant {
+            1.0
+        } else if l.is_online && !l.is_afk {
+            0.65 / (1.0 + (age / 72.0).powi(2))
+        } else {
+            0.10 / (1.0 + (age / 24.0).powi(2))
+        };
+        let evidence_mass = bind_age_evidence.max(1e-9);
+        let ceiling_mass = bind_ceiling_evidence.max(1e-9);
+        // Only treat fresh/recent binding listings (Instant <= 144h or fresh online non-AFK <= 24h)
+        // as active upward consensus so 10–15d stale dump-tab listings cannot override priors upward.
         let is_fresh_or_instant =
-            (l.is_instant && age <= 96.0) || (l.is_online && !l.is_afk && age <= 24.0);
+            (l.is_instant && age <= 144.0) || (l.is_online && !l.is_afk && age <= 24.0);
 
         inliers.push(WeightedInlier {
             ln_price: all_logs[idx],
             price_ex: l.price_ex,
             weight,
+            evidence_mass,
+            ceiling_mass,
             quality: entry_quals[idx],
             h_score: if entry_hs.is_empty() { 0.0 } else { entry_hs[idx] },
             sim_display,
@@ -3364,25 +3396,25 @@ pub fn estimate_market_price(
 
     let sum_w: f64 = inliers.iter().map(|x| x.weight).sum();
     let sum_w2: f64 = inliers.iter().map(|x| x.weight * x.weight).sum();
-    let sum_w_fresh: f64 = inliers
+    let sum_evidence: f64 = inliers.iter().map(|x| x.evidence_mass).sum();
+    let sum_ceiling: f64 = inliers.iter().map(|x| x.ceiling_mass).sum();
+    let sum_evidence_fresh: f64 = inliers
         .iter()
         .filter(|x| x.is_fresh_or_instant)
-        .map(|x| x.weight)
+        .map(|x| x.evidence_mass)
         .sum();
     let n_eff_kish = if sum_w2 > 0.0 {
         (sum_w * sum_w) / sum_w2
     } else {
         0.0
     };
-    // Ground-up effective weight mass: Kish `n_eff` alone is scale-invariant (2 stale 14-day AFK
-    // dump-tab listings with w = 0.002 each cancel w and fake n_eff = 2.0). Capping by `sum_w`
-    // (where 1.0 = one fresh, instant, identical twin) ensures stale/AFK/dissimilar pools retain
-    // their true tiny evidence mass when pulling prices UP above the prior.
-    // Economically asymmetric downward ceiling: on a verified flooded commodity floor (`>= 5`
-    // distinct sellers sitting unsold at `<= 2.5 Ex`), old unsold supply strengthens the upper
-    // bound rather than weakening it, so age decay must not erase flooded floor evidence!
-    let n_mass_aged = n_eff_kish.min(sum_w);
-    let n_fresh_mass = n_eff_kish.min(sum_w_fresh);
+    // Ground-up effective evidence mass with no-arbitrage asymmetry:
+    // - Upward pulls above the prior use `n_mass_aged` (stale unsold asks decay sharply!).
+    // - Downward ceilings below the prior use `n_mass_ceiling` (binding unsold Instant Buyouts
+    //   at a lower price prove a real available substitute regardless of listing age!).
+    let n_mass_aged = n_eff_kish.min(sum_evidence);
+    let n_mass_ceiling = n_eff_kish.min(sum_ceiling);
+    let n_fresh_mass = n_eff_kish.min(sum_evidence_fresh);
     let infl = (1.0 + 1.0 / n_eff_kish.max(2.0)).sqrt();
 
     let (q25_ln, q50_ln, q75_ln, effective_live_lam, n_eff) = if let (false, Some(model)) = (use_domain_q, model_opt) {
@@ -3467,18 +3499,25 @@ pub fn estimate_market_price(
             base_q.max(share_boost)
         };
 
-        // On a verified flooded commodity floor (5+ distinct sellers sitting unsold at <= 2.5 Ex
-        // below the prior), stale unsold supply is *stronger* proof of the ceiling, so use
-        // `n_eff_kish` rather than age-decayed `sum_w`. Everywhere else (especially upward pulls
-        // above the prior), strictly cap by `sum_w` (`n_mass_aged`) so 2 stale AFK dump-tab
-        // listings (`sum_w = 0.004`) retain zero hijack power!
-        let n_evidence = if is_commodity_floor && q50_live_ln <= h_prior_target + 0.25 {
+        // No-arbitrage asymmetric evidence mass:
+        // - Flooded commodity floor below prior: `n_eff_kish`.
+        // - Any live market priced BELOW the ML prior (`q50_live_ln <= h_prior_target + 0.25`):
+        //   binding unsold Instant Buyouts at a cheaper price are buyable right now, so use
+        //   `n_mass_ceiling` (not age-decayed!).
+        // - Upward pulls ABOVE the ML prior: strictly use `n_mass_aged` / `n_fresh_mass` so
+        //   1–2 stale 10–15d dump-tab asks retain near-zero hijack power!
+        let live_below_prior = q50_live_ln <= h_prior_target + 0.25;
+        let n_evidence = if is_commodity_floor && live_below_prior {
             n_eff_kish
+        } else if live_below_prior {
+            n_mass_ceiling
         } else {
             n_mass_aged
         };
-        let n_gate_mass = if is_commodity_floor && q50_live_ln <= h_prior_target + 0.25 {
+        let n_gate_mass = if is_commodity_floor && live_below_prior {
             n_eff_kish
+        } else if live_below_prior {
+            n_mass_ceiling
         } else {
             n_fresh_mass
         };
@@ -3511,10 +3550,11 @@ pub fn estimate_market_price(
         } else if n_evidence <= 1e-6 {
             0.0
         } else if n_surv == 1 {
+            let s1 = inliers[0].sim_display.clamp(0.05, 1.0);
             if inliers[0].is_instant && inliers[0].is_fresh_or_instant {
-                (0.45 * n_fresh_mass).clamp(0.0, 0.48)
+                (0.45 * n_fresh_mass * s1).clamp(0.0, 0.48)
             } else {
-                (0.15 * n_fresh_mass).clamp(0.0, 0.15)
+                (0.15 * n_fresh_mass * s1).clamp(0.0, 0.15)
             }
         } else {
             let se_live = comp_sig / n_evidence.max(0.5).sqrt();
@@ -4078,14 +4118,15 @@ fn residual_core_theil_sen_slope_scratch(
     order.sort_by(|&a, &b| (logs[a] - scores[a]).total_cmp(&(logs[b] - scores[b])));
     let lo = (0.10 * (n as f64)) as usize;
     let hi = ((trim_hi * (n as f64)) as usize).max(lo + 4).min(n);
-    let core = &order[lo..hi];
-    let k = core.len();
+    let core_raw = &order[lo..hi];
+    let step = (core_raw.len() / 64).max(1);
+    let k = core_raw.len().div_ceil(step);
     pair_sw.clear();
     pair_sw.reserve((k * k.saturating_sub(1)) / 2);
-    for (a, &ia) in core.iter().enumerate() {
+    for (a, &ia) in core_raw.iter().step_by(step).enumerate() {
         let ha = scores[ia];
         let ya = logs[ia];
-        for &ib in &core[(a + 1)..] {
+        for &ib in core_raw.iter().step_by(step).skip(a + 1) {
             let dh = scores[ib] - ha;
             if dh.abs() >= min_dx {
                 pair_sw.push(((logs[ib] - ya) / dh, dh.abs()));
@@ -4122,15 +4163,16 @@ fn weighted_core_theil_sen_slope_scratch(
     order.sort_by(|&a, &b| (logs[a] - b0 * quals[a]).total_cmp(&(logs[b] - b0 * quals[b])));
     let lo = (0.10 * (n as f64)) as usize;
     let hi = ((trim_hi * (n as f64)) as usize).max(lo + 4).min(n);
-    let core = &order[lo..hi];
-    let k = core.len();
+    let core_raw = &order[lo..hi];
+    let step = (core_raw.len() / 64).max(1);
+    let k = core_raw.len().div_ceil(step);
     pair_sw.clear();
     pair_sw.reserve((k * k.saturating_sub(1)) / 2);
-    for (a, &ia) in core.iter().enumerate() {
+    for (a, &ia) in core_raw.iter().step_by(step).enumerate() {
         let qa = quals[ia];
         let ya = logs[ia];
         let wa = weights[ia].max(1e-9);
-        for &ib in &core[(a + 1)..] {
+        for &ib in core_raw.iter().step_by(step).skip(a + 1) {
             let dq = quals[ib] - qa;
             if dq.abs() >= min_dq {
                 let s = (logs[ib] - ya) / dq;
@@ -4168,14 +4210,15 @@ fn two_step_core_theil_sen_slope_scratch(
     order.sort_by(|&a, &b| (logs[a] - b0 * quals[a]).total_cmp(&(logs[b] - b0 * quals[b])));
     let lo = (0.10 * (n as f64)) as usize;
     let hi = ((trim_hi * (n as f64)) as usize).max(lo + 4).min(n);
-    let core = &order[lo..hi];
-    let k = core.len();
+    let core_raw = &order[lo..hi];
+    let step = (core_raw.len() / 64).max(1);
+    let k = core_raw.len().div_ceil(step);
     pair_sw.clear();
     pair_sw.reserve((k * k.saturating_sub(1)) / 2);
-    for (a, &ia) in core.iter().enumerate() {
+    for (a, &ia) in core_raw.iter().step_by(step).enumerate() {
         let qa = quals[ia];
         let ya = logs[ia];
-        for &ib in &core[(a + 1)..] {
+        for &ib in core_raw.iter().step_by(step).skip(a + 1) {
             let dq = quals[ib] - qa;
             if dq.abs() >= 0.10 {
                 pair_sw.push(((logs[ib] - ya) / dq, dq.abs()));
@@ -4284,14 +4327,15 @@ fn core_trimmed_theil_sen_slope_scratch(
     order.sort_by(|&a, &b| logs[a].total_cmp(&logs[b]));
     let lo = (0.10 * (n as f64)) as usize;
     let hi = ((0.75 * (n as f64)) as usize).max(lo + 4).min(n);
-    let core = &order[lo..hi];
-    let k = core.len();
+    let core_raw = &order[lo..hi];
+    let step = (core_raw.len() / 64).max(1);
+    let k = core_raw.len().div_ceil(step);
     slopes.clear();
     slopes.reserve((k * k.saturating_sub(1)) / 2);
-    for (a, &ia) in core.iter().enumerate() {
+    for (a, &ia) in core_raw.iter().step_by(step).enumerate() {
         let qa = quals[ia];
         let ya = logs[ia];
-        for &ib in &core[(a + 1)..] {
+        for &ib in core_raw.iter().step_by(step).skip(a + 1) {
             let dq = quals[ib] - qa;
             if dq.abs() >= 0.12 {
                 slopes.push((logs[ib] - ya) / dq);
@@ -5134,6 +5178,8 @@ mod tests {
             ln_price: price_ex.ln(),
             price_ex,
             weight: 1.0,
+            evidence_mass: 1.0,
+            ceiling_mass: 1.0,
             quality: 1.0,
             h_score: 0.0,
             sim_display: 0.9,
@@ -5188,6 +5234,8 @@ mod tests {
             ln_price: price_ex.ln(),
             price_ex,
             weight: 1.0,
+            evidence_mass: 1.0,
+            ceiling_mass: 1.0,
             quality,
             h_score,
             sim_display: 0.9,
