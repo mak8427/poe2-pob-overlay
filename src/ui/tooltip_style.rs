@@ -656,12 +656,13 @@ fn write_content_css(
     font-size: 9px;
     font-weight: 700;
     font-feature-settings: "tnum";
-    letter-spacing: 0.3px;
+    letter-spacing: 0.25px;
     color: {accent_dim};
+    background-color: rgba({rim_rgb}, 0.05);
     border: 1px solid {hair_soft};
     border-radius: {pill_radius}px;
-    padding: 0 4px;
-    margin-left: 6px;
+    padding: 0 5px;
+    margin-left: 0;
 }}
 .eu5-tip-lock-pill {{
     font-size: 8.5px;
@@ -771,6 +772,41 @@ fn write_content_css(
     border-radius: 0 {radius}px {radius}px 0;
     padding: 6px 9px 6px 8px;
     margin-top: 9px;
+}}
+.eu5-tip-note-wrap.row-pos {{
+    border-left-color: #7ac78b;
+    background-image: none;
+    background-color: rgba(122, 199, 139, 0.075);
+}}
+.eu5-tip-note-wrap.row-warn {{
+    border-left-color: #dca758;
+    background-image: none;
+    background-color: rgba(220, 167, 88, 0.085);
+}}
+.eu5-tip-note-wrap.row-neg {{
+    border-left-color: #d97575;
+    background-image: none;
+    background-color: rgba(217, 117, 117, 0.09);
+}}
+.eu5-tip-note-wrap.row-craft {{
+    border-left-color: #dcc27a;
+    background-image: none;
+    background-color: rgba(220, 194, 122, 0.075);
+}}
+.eu5-tip-note-wrap.row-price {{
+    border-left-color: #7cb4dc;
+    background-image: none;
+    background-color: rgba(124, 180, 220, 0.075);
+}}
+.eu5-tip-note-wrap.row-def {{
+    border-left-color: #88ace0;
+    background-image: none;
+    background-color: rgba(136, 172, 224, 0.075);
+}}
+.eu5-tip-note-wrap.row-off {{
+    border-left-color: #df9560;
+    background-image: none;
+    background-color: rgba(223, 149, 96, 0.075);
 }}
 .eu5-tip-note-ico {{
     margin-top: 1px;

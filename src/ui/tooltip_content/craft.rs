@@ -5,14 +5,14 @@ use crate::ui::format::{fmt_num, fmt_pct, format_price_ex};
 
 pub(crate) fn explain_craft_tab_button() -> RichTooltip {
     RichTooltip::new(
-        "Craft Tab: Deterministic Craft Inspector",
+        "Craft Inspector",
         "mechanic",
-        "Inspect exact [[whittling]] targets, [[fracturing_orb]] odds, PoB 2 removal risk, guaranteed Essences, and legal mod pools.",
+        "Checks exact [[whittling]] targets, [[fracturing_orb]] odds, PoB 2 removal risk, guaranteed Essences, and legal mod pools.",
     )
     .badge("PoE 2 1.0")
     .section(
         "What It Checks",
-        "⚒ Exact rules (Det): Whittling targets, Fracture odds, pre-lock checks, and guaranteed Essences.\n◈ Random rolls: Next Moves carry [[craft_weights_provenance|odds confidence]] tags (Cal Est. or Range Est.).\n⚠ Base hazards: flags [[ilvl_breakpoints]], non-3/3 [[craft_base_caps]], [[desecrated_mods]], and Bloodmarked skills.",
+        "⚒ Exact rules (**Det**): Whittling targets, Fracture odds, pre-lock checks, and guaranteed Essences.\n◈ Random rolls: Next Moves show [[craft_weights_provenance|odds confidence]] tags (Cal Est. or Range Est.).\n⚠ Base checks: flags [[ilvl_breakpoints]], non-3/3 [[craft_base_caps]], [[desecrated_mods]], and Bloodmarked skills.",
     )
     .note("For hybrid mods (like Phys% + Accuracy), press **Alt+Ctrl+C** in game so Whittling reads each mod's exact level.")
     .wiki("https://www.poe2wiki.net/wiki/Crafting")
@@ -60,14 +60,17 @@ pub(crate) fn explain_whittling_target(
     has_unrevealed_desec: bool,
 ) -> RichTooltip {
     let clean_title = if title.trim().is_empty() {
-        "Omen of Whittling Target"
+        "Omen of Whittling"
     } else {
         title.trim()
     };
+    let is_tie = detail.to_ascii_lowercase().contains("tie");
     let badge = if has_unrevealed_desec {
-        "⚠ Highlight Desync"
+        "⚠ Unveil First"
     } else if is_ambiguous {
         "⚠ Press Alt+Ctrl+C"
+    } else if is_tie {
+        "Lowest Mod iLv · Tie"
     } else {
         "Lowest Mod iLv"
     };
@@ -117,13 +120,13 @@ pub(crate) fn explain_whittling_requires_rare(rarity_label: &str) -> RichTooltip
         rarity_label.trim()
     };
     RichTooltip::new(
-        "Omen of Whittling: Requires Rare Item",
+        "Omen of Whittling",
         "mechanic",
         format!(
-            "Upgrade this **{rar}** item to [[rare_item|Rare]] first: [[whittling|Omen of Whittling]] only modifies Chaos Orbs, which require Rare items."
+            "Upgrade this **{rar}** item to [[rare_item|Rare]] first: [[whittling|Omen of Whittling]] only works with Chaos Orbs on Rare items."
         ),
     )
-    .badge("Needs Rare")
+    .badge("Requires Rare Item")
     .section(
         "How To Use It Later",
         "⚒ Upgrade to Rare with a Regal Orb, Alchemy Orb, or Essence first.\n✦ Once Rare, an active Omen of Whittling makes your next Chaos Orb replace the unlocked mod with the **lowest mod level (i##)**.",
@@ -135,29 +138,29 @@ pub(crate) fn explain_whittling_requires_rare(rarity_label: &str) -> RichTooltip
 pub(crate) fn explain_craft_move_goal(is_profit: bool) -> RichTooltip {
     if is_profit {
         RichTooltip::new(
-            "For Profit (Resale Value Minus Orb Cost)",
+            "For Profit Mode",
             "pricing",
-            "Ranks legal next moves by expected resale profit after orb costs using [[offline_estimate|offline pricing]] and Alva rates.",
+            "Ranks crafting orbs by expected resale profit after orb costs using [[offline_estimate|offline pricing]] and live Alva rates.",
         )
-        .badge("Market EV")
+        .badge("Resale Value")
         .section(
             "How It Differs From My Build",
-            "◈ Values stats OTHER builds pay for (Spell Damage, Energy Shield, Crit, Resists), even if useless to you.\n⚠ Flags negative-EV traps when every legal orb loses Exalts on average.",
+            "◈ Values stats OTHER builds pay for (Spell Damage, Energy Shield, Crit, Resists), even if useless to you.\n⚠ Flags losing crafts when every legal orb loses Exalts on average.",
         )
-        .note("Offline pricing carries ~25% spread. Small positive gains are marked Thin Margin instead of guaranteed profit.")
+        .note("Offline pricing carries ~25% spread. Small positive gains show as Thin Margin instead of guaranteed profit.")
         .keywords(&["craft_goal_profit", "craft_goal_build", "craft_wallet"])
     } else {
         RichTooltip::new(
-            "For My Build (Upgrade Gain per Exalt)",
+            "For My Build Mode",
             "mechanic",
-            "Ranks legal next moves by how much they upgrade **your active PoB 2 build** per Exalt.",
+            "Ranks crafting orbs by how much they upgrade **your active PoB 2 build** per Exalt.",
         )
         .badge("Build Upgrade")
         .section(
             "How It Scores Orbs",
             "⚔ Weights rollable mods by your live PoB 2 DPS, [[ehp|EHP]], and [[max_hit|Max Hit]] gains (75%), slot baseline (25%), and guide targets (+40%).\n◈ Divides expected character gain by orb cost; ignores market resale value.",
         )
-        .note("Check the Worth-It banner above: on low-iLv downgrades, buying a cheap Rare or waiting for a higher-iLv base beats slamming orbs.")
+        .note("Check the verdict banner above: on low-iLv downgrades, buying a cheap Rare or waiting for a higher-iLv base beats slamming orbs.")
         .keywords(&["craft_goal_build", "craft_goal_profit", "craft_weights_provenance"])
     }
 }
@@ -174,7 +177,7 @@ pub(crate) fn explain_craft_worth_banner(
         tip = tip
             .section(
                 "When Is Crafting Profitable?",
-                "✓ Marked **+EV** only when expected resale gain beats orb cost plus a noise buffer.\n◈ Noise buffer is the largest of **15%** of item value, **0.40 Ex**, or **25%** of orb cost.\n⚠ Anything below that floor shows as **Thin Margin** or **Negative EV**.",
+                "✓ Marked **Profitable** only when expected resale gain clearly beats orb cost plus a safety margin.\n◈ Safety margin is the largest of **15%** of item value, **0.40 Ex**, or **25%** of orb cost.\n⚠ Anything below that floor shows as **Thin Margin** or **Negative EV**.",
             )
             .keywords(&["craft_goal_profit", "craft_goal_build", "craft_wallet"]);
     } else {
@@ -274,13 +277,13 @@ pub(crate) fn explain_profit_craft_move(
 
     let headline = if net_clean >= 0.0 {
         format!(
-            "Expected net profit: **+{}** (**{}%** chance this click beats its currency cost).",
+            "Expected net profit: **+{}** (**{}%** chance to beat orb cost).",
             fmt_ex_plain(net_clean.abs()),
             prob_pct,
         )
     } else {
         format!(
-            "Expected net loss: **-{}** (**{}%** chance this click beats its currency cost).",
+            "Expected net loss: **-{}** (**{}%** chance to beat orb cost).",
             fmt_ex_plain(net_clean.abs()),
             prob_pct,
         )
@@ -327,7 +330,7 @@ pub(crate) fn explain_profit_craft_move(
 
     let mut tip = RichTooltip::new(action, "pricing", headline)
         .badge(verdict_badge)
-        .section("Expected Profit Math", math_block)
+        .section("Profit Breakdown", math_block)
         .keywords(&[
             "craft_goal_profit",
             "craft_goal_build",
@@ -464,27 +467,27 @@ pub(crate) fn explain_mod_risk_row_with_status(
 
     let (title, badge, summary) = if is_fractured {
         (
-            "Fractured Mod: Permanently Protected",
+            "Fractured Mod",
             "LOCKED",
             "[[fracturing_orb|Fractured]] permanently: Chaos Orbs, Annulments, Essences, and [[whittling]] cannot delete or reroll this stat.",
         )
     } else if !has_pob_delta {
         if is_whittle_target {
             (
-                "Whittling Target: Not Evaluated",
+                "Whittling Target",
                 "UNSIMULATED · WHITTLE TARGET",
                 "[[whittling|Omen of Whittling]] targets this mod next, but no PoB 2 removal simulation ran for this line.",
             )
         } else {
             (
-                "Modifier Removal Risk: Not Evaluated",
+                "Mod Removal Impact",
                 "NOT EVALUATED",
                 "No PoB 2 removal impact was simulated for this mod (unrevealed, non-equippable, or skipped check).",
             )
         }
     } else if is_whittle_target {
         (
-            "Whittling Target: Removal Impact",
+            "Whittling Target",
             if high_loss {
                 "⚠ PROTECT · WHITTLE TARGET"
             } else if med_loss {
@@ -492,11 +495,11 @@ pub(crate) fn explain_mod_risk_row_with_status(
             } else {
                 "SAFE · WHITTLE TARGET"
             },
-            "Shows what your PoB 2 build loses if [[whittling|Omen of Whittling]] deletes ONLY this modifier next.",
+            "Shows what your PoB 2 build loses if [[whittling|Omen of Whittling]] removes ONLY this stat next.",
         )
     } else {
         (
-            "Modifier Removal Risk (PoB 2)",
+            "If This Mod Is Removed",
             if high_loss {
                 "PROTECT"
             } else if med_loss {
@@ -504,7 +507,7 @@ pub(crate) fn explain_mod_risk_row_with_status(
             } else {
                 "SAFE TO LOSE"
             },
-            "Shows what your PoB 2 build loses if an Annul, Chaos, or Essence deletes ONLY this modifier.",
+            "Shows what your PoB 2 build loses if an Annul, Chaos, or Essence removes ONLY this stat.",
         )
     };
 
@@ -536,34 +539,34 @@ pub(crate) fn explain_mod_risk_row_with_status(
             .to_string()
     } else if !has_pob_delta {
         if is_whittle_target {
-            "Removal impact is unsimulated. Verify whether your build needs this stat before spending an Omen of Whittling."
+            "Removal impact was not simulated. Check whether your build needs this stat before using an Omen of Whittling."
                 .to_string()
         } else {
-            "Verify this stat manually or run a Virtual Bench PoB Diff before risking an Annul, Chaos, or Perfect Essence."
+            "Check this stat manually (or test it on the Virtual Bench) before using an Annul, Chaos, or Perfect Essence."
                 .to_string()
         }
     } else if is_whittle_target && high_loss {
-        "⚠ Whittling hits THIS line next and hurts your build badly. Add Sinistral/Dextral Erasure or skip whittling."
+        "⚠ Whittling removes this stat next and hurts your build badly. Use Sinistral or Dextral Erasure, or skip whittling."
             .to_string()
     } else if is_whittle_target {
-        "✓ Whittling hits this line next and your build barely misses it. Clean slot to reroll for an upgrade."
+        "✓ Whittling removes this stat next and your build barely misses it, so it's safe to reroll."
             .to_string()
     } else if !res_uncapped.is_empty() {
         format!(
-            "⚠ Deleting this line drops **{}** below your 75% cap. Keep a Rune or swap ready first.",
+            "⚠ Removing this stat drops **{}** below your 75% cap. Keep a Rune or swap ready first.",
             res_uncapped.join(", ")
         )
     } else if high_loss {
-        "★ Core stat on this item. Use [[crystallisation|Sinistral/Dextral Crystallisation]] or Erasure Omens to shield this side."
+        "★ Important stat for your build. Use [[crystallisation|Sinistral or Dextral Crystallisation]] or Erasure Omens to protect this side."
             .to_string()
     } else {
-        "✓ Low build impact if removed. Safe casualty for an Annul, Chaos, or Perfect Essence."
+        "✓ Your build barely misses this stat, so it's fine if an Annul, Chaos, or Essence removes it."
             .to_string()
     };
 
     let mut tip = RichTooltip::new(title, "mechanic", summary)
         .badge(badge)
-        .section("If Removed (PoB 2 Delta)", impact)
+        .section("Build Impact If Removed", impact)
         .note(note)
         .keywords(&[
             "whittling",
@@ -1177,7 +1180,7 @@ pub(crate) fn explain_reforge_ev(ev: &crate::types::ReforgeEvInfo) -> RichToolti
                 "Reforging 3× **{input}** into 1× **{output}** nets **+{profit:.1} Ex** (**{roi:+.0}%**) over selling inputs directly."
             ),
             "✓",
-            "✓ Zero-RNG profit. Reforge in multiples of 3 before listing on Alva, and watch thin buy orders on big stacks.",
+            "✓ Guaranteed profit with no RNG. Reforge in sets of 3 before selling on Alva, and check buy-order volume on big stacks.",
         )
     } else if profit > 0.0 {
         (
@@ -1186,7 +1189,7 @@ pub(crate) fn explain_reforge_ev(ev: &crate::types::ReforgeEvInfo) -> RichToolti
                 "Reforging 3× **{input}** into 1× **{output}** clears only **+{profit:.1} Ex**, below the **5% ROI** fee buffer."
             ),
             "⚠",
-            "⚠ Too thin to beat market friction. Sell the 3 inputs directly on Alva instead.",
+            "⚠ Profit margin is too small after trade fees. Sell the 3 inputs directly on Alva instead.",
         )
     } else {
         (
@@ -1228,112 +1231,132 @@ pub(crate) fn explain_next_craft_move(
     risk_note: &str,
 ) -> RichTooltip {
     let clean_action = if action.trim().is_empty() {
-        "Recommended Next Craft Move"
+        "Next Craft Step"
     } else {
         action.trim()
     };
-    let clean_hit = if hit_label.trim().is_empty() {
-        "Check pool odds"
-    } else {
-        hit_label.trim()
-    };
+    let clean_hit = hit_label.trim();
     let cost = if cost_ex.is_finite() && cost_ex > 0.0 {
         cost_ex
     } else {
         0.0
     };
     let prov_low = provenance.trim().to_ascii_lowercase();
-    let (prov_short, prov_explain) = if prov_low.contains("det") {
-        (
-            "Deterministic",
-            "✓ **Deterministic (100%)**: exact PoE 2 rule math, zero estimated weights.",
-        )
+    let is_det = prov_low.contains("det");
+    let is_guaranteed = clean_hit == "100%" || (is_det && clean_hit.starts_with("100%"));
+
+    let badge_odds = if is_guaranteed {
+        "Guaranteed"
+    } else if !clean_hit.is_empty() && clean_hit.len() <= 16 {
+        clean_hit
+    } else if is_det {
+        "Exact Odds"
     } else if prov_low.contains("cal") {
-        (
-            "Estimated",
-            "✦ **Estimated**: uses PoE 2 rarity-tier odds, since GGG keeps exact spawn weights server-side.",
-        )
+        "Estimated"
     } else {
-        (
-            "Range Est.",
-            "⚠ **Range Est.**: honest min–max band because GGG keeps exact spawn weights server-side.",
-        )
+        "Range Est."
     };
 
     let badge = if owned {
-        format!("{prov_short} · Owned")
+        format!("{badge_odds} · In Stash")
     } else if cost > 0.0 {
-        format!("{prov_short} · ~{}", fmt_ex_plain(cost))
+        format!("{badge_odds} · ~{}", fmt_ex_plain(cost))
     } else {
-        prov_short.to_string()
+        badge_odds.to_string()
     };
 
-    let summary = if owned {
-        format!(
-            "[[craft_goal_build|Build-upgrade]] move with **{clean_hit}** odds using materials already owned in your [[craft_wallet|Crafting Wallet]]."
-        )
-    } else if cost > 0.0 {
-        format!(
-            "[[craft_goal_build|Build-upgrade]] move with **{clean_hit}** odds at about **~{}** per click.",
-            fmt_ex_plain(cost)
-        )
-    } else {
-        format!(
-            "[[craft_goal_build|Build-upgrade]] move with **{clean_hit}** odds at negligible currency cost."
-        )
-    };
-
-    let cost_line = if owned && cost > 0.0 {
-        format!(
-            "◈ Cost: **Owned in Stash** (~{} Alva resale value)",
-            fmt_ex_plain(cost)
-        )
-    } else if owned {
-        "◈ Cost: **Owned in Stash** (ready right now)".to_string()
-    } else if cost > 0.0 {
-        format!("◈ Cost: **~{}** at live Alva rates", fmt_ex_plain(cost))
-    } else {
-        "◈ Cost: **Free / negligible**".to_string()
-    };
-
-    let mut tip = RichTooltip::new(clean_action, "mechanic", summary)
-        .badge(badge)
-        .section(
-            "Odds, Cost & Source",
+    let summary = if is_guaranteed {
+        if owned {
+            "Guaranteed [[craft_goal_build|build upgrade]] using currency already in your [[craft_wallet|stash]].".to_string()
+        } else if cost > 0.0 {
             format!(
-                "⚒ Hit odds: **{clean_hit}**\n{cost_line}\n{prov_explain} ([[craft_weights_provenance|odds source]])"
-            ),
+                "Guaranteed [[craft_goal_build|build upgrade]] costing **~{}** per try at live Alva rates.",
+                fmt_ex_plain(cost)
+            )
+        } else {
+            "Guaranteed [[craft_goal_build|build upgrade]] at negligible currency cost.".to_string()
+        }
+    } else if !clean_hit.is_empty() {
+        if owned {
+            format!(
+                "**{clean_hit}** chance to hit a [[craft_goal_build|build upgrade]] using currency in your [[craft_wallet|stash]]."
+            )
+        } else if cost > 0.0 {
+            format!(
+                "**{clean_hit}** chance to hit a [[craft_goal_build|build upgrade]] at **~{}** per try.",
+                fmt_ex_plain(cost)
+            )
+        } else {
+            format!(
+                "**{clean_hit}** chance to hit a [[craft_goal_build|build upgrade]] at negligible cost."
+            )
+        }
+    } else if cost > 0.0 {
+        format!(
+            "Recommended [[craft_goal_build|build upgrade]] step costing **~{}** per try.",
+            fmt_ex_plain(cost)
         )
-        .wiki("https://www.poe2wiki.net/wiki/Modifier")
+    } else {
+        "Recommended [[craft_goal_build|build upgrade]] step for your current item.".to_string()
+    };
+
+    let mut details: Vec<String> = Vec::new();
+    if !gain_note.trim().is_empty() {
+        details.push(format!("✦ {}", gain_note.trim()));
+    }
+    let clean_risk = risk_note.trim();
+    if !clean_risk.is_empty() {
+        if clean_risk.starts_with(['✓', '⚠', '✕', '◈', '⚒', '✦', '★']) {
+            details.push(clean_risk.to_string());
+        } else if clean_risk.to_ascii_lowercase().starts_with("safe") {
+            details.push(format!("✓ {clean_risk}"));
+        } else {
+            details.push(format!("⚠ {clean_risk}"));
+        }
+    }
+    if owned && cost > 0.0 {
+        details.push(format!(
+            "◈ **In your stash** (worth **~{}** if sold on Alva instead).",
+            fmt_ex_plain(cost)
+        ));
+    }
+    let odds_source_line = if is_guaranteed {
+        "✓ Guaranteed by PoE 2 crafting rules ([[craft_weights_provenance|how odds work]]).".to_string()
+    } else if is_det {
+        format!(
+            "✓ Exact **{clean_hit}** odds from PoE 2 rules ([[craft_weights_provenance|how odds work]])."
+        )
+    } else if prov_low.contains("cal") {
+        "◈ Estimated odds from PoE 2 tier rarity; GGG keeps exact weights hidden ([[craft_weights_provenance|how odds work]]).".to_string()
+    } else {
+        "⚠ Estimated range; GGG keeps exact spawn weights hidden ([[craft_weights_provenance|how odds work]]).".to_string()
+    };
+    details.push(odds_source_line);
+
+    let note = if is_guaranteed {
+        if owned {
+            "Materials are in your stash. Still check if selling the orb or buying a finished upgrade on Trade2 beats crafting."
+        } else {
+            "Check Trade2 first in case a finished upgrade is cheaper, or switch to [[craft_goal_profit|For Profit]] for resale value."
+        }
+    } else if owned {
+        "Materials are in your stash. Weigh their resale value against buying a finished upgrade or switching to [[craft_goal_profit|For Profit]]."
+    } else {
+        "Expect roughly **cost ÷ hit chance** on average. Compare against Trade2 buyouts, or switch to [[craft_goal_profit|For Profit]] for resale value."
+    };
+
+    RichTooltip::new(clean_action, "mechanic", summary)
+        .badge(badge)
+        .section("What It Does", details.join("\n"))
+        .note(note)
+        .wiki("https://www.poe2wiki.net/wiki/Crafting")
         .keywords(&[
             "craft_weights_provenance",
             "craft_wallet",
             "whittling",
             "fracturing_orb",
             "crystallisation",
-        ]);
-
-    if !gain_note.trim().is_empty() {
-        tip = tip.section("Expected Gain", format!("✦ {}", gain_note.trim()));
-    }
-    let clean_risk = risk_note.trim();
-    if !clean_risk.is_empty() {
-        let risk_line = if clean_risk.starts_with(['✓', '⚠', '✕', '◈', '⚒', '✦', '★']) {
-            clean_risk.to_string()
-        } else if clean_risk.to_ascii_lowercase().starts_with("safe") {
-            format!("✓ {clean_risk}")
-        } else {
-            format!("⚠ {clean_risk}")
-        };
-        tip = tip.section("Risk & Safeguards", risk_line);
-    }
-
-    let note = if owned {
-        "Materials are in your stash. Still weigh resale value against buying a finished upgrade or switching to [[craft_goal_profit|For Profit]]."
-    } else {
-        "Compare expected cost (cost ÷ hit chance) against Trade2 buyouts, or switch to [[craft_goal_profit|For Profit]] for resale EV."
-    };
-    tip.note(note)
+        ])
 }
 
 pub(crate) fn explain_wallet_mode(
@@ -1434,11 +1457,11 @@ pub(crate) fn explain_craft_target_chip(
 pub(crate) fn explain_craft_solve_mode(mode: crate::craft::SolveMode) -> RichTooltip {
     match mode {
         crate::craft::SolveMode::MinExpectedCost => RichTooltip::new(
-            "Min Expected Cost (EV)",
+            "Lowest Average Cost",
             "control",
             "Finds the legal PoE 2 crafting path with the lowest average Exalt cost, including fresh-base restarts when cheaper.",
         )
-        .badge("Lowest Avg Cost")
+        .badge("Avg Cost")
         .section(
             "Best For",
             "◈ Trade-league crafters with enough currency to absorb normal RNG swings across [[mc_percentiles|cost percentiles]].",
@@ -1452,7 +1475,7 @@ pub(crate) fn explain_craft_solve_mode(mode: crate::craft::SolveMode) -> RichToo
         .badge("Fixed Budget")
         .section(
             "Best For",
-            "🛡 Fixed-bankroll crafting where running out of Exalts mid-craft hurts more than paying slightly more on average.",
+            "🛡 Tight budgets where running out of Exalts mid-craft hurts more than paying slightly more on average.",
         )
         .keywords(&["budget_survival_dp", "mc_percentiles", "craft_wallet"]),
         crate::craft::SolveMode::SsfOwnedOnly => RichTooltip::new(
@@ -1515,7 +1538,7 @@ pub(crate) fn explain_craft_mc_bar(
         tip = tip.note(w.clone());
     } else {
         tip = tip.note(
-            "Bring closer to **p75–p90** than **p50** ([[mc_percentiles]]) for a high chance to finish without going broke.",
+            "Bring closer to the unlucky cost (**p75–p90**) than the typical cost (**p50**) so bad RNG doesn't leave you half-finished.",
         );
     }
     tip
@@ -1592,7 +1615,7 @@ pub(crate) fn explain_craft_vs_buy(
                 "Craft Wins vs. Market",
                 "pricing",
                 format!(
-                    "Crafting saves about **~{save_str}** on average compared to buying this item finished."
+                    "Crafting saves **~{save_str}** on average compared to buying this item finished."
                 ),
             )
             .badge(format!("Save ~{save_str}"))
@@ -1602,7 +1625,7 @@ pub(crate) fn explain_craft_vs_buy(
                     "⚒ Expected craft cost: **~{craft_str}**\n◈ Market estimate: **~{buy_str}**\n✓ Expected savings: **~{save_str}**"
                 ),
             )
-            .note("Click **Buy Similar** to check live [[instant_buyout|Trade2 buyouts]] first, and plan for [[mc_percentiles|p75–p90]] variance.")
+            .note("Click **Buy Similar** to check live [[instant_buyout|Trade2 buyouts]] first, and budget for unlucky RNG (**p75–p90**).")
             .keywords(&["craft_vs_buy_trade", "mc_percentiles", "instant_buyout"])
         }
         crate::craft::CraftVsBuyVerdict::BuyInstead {
@@ -1636,7 +1659,7 @@ pub(crate) fn explain_craft_vs_buy(
                     "Buy Instead of Crafting",
                     "pricing",
                     format!(
-                        "Buying saves about **~{extra_str}** on average instead of rolling these mods yourself."
+                        "Buying saves **~{extra_str}** on average instead of rolling these mods yourself."
                     ),
                 )
                 .badge(format!("+{extra_str} to craft"))
@@ -1758,7 +1781,7 @@ pub(crate) fn explain_compact_plan_tracker(
         tip = tip.note(note.trim());
     } else {
         tip = tip.note(
-            "Re-copy the item with **Ctrl+C** after each orb to diff added and removed mods automatically.",
+            "Press **Ctrl+C** on the item after each orb to update added and removed mods automatically.",
         );
     }
     tip

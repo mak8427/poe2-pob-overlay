@@ -482,7 +482,7 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         key: "abyssal_echoes",
         label: "Omen of Abyssal Echoes",
         category: "mechanic",
-        summary: "Grants one **commit-or-discard** reroll of the **3** Well of Souls choices when unveiling [[desecrated_mods|Desecrated mods]].",
+        summary: "Lets you reroll the **3** Well of Souls choices once when unveiling [[desecrated_mods|Desecrated mods]] (you cannot go back to the first 3).",
         in_practice: "⚠ Clicking reroll permanently destroys batch 1; you cannot go back to an earlier pick.\n✦ Batch 2 rolls fresh, so mods rejected in batch 1 can appear again.\n✓ Optimal play: reroll only when **all 3** starting choices are misses you would strip anyway.",
         note: Some("Take any solid batch-1 hit; burn the reroll only on triple misses."),
         wiki: Some("https://www.poe2wiki.net/wiki/Omen_of_Abyssal_Echoes"),
@@ -537,7 +537,7 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         label: "Reforging Bench 3-to-1",
         category: "pricing",
         summary: "Combines **3** identical Liquid Emotions, Essences, Runes, or Waystones into **1** next-tier item.",
-        in_practice: "◈ Yields zero-RNG profit whenever **1** upgraded output trades above **3×** the input [[fair_value]].\n⚒ Also recycles weak [[precursor_tablet|Tablets]], [[sekhema_relic|Magic Relics]], and [[waystone|Waystones]] into fresh rolls.\n⚠ Never reforge Unique Tablets or thin-liquidity outputs where wide spreads erase small margins.",
+        in_practice: "◈ Yields guaranteed profit with no RNG whenever **1** upgraded output trades above **3×** the input [[fair_value]].\n⚒ Also recycles weak [[precursor_tablet|Tablets]], [[sekhema_relic|Magic Relics]], and [[waystone|Waystones]] into fresh rolls.\n⚠ Never reforge Unique Tablets or thin-liquidity outputs where wide spreads erase small margins.",
         note: Some("Verify Alva liquidity on the higher tier before converting huge stacks for slim profit."),
         wiki: Some("https://www.poe2wiki.net/wiki/Reforging_Bench"),
     },
@@ -555,7 +555,7 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         label: "Base Prefix / Suffix Caps",
         category: "mechanic",
         summary: "Standard [[rare_item|Rares]] hold **3P/3S**, while Jewels, [[magic_item|Magic]] gear, and special bases change that split.",
-        in_practice: "• **Standard caps:** Rares **3P/3S**, Rare Jewels **2P/2S**, Magic items **1P/1S**.\n✦ **Asymmetric rings:** **Dusk (4P/2S)**, **Gloam (2P/4S)**, **Penumbra (5P/1S)**, **Tenebrous (1P/5S)**.\n✦ **Special amulets:** **Absent Amulet** caps at **2P/2S** total ([[open_affix|4 max mods]]).",
+        in_practice: "• **Standard caps:** Rares **3P/3S**, Rare Jewels **2P/2S**, Magic items **1P/1S**.\n✦ **Special rings:** **Dusk (4P/2S)**, **Gloam (2P/4S)**, **Penumbra (5P/1S)**, **Tenebrous (1P/5S)**.\n✦ **Special amulets:** **Absent Amulet** caps at **2P/2S** total ([[open_affix|4 max mods]]).",
         note: Some("Verify real base caps before slamming Exalts or planning a **4-mod** [[fracturing_orb|Fracture]]."),
         wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
     },
@@ -608,11 +608,11 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
     },
     GlossaryEntry {
         key: "craft_weights_provenance",
-        label: "Craft Odds Weight Provenance",
+        label: "How Craft Odds Work",
         category: "mechanic",
-        summary: "Labels how exact each craft step's odds are, since PoE 2 hides spawn weights server-side.",
-        in_practice: "✓ **Deterministic (Det):** **100%** exact game math ([[whittling]], [[fracturing_orb]] counts, guaranteed Essences).\n◈ **Cal Est.:** Estimated from observed relative pool weights (roughly **±15%** accuracy band).\n⚠ **Range Est.:** Honest min–max interval shown whenever observed pool weight data is sparse.",
-        note: Some("Trust **Det** as exact math; read **Cal Est.** and **Range Est.** as cost bands before spending Divines."),
+        summary: "Shows how exact each craft step's odds are, since GGG keeps spawn weights server-side.",
+        in_practice: "✓ **Exact (Det):** **100%** guaranteed PoE 2 rules ([[whittling]], [[fracturing_orb]] counts, guaranteed Essences).\n◈ **Cal Est.:** Estimated from observed relative pool weights (roughly **±15%** band).\n⚠ **Range Est.:** Honest min–max interval shown whenever observed weight data is thin.",
+        note: Some("Trust **Det** as exact rules; treat **Cal Est.** and **Range Est.** as rough cost estimates before spending Divines."),
         wiki: Some("https://www.poe2wiki.net/wiki/Crafting"),
     },
     GlossaryEntry {
@@ -666,7 +666,7 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
     // ── Craft M3: Multi-Step Planner, Budget DP, 10k MC & Virtual Bench ──
     GlossaryEntry {
         key: "craft_mdp_plan",
-        label: "Multi-Step Craft Plan (MDP)",
+        label: "Multi-Step Craft Plan",
         category: "mechanic",
         summary: "Finds the cheapest legal PoE 2 crafting sequence to hit your chosen target modifiers.",
         in_practice: "⚒ Evaluates Transmutes, Regals, tiered Exalts, [[whittling]], Annuls, Essences, [[desecrated_mods|Abyssal Bones]], and [[fracturing_orb|Fractures]].\n◈ Because PoE 2 lacks Orbs of Scouring, checks whether restarting on a fresh base beats salvaging.\n✓ Pin a craft plan to track your next orb live in Compact Craft on every **Ctrl+C**.",
@@ -679,7 +679,7 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Optimizes your [[craft_mdp_plan|craft sequence]] for the highest odds of finishing inside your Ex/Div budget cap.",
         in_practice: "⚠ Lowest average-cost lines can still bust a small stash on one unlucky [[fracturing_orb|Fracture]] streak.\n🛡 Shifts toward safer Essences, tiered Exalts, and earlier bailouts as remaining currency drops.\n◈ Reports exact **P(≤Budget)** completion odds before you spend the first orb.",
-        note: Some("Switch to **Max Budget %** whenever crafting on a fixed [[craft_wallet|stash]] cap you cannot bust."),
+        note: Some("Switch to **Max Budget %** when you have a fixed [[craft_wallet|currency budget]] you cannot exceed."),
         wiki: Some("https://www.poe2wiki.net/wiki/Crafting"),
     },
     GlossaryEntry {
@@ -688,7 +688,7 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Simulates **10,000** full crafts on concrete PoE 2 mod pools to show lucky, typical, and unlucky costs.",
         in_practice: "◈ Reports **p10** (lucky), **p50** (typical median), **mean** (average), and **p90** (1-in-10 unlucky) total spend.\n⚠ Craft costs skew high: holding only **p50** still carries a **~50%** chance of running dry.\n✓ Verifies every [[craft_mdp_plan|craft plan]] against real pool odds and [[craft_weights_provenance|weight confidence]].",
-        note: Some("Budget for **p75–p90** (unlucky runs) and check [[budget_survival_dp|P(≤Budget)]] before starting costly crafts."),
+        note: Some("Bring enough currency for unlucky runs (**p75–p90**) and check [[budget_survival_dp|budget survival odds]] before starting costly crafts."),
         wiki: Some("https://www.poe2wiki.net/wiki/Crafting"),
     },
     GlossaryEntry {
@@ -715,7 +715,7 @@ pub(super) const GLOSSARY_SYSTEMS: &[GlossaryEntry] = &[
         category: "mechanic",
         summary: "Ranks legal crafting orbs by real PoB 2 upgrade value per Exalt spent for your character.",
         in_practice: "⚔ Scores every rollable stat using your live [[combo_dps]], [[ehp]], [[max_hit]], and [[build_guide]] weights.\n⚠ Destructive moves (Perfect Essences, [[whittling]]) subtract the expected value of mods they can delete.\n◈ Ignores resale profit; switch to [[craft_goal_profit|For Profit]] when crafting gear to flip.",
-        note: Some("Watch the Worth-It banner; on low-iLv bases, buying a cheap Rare usually beats crafting."),
+        note: Some("Check the verdict banner above; on low-iLv bases, buying a cheap Rare usually beats crafting."),
         wiki: Some("https://www.poe2wiki.net/wiki/Crafting"),
     },
     GlossaryEntry {

@@ -1442,7 +1442,7 @@ pub(crate) fn explain_doctor_finding(f: &crate::types::DoctorFinding) -> RichToo
     let note = if sev_low == "critical" {
         "✕ Fix this before pushing higher [[waystone|Waystone]] tiers to avoid sudden one-shots or stalled clears."
     } else if sev_low == "warn" {
-        "⚠ High-payoff weakness to close on your next Rune swap, passive respec, or gear upgrade."
+        "⚠ Easy weakness to fix on your next Rune swap, passive respec, or gear upgrade."
     } else {
         "✓ This defensive layer is healthy for your current level and map tier."
     };

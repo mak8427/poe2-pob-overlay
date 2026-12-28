@@ -2114,29 +2114,71 @@ fn build_compact_diag_strip(
         }
         left.append(&w_val);
 
-        // Rich hover tooltip includes Sinistral Prefix & Dextral Suffix erasure targets!
-        let mut tip_detail = w.summary.clone();
+        // Clean, non-redundant tooltip with semantic icons (never stuff full summary into title).
+        let mut detail_lines: Vec<String> = Vec::new();
+        if w.blocked_by_unrevealed_desecrated {
+            detail_lines.push("⚠ Unrevealed Desecrated mod desyncs PoE 2's orange Whittling highlight.".to_string());
+        } else if w.is_ambiguous {
+            if let Some(ref warn) = w.warning {
+                detail_lines.push(format!("⚠ {warn}"));
+            } else {
+                detail_lines.push("⚠ Press **Alt+Ctrl+C** in game to verify each mod's exact level.".to_string());
+            }
+        } else if w.is_tie && !w.target_lines.is_empty() {
+            let ilv_tag = w
+                .target_ilvl
+                .map(|l| format!(" at **iLv {l}**"))
+                .unwrap_or_default();
+            let mods_joined = w
+                .target_lines
+                .iter()
+                .map(|m| format!("**{m}**"))
+                .collect::<Vec<_>>()
+                .join(" or ");
+            let n = w.target_lines.len();
+            let odds_lbl = if n == 2 {
+                "50/50 tie".to_string()
+            } else {
+                format!("1-in-{n} tie")
+            };
+            detail_lines.push(format!("⚠ **{odds_lbl}**{ilv_tag}: removes {mods_joined} at random."));
+        } else if let Some(first) = w.target_lines.first() {
+            let ilv_tag = w
+                .target_ilvl
+                .map(|l| format!(" (**iLv {l}**)"))
+                .unwrap_or_default();
+            detail_lines.push(format!("⚒ Removes **{first}**{ilv_tag}."));
+        } else if !w.summary.trim().is_empty() {
+            detail_lines.push(format!("• {}", w.summary.trim()));
+        }
         if let Some(ref sin) = report.whittling_sinistral
             && let Some(line) = sin.target_lines.first()
         {
-            let lvl = sin.target_ilvl.map(|l| format!(" (iLv {l})")).unwrap_or_default();
-            tip_detail.push_str(&format!("\nSinistral Prefix: {line}{lvl}"));
+            let lvl = sin
+                .target_ilvl
+                .map(|l| format!(" (**iLv {l}**)"))
+                .unwrap_or_default();
+            detail_lines.push(format!("🛡 **Sinistral Erasure** (Prefixes): {line}{lvl}"));
         }
         if let Some(ref dex) = report.whittling_dextral
             && let Some(line) = dex.target_lines.first()
         {
-            let lvl = dex.target_ilvl.map(|l| format!(" (iLv {l})")).unwrap_or_default();
-            tip_detail.push_str(&format!("\nDextral Suffix: {line}{lvl}"));
+            let lvl = dex
+                .target_ilvl
+                .map(|l| format!(" (**iLv {l}**)"))
+                .unwrap_or_default();
+            detail_lines.push(format!("🛡 **Dextral Erasure** (Suffixes): {line}{lvl}"));
         }
-        if let Some(ref warn) = w.warning {
-            tip_detail.push('\n');
-            tip_detail.push_str(warn);
-        }
-        let tip_title = format!("{w_hdr_txt}: {}", w.summary);
+        let tip_detail = detail_lines.join("\n");
         let is_ambig = w.is_ambiguous;
         let is_desec = w.blocked_by_unrevealed_desecrated;
         tips.attach_dynamic(&left, move || {
-            Some(explain_whittling_target(&tip_title, &tip_detail, is_ambig, is_desec))
+            Some(explain_whittling_target(
+                "Omen of Whittling",
+                &tip_detail,
+                is_ambig,
+                is_desec,
+            ))
         });
     }
     strip.append(&left);
@@ -2265,16 +2307,59 @@ fn build_whittling_strip(
     body_l.add_css_class("advice-text");
     strip.append(&body_l);
 
-    let tip_title = format!("{label}: {}", assess.summary);
-    let mut tip_detail = assess.summary.clone();
-    if let Some(w) = &assess.warning {
-        tip_detail.push('\n');
-        tip_detail.push_str(w);
-    }
+    let tip_title = if label.to_ascii_uppercase().contains("SINISTRAL") {
+        "Sinistral Erasure"
+    } else if label.to_ascii_uppercase().contains("DEXTRAL") {
+        "Dextral Erasure"
+    } else {
+        "Omen of Whittling"
+    };
+    let tip_detail = if assess.blocked_by_unrevealed_desecrated {
+        "⚠ Unrevealed Desecrated mod desyncs PoE 2's orange Whittling highlight.".to_string()
+    } else if assess.is_ambiguous {
+        assess
+            .warning
+            .as_deref()
+            .map(|w| format!("⚠ {w}"))
+            .unwrap_or_else(|| {
+                "⚠ Press **Alt+Ctrl+C** in game to verify each mod's exact level.".to_string()
+            })
+    } else if assess.is_tie && !assess.target_lines.is_empty() {
+        let ilv_tag = assess
+            .target_ilvl
+            .map(|l| format!(" at **iLv {l}**"))
+            .unwrap_or_default();
+        let mods_joined = assess
+            .target_lines
+            .iter()
+            .map(|m| format!("**{m}**"))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        let n = assess.target_lines.len();
+        let odds_lbl = if n == 2 {
+            "50/50 tie".to_string()
+        } else {
+            format!("1-in-{n} tie")
+        };
+        format!("⚠ **{odds_lbl}**{ilv_tag}: removes {mods_joined} at random.")
+    } else if let Some(first) = assess.target_lines.first() {
+        let ilv_tag = assess
+            .target_ilvl
+            .map(|l| format!(" (**iLv {l}**)"))
+            .unwrap_or_default();
+        format!("⚒ Removes **{first}**{ilv_tag}.")
+    } else {
+        format!("• {}", assess.summary.trim())
+    };
     let is_ambig = assess.is_ambiguous;
     let is_desec = assess.blocked_by_unrevealed_desecrated;
     tips.attach_dynamic(&strip, move || {
-        Some(explain_whittling_target(&tip_title, &tip_detail, is_ambig, is_desec))
+        Some(explain_whittling_target(
+            tip_title,
+            &tip_detail,
+            is_ambig,
+            is_desec,
+        ))
     });
     container.append(&strip);
 }
@@ -2757,9 +2842,18 @@ fn build_next_moves_section(
                 BuildCraftWorth::Skip => "diff-neg",
             });
             wbar.append(&wl);
+            let worth_detail = if worth.detail.trim().is_empty() {
+                worth.headline.clone()
+            } else {
+                format!(
+                    "**{}**. {}",
+                    worth.headline.trim_end_matches('.'),
+                    worth.detail.trim()
+                )
+            };
             tips.attach(
                 &wbar,
-                explain_craft_worth_banner(&worth.headline, &worth.detail, w_badge, false),
+                explain_craft_worth_banner("Build Crafting Verdict", &worth_detail, w_badge, false),
             );
             container.append(&wbar);
 
@@ -2932,7 +3026,7 @@ fn build_next_moves_section(
             };
             tips.attach(
                 &wbar,
-                explain_craft_worth_banner("Market-Profit Crafting Verdict", &detail_tip, w_badge, true),
+                explain_craft_worth_banner("Profit Crafting Verdict", &detail_tip, w_badge, true),
             );
             container.append(&wbar);
 

@@ -546,56 +546,6 @@ fn hit_test_inline_keyword(
     find_link_at_byte_index(links, inside, index)
 }
 
-fn category_short_label(category: &str) -> Cow<'static, str> {
-    let trimmed = category.trim();
-    if trimmed.eq_ignore_ascii_case("modifier") {
-        Cow::Borrowed("MOD")
-    } else if trimmed.eq_ignore_ascii_case("stat") {
-        Cow::Borrowed("STAT")
-    } else if trimmed.eq_ignore_ascii_case("defense") {
-        Cow::Borrowed("DEF")
-    } else if trimmed.eq_ignore_ascii_case("offense") {
-        Cow::Borrowed("OFF")
-    } else if trimmed.eq_ignore_ascii_case("pricing") {
-        Cow::Borrowed("PRICE")
-    } else if trimmed.eq_ignore_ascii_case("build") {
-        Cow::Borrowed("BUILD")
-    } else if trimmed.eq_ignore_ascii_case("mechanic") {
-        Cow::Borrowed("MECH")
-    } else if trimmed.eq_ignore_ascii_case("control") {
-        Cow::Borrowed("CTRL")
-    } else if trimmed.eq_ignore_ascii_case("waystone") {
-        Cow::Borrowed("MAP")
-    } else {
-        Cow::Owned(trimmed.to_ascii_uppercase())
-    }
-}
-
-fn add_category_css_class(lbl: &Label, category: &str) {
-    let trimmed = category.trim();
-    if trimmed.eq_ignore_ascii_case("modifier") {
-        add_css_class_cstr(lbl, c"cat-modifier");
-    } else if trimmed.eq_ignore_ascii_case("stat") {
-        add_css_class_cstr(lbl, c"cat-stat");
-    } else if trimmed.eq_ignore_ascii_case("defense") {
-        add_css_class_cstr(lbl, c"cat-defense");
-    } else if trimmed.eq_ignore_ascii_case("offense") {
-        add_css_class_cstr(lbl, c"cat-offense");
-    } else if trimmed.eq_ignore_ascii_case("pricing") {
-        add_css_class_cstr(lbl, c"cat-pricing");
-    } else if trimmed.eq_ignore_ascii_case("build") {
-        add_css_class_cstr(lbl, c"cat-build");
-    } else if trimmed.eq_ignore_ascii_case("mechanic") {
-        add_css_class_cstr(lbl, c"cat-mechanic");
-    } else if trimmed.eq_ignore_ascii_case("control") {
-        add_css_class_cstr(lbl, c"cat-control");
-    } else if trimmed.eq_ignore_ascii_case("waystone") {
-        add_css_class_cstr(lbl, c"cat-waystone");
-    } else {
-        lbl.add_css_class(&format!("cat-{}", trimmed.to_ascii_lowercase()));
-    }
-}
-
 fn apply_tooltip_monitor(win: &ApplicationWindow, cfg: &UiConfig) {
     if !gtk4_layer_shell::is_supported() || !win.is_layer_window() {
         return;
@@ -1886,7 +1836,7 @@ impl TooltipManager {
             body.append(&bc_lbl);
         }
 
-        // Header row: bespoke 32px PoE 2 medallion emblem beside [CAT / Badge / Lock] + Title.
+        // Header row: bespoke 32px PoE 2 medallion beside Title + Lock pill (and optional subtle badge underneath).
         let hdr_row = GtkBox::new(Orientation::Horizontal, 9);
         add_css_class_cstr(&hdr_row, c"eu5-tip-hdr-row");
 
@@ -1900,16 +1850,24 @@ impl TooltipManager {
         hdr.set_hexpand(true);
         hdr.set_valign(Align::Center);
 
-        let meta_row = GtkBox::new(Orientation::Horizontal, 5);
-        let cat_lbl = Label::new(Some(&category_short_label(tip.category)));
-        add_css_class_cstr(&cat_lbl, c"eu5-tip-cat");
-        add_category_css_class(&cat_lbl, tip.category);
-        cat_lbl.set_valign(Align::Center);
-        meta_row.append(&cat_lbl);
+        let title_row = GtkBox::new(Orientation::Horizontal, 6);
+        let title_lbl = Label::new(Some(&tip.title));
+        add_css_class_cstr(&title_lbl, c"eu5-tip-title");
+        title_lbl.set_wrap(true);
+        title_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+        title_lbl.set_max_width_chars(26);
+        title_lbl.set_hexpand(true);
+        title_lbl.set_xalign(0.0);
+        title_lbl.set_valign(Align::Center);
+        title_row.append(&title_lbl);
 
-        let spacer = GtkBox::new(Orientation::Horizontal, 0);
-        spacer.set_hexpand(true);
-        meta_row.append(&spacer);
+        let lock_pill = GtkBox::new(Orientation::Horizontal, 3);
+        add_css_class_cstr(&lock_pill, c"eu5-tip-lock-pill");
+        lock_pill.set_valign(Align::Start);
+        lock_pill.set_halign(Align::End);
+        populate_lock_pill(&lock_pill, start_locked, scale);
+        title_row.append(&lock_pill);
+        hdr.append(&title_row);
 
         if let Some(badge) = tip
             .badge
@@ -1919,35 +1877,16 @@ impl TooltipManager {
         {
             let badge_lbl = Label::new(Some(badge));
             add_css_class_cstr(&badge_lbl, c"eu5-tip-badge");
-            // Only ellipsize genuinely long badges; GTK4 Pango + CSS letter-spacing otherwise
-            // rounds 1px short and truncates 11-char pills like "Negative EV" to "Negative ...".
-            if badge.chars().count() > 24 {
+            if badge.chars().count() > 28 {
                 badge_lbl.set_ellipsize(pango::EllipsizeMode::End);
-                badge_lbl.set_max_width_chars(24);
+                badge_lbl.set_max_width_chars(28);
             }
             badge_lbl.set_hexpand(false);
-            badge_lbl.set_xalign(1.0);
+            badge_lbl.set_halign(Align::Start);
+            badge_lbl.set_xalign(0.0);
             badge_lbl.set_valign(Align::Center);
-            meta_row.append(&badge_lbl);
+            hdr.append(&badge_lbl);
         }
-
-        let lock_pill = GtkBox::new(Orientation::Horizontal, 3);
-        add_css_class_cstr(&lock_pill, c"eu5-tip-lock-pill");
-        lock_pill.set_valign(Align::Center);
-        lock_pill.set_halign(Align::End);
-        populate_lock_pill(&lock_pill, start_locked, scale);
-        meta_row.append(&lock_pill);
-        hdr.append(&meta_row);
-
-        let title_lbl = Label::new(Some(&tip.title));
-        add_css_class_cstr(&title_lbl, c"eu5-tip-title");
-        title_lbl.set_wrap(true);
-        title_lbl.set_wrap_mode(pango::WrapMode::WordChar);
-        title_lbl.set_max_width_chars(28);
-        title_lbl.set_hexpand(true);
-        title_lbl.set_xalign(0.0);
-        title_lbl.set_valign(Align::Center);
-        hdr.append(&title_lbl);
 
         hdr_row.append(&hdr);
         body.append(&hdr_row);
@@ -2048,21 +1987,33 @@ impl TooltipManager {
             body.append(&sec_box);
         }
 
-        // Optional actionable takeaway callout with crisp lantern icon
+        // Optional actionable takeaway callout: strip any leading semantic icon cleanly so we never
+        // show a double icon (e.g. lightbulb + ✓), and tint the left rail to match warning/danger notes.
         if let Some(note) = tip.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let parsed_note = parse_tooltip_phrase_line(note);
+            let (note_ico_name, note_tone_cls, note_text) = match parsed_note.icon {
+                Some(ico) if ico != assets::TIP_BULLET => {
+                    (ico, Some(parsed_note.tone_class), parsed_note.body)
+                }
+                Some(_) => (assets::TIP_TIP, None, parsed_note.body),
+                None => (assets::TIP_TIP, None, note),
+            };
             let note_wrap = GtkBox::new(Orientation::Horizontal, 7);
             add_css_class_cstr(&note_wrap, c"eu5-tip-note-wrap");
-            let note_ico = assets::icon_widget(assets::TIP_TIP, scale_px(14, scale, 11));
+            if let Some(tone_cls) = note_tone_cls {
+                add_css_class_cstr(&note_wrap, tone_cls);
+            }
+            let note_ico = assets::icon_widget(note_ico_name, scale_px(14, scale, 11));
             add_css_class_cstr(&note_ico, c"eu5-tip-note-ico");
             note_ico.set_valign(Align::Start);
             note_wrap.append(&note_ico);
 
             let note_lbl = Label::new(None);
             add_css_class_cstr(&note_lbl, c"eu5-tip-note-lbl");
-            match render_tooltip_text(note, kw_fg, kw_ul, Some(bold_fg), |key| {
+            match render_tooltip_text(note_text, kw_fg, kw_ul, Some(bold_fg), |key| {
                 allow_nested && !ancestors.contains(&Some(key))
             }) {
-                RenderedTooltipText::Plain => note_lbl.set_text(note),
+                RenderedTooltipText::Plain => note_lbl.set_text(note_text),
                 RenderedTooltipText::Markup { markup, links } => {
                     note_lbl.set_markup(&markup);
                     if !links.is_empty() && allow_nested {

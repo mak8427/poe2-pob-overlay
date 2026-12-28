@@ -890,7 +890,7 @@ pub(crate) fn explain_slot_badge(slot_label: &str) -> RichTooltip {
 pub(crate) fn explain_subtitle(sub_text: &str, is_vs_diff: bool, is_price_only: bool) -> RichTooltip {
     if is_vs_diff {
         RichTooltip::new(
-            "Comparing Item B vs Pinned Baseline A",
+            "Item B vs Baseline A",
             "control",
             "Every delta below equals **B minus A**: positive favors this item, negative favors Baseline A.",
         )
@@ -907,7 +907,7 @@ pub(crate) fn explain_subtitle(sub_text: &str, is_vs_diff: bool, is_price_only: 
         .keywords(&["fair_value", "divine_exalt_rate"])
     } else {
         RichTooltip::new(
-            "Comparison Baseline (Equipped Item)",
+            "Equipped Baseline",
             "build",
             "The exact item currently equipped in your Path of Building 2 profile that this swap replaces.",
         )
@@ -1021,7 +1021,7 @@ pub(crate) fn explain_section_header(title: &str) -> RichTooltip {
         .keywords(&["comp_similarity", "instant_buyout", "price_fixer"])
     } else if up.contains("ARCHETYPE") {
         RichTooltip::new(
-            "Detected PoE 2 Build Archetype",
+            "Build Archetype",
             "build",
             "Matches your skills, ascendancy, keystones, and uniques against **35** live endgame archetypes.",
         )

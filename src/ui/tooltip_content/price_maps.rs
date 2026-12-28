@@ -60,7 +60,7 @@ pub(crate) fn explain_waystone_kpi(kpi_label: &str, ws: &WaystoneReport) -> Rich
             } else {
                 "Safe to run: zero brick or warning mods detected for your build.".to_string()
             };
-            RichTooltip::new("Waystone Risk Summary (Bricks / Warns)", "waystone", summary)
+            RichTooltip::new("Waystone Risk", "waystone", summary)
                 .badge(format!("{bricks} Brick · {warns} Warn"))
                 .section(
                     "Risk Tiers",
@@ -1162,7 +1162,7 @@ pub(crate) fn explain_tablet_relic_mod(m: &crate::maps::TabletRelicModScore) -> 
         || m.tag.eq_ignore_ascii_case("Downside")
         || m.tag.eq_ignore_ascii_case("Hazard Ground")
     {
-        "⚠ Downside or hazard penalty: lowers the item's score (never [[reforge_3to1|3-to-1 reforge]] Uniques)."
+        "⚠ Downside or hazard mod that lowers this item's value (never [[reforge_3to1|3-to-1 reforge]] Uniques)."
     } else {
         match m.tier.trim() {
             "S" | "A" => {

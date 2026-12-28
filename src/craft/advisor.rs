@@ -3578,9 +3578,9 @@ fn evaluate_rare_perfect_essences(
 
             let risk_note = if vital_indices.is_empty() {
                 match crystal {
-                    Some(SideOmen::Sinistral) => "✓ Safe: removes junk Prefix only".to_string(),
-                    Some(SideOmen::Dextral) => "✓ Safe: removes junk Suffix only".to_string(),
-                    None => "✓ Safe: removes random non-vital mod".to_string(),
+                    Some(SideOmen::Sinistral) => "✓ Removes 1 random low-tier Prefix".to_string(),
+                    Some(SideOmen::Dextral) => "✓ Removes 1 random low-tier Suffix".to_string(),
+                    None => "⚠ Removes 1 random unlocked mod".to_string(),
                 }
             } else {
                 let sample_vital = short_stat_line(&item.explicit_mods[vital_indices[0]].line);
@@ -5237,7 +5237,7 @@ fn evaluate_essence_outcome(
                 cm.slot(),
                 base_score,
                 scaled_val,
-                short_stat_line(cm.primary_stat()),
+                cm.primary_stat().trim().to_string(),
                 1.0,
             ))
         }
@@ -5272,7 +5272,7 @@ fn evaluate_essence_outcome(
             let avg_scaled = desired_scaled_sum / (desired as f64);
             let prob = clamp_prob((desired as f64) / (eligible_mods.len() as f64));
             let label = if eligible_mods.len() == 1 {
-                short_stat_line(eligible_mods[0].primary_stat())
+                eligible_mods[0].primary_stat().trim().to_string()
             } else {
                 "Attributes (Str/Dex/Int)".to_string()
             };
