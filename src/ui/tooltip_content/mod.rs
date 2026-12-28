@@ -2263,4 +2263,111 @@ mod tests {
         assert_eq!(canonical_glossary_key("   "), None);
         assert_eq!(canonical_glossary_key("definitely_unknown_key"), None);
     }
+
+    #[test]
+    fn price_pill_certainty_tooltips_are_clean_and_informative() {
+        let mk = |p: PriceEstimate| ComparisonResult {
+            ok: true,
+            price: Some(p),
+            ..Default::default()
+        };
+
+        // Green: deep tight market with instant buyouts and close twins
+        let green = explain_price_pill(
+            &mk(PriceEstimate {
+                ok: true,
+                source: "trade2-comps".into(),
+                divine_ex_rate: 345.0,
+                quick_sell_ex: 1.3,
+                fair_ex: 1.4,
+                patient_ex: 1.6,
+                confidence: "HIGH".into(),
+                confidence_pct: 89,
+                comp_count: 19,
+                instant_count: 16,
+                in_person_count: 3,
+                total_matches: 4122,
+                filtered_outliers: 1,
+                comps: vec![ComparableListing {
+                    similarity_pct: 91,
+                    age_hours: 2.0,
+                    is_instant: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            false,
+        );
+        assert_clean_tooltip("price_pill_green", &green);
+        assert!(green.title.contains("1.4 Ex") && !green.title.contains("~1.4 Ex"));
+        assert!(green.sections.iter().any(|s| s.heading == "IQR Price Range"));
+        assert!(green.sections.iter().any(|s| s.body.contains("Deep market")));
+        assert!(green.sections.iter().any(|s| s.body.contains("Close twins")));
+
+        // Yellow: thin + stale market
+        let yellow = explain_price_pill(
+            &mk(PriceEstimate {
+                ok: true,
+                source: "trade2-comps".into(),
+                divine_ex_rate: 345.0,
+                quick_sell_ex: 8.0,
+                fair_ex: 12.0,
+                patient_ex: 18.0,
+                confidence: "MEDIUM".into(),
+                confidence_pct: 62,
+                comp_count: 4,
+                instant_count: 1,
+                in_person_count: 3,
+                total_matches: 4,
+                comps: vec![ComparableListing {
+                    similarity_pct: 55,
+                    age_hours: 96.0,
+                    is_instant: false,
+                    is_afk: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            false,
+        );
+        assert_clean_tooltip("price_pill_yellow", &yellow);
+        assert!(yellow.title.contains("~12 Ex"));
+        assert!(yellow.sections.iter().any(|s| s.body.contains("Thin market")));
+        assert!(yellow.sections.iter().any(|s| s.body.contains("Loose comparables")));
+        assert!(yellow.sections.iter().any(|s| s.body.contains("Slow-moving market")));
+
+        // Red: barren market (1 offer)
+        let red = explain_price_pill(
+            &mk(PriceEstimate {
+                ok: true,
+                source: "trade2-comps".into(),
+                divine_ex_rate: 345.0,
+                quick_sell_ex: 40.0,
+                fair_ex: 65.0,
+                patient_ex: 110.0,
+                confidence: "LOW".into(),
+                confidence_pct: 25,
+                comp_count: 1,
+                instant_count: 0,
+                in_person_count: 1,
+                total_matches: 1,
+                ..Default::default()
+            }),
+            false,
+        );
+        assert_clean_tooltip("price_pill_red", &red);
+        assert!(red.badge.as_deref().unwrap_or("").contains("Barren Market"));
+        assert!(red.sections.iter().any(|s| s.body.contains("Barren market")));
+
+        // Red: no live match at all
+        let miss = explain_price_pill(
+            &mk(PriceEstimate {
+                ok: false,
+                error: Some("No matching listings".into()),
+                ..Default::default()
+            }),
+            false,
+        );
+        assert_clean_tooltip("price_pill_miss", &miss);
+    }
 }

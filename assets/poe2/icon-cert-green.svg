@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Price certainty high sigil: low-fatigue sage-emerald triangle with solid core -->
+  <defs>
+    <linearGradient id="certGreen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#96dda6"/>
+      <stop offset="1" stop-color="#56a669"/>
+    </linearGradient>
+  </defs>
+  <path d="M8 1.6 L14.5 13.6 Q14.8 14.2 14.1 14.2 L1.9 14.2 Q1.2 14.2 1.5 13.6 Z" fill="#172c1d" stroke="url(#certGreen)" stroke-width="1.25" stroke-linejoin="round"/>
+  <path d="M5.5 9.4 L7.2 11.1 L10.7 7.1" fill="none" stroke="#96dda6" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

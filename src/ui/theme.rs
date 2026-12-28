@@ -899,13 +899,35 @@ fn write_t3_css(css: &mut String) {
     color: #96d6a4;
     border-color: rgba(122, 199, 139, 0.42);
 }}
+.hist-card {{
+    background-color: #15161a;
+    border: 1px solid rgba(226, 228, 233, 0.08);
+    border-radius: 6px;
+    padding: 6px 8px;
+}}
+.hist-row:hover {{
+    background-color: rgba(226, 228, 233, 0.045);
+}}
+.hist-row.hist-fair .hist-label {{
+    color: #96d6a4;
+    font-weight: 700;
+}}
+.hist-row.hist-fair .hist-count {{
+    color: #d6eedc;
+}}
+.hist-row.hist-zero {{
+    opacity: 0.42;
+}}
+progressbar.hist-bar trough {{
+    background-color: rgba(226, 228, 233, 0.055);
+}}
 .hist-bar-fill, progressbar.hist-bar trough > progress {{
-    background-color: rgba(226, 228, 233, 0.30);
-    background-image: none;
+    background-color: transparent;
+    background-image: linear-gradient(to right, rgba(114, 150, 206, 0.36), rgba(136, 172, 224, 0.58));
 }}
 .hist-bar-fill.hist-bar-fair, progressbar.hist-bar.hist-bar-fair trough > progress {{
-    background-color: #62b876;
-    background-image: none;
+    background-color: transparent;
+    background-image: linear-gradient(to right, rgba(84, 168, 104, 0.72), rgba(122, 199, 139, 0.92));
 }}
 .comp-row.comp-instant {{
     border-left-color: #62b876;
@@ -1862,24 +1884,44 @@ window {{
 }}
 
 /* ── Price Distribution Histogram ── */
+.hist-card {{
+    background-color: rgba(16, 15, 19, 0.65);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 5px;
+    padding: 5px 7px;
+}}
 .hist-row {{
-    padding: 1px 0;
+    padding: 2px 3px;
+    border-radius: 4px;
+}}
+.hist-row:hover {{
+    background-color: rgba(255, 255, 255, 0.04);
+}}
+.hist-row.hist-fair .hist-label {{
+    color: #96d6a4;
+    font-weight: 700;
+}}
+.hist-row.hist-fair .hist-count {{
+    color: #d6eedc;
+}}
+.hist-row.hist-zero {{
+    opacity: 0.42;
 }}
 .hist-label {{
     font-size: 9.5px;
     font-feature-settings: "tnum";
     color: {soft};
-    min-width: 78px;
+    min-width: 72px;
 }}
 .hist-bar-track {{
-    min-height: 9px;
+    min-height: 11px;
     background-color: rgba(255, 255, 255, 0.06);
-    border-radius: 2px;
+    border-radius: 3px;
 }}
 .hist-bar-fill {{
-    min-height: 9px;
+    min-height: 11px;
     background-image: linear-gradient(to right, rgba(200, 168, 107, 0.55), rgba(230, 204, 128, 0.82));
-    border-radius: 2px;
+    border-radius: 3px;
 }}
 .hist-bar-fill.hist-bar-fair {{
     background-image: linear-gradient(to right, rgba(122, 211, 107, 0.72), rgba(230, 204, 128, 0.94));
@@ -1887,25 +1929,25 @@ window {{
 progressbar.hist-bar {{
     padding: 0;
     margin: 0;
-    min-height: 9px;
+    min-height: 11px;
 }}
 progressbar.hist-bar trough {{
-    min-height: 9px;
+    min-height: 11px;
     min-width: 0;
     padding: 0;
     margin: 0;
     background-color: rgba(255, 255, 255, 0.06);
     border: none;
-    border-radius: 2px;
+    border-radius: 3px;
 }}
 progressbar.hist-bar trough > progress {{
-    min-height: 9px;
+    min-height: 11px;
     min-width: 0;
     padding: 0;
     margin: 0;
     background-image: linear-gradient(to right, rgba(200, 168, 107, 0.55), rgba(230, 204, 128, 0.82));
     border: none;
-    border-radius: 2px;
+    border-radius: 3px;
 }}
 progressbar.hist-bar.hist-bar-fair trough > progress {{
     background-image: linear-gradient(to right, rgba(122, 211, 107, 0.72), rgba(230, 204, 128, 0.94));
@@ -1915,7 +1957,7 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     font-weight: 700;
     font-feature-settings: "tnum";
     color: {muted};
-    min-width: 54px;
+    min-width: 56px;
 }}
 
 /* ── Interactive Search Filter Pills & Controls ── */

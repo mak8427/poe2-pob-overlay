@@ -3460,55 +3460,105 @@ pub fn estimate_market_price(
     }
 }
 
+fn format_bucket_label(min_ex: f64, max_ex: f64, div_rate: f64) -> String {
+    let lo = format_price_ex(min_ex, div_rate);
+    if (max_ex - min_ex).abs() <= 1e-6 * max_ex.max(1.0) {
+        return lo;
+    }
+    let hi = format_price_ex(max_ex, div_rate);
+    if lo == hi {
+        return lo;
+    }
+    if let (Some(lo_num), Some(_)) = (lo.strip_suffix(" Ex"), hi.strip_suffix(" Ex")) {
+        format!("{lo_num}–{hi}")
+    } else if let (Some(lo_num), Some(_)) = (lo.strip_suffix(" Div"), hi.strip_suffix(" Div")) {
+        format!("{lo_num}–{hi}")
+    } else {
+        format!("{lo}–{hi}")
+    }
+}
+
 fn build_price_histogram_inliers(inliers: &[WeightedInlier], div_rate: f64) -> Vec<PriceBucket> {
     if inliers.is_empty() {
         return Vec::new();
     }
-    let mut min_p = f64::INFINITY;
-    let mut max_p = 0.0f64;
-    for x in inliers {
-        if x.price_ex < min_p {
-            min_p = x.price_ex;
-        }
-        if x.price_ex > max_p {
-            max_p = x.price_ex;
-        }
+
+    // 1. Sort positive finite inlier prices and merge identical / near-identical prices
+    // (same formatted display label or within 3% relative width) into discrete price clusters.
+    let mut sorted: Vec<(f64, bool)> = inliers
+        .iter()
+        .filter(|x| x.price_ex.is_finite() && x.price_ex > 0.0)
+        .map(|x| (x.price_ex, x.is_instant))
+        .collect();
+    if sorted.is_empty() {
+        return Vec::new();
+    }
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    struct PriceCluster {
+        min_ex: f64,
+        max_ex: f64,
+        count: usize,
+        instant_count: usize,
+        anchor_label: String,
     }
 
-    if inliers.len() == 1 || (max_p - min_p).abs() <= 1e-6 * max_p.max(1.0) {
-        let instant_count = inliers.iter().filter(|x| x.is_instant).count();
-        return vec![PriceBucket {
-            label: format_price_ex(min_p, div_rate),
-            min_ex: min_p,
-            max_ex: max_p,
-            count: inliers.len(),
-            instant_count,
-        }];
+    let mut clusters: Vec<PriceCluster> = Vec::new();
+    for &(price, is_instant) in &sorted {
+        let lbl = format_price_ex(price, div_rate);
+        if let Some(last) = clusters.last_mut() {
+            let same_label = last.anchor_label == lbl;
+            let within_tol = (price - last.min_ex) <= last.min_ex * 0.03;
+            if same_label || within_tol {
+                last.max_ex = price;
+                last.count += 1;
+                if is_instant {
+                    last.instant_count += 1;
+                }
+                continue;
+            }
+        }
+        clusters.push(PriceCluster {
+            min_ex: price,
+            max_ex: price,
+            count: 1,
+            instant_count: usize::from(is_instant),
+            anchor_label: lbl,
+        });
     }
 
-    const NUM_BUCKETS: usize = 6;
+    // 2. Collapsed / discrete markets (1, 2, or 3 distinct price points):
+    // emit those exact 1–3 populated bars instead of slicing empty dead rows between them.
+    if clusters.len() <= 3 {
+        return clusters
+            .into_iter()
+            .map(|c| PriceBucket {
+                label: format_bucket_label(c.min_ex, c.max_ex, div_rate),
+                min_ex: c.min_ex,
+                max_ex: c.max_ex,
+                count: c.count,
+                instant_count: c.instant_count,
+            })
+            .collect();
+    }
+
+    // 3. Continuous multi-price distribution: try uniform / log-spaced binning across [min, max].
+    let min_p = sorted.first().expect("non-empty").0;
+    let max_p = sorted.last().expect("non-empty").0;
+    let num_buckets = clusters.len().min(6);
     let use_log = min_p > 0.0 && (max_p / min_p) > 2.5;
     let lo_coord = if use_log { min_p.ln() } else { min_p };
     let hi_coord = if use_log { max_p.ln() } else { max_p };
     let span = (hi_coord - lo_coord).max(1e-9);
 
-    let mut buckets: Vec<PriceBucket> = Vec::with_capacity(NUM_BUCKETS);
-    for i in 0..NUM_BUCKETS {
-        let c0 = lo_coord + span * (i as f64) / (NUM_BUCKETS as f64);
-        let c1 = lo_coord + span * ((i + 1) as f64) / (NUM_BUCKETS as f64);
+    let mut buckets: Vec<PriceBucket> = Vec::with_capacity(num_buckets);
+    for i in 0..num_buckets {
+        let c0 = lo_coord + span * (i as f64) / (num_buckets as f64);
+        let c1 = lo_coord + span * ((i + 1) as f64) / (num_buckets as f64);
         let b_min = if use_log { c0.exp() } else { c0 };
         let b_max = if use_log { c1.exp() } else { c1 };
-        let mut label = String::with_capacity(20);
-        write_price_ex_into(&mut label, b_min, div_rate);
-        let l0_len = label.len();
-        label.push('–');
-        let l1_start = label.len();
-        write_price_ex_into(&mut label, b_max, div_rate);
-        if label[..l0_len] == label[l1_start..] {
-            label.truncate(l0_len);
-        }
         buckets.push(PriceBucket {
-            label,
+            label: format_bucket_label(b_min, b_max, div_rate),
             min_ex: b_min,
             max_ex: b_max,
             count: 0,
@@ -3516,17 +3566,73 @@ fn build_price_histogram_inliers(inliers: &[WeightedInlier], div_rate: f64) -> V
         });
     }
 
-    for x in inliers {
-        let c = if use_log { x.ln_price } else { x.price_ex };
+    for &(price, is_instant) in &sorted {
+        let c = if use_log { price.ln() } else { price };
         let frac = ((c - lo_coord) / span).clamp(0.0, 1.0);
-        let idx = ((frac * (NUM_BUCKETS as f64)).floor() as usize).min(NUM_BUCKETS - 1);
+        let idx = ((frac * (num_buckets as f64)).floor() as usize).min(num_buckets - 1);
         buckets[idx].count += 1;
-        if x.is_instant {
+        if is_instant {
             buckets[idx].instant_count += 1;
         }
     }
 
-    buckets
+    // At most 1 empty bin preserves genuine bimodal valleys and continuous 6-bin distributions.
+    let empty_count = buckets.iter().filter(|b| b.count == 0).count();
+    if empty_count <= 1 {
+        return buckets;
+    }
+
+    // 4. Heavily gapped / outlier-stretched market (2+ dead empty bins):
+    // partition the sorted clusters at the largest log-price gaps into up to 6 populated groups
+    // so the real market body expands cleanly instead of getting squished behind walls of 0s.
+    let target_k = clusters.len().min(6);
+    if clusters.len() == target_k {
+        return clusters
+            .into_iter()
+            .map(|c| PriceBucket {
+                label: format_bucket_label(c.min_ex, c.max_ex, div_rate),
+                min_ex: c.min_ex,
+                max_ex: c.max_ex,
+                count: c.count,
+                instant_count: c.instant_count,
+            })
+            .collect();
+    }
+
+    let mut gaps: Vec<(usize, f64)> = (0..clusters.len() - 1)
+        .map(|i| {
+            let gap = (clusters[i + 1].min_ex / clusters[i].max_ex.max(1e-9))
+                .ln()
+                .max(0.0);
+            (i + 1, gap)
+        })
+        .collect();
+    gaps.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut splits: Vec<usize> = gaps
+        .into_iter()
+        .take(target_k - 1)
+        .map(|(idx, _)| idx)
+        .collect();
+    splits.sort_unstable();
+
+    let mut adaptive = Vec::with_capacity(target_k);
+    let mut start = 0usize;
+    for end in splits.into_iter().chain(std::iter::once(clusters.len())) {
+        let slice = &clusters[start..end];
+        let b_min = slice.first().expect("non-empty slice").min_ex;
+        let b_max = slice.last().expect("non-empty slice").max_ex;
+        let count: usize = slice.iter().map(|c| c.count).sum();
+        let instant_count: usize = slice.iter().map(|c| c.instant_count).sum();
+        adaptive.push(PriceBucket {
+            label: format_bucket_label(b_min, b_max, div_rate),
+            min_ex: b_min,
+            max_ex: b_max,
+            count,
+            instant_count,
+        });
+        start = end;
+    }
+    adaptive
 }
 
 pub(crate) fn format_age_hours(age_hours: f64) -> String {
@@ -4584,6 +4690,60 @@ mod tests {
         assert_eq!(total_hist, out.comp_count);
         assert_eq!(inst_hist, out.instant_count);
         assert_eq!(out.histogram.len(), 6);
+    }
+
+    #[test]
+    fn histogram_collapses_discrete_two_and_three_price_markets_without_empty_rows() {
+        let make_inlier = |price_ex: f64, is_instant: bool| WeightedInlier {
+            ln_price: price_ex.ln(),
+            price_ex,
+            weight: 1.0,
+            quality: 1.0,
+            h_score: 0.0,
+            sim_display: 0.9,
+            is_instant,
+            is_fresh_or_instant: is_instant,
+            is_uncraftable: false,
+        };
+
+        // 2 collapsed price points: 1x 0.28 Ex + 19x 1.0 Ex -> 2 clean rows, 0 empty bars
+        let mut two_price = vec![make_inlier(0.28, true)];
+        for i in 0..19 {
+            two_price.push(make_inlier(1.0, i < 18));
+        }
+        let h2 = build_price_histogram_inliers(&two_price, 345.0);
+        assert_eq!(h2.len(), 2, "expected 2 discrete bars, got {:?}", h2);
+        assert_eq!(h2[0].count, 1);
+        assert_eq!(h2[0].instant_count, 1);
+        assert_eq!(h2[1].count, 19);
+        assert_eq!(h2[1].instant_count, 18);
+        assert!(h2.iter().all(|b| b.count > 0));
+
+        // 3 collapsed price points: 1 Ex, 2 Ex, 5 Ex -> 3 clean rows
+        let three_price = vec![
+            make_inlier(1.0, true),
+            make_inlier(2.0, true),
+            make_inlier(2.0, false),
+            make_inlier(5.0, true),
+        ];
+        let h3 = build_price_histogram_inliers(&three_price, 345.0);
+        assert_eq!(h3.len(), 3, "expected 3 discrete bars, got {:?}", h3);
+        assert_eq!(h3.iter().map(|b| b.count).sum::<usize>(), 4);
+        assert!(h3.iter().all(|b| b.count > 0));
+
+        // Outlier-gapped spread: 1x 0.3 Ex + spread across 10..25 Ex -> zero dead empty wall
+        let gapped: Vec<WeightedInlier> = [0.3, 10.0, 12.0, 15.0, 18.0, 20.0, 22.0, 25.0]
+            .into_iter()
+            .map(|p| make_inlier(p, true))
+            .collect();
+        let hg = build_price_histogram_inliers(&gapped, 345.0);
+        assert_eq!(hg.iter().map(|b| b.count).sum::<usize>(), gapped.len());
+        assert!(
+            hg.iter().all(|b| b.count > 0),
+            "gapped histogram should not show walls of 0 rows: {:?}",
+            hg
+        );
+        assert!(hg.len() >= 4 && hg.len() <= 6, "got {:?}", hg);
     }
 
     #[test]

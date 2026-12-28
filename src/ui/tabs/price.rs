@@ -315,6 +315,47 @@ pub(super) fn fair_histogram_bucket_index(
     })
 }
 
+/// Picks the histogram bar to highlight for `fair_ex`: prefers exact containment via
+/// `fair_histogram_bucket_index`, and if slope adjustment or discrete price collapsing places
+/// `fair_ex` slightly beside a discrete bar (within 3× of the histogram span), highlights the
+/// nearest populated bar in log-price space so Fair Value is still anchored visually.
+pub(super) fn highlight_histogram_bucket_index(
+    buckets: &[crate::types::PriceBucket],
+    fair_ex: f64,
+) -> Option<usize> {
+    if let Some(exact) = fair_histogram_bucket_index(buckets, fair_ex) {
+        return Some(exact);
+    }
+    if !fair_ex.is_finite() || fair_ex <= 0.0 || buckets.is_empty() {
+        return None;
+    }
+    let min_all = buckets
+        .iter()
+        .filter(|b| b.count > 0 && b.min_ex > 0.0)
+        .map(|b| b.min_ex)
+        .fold(f64::INFINITY, f64::min);
+    let max_all = buckets
+        .iter()
+        .filter(|b| b.count > 0 && b.max_ex > 0.0)
+        .map(|b| b.max_ex)
+        .fold(0.0_f64, f64::max);
+    if !min_all.is_finite() || max_all <= 0.0 || fair_ex < min_all / 3.0 || fair_ex > max_all * 3.0
+    {
+        return None;
+    }
+    let fair_ln = fair_ex.ln();
+    buckets
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.count > 0 && b.min_ex > 0.0 && b.max_ex > 0.0)
+        .min_by(|(_, a), (_, b)| {
+            let mid_a = (a.min_ex * a.max_ex).sqrt().ln();
+            let mid_b = (b.min_ex * b.max_ex).sqrt().ln();
+            (mid_a - fair_ln).abs().total_cmp(&(mid_b - fair_ln).abs())
+        })
+        .map(|(i, _)| i)
+}
+
 fn has_invalid_filter_entry(entries: &[glib::WeakRef<Entry>]) -> bool {
     entries
         .iter()
@@ -1239,15 +1280,23 @@ pub(crate) fn build_price_body(
             .max()
             .unwrap_or(1)
             .max(1);
-        let hbox = GtkBox::new(Orientation::Vertical, 2);
+        let hbox = GtkBox::new(Orientation::Vertical, 3);
+        hbox.add_css_class("hist-card");
         let fair_idx = if p.ok {
-            fair_histogram_bucket_index(&p.histogram, p.fair_ex)
+            highlight_histogram_bucket_index(&p.histogram, p.fair_ex)
         } else {
             None
         };
         for (i, bucket) in p.histogram.iter().enumerate() {
-            let row = GtkBox::new(Orientation::Horizontal, 6);
+            let is_fair = fair_idx == Some(i);
+            let row = GtkBox::new(Orientation::Horizontal, 8);
             row.add_css_class("hist-row");
+            if is_fair {
+                row.add_css_class("hist-fair");
+            }
+            if bucket.count == 0 {
+                row.add_css_class("hist-zero");
+            }
 
             let lbl = Label::new(Some(&bucket.label));
             lbl.add_css_class("hist-label");
@@ -1260,14 +1309,13 @@ pub(crate) fn build_price_body(
             bar.set_hexpand(true);
             bar.set_valign(Align::Center);
             bar.set_show_text(false);
-            let is_fair = fair_idx == Some(i);
             if is_fair {
                 bar.add_css_class("hist-bar-fair");
             }
             let frac = if bucket.count == 0 {
                 0.0
             } else {
-                (bucket.count as f64 / max_count as f64).clamp(0.03, 1.0)
+                (bucket.count as f64 / max_count as f64).clamp(0.04, 1.0)
             };
             bar.set_fraction(frac);
             row.append(&bar);
@@ -1964,5 +2012,36 @@ mod tests {
         assert_eq!(fair_histogram_bucket_index(&buckets_hi, drifted), Some(1));
         assert_eq!(fair_histogram_bucket_index(&buckets_hi, 0.99), None);
         assert_eq!(fair_histogram_bucket_index(&buckets_hi, 3.01), None);
+    }
+
+    #[test]
+    fn highlight_histogram_bucket_falls_back_to_nearest_populated_discrete_bar() {
+        let discrete = vec![
+            PriceBucket {
+                label: "0.28 Ex".into(),
+                min_ex: 0.28,
+                max_ex: 0.28,
+                count: 1,
+                instant_count: 1,
+            },
+            PriceBucket {
+                label: "1 Ex".into(),
+                min_ex: 1.0,
+                max_ex: 1.0,
+                count: 19,
+                instant_count: 18,
+            },
+        ];
+        // Slope-adjusted Fair Value 1.2 Ex sits slightly above discrete 1 Ex peak
+        assert_eq!(fair_histogram_bucket_index(&discrete, 1.2), None);
+        assert_eq!(
+            super::highlight_histogram_bucket_index(&discrete, 1.2),
+            Some(1)
+        );
+        // Wildly out-of-range estimate (>3x) does not highlight an unrelated bar
+        assert_eq!(
+            super::highlight_histogram_bucket_index(&discrete, 10.0),
+            None
+        );
     }
 }

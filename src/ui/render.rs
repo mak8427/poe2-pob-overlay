@@ -8,12 +8,16 @@ use crate::maps::{BuildRegexContext, TabletRelicKind};
 use crate::types::{
     ComparisonResult, GuideItemMatch, GuideProgress, PriceEstimate, SlotEvaluation,
 };
-use crate::ui::assets::{ICON_PRICE, header_endcaps, plate_variant, set_currency_orb, set_icon};
+use crate::ui::assets::{
+    ICON_CERT_GREEN, ICON_CERT_RED, ICON_CERT_YELLOW, ICON_PRICE, header_endcaps, plate_variant,
+    set_currency_orb, set_icon,
+};
 use crate::ui::craft_tab::{build_craft_body, compute_expanded_scroll_max_height};
 use crate::ui::format::{
-    DEEP_TAB_MAX_H, canonical_decision, clear_box, decision_of, diff_eval_vs_baseline, fmt_pct,
-    format_price_pill_text, is_offline_estimate, is_sell_callout_threshold, item_display_name,
-    item_title_lines, pct_delta, sell_decision_of, slot_family, slots_compatible, visual_decision,
+    DEEP_TAB_MAX_H, PriceCertainty, canonical_decision, classify_price_certainty, clear_box,
+    decision_of, diff_eval_vs_baseline, fmt_pct, format_price_pill_text, is_offline_estimate,
+    is_sell_callout_threshold, item_display_name, item_title_lines, pct_delta, sell_decision_of,
+    slot_family, slots_compatible, visual_decision,
 };
 use crate::ui::scaling::{scale_px, scaled_scroll_max_height};
 use crate::ui::tabs::{
@@ -1115,6 +1119,12 @@ impl OverlayUi {
         let offline_est = is_offline_estimate(p);
         let pill_txt = format_price_pill_text(p, is_sell);
 
+        let cert_icon = |level: PriceCertainty| match level {
+            PriceCertainty::High => ICON_CERT_GREEN,
+            PriceCertainty::Medium => ICON_CERT_YELLOW,
+            PriceCertainty::Low => ICON_CERT_RED,
+        };
+
         if p.loading {
             st.price_pill_btn.add_css_class("price-loading");
             if offline_est {
@@ -1122,6 +1132,9 @@ impl OverlayUi {
             }
             if p.ok && p.fair_ex.is_finite() && p.fair_ex > 0.0 {
                 set_currency_orb(&st.price_pill_icon, p.fair_ex, p.divine_ex_rate);
+                let cert = classify_price_certainty(p);
+                set_icon(&st.price_pill_warn, cert_icon(cert.level));
+                st.price_pill_warn.set_visible(true);
             } else {
                 set_icon(&st.price_pill_icon, ICON_PRICE);
             }
@@ -1130,11 +1143,9 @@ impl OverlayUi {
         }
 
         if p.ok {
-            let has_warn = p
-                .fixer_warning
-                .as_deref()
-                .is_some_and(|w| !w.trim().is_empty());
-            st.price_pill_warn.set_visible(has_warn);
+            let cert = classify_price_certainty(p);
+            set_icon(&st.price_pill_warn, cert_icon(cert.level));
+            st.price_pill_warn.set_visible(true);
             set_currency_orb(&st.price_pill_icon, p.fair_ex, p.divine_ex_rate);
 
             if offline_est {
@@ -1147,6 +1158,8 @@ impl OverlayUi {
         } else {
             st.price_pill_btn.add_css_class("price-miss");
             set_icon(&st.price_pill_icon, ICON_PRICE);
+            set_icon(&st.price_pill_warn, ICON_CERT_RED);
+            st.price_pill_warn.set_visible(true);
             st.price_pill_lbl.set_text(&pill_txt);
         }
     }

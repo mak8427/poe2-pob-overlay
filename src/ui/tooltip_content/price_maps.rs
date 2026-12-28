@@ -5,7 +5,10 @@ use crate::types::{
     ComparableListing, ComparisonResult, PriceBucket, PriceEstimate, PriceFilterSpec,
     WaystoneModRisk, WaystoneReport,
 };
-use crate::ui::format::{format_age_hours, format_price_ex};
+use crate::ui::format::{
+    MarketLiquidity, PriceCertainty, classify_price_certainty, format_age_hours, format_price_ex,
+    format_price_range,
+};
 
 pub(crate) fn explain_waystone_kpi(kpi_label: &str, ws: &WaystoneReport) -> RichTooltip {
     match kpi_label {
@@ -366,11 +369,17 @@ pub(crate) fn explain_histogram_bucket(
     bucket: &PriceBucket,
     is_fair_bucket: bool,
 ) -> RichTooltip {
+    let single_price = (bucket.max_ex - bucket.min_ex).abs() <= 1e-6 * bucket.max_ex.max(1.0);
+    let title = if single_price {
+        format!("Price Level: {}", bucket.label)
+    } else {
+        format!("Price Band: {}", bucket.label)
+    };
     let mut tip = RichTooltip::new(
-        format!("Price Bucket: {}", bucket.label),
+        title,
         "pricing",
         format!(
-            "Holds **{}** comparable listing(s) in this [[histogram|price band]], including **{}** via [[instant_buyout|Instant Buyout]].",
+            "Holds **{}** comparable listing(s) at this [[histogram|price band]], including **{}** via [[instant_buyout|Instant Buyout]].",
             bucket.count, bucket.instant_count
         ),
     )
@@ -454,29 +463,248 @@ pub(crate) fn explain_price_pill(res: &ComparisonResult, is_sell: bool) -> RichT
         )
         .keywords(&["fair_value", "price_fixer"]);
     };
+    let cert = classify_price_certainty(p);
+    let fair = format_price_ex(p.fair_ex, p.divine_ex_rate);
+    let tilde = if cert.needs_tilde { "~" } else { "" };
+
+    let build_iqr_section = |p: &PriceEstimate| -> Option<String> {
+        let mut lines = Vec::new();
+        if p.quick_sell_ex.is_finite()
+            && p.quick_sell_ex > 0.0
+            && p.patient_ex.is_finite()
+            && p.patient_ex > 0.0
+        {
+            let q25 = format_price_ex(p.quick_sell_ex, p.divine_ex_rate);
+            let q75 = format_price_ex(p.patient_ex, p.divine_ex_rate);
+            if q25 != q75 {
+                let band = format_price_range(p.quick_sell_ex, p.patient_ex, p.divine_ex_rate);
+                lines.push(format!(
+                    "◈ IQR (Q25–Q75): **{band}** (Quick-Sell **{q25}** · Fair **{fair}** · Patient **{q75}**)"
+                ));
+            } else {
+                lines.push(format!(
+                    "◈ Tight cluster around **{fair}** (Q25 and Q75 match)."
+                ));
+            }
+        }
+        if let Some(r) = cert.iqr_ratio {
+            if r >= 3.0 {
+                lines.push(format!(
+                    "✕ Huge **{r:.1}×** IQR spread: listings vary wildly, so one number is only a rough guide."
+                ));
+            } else if r >= 1.75 {
+                lines.push(format!(
+                    "⚠ Wide **{r:.1}×** IQR spread: roll quality, open slots, or secondary mods swing price heavily."
+                ));
+            } else if r >= 1.35 {
+                lines.push(format!(
+                    "✦ Normal **{r:.1}×** IQR spread: stronger rolls lean toward Patient Price."
+                ));
+            } else if cert.liquidity != MarketLiquidity::LeagueIndex {
+                lines.push(format!(
+                    "✓ Tight **{r:.2}×** IQR spread: live sellers agree closely on value."
+                ));
+            }
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    };
+
+    let build_signal_lines = |p: &PriceEstimate| -> Vec<String> {
+        let mut signals = Vec::new();
+        match cert.liquidity {
+            MarketLiquidity::Deep => {
+                if p.total_matches > p.comp_count as u64 {
+                    signals.push(format!(
+                        "✓ **Deep market:** **{}** unique sellers (**{}** total listings).",
+                        p.comp_count, p.total_matches
+                    ));
+                } else {
+                    signals.push(format!(
+                        "✓ **Deep market:** **{}** unique sellers.",
+                        p.comp_count
+                    ));
+                }
+            }
+            MarketLiquidity::Active => {
+                signals.push(format!(
+                    "✓ **Active market:** **{}** unique comparable sellers.",
+                    p.comp_count
+                ));
+            }
+            MarketLiquidity::Thin => {
+                signals.push(format!(
+                    "⚠ **Thin market:** only **{}** live sellers, so a few sales can swing prices.",
+                    p.comp_count
+                ));
+            }
+            MarketLiquidity::Barren => {
+                let n = p.comp_count;
+                signals.push(format!(
+                    "✕ **Barren market:** only **{}** live {}, so reliable pricing is very difficult.",
+                    n,
+                    if n == 1 { "offer" } else { "offers" }
+                ));
+            }
+            MarketLiquidity::LeagueIndex => {
+                let src = if p.source.trim().is_empty() {
+                    "league index"
+                } else {
+                    p.source.trim()
+                };
+                signals.push(format!(
+                    "✓ **Standardized market:** uniform quote from **{src}**."
+                ));
+            }
+            MarketLiquidity::OfflineOnly => {
+                signals.push(
+                    "⏳ **Offline pricing model:** estimated from item stats & iLv before live Trade2 confirmation (wider uncertainty band)."
+                        .to_string(),
+                );
+            }
+        }
+
+        if let Some(share) = cert.instant_share
+            && p.comp_count > 0
+        {
+            let pct = (share * 100.0).round() as u32;
+            if share >= 0.5 {
+                signals.push(format!(
+                    "✓ **{}% Instant Buyout** (**{}/{}**): binding buyouts resistant to fake bait.",
+                    pct, p.instant_count, p.comp_count
+                ));
+            } else if p.instant_count == 0 {
+                signals.push(format!(
+                    "⚠ **No Instant Buyouts** (**0/{}**): whisper-only sellers are softer signals.",
+                    p.comp_count
+                ));
+            } else {
+                signals.push(format!(
+                    "⚠ **Low Instant Buyout share** (**{}%**, **{}/{}**): mostly whisper listings.",
+                    pct, p.instant_count, p.comp_count
+                ));
+            }
+        }
+
+        if let Some(sim) = cert.avg_similarity_pct {
+            if sim < 60 {
+                signals.push(format!(
+                    "⚠ **Loose comparables ({sim}% avg match):** closest live listings differ on rolls or secondary stats."
+                ));
+            } else if sim >= 85 {
+                signals.push(format!(
+                    "✓ **Close twins ({sim}% avg match):** live comparables closely mirror your item's rolls."
+                ));
+            }
+        }
+
+        if let Some(age_h) = cert.median_age_hours {
+            let age_str = format_age_hours(age_h);
+            if age_h >= 72.0 {
+                signals.push(format!(
+                    "⚠ **Slow-moving market (median age {age_str}):** listings sit unsold for days; undercut slightly to sell fast."
+                ));
+            } else if age_h <= 6.0 {
+                signals.push(format!(
+                    "✦ **Fresh listings (median age {age_str}):** active right-now demand."
+                ));
+            }
+        }
+
+        if let Some(afk) = cert.afk_share
+            && afk >= 0.50
+        {
+            let pct = (afk * 100.0).round() as u32;
+            signals.push(format!(
+                "⚠ **Mostly AFK sellers ({pct}% AFK):** whisper-only asking prices may go unanswered."
+            ));
+        }
+
+        if let Some(rel) = p
+            .relaxation_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            signals.push(format!(
+                "⚠ **Scarce exact matches:** widened search ({rel})."
+            ));
+        }
+
+        if p.filtered_outliers > 0 {
+            let n = p.filtered_outliers;
+            if n >= 3 {
+                signals.push(format!(
+                    "✕ **Heavy price-fixer noise:** stripped **{n}** suspicious lowball listings ([[price_fixer]])."
+                ));
+            } else if n == 2 {
+                signals.push(
+                    "⚠ Stripped **2** suspicious lowball listings for [[price_fixer|price-fixer]] protection."
+                        .to_string(),
+                );
+            } else {
+                signals.push(
+                    "✓ Stripped **1** lowball outlier cleanly for [[price_fixer|price-fixer]] protection."
+                        .to_string(),
+                );
+            }
+        } else if let Some(w) = p
+            .fixer_warning
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            signals.push(format!("⚠ {w}"));
+        }
+
+        if let Some(pct) = p.trend_7d_pct.filter(|v| v.is_finite() && v.abs() >= 8.0) {
+            if pct > 0.0 {
+                signals.push(format!(
+                    "✦ **Rising demand ({pct:+.0}% / 7d):** trending up; starting near Patient Price can pay off."
+                ));
+            } else {
+                signals.push(format!(
+                    "⚠ **Falling price ({pct:+.0}% / 7d):** trending down; selling closer to Quick-Sell avoids losing value."
+                ));
+            }
+        }
+
+        if let Some(ref ange) = p.ange_safety
+            && ange.is_meta_sleeper
+        {
+            signals.push(
+                "★ **Off-build Meta Sleeper:** strong demand from other builds; Merchant Tab snipers buy underpriced drops fast."
+                    .to_string(),
+            );
+        }
+
+        signals
+    };
+
     if p.loading {
         if p.ok && p.source == crate::price::SOURCE_OFFLINE_MODEL {
-            let fair = format_price_ex(p.fair_ex, p.divine_ex_rate);
-            return RichTooltip::new(
+            let mut tip = RichTooltip::new(
                 format!("Offline Estimate: ~{fair} (Checking Live…)"),
                 "pricing",
-                "Local [[offline_estimate|Offline Estimate]] shown now while live PoE 2 Trade listings load.",
+                "Showing local [[offline_estimate|Offline Estimate]] now while live PoE 2 Trade listings load.",
             )
-            .badge("OFFLINE EST. · UPDATING")
-            .section(
+            .badge(format!("{} · Updating", cert.badge_label))
+            .keywords(&["offline_estimate", "fair_value", "price_spread", "price_fixer"]);
+            if let Some(iqr) = build_iqr_section(p) {
+                tip = tip.section("IQR Price Range", iqr);
+            }
+            tip = tip.section(
                 "What Happens Next",
-                "⏳ Upgrades automatically to live [[fair_value|Fair Value]] as soon as GGG Trade responds.\n• Click to pin and inspect filters on the Price tab.",
-            )
-            .keywords(&["offline_estimate", "fair_value", "price_fixer"]);
+                "⏳ Upgrades automatically to live [[fair_value|Fair Value]] once GGG Trade responds.\n• Click to pin and inspect search filters on the Price tab.",
+            );
+            return tip;
         }
         if p.ok {
-            let fair = format_price_ex(p.fair_ex, p.divine_ex_rate);
             return RichTooltip::new(
                 format!("Updating Live Price (was ~{fair})…"),
                 "pricing",
                 "Fetching fresh PoE 2 Trade comparables using your updated search filters.",
             )
-            .badge("UPDATING")
+            .badge("Updating")
             .note("⏳ Price refreshes in place once GGG Trade responds.")
             .keywords(&["fair_value", "roll_floor", "price_fixer"]);
         }
@@ -485,104 +713,103 @@ pub(crate) fn explain_price_pill(res: &ComparisonResult, is_sell: bool) -> RichT
             "pricing",
             "Querying live PoE 2 Trade comparables and filtering out [[price_fixer|price-fixer]] bait.",
         )
-        .badge("LOADING")
+        .badge("Loading")
         .note("⏳ Click to pin the HUD and adjust live filters on the Price tab.")
         .keywords(&["fair_value", "price_fixer"]);
     }
+
     if !p.ok {
         return RichTooltip::new(
-            "No Direct Market Match",
+            "Barren / No Market Match",
             "pricing",
             p.error
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("No live listings matched your current strict filters."),
         )
-        .badge("NO MATCH")
+        .badge("No Match")
         .section(
-            "Quick Fix",
-            "• Click to open the Price tab, uncheck **1–2** niche mods, or lower [[roll_floor|Roll %]].\n• Turn off [[same_base]] for rares, then click **Retry** or **Open on Trade**.",
+            "How To Price It",
+            "✕ Zero comparable listings matched all active filters at once.\n• Click to open the Price tab, uncheck **1–2** niche mods, or lower [[roll_floor|Roll %]].\n• Turn off [[same_base]] for rares, then click **Retry** or **Trade**.",
         )
+        .note("✕ Barren search: loosen filters or check live Trade2 manually before listing.")
         .keywords(&["roll_floor", "same_base"]);
     }
-    let fair = format_price_ex(p.fair_ex, p.divine_ex_rate);
-    let price_band_line = if p.quick_sell_ex.is_finite()
-        && p.quick_sell_ex > 0.0
-        && p.patient_ex.is_finite()
-        && p.patient_ex > 0.0
-        && (p.patient_ex - p.quick_sell_ex).abs() > 1e-6
-    {
-        let q25 = format_price_ex(p.quick_sell_ex, p.divine_ex_rate);
-        let q75 = format_price_ex(p.patient_ex, p.divine_ex_rate);
-        if q25 != q75 {
-            Some(format!(
-                "◈ Quick-Sell: **{q25}** · Fair: **{fair}** · Patient: **{q75}**"
-            ))
-        } else {
-            None
-        }
+
+    let is_offline = p.source == crate::price::SOURCE_OFFLINE_MODEL;
+    let title = if is_sell {
+        format!("SELL! Worth {tilde}{fair}")
+    } else if is_offline {
+        format!("Offline Estimate: ~{fair}")
+    } else if cert.level == PriceCertainty::High {
+        format!("Fair Value: {tilde}{fair}")
     } else {
-        None
+        format!("Estimated Value: {tilde}{fair}")
     };
-    if p.source == crate::price::SOURCE_OFFLINE_MODEL {
-        let mut tip = RichTooltip::new(
-            if is_sell {
-                format!("SELL! Offline Est. ~{fair}")
-            } else {
-                format!("Offline Estimate: ~{fair}")
-            },
-            "pricing",
-            if is_sell {
-                "Not an upgrade, yet its conservative [[offline_estimate|Offline Estimate]] clears your [[sell_callout|SELL! threshold]]: confirm live before vendoring."
-            } else {
-                "Local [[offline_estimate|Offline Estimate]] with a [[price_spread|Q25–Q75 range]]: click to pin and run a live PoE 2 Trade check."
-            },
-        )
-        .badge(format!("OFFLINE EST. · {}%", p.confidence_pct))
-        .keywords(&["offline_estimate", "fair_value", "price_spread", "confidence"]);
-        if let Some(band) = price_band_line {
-            tip = tip.section("Price Band", band);
-        }
-        if is_sell && let Some(h) = res.sell_hint.as_deref().filter(|s| !s.is_empty()) {
-            tip = tip.section("Your Sell Threshold", h);
-        }
-        if let Some(err) = p.error.as_deref().filter(|s| !s.trim().is_empty()) {
-            tip = tip.note(err);
-        }
-        return tip;
-    }
-    let badge = if p.confidence.trim().is_empty() && p.confidence_pct == 0 {
-        p.source.clone()
-    } else if p.confidence.trim().is_empty() {
-        format!("{}%", p.confidence_pct)
+
+    let badge = if p.confidence_pct > 0 && cert.liquidity != MarketLiquidity::LeagueIndex {
+        format!("{} · {}%", cert.badge_label, p.confidence_pct)
     } else {
-        format!("{} {}%", p.confidence, p.confidence_pct)
+        cert.badge_label.to_string()
     };
-    let mut tip = RichTooltip::new(
-        if is_sell {
-            format!("SELL! Worth ~{fair}")
-        } else {
-            format!("Estimated Fair Value: ~{fair}")
-        },
-        "pricing",
-        if is_sell {
-            "Downgrade for your build, yet its [[fair_value|Fair Value]] beats your [[sell_callout|SELL! threshold]]: list it instead of vendoring."
-        } else {
-            "Anti-fixer [[fair_value|Fair Value]] with a [[price_spread|Q25–Q75 range]]: click to pin and inspect the histogram and live comps."
-        },
-    )
-    .badge(badge)
-    .keywords(&["fair_value", "price_spread", "confidence", "price_fixer"]);
-    if let Some(band) = price_band_line {
-        tip = tip.section("Price Band", band);
+
+    let summary = if is_sell {
+        "Downgrade for your build, yet its market value clears your [[sell_callout|SELL! threshold]]: list it instead of vendoring."
+    } else {
+        match cert.level {
+            PriceCertainty::High => {
+                "High-certainty [[fair_value|Fair Value]] backed by strong market consensus. Click to open the Price tab."
+            }
+            PriceCertainty::Medium => {
+                "Moderate pricing uncertainty: check the [[price_spread|IQR range]] and market signals below before listing."
+            }
+            PriceCertainty::Low => {
+                "High pricing uncertainty: thin or barren supply, wide spread, or heavy noise makes one number unreliable."
+            }
+        }
+    };
+
+    let mut tip = RichTooltip::new(title, "pricing", summary)
+        .badge(badge)
+        .keywords(&[
+            "fair_value",
+            "price_spread",
+            "confidence",
+            "instant_buyout",
+            "price_fixer",
+        ]);
+
+    if let Some(iqr) = build_iqr_section(p) {
+        tip = tip.section("IQR Price Range", iqr);
     }
+
+    let signals = build_signal_lines(p);
+    if !signals.is_empty() {
+        tip = tip.section("Market & Uncertainty Signals", signals.join("\n"));
+    }
+
     if is_sell && let Some(h) = res.sell_hint.as_deref().filter(|s| !s.is_empty()) {
-        tip = tip.section("Your Sell Threshold", h);
+        tip = tip.section("Your Sell Threshold", format!("◈ {h}"));
     }
-    if let Some(w) = p.fixer_warning.as_deref().filter(|s| !s.trim().is_empty()) {
-        tip = tip.note(format!("⚠ {w}"));
-    }
-    tip
+
+    let note = if is_offline && let Some(err) = p.error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        format!("⚠ {err}")
+    } else {
+        match cert.level {
+            PriceCertainty::High => format!(
+                "✓ Strong market agreement. Safe to list near **{fair}**, or click to inspect comps."
+            ),
+            PriceCertainty::Medium => {
+                "⚠ Moderate uncertainty. Click to check Top Comps and filters before setting a buyout."
+                    .to_string()
+            }
+            PriceCertainty::Low => {
+                "✕ Barren or highly uncertain market. Start high near Patient Price or click **Trade** to check live offers."
+                    .to_string()
+            }
+        }
+    };
+    tip.note(note)
 }
 
 pub(crate) fn explain_ange_safety(

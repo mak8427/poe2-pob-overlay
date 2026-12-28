@@ -294,45 +294,284 @@ pub(crate) fn is_offline_estimate(p: &PriceEstimate) -> bool {
     p.ok && p.source == crate::price::SOURCE_OFFLINE_MODEL
 }
 
+/// Traffic-light price certainty tier shown as a crisp triangle icon inside the header Price Pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PriceCertainty {
+    /// Green: solid live consensus or standardized league index.
+    High,
+    /// Yellow: moderate uncertainty (thin supply, wider spread, offline estimate, relaxed filters, or volatility).
+    Medium,
+    /// Red: high uncertainty or barren market (0–2 live offers, 3×+ wide IQR, heavy manipulation, or low-conf guess).
+    Low,
+}
+
+/// Liquidity / depth classification of the market behind a price quote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MarketLiquidity {
+    /// Standardized league index (poe.ninja / poe2scout — currencies, fragments, uniques).
+    LeagueIndex,
+    /// 12+ unique sellers (or 8+ sellers with 40+ total listings).
+    Deep,
+    /// 5–11 unique sellers.
+    Active,
+    /// 3–4 unique sellers.
+    Thin,
+    /// 0–2 unique sellers — barren market, very hard to price reliably.
+    Barren,
+    /// Local offline pricing model (no live Trade2 comps confirmed).
+    OfflineOnly,
+}
+
+/// Structured certainty report powering both the compact Price Pill (`~` + Green/Yellow/Red
+/// triangle) and its detailed hover tooltip.
+#[derive(Debug, Clone)]
+pub(crate) struct PriceCertaintyReport {
+    pub level: PriceCertainty,
+    pub liquidity: MarketLiquidity,
+    /// `patient_ex / quick_sell_ex` when both quartiles are valid positive prices.
+    pub iqr_ratio: Option<f64>,
+    /// Share of comparable sellers using Instant Buyout (`0.0..=1.0`), when `comp_count > 0`.
+    pub instant_share: Option<f64>,
+    /// Mean similarity % of accepted live comparables (when `comps` are populated).
+    pub avg_similarity_pct: Option<u8>,
+    /// Median listing age in hours across accepted live comparables (when available).
+    pub median_age_hours: Option<f64>,
+    /// Share of accepted live comparables that are AFK in-person sellers (`0.0..=1.0`).
+    pub afk_share: Option<f64>,
+    /// True when the compact pill should prefix `~` to signal estimation or meaningful spread.
+    pub needs_tilde: bool,
+    /// Short human badge for the Price Pill tooltip header.
+    pub badge_label: &'static str,
+}
+
+/// Classifies pricing certainty (Green / Yellow / Red), market depth (Barren / Thin / Active /
+/// Deep / League Index / Offline), IQR spread tightness, comp match quality, listing freshness,
+/// and whether `~` is needed on the pill.
+pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyReport {
+    let iqr_ratio = if p.quick_sell_ex.is_finite()
+        && p.quick_sell_ex > 0.0
+        && p.patient_ex.is_finite()
+        && p.patient_ex >= p.quick_sell_ex
+    {
+        Some(p.patient_ex / p.quick_sell_ex)
+    } else {
+        None
+    };
+
+    if !p.ok {
+        return PriceCertaintyReport {
+            level: PriceCertainty::Low,
+            liquidity: MarketLiquidity::Barren,
+            iqr_ratio: None,
+            instant_share: None,
+            avg_similarity_pct: None,
+            median_age_hours: None,
+            afk_share: None,
+            needs_tilde: false,
+            badge_label: "No Live Match",
+        };
+    }
+
+    let offline = is_offline_estimate(p);
+    let conf_upper = p.confidence.trim().to_ascii_uppercase();
+    let trend_abs = p
+        .trend_7d_pct
+        .filter(|v| v.is_finite())
+        .map(f64::abs)
+        .unwrap_or(0.0);
+
+    if offline {
+        let huge_spread = iqr_ratio.is_some_and(|r| r >= 3.0);
+        let low_conf = conf_upper == "LOW" || (p.confidence_pct > 0 && p.confidence_pct < 45);
+        let (level, badge_label) = if huge_spread || low_conf {
+            (PriceCertainty::Low, "Uncertain · Offline")
+        } else {
+            (PriceCertainty::Medium, "Offline Estimate")
+        };
+        return PriceCertaintyReport {
+            level,
+            liquidity: MarketLiquidity::OfflineOnly,
+            iqr_ratio,
+            instant_share: None,
+            avg_similarity_pct: None,
+            median_age_hours: None,
+            afk_share: None,
+            needs_tilde: true,
+            badge_label,
+        };
+    }
+
+    // Direct standardized league economy quote (currency, fragments, gems, uniques)
+    if p.comp_count == 0 {
+        if trend_abs >= 25.0 {
+            return PriceCertaintyReport {
+                level: PriceCertainty::Medium,
+                liquidity: MarketLiquidity::LeagueIndex,
+                iqr_ratio,
+                instant_share: None,
+                avg_similarity_pct: None,
+                median_age_hours: None,
+                afk_share: None,
+                needs_tilde: true,
+                badge_label: "Volatile Market",
+            };
+        }
+        return PriceCertaintyReport {
+            level: PriceCertainty::High,
+            liquidity: MarketLiquidity::LeagueIndex,
+            iqr_ratio,
+            instant_share: None,
+            avg_similarity_pct: None,
+            median_age_hours: None,
+            afk_share: None,
+            needs_tilde: false,
+            badge_label: "League Index",
+        };
+    }
+
+    // Live Trade2 comparable market signals
+    let instant_share = Some((p.instant_count as f64 / p.comp_count as f64).clamp(0.0, 1.0));
+    let total_seen = p.comp_count + p.filtered_outliers;
+    let outlier_share = if total_seen > 0 {
+        p.filtered_outliers as f64 / total_seen as f64
+    } else {
+        0.0
+    };
+    let liquidity = if p.comp_count <= 2 {
+        MarketLiquidity::Barren
+    } else if p.comp_count <= 4 {
+        MarketLiquidity::Thin
+    } else if p.comp_count >= 12 || (p.comp_count >= 8 && p.total_matches >= 40) {
+        MarketLiquidity::Deep
+    } else {
+        MarketLiquidity::Active
+    };
+
+    // Inspect accepted comparables for match quality, staleness, and AFK ghost listings
+    let accepted: Vec<&crate::types::ComparableListing> = p
+        .comps
+        .iter()
+        .filter(|c| c.rejected_reason.is_none())
+        .collect();
+    let avg_similarity_pct = if accepted.is_empty() {
+        None
+    } else {
+        let sum: u64 = accepted.iter().map(|c| c.similarity_pct as u64).sum();
+        Some(((sum as f64 / accepted.len() as f64).round() as u64).min(100) as u8)
+    };
+    let median_age_hours = {
+        let mut ages: Vec<f64> = accepted
+            .iter()
+            .filter(|c| c.age_hours.is_finite() && c.age_hours >= 0.0)
+            .map(|c| c.age_hours)
+            .collect();
+        if ages.is_empty() {
+            None
+        } else {
+            ages.sort_by(f64::total_cmp);
+            let mid = ages.len() / 2;
+            let med = if ages.len() % 2 == 1 {
+                ages[mid]
+            } else {
+                0.5 * (ages[mid - 1] + ages[mid])
+            };
+            Some(med)
+        }
+    };
+    let afk_share = if accepted.is_empty() {
+        None
+    } else {
+        let afk_cnt = accepted.iter().filter(|c| !c.is_instant && c.is_afk).count();
+        Some((afk_cnt as f64 / accepted.len() as f64).clamp(0.0, 1.0))
+    };
+
+    let has_relaxation = p
+        .relaxation_note
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let is_meta_sleeper = p.ange_safety.as_ref().is_some_and(|a| a.is_meta_sleeper);
+    let heavy_fixers = p.filtered_outliers >= 3 && outlier_share >= 0.35;
+
+    let (level, badge_label) = if liquidity == MarketLiquidity::Barren {
+        (PriceCertainty::Low, "Barren Market")
+    } else if heavy_fixers {
+        (PriceCertainty::Low, "Heavy Fixer Bait")
+    } else if iqr_ratio.is_some_and(|r| r >= 3.0) {
+        (PriceCertainty::Low, "Very Wide Spread")
+    } else if conf_upper == "LOW" || (p.confidence_pct > 0 && p.confidence_pct < 45) {
+        (PriceCertainty::Low, "Low Certainty")
+    } else if liquidity == MarketLiquidity::Thin {
+        (PriceCertainty::Medium, "Thin Market")
+    } else if is_meta_sleeper {
+        (PriceCertainty::Medium, "Meta Sleeper")
+    } else if has_relaxation {
+        (PriceCertainty::Medium, "Widened Search")
+    } else if iqr_ratio.is_some_and(|r| r >= 1.75) {
+        (PriceCertainty::Medium, "Wide Spread")
+    } else if avg_similarity_pct.is_some_and(|s| s < 60) {
+        (PriceCertainty::Medium, "Loose Comps")
+    } else if median_age_hours.is_some_and(|h| h >= 72.0) {
+        (PriceCertainty::Medium, "Stale Market")
+    } else if afk_share.is_some_and(|s| s >= 0.50) {
+        (PriceCertainty::Medium, "Mostly AFK")
+    } else if instant_share.is_some_and(|s| s < 0.25) && p.comp_count >= 3 {
+        (PriceCertainty::Medium, "Few Instant Buyouts")
+    } else if p.filtered_outliers >= 2 {
+        (PriceCertainty::Medium, "Fixer Bait Filtered")
+    } else if trend_abs >= 25.0 {
+        (PriceCertainty::Medium, "Volatile Market")
+    } else if conf_upper == "MEDIUM" || (p.confidence_pct > 0 && p.confidence_pct < 75) {
+        (PriceCertainty::Medium, "Moderate Certainty")
+    } else {
+        (PriceCertainty::High, "Solid Market")
+    };
+
+    // Prefix `~` only when uncertain or when the IQR range is noticeably wide (>= 1.35x).
+    let needs_tilde = level != PriceCertainty::High || iqr_ratio.is_some_and(|r| r >= 1.35);
+
+    PriceCertaintyReport {
+        level,
+        liquidity,
+        iqr_ratio,
+        instant_share,
+        avg_similarity_pct,
+        median_age_hours,
+        afk_share,
+        needs_tilde,
+        badge_label,
+    }
+}
+
 /// Formats the compact header price pill label across all progressive pricing states:
-/// - Stage 0 (instant offline estimate while live comps load): `~1.4 Div (est…)`
-/// - Re-pricing an already live-priced item: `~1.4 Div (updating…)`
-/// - Loading with no offline prior (Uniques / unmodeled): `Pricing…`
-/// - Offline-only final / fallback: `~1.4 Div (est)` (or `SELL! ~1.4 Div (est)`)
-/// - Confirmed live / economy quote: `SELL! ~1.4 Div`, `1.4 Div (1.1–1.8 Div)`, or `1.4 Div`
+/// - Loading with an existing estimate: `~1.4 Div…`
+/// - Loading with no prior: `Pricing…`
+/// - Solid high-certainty live / index quote: `1.4 Ex` (or `SELL! 2.4 Div`)
+/// - Uncertain / offline / wider-spread quote: `~1.4 Ex` (or `SELL! ~2.4 Div`)
 /// - Unpriced miss: `Price ?`
+///
+/// The inline `(min–max)` range is intentionally omitted here; the colored certainty triangle
+/// conveys reliability at a glance and hovering shows the full IQR band and market health.
 pub(crate) fn format_price_pill_text(p: &PriceEstimate, is_sell: bool) -> String {
     if p.loading {
         if p.ok && p.fair_ex.is_finite() && p.fair_ex > 0.0 {
             let fair = format_price_ex(p.fair_ex, p.divine_ex_rate);
-            if is_offline_estimate(p) {
-                format!("~{fair} (est…)")
-            } else {
-                format!("~{fair} (updating…)")
-            }
+            format!("~{fair}…")
         } else {
             "Pricing…".to_string()
         }
     } else if p.ok {
         let fair = format_price_ex(p.fair_ex, p.divine_ex_rate);
-        if is_offline_estimate(p) {
-            if is_sell {
-                format!("SELL! ~{fair} (est)")
-            } else {
-                format!("~{fair} (est)")
-            }
-        } else if is_sell {
-            format!("SELL! ~{fair}")
-        } else if has_price_spread(p.quick_sell_ex, p.fair_ex, p.patient_ex, p.divine_ex_rate) {
-            let range = format_price_range(p.quick_sell_ex, p.patient_ex, p.divine_ex_rate);
-            format!("{fair} ({range})")
+        let cert = classify_price_certainty(p);
+        let tilde = if cert.needs_tilde { "~" } else { "" };
+        if is_sell {
+            format!("SELL! {tilde}{fair}")
         } else if let Some(stack) = p.stack_size
             && stack > 1
         {
             let total = format_price_ex(p.fair_ex * stack as f64, p.divine_ex_rate);
-            format!("{fair} · {stack}× ≈ {total}")
+            format!("{tilde}{fair} · {stack}× ≈ {total}")
         } else {
-            fair
+            format!("{tilde}{fair}")
         }
     } else {
         "Price ?".to_string()
@@ -1601,10 +1840,7 @@ mod tests {
             ..Default::default()
         };
         assert!(is_offline_estimate(&stage0_offline));
-        assert_eq!(
-            format_price_pill_text(&stage0_offline, false),
-            "~1.4 Div (est…)"
-        );
+        assert_eq!(format_price_pill_text(&stage0_offline, false), "~1.4 Div…");
         // Never trigger SELL! while live comps are still loading
         assert!(!is_sell_callout_threshold(
             false,
@@ -1615,10 +1851,7 @@ mod tests {
 
         let mut offline_final = stage0_offline.clone();
         offline_final.loading = false;
-        assert_eq!(
-            format_price_pill_text(&offline_final, false),
-            "~1.4 Div (est)"
-        );
+        assert_eq!(format_price_pill_text(&offline_final, false), "~1.4 Div");
         // Conservative Q25 gating: Q25=80 Ex clears 30 Ex -> SELL!, does not clear 100 Ex
         assert!(is_sell_callout_threshold(
             false,
@@ -1634,7 +1867,7 @@ mod tests {
         ));
         assert_eq!(
             format_price_pill_text(&offline_final, true),
-            "SELL! ~1.4 Div (est)"
+            "SELL! ~1.4 Div"
         );
 
         let repricing_live = PriceEstimate {
@@ -1645,10 +1878,7 @@ mod tests {
             fair_ex: 140.0,
             ..Default::default()
         };
-        assert_eq!(
-            format_price_pill_text(&repricing_live, false),
-            "~1.4 Div (updating…)"
-        );
+        assert_eq!(format_price_pill_text(&repricing_live, false), "~1.4 Div…");
 
         let loading_empty = PriceEstimate {
             ok: false,
@@ -1656,6 +1886,124 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_price_pill_text(&loading_empty, false), "Pricing…");
+
+        // Certainty traffic-light classifier & compact pill formatting (no inline range clutter)
+        let deep_tight = PriceEstimate {
+            ok: true,
+            source: "trade2-comps".to_string(),
+            divine_ex_rate: 345.0,
+            quick_sell_ex: 1.3,
+            fair_ex: 1.4,
+            patient_ex: 1.6,
+            confidence: "HIGH".to_string(),
+            confidence_pct: 89,
+            total_matches: 4122,
+            comp_count: 19,
+            instant_count: 16,
+            in_person_count: 3,
+            filtered_outliers: 1,
+            ..Default::default()
+        };
+        let c_deep = classify_price_certainty(&deep_tight);
+        assert_eq!(c_deep.level, PriceCertainty::High);
+        assert_eq!(c_deep.liquidity, MarketLiquidity::Deep);
+        assert!(!c_deep.needs_tilde);
+        assert_eq!(format_price_pill_text(&deep_tight, false), "1.4 Ex");
+
+        let thin_market = PriceEstimate {
+            comp_count: 3,
+            instant_count: 2,
+            total_matches: 3,
+            confidence: "MEDIUM".to_string(),
+            confidence_pct: 60,
+            ..deep_tight.clone()
+        };
+        let c_thin = classify_price_certainty(&thin_market);
+        assert_eq!(c_thin.level, PriceCertainty::Medium);
+        assert_eq!(c_thin.liquidity, MarketLiquidity::Thin);
+        assert!(c_thin.needs_tilde);
+        assert_eq!(format_price_pill_text(&thin_market, false), "~1.4 Ex");
+
+        let barren_market = PriceEstimate {
+            comp_count: 1,
+            instant_count: 0,
+            total_matches: 1,
+            confidence: "LOW".to_string(),
+            confidence_pct: 25,
+            ..deep_tight.clone()
+        };
+        let c_barren = classify_price_certainty(&barren_market);
+        assert_eq!(c_barren.level, PriceCertainty::Low);
+        assert_eq!(c_barren.liquidity, MarketLiquidity::Barren);
+        assert!(c_barren.needs_tilde);
+
+        let wide_iqr = PriceEstimate {
+            quick_sell_ex: 10.0,
+            fair_ex: 22.0,
+            patient_ex: 40.0,
+            ..deep_tight.clone()
+        };
+        assert_eq!(classify_price_certainty(&wide_iqr).level, PriceCertainty::Low);
+
+        let cartel_hit = PriceEstimate {
+            comp_count: 6,
+            filtered_outliers: 5,
+            ..deep_tight.clone()
+        };
+        assert_eq!(
+            classify_price_certainty(&cartel_hit).level,
+            PriceCertainty::Low
+        );
+
+        let league_quote = PriceEstimate {
+            ok: true,
+            source: "poe.ninja".to_string(),
+            divine_ex_rate: 345.0,
+            fair_ex: 345.0,
+            ..Default::default()
+        };
+        let c_idx = classify_price_certainty(&league_quote);
+        assert_eq!(c_idx.level, PriceCertainty::High);
+        assert_eq!(c_idx.liquidity, MarketLiquidity::LeagueIndex);
+        assert!(!c_idx.needs_tilde);
+        assert_eq!(format_price_pill_text(&league_quote, false), "1 Div");
+
+        // Stale multi-day listings downgrade an otherwise deep market to Medium
+        let stale_market = PriceEstimate {
+            comps: vec![
+                crate::types::ComparableListing {
+                    similarity_pct: 88,
+                    age_hours: 96.0,
+                    is_instant: true,
+                    ..Default::default()
+                },
+                crate::types::ComparableListing {
+                    similarity_pct: 86,
+                    age_hours: 120.0,
+                    is_instant: true,
+                    ..Default::default()
+                },
+            ],
+            ..deep_tight.clone()
+        };
+        let c_stale = classify_price_certainty(&stale_market);
+        assert_eq!(c_stale.level, PriceCertainty::Medium);
+        assert_eq!(c_stale.badge_label, "Stale Market");
+        assert!(c_stale.needs_tilde);
+
+        // Loose comps (< 60% avg similarity) also flag Medium
+        let loose_market = PriceEstimate {
+            comps: vec![crate::types::ComparableListing {
+                similarity_pct: 52,
+                age_hours: 3.0,
+                is_instant: true,
+                ..Default::default()
+            }],
+            ..deep_tight
+        };
+        let c_loose = classify_price_certainty(&loose_market);
+        assert_eq!(c_loose.level, PriceCertainty::Medium);
+        assert_eq!(c_loose.badge_label, "Loose Comps");
     }
 
     #[test]

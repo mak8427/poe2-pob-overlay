@@ -148,6 +148,10 @@ pub(crate) const ASSETS: &[(&str, &[u8])] = &[
     svg!("tip-clock.svg"),
     svg!("tip-tip.svg"),
     svg!("tip-bullet.svg"),
+    // Price certainty indicator triangles (green / yellow / red)
+    svg!("icon-cert-green.svg"),
+    svg!("icon-cert-yellow.svg"),
+    svg!("icon-cert-red.svg"),
 ];
 
 pub(crate) const ICON_PIN: &str = "icon-pin.svg";
@@ -175,6 +179,9 @@ pub(crate) const TIP_VALUE: &str = "tip-value.svg";
 pub(crate) const TIP_CLOCK: &str = "tip-clock.svg";
 pub(crate) const TIP_TIP: &str = "tip-tip.svg";
 pub(crate) const TIP_BULLET: &str = "tip-bullet.svg";
+pub(crate) const ICON_CERT_GREEN: &str = "icon-cert-green.svg";
+pub(crate) const ICON_CERT_YELLOW: &str = "icon-cert-yellow.svg";
+pub(crate) const ICON_CERT_RED: &str = "icon-cert-red.svg";
 pub(crate) const ORB_DIVINE: &str = "orb-divine.svg";
 pub(crate) const ORB_EXALTED: &str = "orb-exalted.svg";
 pub(crate) const ORB_CHAOS: &str = "orb-chaos.svg";
@@ -230,6 +237,9 @@ fn asset_index(name: &str) -> Option<usize> {
         "tip-clock.svg" => Some(44),
         "tip-tip.svg" => Some(45),
         "tip-bullet.svg" => Some(46),
+        "icon-cert-green.svg" => Some(47),
+        "icon-cert-yellow.svg" => Some(48),
+        "icon-cert-red.svg" => Some(49),
         _ => None,
     }
 }
@@ -1025,7 +1035,7 @@ mod tests {
 
     #[test]
     fn every_embedded_asset_is_non_empty_valid_svg() {
-        assert_eq!(ASSETS.len(), 47);
+        assert_eq!(ASSETS.len(), 50);
         for (name, bytes) in ASSETS {
             assert!(name.ends_with(".svg"), "{name}");
             assert!(bytes.len() > 200, "{name} suspiciously small");
@@ -1099,6 +1109,9 @@ mod tests {
             TIP_CLOCK,
             TIP_TIP,
             TIP_BULLET,
+            ICON_CERT_GREEN,
+            ICON_CERT_YELLOW,
+            ICON_CERT_RED,
             ORB_DIVINE,
             ORB_EXALTED,
             ORB_CHAOS,
