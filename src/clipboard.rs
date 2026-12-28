@@ -4,18 +4,15 @@ use crate::daemon::{
 };
 use crate::pob::{self, PobEngine, is_poe_item, parse_item_header};
 use crate::price::PriceService;
+use crate::runtime::{DaemonRuntime, Generation, PriceTag, ShutdownSignal};
 use crate::types::{ComparisonResult, ItemMeta, PriceEstimate, PriceQueryOptions};
 use crate::workers::{
     DaemonMapSession, DaemonWallet, PriceDispatcher, attach_base_craft_hint, ensure_wallet_loaded,
     record_session_drop_if_valuable,
 };
-use crate::{
-    CLIPBOARD_CHILD, MAX_CLIPBOARD_BYTES, SHUTDOWN_REQUESTED, UiEvent, dispatch_ui, lock_engine,
-    worker_stack_medium, worker_stack_small,
-};
+use crate::{MAX_CLIPBOARD_BYTES, UiEvent, lock_engine, worker_stack_medium, worker_stack_small};
 use std::io::{ErrorKind, Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -138,6 +135,7 @@ fn process_clipboard_text(
     map_session: &Arc<Mutex<DaemonMapSession>>,
     last_base_stats: &Arc<Mutex<std::collections::HashMap<String, f64>>>,
     price_dispatcher: &PriceDispatcher,
+    rt: &DaemonRuntime,
 ) {
     let is_tab_rel = crate::maps::is_tablet_or_relic(raw);
     let is_gear = !is_tab_rel && is_poe_item(raw);
@@ -159,9 +157,9 @@ fn process_clipboard_text(
         let t0 = Instant::now();
         let (price_cfg, league, sync_info, build_name, archetype_report, pending_guide) = {
             let mut eng = lock_engine(engine);
-            reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+            reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), rt);
             let price_cfg = eng.config.price.clone();
-            let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
+            let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()), rt);
             let sync_info = eng.sync_info();
             let build_name = eng.active_build_name();
             let archetype_report = eng.current_archetype_report();
@@ -176,7 +174,7 @@ fn process_clipboard_text(
             )
         };
         if let Some(src) = pending_guide {
-            spawn_background_guide_fetch(engine.clone(), src, false);
+            spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
         }
 
         let eff_league = price_svc.effective_league(&league);
@@ -189,7 +187,7 @@ fn process_clipboard_text(
             };
             let drop_est = instant_est.as_ref().filter(|e| is_valuable_drop_est(e)).cloned();
             price_dispatcher.cancel_pending();
-            dispatch_ui(UiEvent::TabletRelicScanned {
+            rt.ui.send(UiEvent::TabletRelicScanned {
                 raw_text: raw.to_string(),
                 report: Box::new(tr_report),
             });
@@ -225,12 +223,20 @@ fn process_clipboard_text(
                 ..Default::default()
             };
             // Dispatch HUD Show strictly BEFORE any disk fsync in map session persistence.
-            dispatch_ui(UiEvent::Show {
+            rt.ui.send(UiEvent::Show {
                 result: Box::new(res),
                 price_gen: None,
             });
             if let Some(est) = drop_est {
-                record_session_drop_if_valuable(map_session, price_svc, &league, raw, &est, None);
+                record_session_drop_if_valuable(
+                    map_session,
+                    price_svc,
+                    &league,
+                    raw,
+                    &est,
+                    None,
+                    &rt.ui,
+                );
             }
             return;
         }
@@ -243,7 +249,7 @@ fn process_clipboard_text(
         let _ = price_svc.cached_snapshot("");
         let (mut res, price_cfg, league, pending_guide) = {
             let mut eng = lock_engine(engine);
-            reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+            reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), rt);
             // Always sync shared economy into PoB BEFORE eng.compare(raw)!
             let pre_league =
                 resolve_league_with_hint(&eng.config.price, eng.cached_character_league());
@@ -255,7 +261,7 @@ fn process_clipboard_text(
                 sync_shared_economy_into(&mut eng, price_svc.as_ref(), &lg);
                 lg
             } else {
-                resolve_active_league(&mut eng, Some(price_svc.as_ref()))
+                resolve_active_league(&mut eng, Some(price_svc.as_ref()), rt)
             };
             let pending_guide = eng.pending_remote_guide_source();
             (res, price_cfg, league, pending_guide)
@@ -264,11 +270,17 @@ fn process_clipboard_text(
             *last_base_stats.lock().unwrap_or_else(|e| e.into_inner()) = res.base_stats.clone();
         }
         if let Some(src) = pending_guide {
-            spawn_background_guide_fetch(engine.clone(), src, false);
+            spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
         }
         attach_base_craft_hint(&mut res, raw, craft_svc);
 
-        let mut pending_price_job: Option<(u64, String, String, PriceQueryOptions, u64)> = None;
+        let mut pending_price_job: Option<(
+            Generation<PriceTag>,
+            String,
+            String,
+            PriceQueryOptions,
+            u64,
+        )> = None;
         let mut drop_est_after_show: Option<PriceEstimate> = None;
         if price_cfg.enabled {
             attach_sell_policy(&mut res, price_svc, &price_cfg, &league);
@@ -323,7 +335,7 @@ fn process_clipboard_text(
         let price_gen = pending_price_job.as_ref().map(|(g, _, _, _, _)| *g);
         // Dispatch Show strictly BEFORE enqueuing the worker job AND strictly BEFORE any
         // map-session fsync so HUD latency stays minimal and PriceUpdate never races Show.
-        dispatch_ui(UiEvent::Show {
+        rt.ui.send(UiEvent::Show {
             result: Box::new(res),
             price_gen,
         });
@@ -331,16 +343,24 @@ fn process_clipboard_text(
             price_dispatcher.enqueue_reserved(req_gen, candidate_raw, job_league, opts, debounce_ms);
         }
         if let Some(est) = drop_est_after_show {
-            record_session_drop_if_valuable(map_session, price_svc, &league, raw, &est, None);
+            record_session_drop_if_valuable(
+                map_session,
+                price_svc,
+                &league,
+                raw,
+                &est,
+                None,
+                &rt.ui,
+            );
         }
     } else {
         // 3. Currency / Exchange / Stackables / Non-equipment priceable items
         let t0 = Instant::now();
         let (price_cfg, league, build_path, sync_info, build_name, archetype_report, pending_guide) = {
             let mut eng = lock_engine(engine);
-            reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+            reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), rt);
             let price_cfg = eng.config.price.clone();
-            let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
+            let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()), rt);
             let build_path = eng.active_build_path();
             let sync_info = eng.sync_info();
             let build_name = eng.active_build_name();
@@ -357,7 +377,7 @@ fn process_clipboard_text(
             )
         };
         if let Some(src) = pending_guide {
-            spawn_background_guide_fetch(engine.clone(), src, false);
+            spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
         }
 
         let instant_est = if price_cfg.enabled {
@@ -376,7 +396,7 @@ fn process_clipboard_text(
             (snap, captured)
         };
         if let Some(wallet_snap) = wallet_update {
-            dispatch_ui(UiEvent::WalletUpdated {
+            rt.ui.send(UiEvent::WalletUpdated {
                 wallet: Box::new(wallet_snap),
                 refresh_craft: instant_est.is_none(),
             });
@@ -428,7 +448,7 @@ fn process_clipboard_text(
                 ..Default::default()
             };
             // Dispatch Show strictly BEFORE disk fsyncs (wallet.save / record_session_drop)!
-            dispatch_ui(UiEvent::Show {
+            rt.ui.send(UiEvent::Show {
                 result: Box::new(res),
                 price_gen: None,
             });
@@ -438,7 +458,15 @@ fn process_clipboard_text(
             save_locked_wallet(wallet);
         }
         if let Some(est) = drop_est {
-            record_session_drop_if_valuable(map_session, price_svc, &league, raw, &est, None);
+            record_session_drop_if_valuable(
+                map_session,
+                price_svc,
+                &league,
+                raw,
+                &est,
+                None,
+                &rt.ui,
+            );
         }
     }
 }
@@ -453,13 +481,15 @@ fn save_locked_wallet(wallet: &Arc<Mutex<DaemonWallet>>) {
 struct ClipboardMailbox {
     slot: Mutex<(Option<String>, bool)>,
     cv: Condvar,
+    shutdown: ShutdownSignal,
 }
 
 impl ClipboardMailbox {
-    fn new() -> Self {
+    fn new(shutdown: ShutdownSignal) -> Self {
         Self {
             slot: Mutex::new((None, false)),
             cv: Condvar::new(),
+            shutdown,
         }
     }
 
@@ -481,16 +511,12 @@ impl ClipboardMailbox {
             if let Some(raw) = guard.0.take() {
                 return Some(raw);
             }
-            if guard.1 || SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+            if guard.1 || self.shutdown.is_requested() {
                 return None;
             }
             guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
     }
-}
-
-fn sleep_with_shutdown_check(total: Duration) {
-    let _ = crate::daemon::wait_for_shutdown_timeout(total);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -502,9 +528,11 @@ pub(crate) fn spawn_clipboard_watcher(
     map_session: Arc<Mutex<DaemonMapSession>>,
     last_base_stats: Arc<Mutex<std::collections::HashMap<String, f64>>>,
     price_dispatcher: PriceDispatcher,
+    rt: DaemonRuntime,
 ) {
-    let mailbox = Arc::new(ClipboardMailbox::new());
+    let mailbox = Arc::new(ClipboardMailbox::new(rt.shutdown.clone()));
     let eval_mailbox = Arc::clone(&mailbox);
+    let eval_rt = rt.clone();
 
     // Consumer thread: evaluates ONLY the latest clipboard item, eliminating FIFO head-of-line
     // backlog during rapid dump-tab Ctrl+C bursts!
@@ -515,7 +543,7 @@ pub(crate) fn spawn_clipboard_watcher(
             let mut last_text = String::new();
             let mut last_time: Option<Instant> = None;
             while let Some(raw) = eval_mailbox.take_next() {
-                if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                if eval_rt.shutdown.is_requested() {
                     break;
                 }
                 process_clipboard_text(
@@ -529,6 +557,7 @@ pub(crate) fn spawn_clipboard_watcher(
                     &map_session,
                     &last_base_stats,
                     &price_dispatcher,
+                    &eval_rt,
                 );
             }
         });
@@ -542,7 +571,7 @@ pub(crate) fn spawn_clipboard_watcher(
             let mut backoff_secs: u64 = 1;
 
             loop {
-                if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                if rt.shutdown.is_requested() {
                     break;
                 }
                 let spawn_started = Instant::now();
@@ -570,22 +599,19 @@ pub(crate) fn spawn_clipboard_watcher(
                             );
                             warned_spawn = true;
                         }
-                        sleep_with_shutdown_check(Duration::from_secs(backoff_secs.max(2)));
+                        if rt.shutdown.wait_timeout(Duration::from_secs(backoff_secs.max(2))) {
+                            break;
+                        }
                         backoff_secs = (backoff_secs.saturating_mul(2)).min(30);
                         continue;
                     }
                 };
 
                 let stdout_opt = proc.stdout.take();
-                {
-                    let slot = CLIPBOARD_CHILD.get_or_init(|| Mutex::new(None));
-                    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
-                        let _ = proc.kill();
-                        let _ = proc.wait();
-                        break;
-                    }
-                    *guard = Some(proc);
+                rt.clipboard_child.replace(proc);
+                if rt.shutdown.is_requested() {
+                    rt.clipboard_child.kill_and_reap();
+                    break;
                 }
 
                 let mut received_frame = false;
@@ -650,16 +676,8 @@ pub(crate) fn spawn_clipboard_watcher(
                         }
                     }
                 }
-                if let Some(mut proc) = CLIPBOARD_CHILD
-                    .get_or_init(|| Mutex::new(None))
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                {
-                    let _ = proc.kill();
-                    let _ = proc.wait();
-                }
-                if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                rt.clipboard_child.kill_and_reap();
+                if rt.shutdown.is_requested() {
                     break;
                 }
                 if received_frame || spawn_started.elapsed() >= Duration::from_secs(5) {
@@ -667,7 +685,9 @@ pub(crate) fn spawn_clipboard_watcher(
                 } else {
                     backoff_secs = (backoff_secs.saturating_mul(2)).min(30);
                 }
-                sleep_with_shutdown_check(Duration::from_secs(backoff_secs));
+                if rt.shutdown.wait_timeout(Duration::from_secs(backoff_secs)) {
+                    break;
+                }
             }
             mailbox.close();
         });
@@ -678,7 +698,7 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     static CLIPBOARD_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 

@@ -1,9 +1,10 @@
 use crate::config::{AppConfig, ScoringWeights};
 use crate::pob::{PobEngine, is_poe_item};
 use crate::price::PriceService;
+use crate::runtime::{DaemonRuntime, PermitCounter, PermitGuard};
 use crate::types::{ComparisonResult, SlotEvaluation};
 use crate::{
-    PriceDispatcher, UiEvent, attach_sell_policy, default_price_options, dispatch_ui, lock_engine,
+    PriceDispatcher, UiEvent, attach_sell_policy, default_price_options, lock_engine,
     reload_config_and_notify_ui, resolve_active_league, resolve_league_with_hint,
     spawn_background_guide_fetch,
 };
@@ -16,7 +17,6 @@ use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -89,49 +89,73 @@ const MAX_RANK_CLIENTS: usize = 64;
 const TRADE_RANKER_JS_TEMPLATE: &str = include_str!("../assets/trade_ranker.js");
 const TRADE_SETUP_HTML_TEMPLATE: &str = include_str!("../assets/trade_setup.html");
 
-static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
-static RANK_GENS: OnceLock<Mutex<HashMap<String, (u64, Instant)>>> = OnceLock::new();
-
-fn rank_gens_map() -> &'static Mutex<HashMap<String, (u64, Instant)>> {
-    RANK_GENS.get_or_init(|| Mutex::new(HashMap::new()))
+/// Owned mutable state for the local Trade Ranker HTTP server (connection permit cap,
+/// per-client-tab rank cancellation generations, and cached escaped bookmarklet href).
+#[derive(Clone, Default)]
+pub(crate) struct TradeHttpState {
+    conn_permits: PermitCounter,
+    rank_gens: Arc<Mutex<HashMap<String, (u64, Instant)>>>,
+    href_cache: Arc<Mutex<Option<CachedBookmarkletHref>>>,
 }
 
-fn next_rank_gen(client_id: &str) -> u64 {
-    let mut map = rank_gens_map()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    if map.len() >= MAX_RANK_CLIENTS && !map.contains_key(client_id) {
-        let cutoff = now.checked_sub(Duration::from_secs(30 * 60));
-        if let Some(c) = cutoff {
-            map.retain(|_, (_, ts)| *ts >= c);
-        }
-        if map.len() >= MAX_RANK_CLIENTS
-            && let Some(oldest) = map
-                .iter()
-                .min_by_key(|(_, (_, ts))| *ts)
-                .map(|(k, _)| k.clone())
-        {
-            map.remove(&oldest);
-        }
+impl TradeHttpState {
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
-    let entry = map.entry(client_id.to_string()).or_insert((0, now));
-    entry.0 = entry.0.wrapping_add(1).max(1);
-    entry.1 = now;
-    entry.0
-}
 
-fn is_rank_gen_current(client_id: &str, expected: u64) -> bool {
-    let map = rank_gens_map()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    map.get(client_id).is_some_and(|&(g, _)| g == expected)
-}
+    pub(crate) fn try_acquire_conn(&self) -> Option<PermitGuard> {
+        self.conn_permits.try_acquire(MAX_CONCURRENT_CONNS)
+    }
 
-struct ConnGuard;
-impl Drop for ConnGuard {
-    fn drop(&mut self) {
-        ACTIVE_CONNS.fetch_sub(1, Ordering::AcqRel);
+    pub(crate) fn next_rank_gen(&self, client_id: &str) -> u64 {
+        let mut map = self.rank_gens.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if map.len() >= MAX_RANK_CLIENTS && !map.contains_key(client_id) {
+            let cutoff = now.checked_sub(Duration::from_secs(30 * 60));
+            if let Some(c) = cutoff {
+                map.retain(|_, (_, ts)| *ts >= c);
+            }
+            if map.len() >= MAX_RANK_CLIENTS
+                && let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        let entry = map.entry(client_id.to_string()).or_insert((0, now));
+        entry.0 = entry.0.wrapping_add(1).max(1);
+        entry.1 = now;
+        entry.0
+    }
+
+    pub(crate) fn is_rank_gen_current(&self, client_id: &str, expected: u64) -> bool {
+        let map = self.rank_gens.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(client_id).is_some_and(|&(g, _)| g == expected)
+    }
+
+    pub(crate) fn cached_bookmarklet_href_escaped(&self, port: u16, div_rate: f64) -> Arc<String> {
+        let div_str = format_div_rate(div_rate);
+        {
+            let guard = self.href_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref cached) = *guard
+                && cached.port == port
+                && cached.div_rate == div_str
+            {
+                return Arc::clone(&cached.href_esc);
+            }
+        }
+        let js = build_bookmarklet_js(port, div_rate);
+        let href = percent_encode_bookmarklet(&js);
+        let href_esc = Arc::new(html_escape(&href).into_owned());
+        let mut guard = self.href_cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedBookmarkletHref {
+            port,
+            div_rate: div_str,
+            href_esc: Arc::clone(&href_esc),
+        });
+        href_esc
     }
 }
 
@@ -389,13 +413,15 @@ struct RankContext<'a> {
     chaos_rate: f64,
 }
 
-pub fn spawn_trade_http_server(
+pub(crate) fn spawn_trade_http_server(
     engine: Arc<Mutex<PobEngine>>,
     price_svc: Arc<PriceService>,
     price_dispatcher: PriceDispatcher,
+    rt: DaemonRuntime,
     port: u16,
 ) {
     let addr = format!("127.0.0.1:{port}");
+    let http_state = TradeHttpState::new();
     let _ = thread::Builder::new()
         .name("trade-http-accept".to_string())
         .stack_size(if cfg!(debug_assertions) {
@@ -413,19 +439,26 @@ pub fn spawn_trade_http_server(
             };
             println!("poe2-pob-overlay trade ranker listening on http://{addr}/");
             loop {
+                if rt.shutdown.is_requested() {
+                    break;
+                }
                 let mut stream = match listener.accept() {
                     Ok((s, _)) => s,
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(e) => {
+                        if rt.shutdown.is_requested() {
+                            break;
+                        }
                         eprintln!("trade_http: accept error ({e}); backing off briefly");
                         thread::sleep(Duration::from_millis(50));
                         continue;
                     }
                 };
+                if rt.shutdown.is_requested() {
+                    break;
+                }
                 let _ = stream.set_nodelay(true);
-                let prev = ACTIVE_CONNS.fetch_add(1, Ordering::AcqRel);
-                if prev >= MAX_CONCURRENT_CONNS {
-                    ACTIVE_CONNS.fetch_sub(1, Ordering::AcqRel);
+                let Some(permit) = http_state.try_acquire_conn() else {
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
                     write_http_response(
                         &mut stream,
@@ -436,19 +469,20 @@ pub fn spawn_trade_http_server(
                         br#"{"ok":false,"error":"too many concurrent requests"}"#,
                     );
                     continue;
-                }
+                };
                 let eng = engine.clone();
                 let psvc = price_svc.clone();
                 let pdisp = price_dispatcher.clone();
+                let conn_state = http_state.clone();
+                let conn_rt = rt.clone();
                 let spawned = thread::Builder::new()
                     .name("trade-http-req".to_string())
                     .stack_size(512 * 1024)
                     .spawn(move || {
-                        let _guard = ConnGuard;
-                        handle_connection(stream, eng, psvc, pdisp, port);
+                        let _permit = permit;
+                        handle_connection(stream, eng, psvc, pdisp, conn_state, conn_rt, port);
                     });
                 if let Err(e) = spawned {
-                    ACTIVE_CONNS.fetch_sub(1, Ordering::AcqRel);
                     eprintln!("trade_http: failed to spawn request thread: {e}");
                 }
             }
@@ -525,6 +559,8 @@ fn handle_connection(
     engine: Arc<Mutex<PobEngine>>,
     price_svc: Arc<PriceService>,
     price_dispatcher: PriceDispatcher,
+    http_state: TradeHttpState,
+    rt: DaemonRuntime,
     port: u16,
 ) {
     let deadline = Instant::now() + Duration::from_secs(REQUEST_DEADLINE_SECS);
@@ -616,9 +652,9 @@ fn handle_connection(
         ("GET", "/") | ("GET", "/setup") => {
             let (summary, div_fb, chaos_fb, league, pending_guide) = {
                 let mut eng = lock_engine(&engine);
-                reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+                reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
                 let summary = eng.build_summary_for_trade();
-                let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
+                let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt);
                 let pending = eng.pending_remote_guide_source();
                 (
                     summary,
@@ -629,12 +665,12 @@ fn handle_connection(
                 )
             };
             if let Some(src) = pending_guide {
-                spawn_background_guide_fetch(engine.clone(), src, false);
+                spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
             }
             let effective_league = price_svc.effective_league(&league);
             let (div_rate, _) =
                 resolve_live_or_fallback_rates(div_fb, chaos_fb, &price_svc, &effective_league);
-            let html = render_setup_html(port, div_rate, &summary);
+            let html = render_setup_html(&http_state, port, div_rate, &summary);
             write_http_response(
                 reader.get_mut(),
                 200,
@@ -647,9 +683,9 @@ fn handle_connection(
         ("GET", "/status") => {
             let (mut summary, div_fb, chaos_fb, league, pending_guide) = {
                 let mut eng = lock_engine(&engine);
-                reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+                reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
                 let summary = eng.build_summary_for_trade();
-                let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
+                let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt);
                 let pending = eng.pending_remote_guide_source();
                 (
                     summary,
@@ -660,7 +696,7 @@ fn handle_connection(
                 )
             };
             if let Some(src) = pending_guide {
-                spawn_background_guide_fetch(engine.clone(), src, false);
+                spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
             }
             let effective_league = price_svc.effective_league(&league);
             let (div_rate, chaos_rate) =
@@ -727,7 +763,7 @@ fn handle_connection(
                     return;
                 }
             };
-            let resp = handle_rank_batch(&engine, &price_svc, parsed);
+            let resp = handle_rank_batch(&engine, &price_svc, &http_state, &rt, parsed);
             let est_cap = match &resp {
                 RankResponse::Success(s) => 1024 + s.evaluated * 2048,
                 RankResponse::Cancelled { .. } => 128,
@@ -803,19 +839,19 @@ fn handle_connection(
             }
             let (mut res, price_cfg, league, pending_guide) = {
                 let mut eng = lock_engine(&engine);
-                reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+                reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
                 let res = eng.compare(&parsed.raw_text);
                 let price_cfg = eng.config.price.clone();
                 let league = if !res.character.last_league.trim().is_empty() {
                     resolve_league_with_hint(&price_cfg, &res.character.last_league)
                 } else {
-                    resolve_active_league(&mut eng, Some(price_svc.as_ref()))
+                    resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt)
                 };
                 let pending = eng.pending_remote_guide_source();
                 (res, price_cfg, league, pending)
             };
             if let Some(src) = pending_guide {
-                spawn_background_guide_fetch(engine.clone(), src, false);
+                spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
             }
             if price_cfg.enabled {
                 attach_sell_policy(&mut res, &price_svc, &price_cfg, &league);
@@ -839,7 +875,7 @@ fn handle_connection(
             price_dispatcher.cancel_pending();
             let ok = res.ok;
             let err = res.error.clone();
-            dispatch_ui(UiEvent::Show {
+            rt.ui.send(UiEvent::Show {
                 result: Box::new(res),
                 price_gen: None,
             });
@@ -1314,6 +1350,8 @@ fn extract_char_meta_from_ping(ping: &Value) -> (String, i64) {
 fn handle_rank_batch(
     engine: &Arc<Mutex<PobEngine>>,
     price_svc: &PriceService,
+    http_state: &TradeHttpState,
+    rt: &DaemonRuntime,
     req: RankRequest,
 ) -> RankResponse {
     let t0 = Instant::now();
@@ -1325,7 +1363,7 @@ fn handle_rank_batch(
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(64).collect::<String>())
         .unwrap_or_else(|| "__default__".to_string());
-    let my_gen = next_rank_gen(&client_key);
+    let my_gen = http_state.next_rank_gen(&client_key);
 
     let focus_skill = req
         .focus_skill
@@ -1376,16 +1414,16 @@ fn handle_rank_batch(
 
     if raw_texts.is_empty() {
         let mut eng = lock_engine(engine);
-        if !is_rank_gen_current(&client_key, my_gen) {
+        if !http_state.is_rank_gen_current(&client_key, my_gen) {
             return RankResponse::Cancelled {
                 ok: false,
                 cancelled: true,
                 reason: None,
             };
         }
-        reload_config_and_notify_ui(&mut eng, Some(price_svc));
+        reload_config_and_notify_ui(&mut eng, Some(price_svc), rt);
         let _ = eng.ensure_build_fresh();
-        let league = resolve_active_league(&mut eng, Some(price_svc));
+        let league = resolve_active_league(&mut eng, Some(price_svc), rt);
         let pending = eng.pending_remote_guide_source();
         let weights = eng.active_profile_weights();
         let snap = capture_batch_build_snap(&eng);
@@ -1414,7 +1452,7 @@ fn handle_rank_batch(
             if chunk_idx > 0 {
                 thread::yield_now();
             }
-            if !is_rank_gen_current(&client_key, my_gen) {
+            if !http_state.is_rank_gen_current(&client_key, my_gen) {
                 return RankResponse::Cancelled {
                     ok: false,
                     cancelled: true,
@@ -1423,7 +1461,7 @@ fn handle_rank_batch(
             }
             let (chunk_comps, build_changed, chunk0_pending) = {
                 let mut eng = lock_engine(engine);
-                if !is_rank_gen_current(&client_key, my_gen) {
+                if !http_state.is_rank_gen_current(&client_key, my_gen) {
                     return RankResponse::Cancelled {
                         ok: false,
                         cancelled: true,
@@ -1431,7 +1469,7 @@ fn handle_rank_batch(
                     };
                 }
                 if chunk_idx == 0 {
-                    reload_config_and_notify_ui(&mut eng, Some(price_svc));
+                    reload_config_and_notify_ui(&mut eng, Some(price_svc), rt);
                     let _ = eng.ensure_build_fresh();
                 }
                 let pre_snap = capture_batch_build_snap(&eng);
@@ -1445,7 +1483,7 @@ fn handle_rank_batch(
                     };
                 }
                 let comps = eng.compare_batch_items(chunk, normalize_q20, || {
-                    !is_rank_gen_current(&client_key, my_gen)
+                    !http_state.is_rank_gen_current(&client_key, my_gen)
                 });
                 let cur_snap = capture_batch_build_snap(&eng);
                 let changed = match &batch_build_snap {
@@ -1465,7 +1503,7 @@ fn handle_rank_batch(
                     let league = if let Some(cl) = char_league {
                         resolve_league_with_hint(&eng.config.price, cl)
                     } else {
-                        resolve_active_league(&mut eng, Some(price_svc))
+                        resolve_active_league(&mut eng, Some(price_svc), rt)
                     };
                     let pending_g = eng.pending_remote_guide_source();
                     let weights = eng.active_profile_weights();
@@ -1501,7 +1539,7 @@ fn handle_rank_batch(
                 (comps, changed, pending)
             };
             if let Some(src) = chunk0_pending {
-                spawn_background_guide_fetch(engine.clone(), src, false);
+                spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
             }
             if build_changed {
                 return RankResponse::Cancelled {
@@ -1514,7 +1552,7 @@ fn handle_rank_batch(
         }
     }
 
-    if !is_rank_gen_current(&client_key, my_gen) {
+    if !http_state.is_rank_gen_current(&client_key, my_gen) {
         return RankResponse::Cancelled {
             ok: false,
             cancelled: true,
@@ -1534,7 +1572,7 @@ fn handle_rank_batch(
         fallback_char_level,
     } = captured_meta.expect("batch metadata captured on chunk 0 or empty path");
     if let Some(src) = empty_pending {
-        spawn_background_guide_fetch(engine.clone(), src, false);
+        spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
     }
     let (default_div_rate, chaos_rate) =
         resolve_live_or_fallback_rates(div_fallback, chaos_fallback, price_svc, &league);
@@ -3479,33 +3517,13 @@ struct CachedBookmarkletHref {
     href_esc: Arc<String>,
 }
 
-fn cached_bookmarklet_href_escaped(port: u16, div_rate: f64) -> Arc<String> {
-    static HREF_CACHE: OnceLock<Mutex<Option<CachedBookmarkletHref>>> = OnceLock::new();
-    let div_str = format_div_rate(div_rate);
-    let cache = HREF_CACHE.get_or_init(|| Mutex::new(None));
-    {
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref cached) = *guard
-            && cached.port == port
-            && cached.div_rate == div_str
-        {
-            return Arc::clone(&cached.href_esc);
-        }
-    }
-    let js = build_bookmarklet_js(port, div_rate);
-    let href = percent_encode_bookmarklet(&js);
-    let href_esc = Arc::new(html_escape(&href).into_owned());
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(CachedBookmarkletHref {
-        port,
-        div_rate: div_str,
-        href_esc: Arc::clone(&href_esc),
-    });
-    href_esc
-}
-
-fn render_setup_html(port: u16, div_rate: f64, summary: &Value) -> String {
-    let href_esc = cached_bookmarklet_href_escaped(port, div_rate);
+fn render_setup_html(
+    http_state: &TradeHttpState,
+    port: u16,
+    div_rate: f64,
+    summary: &Value,
+) -> String {
+    let href_esc = http_state.cached_bookmarklet_href_escaped(port, div_rate);
     let build_name = summary
         .get("build_name")
         .and_then(|v| v.as_str())
@@ -3668,7 +3686,8 @@ mod tests {
             "level": 82,
             "sync_status": "ok & fresh"
         });
-        let html = render_setup_html(47621, 140.0, &summary);
+        let http_state = TradeHttpState::new();
+        let html = render_setup_html(&http_state, 47621, 140.0, &summary);
         assert!(!html.contains("__PORT__"));
         assert!(!html.contains("__BUILD__"));
         assert!(!html.contains("__LEVEL__"));
@@ -4031,7 +4050,8 @@ mod tests {
             "level": 90,
             "sync_status": "it's synced"
         });
-        let html = render_setup_html(47621, 140.0, &summary);
+        let http_state = TradeHttpState::new();
+        let html = render_setup_html(&http_state, 47621, 140.0, &summary);
         assert!(html.contains("O&#39;Malley __HREF__ Build"));
         assert!(html.contains("it&#39;s synced"));
         // Single-pass ensures `__HREF__` inside build_name was NOT replaced with javascript:...
@@ -4059,14 +4079,15 @@ mod tests {
         assert!(slot_usable_for_focus(&un_ev, Some("Earthshatter")));
 
         // Per-client_id generation isolation
-        let g1 = next_rank_gen("tab-alpha");
-        let g2 = next_rank_gen("tab-beta");
-        assert!(is_rank_gen_current("tab-alpha", g1));
-        assert!(is_rank_gen_current("tab-beta", g2));
-        let g1_next = next_rank_gen("tab-alpha");
-        assert!(!is_rank_gen_current("tab-alpha", g1));
-        assert!(is_rank_gen_current("tab-alpha", g1_next));
-        assert!(is_rank_gen_current("tab-beta", g2));
+        let http_state = TradeHttpState::new();
+        let g1 = http_state.next_rank_gen("tab-alpha");
+        let g2 = http_state.next_rank_gen("tab-beta");
+        assert!(http_state.is_rank_gen_current("tab-alpha", g1));
+        assert!(http_state.is_rank_gen_current("tab-beta", g2));
+        let g1_next = http_state.next_rank_gen("tab-alpha");
+        assert!(!http_state.is_rank_gen_current("tab-alpha", g1));
+        assert!(http_state.is_rank_gen_current("tab-alpha", g1_next));
+        assert!(http_state.is_rank_gen_current("tab-beta", g2));
 
         // Tiering: 5+ Div Value/Ex (top_key < 1.0) earns S tier; negative score never earns GOD;
         // all-negative top_key earns neither S nor A.
@@ -4580,10 +4601,11 @@ mod tests {
         assert!(out.ends_with(r#"{"ok":true}"#));
 
         // Bookmarklet href cache returns identical Arc for same (port, div_rate) and updates on change
-        let h1 = cached_bookmarklet_href_escaped(47621, 150.0);
-        let h2 = cached_bookmarklet_href_escaped(47621, 150.0);
+        let http_state = TradeHttpState::new();
+        let h1 = http_state.cached_bookmarklet_href_escaped(47621, 150.0);
+        let h2 = http_state.cached_bookmarklet_href_escaped(47621, 150.0);
         assert!(Arc::ptr_eq(&h1, &h2));
-        let h3 = cached_bookmarklet_href_escaped(47621, 200.0);
+        let h3 = http_state.cached_bookmarklet_href_escaped(47621, 200.0);
         assert!(!Arc::ptr_eq(&h1, &h3));
         assert!(h3.starts_with("javascript:"));
     }

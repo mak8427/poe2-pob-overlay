@@ -1,14 +1,12 @@
 use crate::config::{AppConfig, PriceConfig, config_path};
 use crate::daemon::{
-    GUIDE_FETCH_GEN, clear_guide_fetch_failure, default_price_options,
-    reload_config_and_notify_ui, resolve_league_with_hint, spawn_background_guide_fetch,
-    spawn_background_guide_fetch_with_item,
+    default_price_options, reload_config_and_notify_ui, resolve_league_with_hint,
+    spawn_background_guide_fetch, spawn_background_guide_fetch_with_item,
 };
 use crate::pob::PobEngine;
 use crate::price::PriceService;
-use crate::{
-    UiEvent, VERSION, dispatch_ui, game_watch, lock_engine, trade_http, worker_stack_small,
-};
+use crate::runtime::{DaemonRuntime, UiDispatcher};
+use crate::{UiEvent, VERSION, game_watch, lock_engine, trade_http, worker_stack_small};
 use serde_json::{Value, json};
 use std::env;
 use std::fs;
@@ -17,7 +15,6 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -187,10 +184,11 @@ pub(crate) fn run_sync_unlocked(
     engine: &Arc<Mutex<PobEngine>>,
     price_svc: Option<&PriceService>,
     reason: &str,
+    rt: &DaemonRuntime,
 ) -> Result<Value, String> {
     let (req, pending_guide) = {
         let mut eng = lock_engine(engine);
-        reload_config_and_notify_ui(&mut eng, price_svc);
+        reload_config_and_notify_ui(&mut eng, price_svc, rt);
         let pending = eng.pending_remote_guide_source();
         match eng.prepare_sync_request() {
             Ok(req) => (req, pending),
@@ -199,16 +197,16 @@ pub(crate) fn run_sync_unlocked(
                 eng.record_sync_error(&msg);
                 drop(eng);
                 if let Some(src) = pending {
-                    spawn_background_guide_fetch(engine.clone(), src, false);
+                    spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
                 }
                 return Err(msg);
             }
         }
     };
     if let Some(src) = pending_guide {
-        spawn_background_guide_fetch(engine.clone(), src, false);
+        spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
     }
-    let fetched = match crate::sync::fetch_character_for_sync(&req) {
+    let fetched = match crate::sync::fetch_character_for_sync(&req, &rt.sync_lock) {
         Ok(f) => f,
         Err(e) => {
             let msg = e.to_string();
@@ -537,10 +535,11 @@ pub(crate) fn handle_ui_set_guide_source(
     raw_source: String,
     slots: Vec<String>,
     candidate_raw: String,
+    rt: &DaemonRuntime,
 ) {
     let trimmed = normalize_pasted_guide_source(&raw_source);
     if trimmed.is_empty() {
-        dispatch_ui(UiEvent::GuideStatus {
+        rt.ui.send(UiEvent::GuideStatus {
             loading: false,
             source: None,
             status: None,
@@ -552,7 +551,7 @@ pub(crate) fn handle_ui_set_guide_source(
         return;
     }
 
-    dispatch_ui(UiEvent::GuideStatus {
+    rt.ui.send(UiEvent::GuideStatus {
         loading: true,
         source: Some(trimmed.clone()),
         status: Some("⏳ Loading guide…".to_string()),
@@ -562,7 +561,7 @@ pub(crate) fn handle_ui_set_guide_source(
 
     let build_name = lock_engine(engine).active_build_name();
     if let Err(e) = AppConfig::persist_guide_source(Some(&trimmed), None, Some(&build_name)) {
-        dispatch_ui(UiEvent::GuideStatus {
+        rt.ui.send(UiEvent::GuideStatus {
             loading: false,
             source: Some(trimmed),
             status: None,
@@ -582,8 +581,8 @@ pub(crate) fn handle_ui_set_guide_source(
         if eng.loaded_guide_source().map(str::trim) == Some(trimmed.as_str())
             && let Some(gp) = eng.current_guide_progress()
         {
-            GUIDE_FETCH_GEN.fetch_add(1, Ordering::AcqRel);
-            clear_guide_fetch_failure(&trimmed);
+            rt.guide_fetch.invalidate();
+            rt.guide_fetch.clear_failure(&trimmed);
             let matches = if !candidate_raw.is_empty() {
                 slots
                     .iter()
@@ -599,7 +598,7 @@ pub(crate) fn handle_ui_set_guide_source(
     };
 
     if let Some((gp, slot_matches, refreshed)) = instant_loaded {
-        dispatch_ui(UiEvent::GuideUpdate {
+        rt.ui.send(UiEvent::GuideUpdate {
             guide_progress: Some(gp),
             slot_matches,
             candidate_raw,
@@ -614,6 +613,7 @@ pub(crate) fn handle_ui_set_guide_source(
             true,
             slots,
             candidate_raw,
+            rt.clone(),
         );
     }
 }
@@ -1220,7 +1220,7 @@ fn read_price_cli_input(arg: Option<&str>) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-pub(crate) fn open_safe_url_detached(url: &str) {
+pub(crate) fn open_safe_url_detached(url: &str, ui: &UiDispatcher) {
     match Command::new("xdg-open")
         .arg(url)
         .stdin(Stdio::null())
@@ -1247,7 +1247,7 @@ pub(crate) fn open_safe_url_detached(url: &str) {
         }
         Err(e) => {
             eprintln!("Warning: failed to run xdg-open: {e}");
-            dispatch_ui(UiEvent::StatusToast {
+            ui.send(UiEvent::StatusToast {
                 message: format!("Failed to open browser: {e}"),
                 is_err: true,
             });
@@ -1259,7 +1259,7 @@ pub(crate) fn open_safe_url_detached(url: &str) {
 mod tests {
     use super::*;
     use std::ffi::OsString;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     static CLI_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 

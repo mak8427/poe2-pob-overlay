@@ -8,6 +8,7 @@ pub mod tiering;
 pub mod trade_gen;
 pub mod waystone;
 
+pub use bridge::BridgeKiller;
 pub use item_parse::{is_poe_item, normalize_item_potential_for_level, parse_item_header};
 #[allow(unused_imports)]
 pub use scoring::render_markdown;
@@ -109,6 +110,7 @@ pub struct PobEngine {
     pub(crate) zlib_path: String,
     state_writer: mpsc::Sender<Arc<ComparisonResult>>,
     pub(crate) child: Option<Child>,
+    pub(crate) bridge_killer: BridgeKiller,
     pub(crate) stdin_tx: Option<mpsc::Sender<StdinWriteReq>>,
     pub(crate) stdout_rx: Option<mpsc::Receiver<std::io::Result<String>>>,
     pub(crate) stderr_ring: Arc<Mutex<VecDeque<String>>>,
@@ -194,6 +196,7 @@ impl PobEngine {
             zlib_path,
             state_writer,
             child: None,
+            bridge_killer: BridgeKiller::new(),
             stdin_tx: None,
             stdout_rx: None,
             stderr_ring: Arc::new(Mutex::new(VecDeque::new())),
@@ -249,6 +252,10 @@ impl PobEngine {
             eng.sync_local_or_cached_guide();
         }
         Ok(eng)
+    }
+
+    pub fn bridge_killer(&self) -> BridgeKiller {
+        self.bridge_killer.clone()
     }
 
     fn apply_reloaded_config(&mut self, cfg: AppConfig, new_stamp: Option<ConfigFileStamp>) {
@@ -4265,6 +4272,7 @@ mod tests {
             zlib_path: String::new(),
             state_writer: tx,
             child: None,
+            bridge_killer: BridgeKiller::new(),
             stdin_tx: None,
             stdout_rx: None,
             stderr_ring: Arc::new(Mutex::new(VecDeque::new())),

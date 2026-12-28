@@ -594,7 +594,14 @@ mod tests {
             width: 510,
             ..Default::default()
         };
-        let ui = OverlayUi::build(app, &cfg, tx);
+        let ui = OverlayUi::build(
+            app,
+            &cfg,
+            tx,
+            crate::runtime::DaemonGenerations::default(),
+            crate::focus_watch::FocusTracker::new(),
+            crate::ui::CdnWarmState::new(),
+        );
         let win = ui.state.borrow().win.clone();
         win.set_visible(true);
         settle();

@@ -8,6 +8,7 @@ use super::render::{
 use super::window::{css_cache_key, dock_flip_glyph, estimate_layout_height, flip_anchor_horizontal};
 use crate::config::UiConfig;
 use crate::craft::WalletState;
+use crate::runtime::Generation;
 use crate::types::{
     ComparisonResult, GuideItemMatch, GuideProgress, PriceEstimate, SlotEvaluation,
 };
@@ -71,17 +72,19 @@ fn dock_flip_toggles_horizontal_edges_and_glyphs() {
 #[test]
 fn generation_guard_rejects_stale_cancel_after_fresh_retry() {
     let mut gens = HashMap::new();
-    record_price_generation(&mut gens, "item_a", 1);
-    assert!(should_accept_price_event(&gens, "item_a", 1));
+    let g1 = Generation::from_raw(1);
+    let g2 = Generation::from_raw(2);
+    record_price_generation(&mut gens, "item_a", g1);
+    assert!(should_accept_price_event(&gens, "item_a", g1));
 
     // User clicks Retry -> UI bumps generation to 2 for item_a.
-    record_price_generation(&mut gens, "item_a", 2);
+    record_price_generation(&mut gens, "item_a", g2);
     // Delayed PriceCancelled or PriceUpdate from Job 1 MUST be rejected!
-    assert!(!should_accept_price_event(&gens, "item_a", 1));
+    assert!(!should_accept_price_event(&gens, "item_a", g1));
     // Job 2 events are accepted.
-    assert!(should_accept_price_event(&gens, "item_a", 2));
+    assert!(should_accept_price_event(&gens, "item_a", g2));
     // Unrelated item_b is unaffected.
-    assert!(should_accept_price_event(&gens, "item_b", 1));
+    assert!(should_accept_price_event(&gens, "item_b", g1));
 }
 
 #[test]
@@ -642,7 +645,14 @@ pub(super) fn check_drag_and_focus(app: &gtk4::Application, settle: impl Fn()) {
         pos_y: Some(150),
         ..Default::default()
     };
-    let ui = OverlayUi::build(app, &cfg, tx);
+    let ui = OverlayUi::build(
+        app,
+        &cfg,
+        tx,
+        crate::runtime::DaemonGenerations::default(),
+        crate::focus_watch::FocusTracker::new(),
+        crate::ui::CdnWarmState::new(),
+    );
     let (win, grip) = {
         let st = ui.state.borrow();
         (st.win.clone(), st.drag_grip.clone())
@@ -736,7 +746,14 @@ fn gui_perf_benchmark() {
     };
 
     let t_build = Instant::now();
-    let ui = OverlayUi::build(&app, &cfg, tx);
+    let ui = OverlayUi::build(
+        &app,
+        &cfg,
+        tx,
+        crate::runtime::DaemonGenerations::default(),
+        crate::focus_watch::FocusTracker::new(),
+        crate::ui::CdnWarmState::new(),
+    );
     let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
 
     let res = ComparisonResult {

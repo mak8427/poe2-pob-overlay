@@ -1,7 +1,7 @@
 use super::render::{should_use_on_demand_keyboard, tab_index};
 use super::{ActiveTab, ENDCAP_PX_ONE_LINE, ENDCAP_PX_TWO_LINE, OverlayUi, UiAction, UiState};
 use crate::config::UiConfig;
-use crate::focus_watch::{self, FocusContext, FocusSnapshot};
+use crate::focus_watch::{FocusContext, FocusSnapshot};
 use crate::ui::assets::{self, set_icon};
 use crate::ui::craft_tab::{
     compute_expanded_card_width, compute_expanded_scroll_max_height, expanded_chrome_headroom,
@@ -964,7 +964,7 @@ impl OverlayUi {
                             {
                                 None
                             } else {
-                                let live = focus_watch::current_focus_snapshot();
+                                let live = st.focus.current_snapshot();
                                 let still_off_owner =
                                     st.owner_focus.as_ref().is_some_and(|owner| {
                                         !FocusContext::matches_owner(owner, live.window.as_ref())

@@ -8,15 +8,15 @@ use crate::clipboard::{MAX_CLIPBOARD_COPY_BYTES, copy_text_to_wayland_clipboard}
 use crate::config::{self, PriceConfig, UiConfig};
 use crate::daemon::{attach_sell_policy, is_valid_drawer_name, resolve_league_with_hint};
 use crate::price::PriceService;
+use crate::runtime::{Generation, GenerationCounter, InFlightFlag, UiDispatcher};
 use crate::types::{ComparisonResult, PriceQueryOptions};
 use crate::workers::{
-    ActivePriceState, AtomicFlagGuard, DaemonMapSession, PriceDispatcher, PriceJob,
-    check_price_superseded, drain_latest_price_job, ensure_map_session_loaded,
-    panic_payload_message,
+    ActivePriceState, DaemonMapSession, PriceDispatcher, PriceJob, check_price_superseded,
+    drain_latest_price_job, ensure_map_session_loaded, panic_payload_message,
 };
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 static TEST_CACHE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -172,36 +172,40 @@ fn resolve_league_with_hint_leaves_empty_for_live_autodetection() {
 
 #[test]
 fn check_price_superseded_distinguishes_new_item_vs_same_item_recheck() {
+    let g1 = Generation::from_raw(1);
+    let g2 = Generation::from_raw(2);
+    let g3 = Generation::from_raw(3);
+    let g4 = Generation::from_raw(4);
     let state = Mutex::new(ActivePriceState {
-        generation: 1,
+        generation: g1,
         active_raw: Some("item_a".to_string()),
     });
     // Active generation matches -> not superseded
-    assert_eq!(check_price_superseded(&state, 1, "item_a"), None);
+    assert_eq!(check_price_superseded(&state, g1, "item_a"), None);
 
     // Newer job for the SAME item -> superseded, but must NOT cancel the active spinner
     {
         let mut st = state.lock().unwrap();
-        st.generation = 2;
+        st.generation = g2;
         st.active_raw = Some("item_a".to_string());
     }
-    assert_eq!(check_price_superseded(&state, 1, "item_a"), Some(false));
+    assert_eq!(check_price_superseded(&state, g1, "item_a"), Some(false));
 
     // Newer job for a DIFFERENT item -> superseded, MUST cancel item_a spinner
     {
         let mut st = state.lock().unwrap();
-        st.generation = 3;
+        st.generation = g3;
         st.active_raw = Some("item_b".to_string());
     }
-    assert_eq!(check_price_superseded(&state, 2, "item_a"), Some(true));
+    assert_eq!(check_price_superseded(&state, g2, "item_a"), Some(true));
 
     // Cancelled (active_raw = None) -> superseded, MUST cancel item_b spinner
     {
         let mut st = state.lock().unwrap();
-        st.generation = 4;
+        st.generation = g4;
         st.active_raw = None;
     }
-    assert_eq!(check_price_superseded(&state, 3, "item_b"), Some(true));
+    assert_eq!(check_price_superseded(&state, g3, "item_b"), Some(true));
 }
 
 #[test]
@@ -259,6 +263,8 @@ fn price_dispatcher_generation_reservation_and_stale_rejection() {
         tx,
         state: Arc::new(Mutex::new(ActivePriceState::default())),
         wakeup: Arc::new(Condvar::new()),
+        gen_counter: GenerationCounter::new(),
+        ui: UiDispatcher::noop(),
     };
 
     // Reserve gen1 (before Show), cancel (e.g. /inspect), then attempt enqueue_reserved(gen1):
@@ -359,7 +365,7 @@ fn drain_latest_price_job_preserves_highest_generation_against_out_of_order_stal
         league: "Standard".to_string(),
         options: PriceQueryOptions::default(),
         debounce_ms: 0,
-        generation: gen_id,
+        generation: Generation::from_raw(gen_id),
     };
 
     tx.send(mk("item_new", 10)).unwrap();
@@ -368,13 +374,13 @@ fn drain_latest_price_job_preserves_highest_generation_against_out_of_order_stal
 
     let first = rx.recv().unwrap();
     let (winner, drained) = drain_latest_price_job(first, &rx);
-    assert_eq!(winner.generation, 10);
+    assert_eq!(winner.generation, Generation::from_raw(10));
     assert_eq!(winner.candidate_raw, "item_new");
     assert_eq!(
         drained,
         vec![
-            ("item_stale_late".to_string(), 5),
-            ("item_mid".to_string(), 8),
+            ("item_stale_late".to_string(), Generation::from_raw(5)),
+            ("item_mid".to_string(), Generation::from_raw(8)),
         ]
     );
 
@@ -384,13 +390,13 @@ fn drain_latest_price_job_preserves_highest_generation_against_out_of_order_stal
     tx.send(mk("item_out_of_order", 12)).unwrap();
     let first2 = rx.recv().unwrap();
     let (winner2, drained2) = drain_latest_price_job(first2, &rx);
-    assert_eq!(winner2.generation, 15);
+    assert_eq!(winner2.generation, Generation::from_raw(15));
     assert_eq!(winner2.candidate_raw, "item_newest");
     assert_eq!(
         drained2,
         vec![
-            ("item_old".to_string(), 11),
-            ("item_out_of_order".to_string(), 12),
+            ("item_old".to_string(), Generation::from_raw(11)),
+            ("item_out_of_order".to_string(), Generation::from_raw(12)),
         ]
     );
 }
@@ -620,17 +626,18 @@ fn clipboard_copy_rejects_oversized_payload_and_worker_helpers_handle_panics() {
     assert_eq!(panic_payload_message(&"boom owned".to_string()), "boom owned");
     assert_eq!(panic_payload_message(&42usize), "unexpected worker panic");
 
-    // AtomicFlagGuard always clears flag even when unwinding from a panic
-    static TEST_FLAG: AtomicBool = AtomicBool::new(false);
-    TEST_FLAG.store(true, Ordering::Release);
-    let caught = std::panic::catch_unwind(|| {
-        let _g = AtomicFlagGuard(&TEST_FLAG);
+    // InFlightFlag always clears flag even when unwinding from a panic
+    let flag = InFlightFlag::new();
+    let flag_bg = flag.clone();
+    let caught = std::panic::catch_unwind(move || {
+        let _g = flag_bg.try_enter().expect("enter flag");
+        assert!(flag_bg.is_in_flight());
         panic!("simulated sync failure");
     });
     assert!(caught.is_err());
     assert!(
-        !TEST_FLAG.load(Ordering::Acquire),
-        "AtomicFlagGuard must clear in-flight flag on unwind"
+        !flag.is_in_flight(),
+        "InFlightGuard must clear in-flight flag on unwind"
     );
 }
 

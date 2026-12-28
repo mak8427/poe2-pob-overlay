@@ -7,8 +7,11 @@ use super::render::{
 use super::{ALL_TABS, ActiveTab, OverlayUi, UiAction, UiState};
 use gtk4_layer_shell::LayerShell;
 use crate::craft::{BudgetMode, WalletState, WalletValuationMode};
-use crate::focus_watch;
 use crate::maps::{BuildRegexContext, MapSessionSnapshot, RegexMode, TabletRelicReport};
+use crate::runtime::{
+    BenchPobTag, CraftPlanTag, CraftTag, DoctorTag, Generation, PriceTag, ProfitVerifyTag,
+    SummaryProfitTag,
+};
 use crate::types::{
     BuildDoctorReport, ComparisonResult, GuideItemMatch, GuideProgress, PriceEstimate,
     PriceQueryOptions,
@@ -135,7 +138,11 @@ impl OverlayUi {
         }
     }
 
-    pub fn show_build_doctor_report(&self, generation: u64, report: BuildDoctorReport) {
+    pub(crate) fn show_build_doctor_report(
+        &self,
+        generation: Generation<DoctorTag>,
+        report: BuildDoctorReport,
+    ) {
         let should_rerender = {
             let mut st = self.state.borrow_mut();
             if report.divine_ex_rate.is_finite() && report.divine_ex_rate > 1.0 {
@@ -159,7 +166,7 @@ impl OverlayUi {
 
     /// Clears `build_doctor_state.loading` when `generation` matches (or is `0`) and re-renders
     /// if the Build Doctor drawer is open (worker panic / error recovery).
-    pub fn clear_doctor_loading(&self, generation: u64) {
+    pub(crate) fn clear_doctor_loading(&self, generation: Generation<DoctorTag>) {
         let should_rerender = {
             let mut st = self.state.borrow_mut();
             let cleared = st.build_doctor_state.borrow_mut().clear_loading(generation);
@@ -295,9 +302,9 @@ impl OverlayUi {
     }
 
     pub(crate) fn toggle_maps_drawer(&self) {
-        let active_ctx = focus_watch::current_focus();
         let (now_open, has_current, tx, win) = {
             let mut st = self.state.borrow_mut();
+            let active_ctx = st.focus.current_focus();
             let next = {
                 let mut ms = st.maps_state.borrow_mut();
                 ms.open = !ms.open;
@@ -574,9 +581,9 @@ impl OverlayUi {
                 }
                 let already_open = self.state.borrow().maps_state.borrow().open;
                 if already_open {
-                    let active_ctx = focus_watch::current_focus();
                     let (tx, win) = {
                         let mut st = self.state.borrow_mut();
+                        let active_ctx = st.focus.current_focus();
                         Self::prepare_for_present(&mut st, active_ctx);
                         (st.action_tx.clone(), st.win.clone())
                     };
@@ -593,9 +600,9 @@ impl OverlayUi {
                 }
             }
             "craft" => {
-                let active_ctx = focus_watch::current_focus();
                 let Some(win) = ({
                     let mut st = self.state.borrow_mut();
+                    let active_ctx = st.focus.current_focus();
                     let supported = st.current_result.as_ref().is_some_and(|r| {
                         result_supports_drawer(r, st.tablet_relic_for(r).is_some(), "craft")
                     });
@@ -703,9 +710,9 @@ impl OverlayUi {
                 }
             }
             "doctor" | "guide" => {
-                let active_ctx = focus_watch::current_focus();
                 let Some((win, req)) = ({
                     let mut st = self.state.borrow_mut();
+                    let active_ctx = st.focus.current_focus();
                     let supported = st.current_result.as_ref().is_some_and(|r| {
                         result_supports_drawer(r, st.tablet_relic_for(r).is_some(), "doctor")
                     });
@@ -744,9 +751,9 @@ impl OverlayUi {
                 }
             }
             "queue" | "price" => {
-                let active_ctx = focus_watch::current_focus();
                 let Some(win) = ({
                     let mut st = self.state.borrow_mut();
+                    let active_ctx = st.focus.current_focus();
                     let supported = st.current_result.as_ref().is_some_and(|r| {
                         result_supports_drawer(r, st.tablet_relic_for(r).is_some(), "queue")
                     });
@@ -1126,7 +1133,7 @@ impl OverlayUi {
             if !crate::craft::has_verifiable_profit_candidates(&prep) {
                 return;
             }
-            let generation = crate::next_profit_verify_generation();
+            let generation = st.gens.profit_verify.next();
             cs.profit_verify_generation = generation;
             cs.profit_verified_for = Some(key);
             Some((
@@ -1148,11 +1155,11 @@ impl OverlayUi {
         }
     }
 
-    pub fn show_profit_verification_update(
+    pub(crate) fn show_profit_verification_update(
         &self,
         candidate_raw: String,
         slot: String,
-        generation: u64,
+        generation: Generation<ProfitVerifyTag>,
         profit_report: crate::craft::ProfitCraftReport,
     ) {
         let should_rerender = {
@@ -1249,7 +1256,7 @@ impl OverlayUi {
                 }
             } else {
                 cs.wallet_dirty = false;
-                let generation = crate::next_craft_generation();
+                let generation = st.gens.craft.next();
                 cs.requested_generation = generation;
                 cs.loading_raw = Some(res.candidate_raw.clone());
                 cs.loading_slot = Some(slot.clone());
@@ -1372,10 +1379,10 @@ impl OverlayUi {
         self.reset_hide_timer();
     }
 
-    pub fn show_craft_plan_ready(
+    pub(crate) fn show_craft_plan_ready(
         &self,
         candidate_raw: String,
-        generation: u64,
+        generation: Generation<CraftPlanTag>,
         plan: crate::craft::CraftPlanReport,
     ) {
         let should_rerender = {
@@ -1404,7 +1411,7 @@ impl OverlayUi {
         }
     }
 
-    pub fn show_craft_plan_error(&self, generation: u64, message: String) {
+    pub(crate) fn show_craft_plan_error(&self, generation: Generation<CraftPlanTag>, message: String) {
         let should_rerender = {
             let mut st = self.state.borrow_mut();
             let accepted = st
@@ -1423,9 +1430,9 @@ impl OverlayUi {
         }
     }
 
-    pub fn show_bench_pob_delta(
+    pub(crate) fn show_bench_pob_delta(
         &self,
-        generation: u64,
+        generation: Generation<BenchPobTag>,
         dps_pct: f64,
         ehp_pct: f64,
         max_hit_delta: f64,
@@ -1453,11 +1460,11 @@ impl OverlayUi {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn show_craft_report(
+    pub(crate) fn show_craft_report(
         &self,
         candidate_raw: String,
         slot: String,
-        generation: u64,
+        generation: Generation<CraftTag>,
         report: crate::craft::DeterministicCraftReport,
         pool: Option<std::sync::Arc<crate::craft::CraftPool>>,
         weights: Option<std::sync::Arc<crate::craft::WeightTable>>,
@@ -1560,7 +1567,7 @@ impl OverlayUi {
 
     /// Clears in-flight Craft loading state when `generation` matches (or is `0`) and re-renders
     /// if the Craft tab is currently active (worker panic / error recovery).
-    pub fn clear_craft_loading(&self, generation: u64) {
+    pub(crate) fn clear_craft_loading(&self, generation: Generation<CraftTag>) {
         let should_rerender = {
             let mut st = self.state.borrow_mut();
             let cleared = st.craft_state.borrow_mut().clear_loading(generation);
@@ -2092,7 +2099,7 @@ impl OverlayUi {
                 return;
             }
             st.summary_profit_screened_key = Some(screen_key);
-            let generation = crate::next_summary_profit_generation();
+            let generation = st.gens.summary_profit.next();
             st.summary_profit_gen = generation;
             Some((
                 st.action_tx.clone(),
@@ -2112,10 +2119,10 @@ impl OverlayUi {
         }
     }
 
-    pub fn show_summary_profit_screened(
+    pub(crate) fn show_summary_profit_screened(
         &self,
         candidate_raw: String,
-        generation: u64,
+        generation: Generation<SummaryProfitTag>,
         signal: Option<crate::types::SummaryProfitSignal>,
     ) {
         let should_rerender = {
@@ -2151,10 +2158,10 @@ impl OverlayUi {
         options: Option<PriceQueryOptions>,
         persist_prefs: bool,
     ) {
-        let generation = crate::next_price_generation();
-        let (tx, should_rerender) = {
+        let (tx, generation, should_rerender) = {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
+            let generation = st.gens.price.next();
             record_price_generation(&mut st.price_generations, &candidate_raw, generation);
             prune_price_generations(&mut st.price_generations, &st.history, &st.current_result);
             let finalized_other = clear_other_history_loading(&mut st.history, Some(&candidate_raw));
@@ -2184,7 +2191,7 @@ impl OverlayUi {
                 updated = true;
             }
 
-            (st.action_tx.clone(), updated)
+            (st.action_tx.clone(), generation, updated)
         };
         let _ = tx.send(UiAction::PriceItem {
             candidate_raw,
@@ -2269,7 +2276,12 @@ impl OverlayUi {
         }
     }
 
-    pub fn show_price_update(&self, candidate_raw: &str, estimate: PriceEstimate, generation: u64) {
+    pub(crate) fn show_price_update(
+        &self,
+        candidate_raw: &str,
+        estimate: PriceEstimate,
+        generation: Generation<PriceTag>,
+    ) {
         enum PriceRerender {
             None,
             BodyOnly,
@@ -2445,7 +2457,11 @@ impl OverlayUi {
         self.maybe_schedule_summary_profit_screen(0);
     }
 
-    pub fn cancel_price_loading(&self, candidate_raw: &str, generation: u64) {
+    pub(crate) fn cancel_price_loading(
+        &self,
+        candidate_raw: &str,
+        generation: Generation<PriceTag>,
+    ) {
         if candidate_raw.is_empty() {
             return;
         }

@@ -16,12 +16,17 @@ pub(crate) mod tooltip_content;
 mod tooltip_style;
 mod window;
 
+pub(crate) use assets::CdnWarmState;
 pub(crate) use window::css_cache_key;
 
 use crate::config::UiConfig;
 use crate::craft::{BudgetMode, WalletState, WalletValuationMode};
-use crate::focus_watch::FocusContext;
+use crate::focus_watch::{FocusContext, FocusTracker};
 use crate::maps::TabletRelicReport;
+use crate::runtime::{
+    BenchPobTag, CraftPlanTag, CraftTag, DaemonGenerations, DoctorTag, Generation, PriceTag,
+    ProfitVerifyTag, SummaryProfitTag,
+};
 use crate::types::{ComparisonResult, PriceQueryOptions};
 use crate::ui::assets::{
     ICON_CRAFT_TAB, ICON_DRAG_GRIP, ICON_FIXER_WARN, ICON_MAPS, ICON_PIN, ICON_PRICE,
@@ -110,18 +115,18 @@ pub enum UiAction {
         candidate_raw: String,
         options: Option<PriceQueryOptions>,
         persist_prefs: bool,
-        generation: u64,
+        generation: Generation<PriceTag>,
     },
     CycleSellStrictness,
     RequestCraftReport {
         candidate_raw: String,
         slot: String,
-        generation: u64,
+        generation: Generation<CraftTag>,
     },
     VerifyCraftProfit {
         candidate_raw: String,
         slot: String,
-        generation: u64,
+        generation: Generation<ProfitVerifyTag>,
         profit_report: Box<crate::craft::ProfitCraftReport>,
         max_probes: usize,
     },
@@ -129,7 +134,7 @@ pub enum UiAction {
         candidate_raw: String,
         live_price: Option<(f64, f64, f64)>,
         sell_threshold_ex: f64,
-        generation: u64,
+        generation: Generation<SummaryProfitTag>,
     },
     SolveCraftPlan {
         candidate_raw: String,
@@ -137,12 +142,12 @@ pub enum UiAction {
         targets: Vec<crate::craft::solver::CraftTargetSpec>,
         mode: crate::craft::solver::SolveMode,
         budget_ex: Option<f64>,
-        generation: u64,
+        generation: Generation<CraftPlanTag>,
     },
     EvalVirtualBenchPob {
         virtual_raw: String,
         slot: String,
-        generation: u64,
+        generation: Generation<BenchPobTag>,
     },
     OpenCraftBuySearch {
         item_type: String,
@@ -160,7 +165,7 @@ pub enum UiAction {
         delta: i32,
     },
     RequestBuildDoctor {
-        generation: u64,
+        generation: Generation<DoctorTag>,
     },
     CopyPriceText(String),
     CopyRegexText(String),
@@ -307,12 +312,15 @@ struct UiState {
     wallet_state: Rc<RefCell<WalletState>>,
     pending_wallet_ops: Cell<usize>,
     last_divine_ex_rate: f64,
-    price_generations: HashMap<String, u64>,
+    price_generations: HashMap<String, Generation<PriceTag>>,
     summary_profit_screen: Option<(String, Option<crate::types::SummaryProfitSignal>)>,
     summary_profit_screened_key: Option<(String, u64)>,
-    summary_profit_gen: u64,
+    summary_profit_gen: Generation<SummaryProfitTag>,
     summary_profit_timer: Option<glib::SourceId>,
     action_tx: mpsc::Sender<UiAction>,
+    gens: DaemonGenerations,
+    focus: FocusTracker,
+    cdn_warm: CdnWarmState,
 }
 
 impl UiState {
@@ -393,9 +401,16 @@ fn set_layer_margin_if_changed(win: &ApplicationWindow, edge: Edge, val: i32) {
 }
 
 impl OverlayUi {
-    pub fn build(app: &Application, cfg: &UiConfig, action_tx: mpsc::Sender<UiAction>) -> Self {
+    pub(crate) fn build(
+        app: &Application,
+        cfg: &UiConfig,
+        action_tx: mpsc::Sender<UiAction>,
+        gens: DaemonGenerations,
+        focus: FocusTracker,
+        cdn_warm: CdnWarmState,
+    ) -> Self {
         // Warm the local-only official currency artwork cache (single background thread, once).
-        assets::warm_cdn_icons();
+        cdn_warm.warm_async();
 
         let win = ApplicationWindow::builder()
             .application(app)
@@ -939,8 +954,10 @@ impl OverlayUi {
                 hidden_by_focus_loss: false,
                 price_draft: Rc::new(RefCell::new(None)),
                 guide_state: Rc::new(RefCell::new(GuideUiState::default())),
-                craft_state: Rc::new(RefCell::new(CraftUiState::default())),
-                build_doctor_state: Rc::new(RefCell::new(BuildDoctorUiState::default())),
+                craft_state: Rc::new(RefCell::new(CraftUiState::new(gens.clone()))),
+                build_doctor_state: Rc::new(RefCell::new(BuildDoctorUiState::new(
+                    gens.doctor.clone(),
+                ))),
                 price_queue_state: Rc::new(RefCell::new(PriceQueueUiState::default())),
                 maps_state: Rc::new(RefCell::new(MapsDrawerUiState::default())),
                 tablet_relics: HashMap::new(),
@@ -950,9 +967,12 @@ impl OverlayUi {
                 price_generations: HashMap::new(),
                 summary_profit_screen: None,
                 summary_profit_screened_key: None,
-                summary_profit_gen: 0,
+                summary_profit_gen: Generation::ZERO,
                 summary_profit_timer: None,
                 action_tx,
+                gens,
+                focus,
+                cdn_warm,
             })),
         };
 

@@ -18,6 +18,9 @@
 //!    - `4. Wallet` (38/62 split, `KeyboardMode::None`): Policy & Budget controls + stash stacks
 //!      with `Need ~N` badges from the active craft plan.
 
+use crate::runtime::{
+    BenchPobTag, CraftPlanTag, CraftTag, DaemonGenerations, Generation, ProfitVerifyTag,
+};
 use crate::craft::{
     AbyssalBoneTier, AffixSlot, BudgetMode, BuildCraftWorth, CraftItemState, CraftPlanAction,
     CraftPlanReport, CraftPool, CraftProgressDiff, CraftProgressOutcome, CraftRecipeStep,
@@ -211,7 +214,7 @@ pub(crate) struct CraftUiState {
     /// Slot name associated with the in-flight craft report request.
     pub loading_slot: Option<String>,
     /// Latest generation issued or invalidated by the UI thread; rejects stale queued replies.
-    pub requested_generation: u64,
+    pub requested_generation: Generation<CraftTag>,
     /// True when wallet edits occurred while viewing the Wallet sub-tab and a Craft report refresh is deferred.
     pub wallet_dirty: bool,
     pub report: Option<(String, Rc<DeterministicCraftReport>)>,
@@ -230,7 +233,7 @@ pub(crate) struct CraftUiState {
     pub targets_seeded_for_raw: Option<String>,
     pub solve_mode: SolveMode,
     pub plan_loading: bool,
-    pub plan_generation: u64,
+    pub plan_generation: Generation<CraftPlanTag>,
     pub plan_report: Option<(String, Rc<CraftPlanReport>)>,
     pub plan_error: Option<String>,
     pub last_pinned_plan: Option<PinnedCraftPlan>,
@@ -242,16 +245,25 @@ pub(crate) struct CraftUiState {
     pub bench_picker_open: bool,
     pub bench_status: Option<(String, bool)>,
     pub bench_pob_loading: bool,
-    pub bench_pob_gen: u64,
+    pub bench_pob_gen: Generation<BenchPobTag>,
     pub bench_pob_slot: Option<String>,
     pub bench_pob_delta: Option<BenchPobDelta>,
 
     // ── Layer-3 Trade2 Profit Verification state ──
-    pub profit_verify_generation: u64,
+    pub profit_verify_generation: Generation<ProfitVerifyTag>,
     pub profit_verified_for: Option<(String, String)>,
+
+    gens: DaemonGenerations,
 }
 
 impl CraftUiState {
+    pub(crate) fn new(gens: DaemonGenerations) -> Self {
+        Self {
+            gens,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn report_for(
         &self,
         candidate_raw: &str,
@@ -290,9 +302,9 @@ impl CraftUiState {
     }
 
     pub(crate) fn invalidate_report(&mut self) {
-        self.requested_generation = crate::next_craft_generation();
-        self.plan_generation = crate::next_craft_plan_generation();
-        self.profit_verify_generation = crate::next_profit_verify_generation();
+        self.requested_generation = self.gens.craft.invalidate();
+        self.plan_generation = self.gens.craft_plan.invalidate();
+        self.profit_verify_generation = self.gens.profit_verify.invalidate();
         self.profit_verified_for = None;
         self.wallet_dirty = false;
         self.report = None;
@@ -308,7 +320,7 @@ impl CraftUiState {
 
     /// Cancels any in-flight Virtual Bench PoB evaluation and clears stale delta/slot state.
     pub(crate) fn cancel_bench_pob_eval(&mut self) {
-        self.bench_pob_gen = crate::next_bench_pob_generation();
+        self.bench_pob_gen = self.gens.bench_pob.invalidate();
         self.bench_pob_loading = false;
         self.bench_pob_delta = None;
         self.bench_pob_slot = None;
@@ -328,8 +340,12 @@ impl CraftUiState {
 
     /// Bumps generation to trigger a silent background craft re-analysis (e.g. after a wallet edit)
     /// without wiping the currently displayed Craft Bench / Wallet sub-tab.
-    pub(crate) fn start_background_refresh(&mut self, candidate_raw: &str, slot: &str) -> u64 {
-        let generation = crate::next_craft_generation();
+    pub(crate) fn start_background_refresh(
+        &mut self,
+        candidate_raw: &str,
+        slot: &str,
+    ) -> Generation<CraftTag> {
+        let generation = self.gens.craft.next();
         self.requested_generation = generation;
         self.wallet_dirty = false;
         self.loading_raw = Some(candidate_raw.to_string());
@@ -337,10 +353,10 @@ impl CraftUiState {
         generation
     }
 
-    /// Clears in-flight loading state when `generation` matches `requested_generation` (or is `0`).
+    /// Clears in-flight loading state when `generation` matches `requested_generation` (or is `ZERO`).
     /// Returns `true` when loading state was actually cleared.
-    pub(crate) fn clear_loading(&mut self, generation: u64) -> bool {
-        if generation == 0 || self.requested_generation == generation {
+    pub(crate) fn clear_loading(&mut self, generation: Generation<CraftTag>) -> bool {
+        if generation.is_zero() || self.requested_generation == generation {
             let had = self.loading_raw.is_some() || self.loading_slot.is_some();
             self.loading_raw = None;
             self.loading_slot = None;
@@ -356,7 +372,7 @@ impl CraftUiState {
         self.search_query.clear();
         self.pool_filter = CraftPoolFilter::All;
         self.cached_pool_index = None;
-        self.plan_generation = crate::next_craft_plan_generation();
+        self.plan_generation = self.gens.craft_plan.invalidate();
         self.plan_loading = false;
         self.plan_report = None;
         self.plan_error = None;
@@ -470,7 +486,7 @@ impl CraftUiState {
             ));
         }
         self.selected_targets.push(spec);
-        self.plan_generation = crate::next_craft_plan_generation();
+        self.plan_generation = self.gens.craft_plan.invalidate();
         self.plan_loading = false;
         self.plan_report = None;
         self.plan_error = None;
@@ -480,7 +496,7 @@ impl CraftUiState {
     pub(crate) fn remove_plan_target(&mut self, idx: usize) {
         if idx < self.selected_targets.len() {
             self.selected_targets.remove(idx);
-            self.plan_generation = crate::next_craft_plan_generation();
+            self.plan_generation = self.gens.craft_plan.invalidate();
             self.plan_loading = false;
             self.plan_report = None;
             self.plan_error = None;
@@ -501,14 +517,14 @@ impl CraftUiState {
             _ => 1,
         };
         spec.min_ilvl = resolve_target_min_ilvl(report, &spec.group, spec.affix_type, spec.min_tier);
-        self.plan_generation = crate::next_craft_plan_generation();
+        self.plan_generation = self.gens.craft_plan.invalidate();
         self.plan_loading = false;
         self.plan_report = None;
         self.plan_error = None;
     }
 
-    pub(crate) fn begin_plan_solve(&mut self) -> u64 {
-        let generation = crate::next_craft_plan_generation();
+    pub(crate) fn begin_plan_solve(&mut self) -> Generation<CraftPlanTag> {
+        let generation = self.gens.craft_plan.next();
         self.plan_generation = generation;
         self.plan_loading = true;
         self.plan_error = None;
@@ -525,7 +541,7 @@ impl CraftUiState {
         self.solve_mode = mode;
         let was_loading = self.plan_loading;
         if was_loading {
-            self.plan_generation = crate::next_craft_plan_generation();
+            self.plan_generation = self.gens.craft_plan.invalidate();
             self.plan_loading = false;
         }
         (true, was_loading)
@@ -534,7 +550,7 @@ impl CraftUiState {
     pub(crate) fn apply_plan_ready(
         &mut self,
         candidate_raw: String,
-        generation: u64,
+        generation: Generation<CraftPlanTag>,
         plan: CraftPlanReport,
     ) -> bool {
         if generation != self.plan_generation || candidate_raw.is_empty() {
@@ -546,8 +562,12 @@ impl CraftUiState {
         true
     }
 
-    pub(crate) fn apply_plan_error(&mut self, generation: u64, message: String) -> bool {
-        if generation != 0 && generation != self.plan_generation {
+    pub(crate) fn apply_plan_error(
+        &mut self,
+        generation: Generation<CraftPlanTag>,
+        message: String,
+    ) -> bool {
+        if !generation.is_zero() && generation != self.plan_generation {
             return false;
         }
         self.plan_loading = false;
@@ -555,8 +575,8 @@ impl CraftUiState {
         true
     }
 
-    pub(crate) fn begin_bench_pob_eval(&mut self) -> u64 {
-        let generation = crate::next_bench_pob_generation();
+    pub(crate) fn begin_bench_pob_eval(&mut self) -> Generation<BenchPobTag> {
+        let generation = self.gens.bench_pob.next();
         self.bench_pob_gen = generation;
         self.bench_pob_loading = true;
         generation
@@ -564,7 +584,7 @@ impl CraftUiState {
 
     pub(crate) fn apply_bench_pob_delta(
         &mut self,
-        generation: u64,
+        generation: Generation<BenchPobTag>,
         dps_pct: f64,
         ehp_pct: f64,
         max_hit_delta: f64,
@@ -8007,13 +8027,13 @@ mod tests {
 
         let gen1 = st.start_background_refresh("item_c", "Boots");
         assert!(st.is_loading_for("item_c", "Boots"));
-        assert!(!st.clear_loading(gen1 + 77));
+        assert!(!st.clear_loading(Generation::from_raw(gen1.get() + 77)));
         assert!(st.is_loading_for("item_c", "Boots"));
         assert!(st.clear_loading(gen1));
         assert!(!st.is_loading_for("item_c", "Boots"));
 
         let _gen2 = st.start_background_refresh("item_d", "Helmet");
-        assert!(st.clear_loading(0));
+        assert!(st.clear_loading(Generation::ZERO));
         assert!(!st.is_loading_for("item_d", "Helmet"));
 
         st.search_query = "chaos res".to_string();

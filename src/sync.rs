@@ -12,8 +12,6 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-static SYNC_LOCK: Mutex<()> = Mutex::new(());
-
 const GGG_UA: &str = "OAuth pob/0.27.0 (contact: pob@pathofbuilding.community)";
 const MAX_GGG_API_BYTES: &str = "2097152";
 const MAX_BACKUP_XML_BYTES: u64 = 50 * 1024 * 1024;
@@ -728,10 +726,14 @@ fn fetch_character_json_with_token(
     Ok(body)
 }
 
-/// Runs all GGG OAuth + HTTP character fetches without holding any `PobEngine` mutex.
+/// Runs all GGG OAuth + HTTP character fetches without holding any `PobEngine` mutex,
+/// serialized by `sync_lock` so concurrent daemon sync triggers never race on OAuth token refresh.
 /// Reads `Settings.xml` at most once and reuses any refreshed token across both API calls.
-pub fn fetch_character_for_sync(req: &SyncRequest) -> Result<FetchedCharacter> {
-    let _sync_guard = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+pub fn fetch_character_for_sync(
+    req: &SyncRequest,
+    sync_lock: &Mutex<()>,
+) -> Result<FetchedCharacter> {
+    let _sync_guard = sync_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut tok = ensure_valid_token(&req.settings_xml)?;
     let char_name = match req.char_name_hint.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(name) => name.trim().to_string(),

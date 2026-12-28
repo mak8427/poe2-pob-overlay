@@ -18,10 +18,7 @@ use crate::craft::data::{
     AffixSlot, CraftBase, CraftEssence, CraftLiquidEmotion, CraftMod, CraftPool, CraftPoolExport,
     CraftRune, CraftRuneSlot, EssenceTier, ModPoolKind,
 };
-use crate::daemon::{
-    default_price_options, is_valid_drawer_name, resolve_league_with_hint,
-    wait_for_shutdown_timeout,
-};
+use crate::daemon::{default_price_options, is_valid_drawer_name, resolve_league_with_hint};
 use crate::maps::{
     TabletMechanic, TabletRelicKind, TabletRelicModScore, TabletRelicReport,
 };
@@ -30,9 +27,13 @@ use crate::pob::archetypes::{
 };
 use crate::pob::tiering::score_to_tier;
 use crate::price::SellStrictness;
+use crate::runtime::{
+    DaemonGenerations, Generation, GenerationCounter, InFlightFlag, PermitCounter, ShutdownSignal,
+    UiDispatcher,
+};
 use crate::trade_http::{
     BOOKMARKLET_VER, DEFAULT_CHAOS_EXALT_RATE, DEFAULT_DIVINE_EXALT_RATE, DEFAULT_TRADE_HTTP_PORT,
-    parse_age_hours, parse_price_exalt_with_rates, resolve_chaos_exalt_rate,
+    TradeHttpState, parse_age_hours, parse_price_exalt_with_rates, resolve_chaos_exalt_rate,
     resolve_divine_exalt_rate, resolve_port,
 };
 use crate::types::{
@@ -47,19 +48,12 @@ use crate::types::{
 use crate::ui::css_cache_key;
 use crate::ui::theme::{base_css_cache_key, build_css, build_css_scaled, is_poe2_theme, is_t3_theme};
 use crate::workers::{
-    ActivePriceState, AtomicFlagGuard, PriceDispatcher, PriceJob, check_price_superseded,
-    drain_latest_price_job, panic_payload_message,
-};
-use crate::{
-    BENCH_POB_GEN, CRAFT_PLAN_GEN, CRAFT_REQ_GEN, DOCTOR_REQ_GEN, PROFIT_VERIFY_GEN,
-    SHUTDOWN_REQUESTED, SUMMARY_PROFIT_GEN, next_bench_pob_generation, next_craft_generation,
-    next_craft_plan_generation, next_doctor_generation, next_price_generation,
-    next_profit_verify_generation, next_summary_profit_generation,
+    ActivePriceState, PriceDispatcher, PriceJob, check_price_superseded, drain_latest_price_job,
+    panic_payload_message,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -2261,55 +2255,55 @@ fn cli_url_allowlists_stateless_base64_padding_and_exact_query_urls() {
 
 #[test]
 fn worker_generation_tokens_advance_strictly_monotonically_under_contention() {
-    // Single-threaded monotonicity + backing atomic synchronization
-    let p1 = next_price_generation();
-    let p2 = next_price_generation();
-    assert!(p1 >= 1 && p2 > p1);
+    let gens = DaemonGenerations::default();
 
-    let c1 = next_craft_generation();
-    let c2 = next_craft_generation();
-    assert!(c2 > c1 && CRAFT_REQ_GEN.load(Ordering::Acquire) >= c2);
+    // Single-threaded monotonicity + backing atomic synchronization across all 8 typed counters
+    let p1 = gens.price.next();
+    let p2 = gens.price.next();
+    assert!(p1.get() >= 1 && p2 > p1 && gens.price.is_current(p2) && !gens.price.is_current(p1));
 
-    let pv1 = next_profit_verify_generation();
-    let pv2 = next_profit_verify_generation();
-    assert!(pv2 > pv1 && PROFIT_VERIFY_GEN.load(Ordering::Acquire) >= pv2);
+    let c1 = gens.craft.next();
+    let c2 = gens.craft.next();
+    assert!(c2 > c1 && gens.craft.current() == c2);
 
-    let sp1 = next_summary_profit_generation();
-    let sp2 = next_summary_profit_generation();
-    assert!(sp2 > sp1 && SUMMARY_PROFIT_GEN.load(Ordering::Acquire) >= sp2);
+    let pv1 = gens.profit_verify.next();
+    let pv2 = gens.profit_verify.next();
+    assert!(pv2 > pv1 && gens.profit_verify.current() == pv2);
 
-    let cp1 = next_craft_plan_generation();
-    let cp2 = next_craft_plan_generation();
-    assert!(cp2 > cp1 && CRAFT_PLAN_GEN.load(Ordering::Acquire) >= cp2);
+    let sp1 = gens.summary_profit.next();
+    let sp2 = gens.summary_profit.next();
+    assert!(sp2 > sp1 && gens.summary_profit.current() == sp2);
 
-    let bp1 = next_bench_pob_generation();
-    let bp2 = next_bench_pob_generation();
-    assert!(bp2 > bp1 && BENCH_POB_GEN.load(Ordering::Acquire) >= bp2);
+    let cp1 = gens.craft_plan.next();
+    let cp2 = gens.craft_plan.next();
+    assert!(cp2 > cp1 && gens.craft_plan.current() == cp2);
 
-    let d1 = next_doctor_generation();
-    let d2 = next_doctor_generation();
-    assert!(d2 > d1 && DOCTOR_REQ_GEN.load(Ordering::Acquire) >= d2);
+    let bp1 = gens.bench_pob.next();
+    let bp2 = gens.bench_pob.next();
+    assert!(bp2 > bp1 && gens.bench_pob.current() == bp2);
 
-    // Multi-threaded uniqueness across all 7 generation counters (zero collisions)
-    type GenFn = fn() -> u64;
-    let generators: [(&str, GenFn); 7] = [
-        ("price", next_price_generation),
-        ("craft", next_craft_generation),
-        ("profit_verify", next_profit_verify_generation),
-        ("summary_profit", next_summary_profit_generation),
-        ("craft_plan", next_craft_plan_generation),
-        ("bench_pob", next_bench_pob_generation),
-        ("doctor", next_doctor_generation),
-    ];
-    for (name, gen_fn) in generators {
+    let d1 = gens.doctor.next();
+    let d2 = gens.doctor.next();
+    assert!(d2 > d1 && gens.doctor.current() == d2);
+
+    let gf1 = gens.guide_fetch.next();
+    let gf2 = gens.guide_fetch.next();
+    assert!(gf2 > gf1 && gens.guide_fetch.current() == gf2);
+
+    // Multi-threaded uniqueness across all 8 generation counters (zero collisions)
+    fn verify_contention<T: 'static>(name: &'static str, counter: GenerationCounter<T>) {
         let mut handles = Vec::new();
         for _ in 0..4 {
+            let c = counter.clone();
             handles.push(thread::spawn(move || {
                 let mut local = Vec::with_capacity(64);
-                let mut prev = 0u64;
+                let mut prev = Generation::<T>::ZERO;
                 for _ in 0..64 {
-                    let g = gen_fn();
-                    assert!(g > prev, "{name}: thread-local non-monotonic token {g} <= {prev}");
+                    let g = c.next();
+                    assert!(
+                        g > prev,
+                        "{name}: thread-local non-monotonic token {g} <= {prev}"
+                    );
                     prev = g;
                     local.push(g);
                 }
@@ -2324,6 +2318,15 @@ fn worker_generation_tokens_advance_strictly_monotonically_under_contention() {
         }
         assert_eq!(all.len(), 256, "{name}: expected 256 unique tokens");
     }
+
+    verify_contention("price", gens.price);
+    verify_contention("craft", gens.craft);
+    verify_contention("profit_verify", gens.profit_verify);
+    verify_contention("summary_profit", gens.summary_profit);
+    verify_contention("craft_plan", gens.craft_plan);
+    verify_contention("bench_pob", gens.bench_pob);
+    verify_contention("doctor", gens.doctor);
+    verify_contention("guide_fetch", gens.guide_fetch);
 }
 
 #[test]
@@ -2334,6 +2337,8 @@ fn price_dispatcher_rapid_supersede_a_b_c_drain_and_cancellation() {
         tx,
         state: Arc::clone(&state),
         wakeup: Arc::new(Condvar::new()),
+        gen_counter: GenerationCounter::new(),
+        ui: UiDispatcher::noop(),
     };
 
     // Rapid superseding A -> B -> C preserves newest generation C, drains obsolete A & B
@@ -2408,7 +2413,7 @@ fn price_dispatcher_rapid_supersede_a_b_c_drain_and_cancellation() {
         league: "Standard".to_string(),
         options: PriceQueryOptions::default(),
         debounce_ms: 0,
-        generation,
+        generation: Generation::from_raw(generation),
     };
     tx2.send(mk("first_same_gen", 42)).unwrap();
     tx2.send(mk("second_same_gen", 42)).unwrap();
@@ -2416,25 +2421,25 @@ fn price_dispatcher_rapid_supersede_a_b_c_drain_and_cancellation() {
     let f = rx2.recv().unwrap();
     let (w, d) = drain_latest_price_job(f, &rx2);
     assert_eq!(w.candidate_raw, "second_same_gen");
-    assert_eq!(w.generation, 42);
+    assert_eq!(w.generation, Generation::from_raw(42));
     assert_eq!(
         d,
         vec![
-            ("first_same_gen".to_string(), 42),
-            ("older_stale".to_string(), 10),
+            ("first_same_gen".to_string(), Generation::from_raw(42)),
+            ("older_stale".to_string(), Generation::from_raw(10)),
         ]
     );
 
-    // `AtomicFlagGuard` & `panic_payload_message` concurrency hygiene
-    static LOCAL_GUARD_FLAG: AtomicBool = AtomicBool::new(false);
-    LOCAL_GUARD_FLAG.store(true, Ordering::Release);
+    // `InFlightFlag` & `panic_payload_message` concurrency hygiene
+    let in_flight = InFlightFlag::new();
     {
-        let _g = AtomicFlagGuard(&LOCAL_GUARD_FLAG);
-        assert!(LOCAL_GUARD_FLAG.load(Ordering::Acquire));
+        let _g = in_flight.try_enter().expect("enter in-flight flag");
+        assert!(in_flight.is_in_flight());
+        assert!(in_flight.try_enter().is_none());
     }
     assert!(
-        !LOCAL_GUARD_FLAG.load(Ordering::Acquire),
-        "AtomicFlagGuard must clear flag on normal scope exit"
+        !in_flight.is_in_flight(),
+        "InFlightGuard must clear flag on normal scope exit"
     );
     assert_eq!(panic_payload_message(&"static msg"), "static msg");
     assert_eq!(panic_payload_message(&"owned msg".to_string()), "owned msg");
@@ -2442,26 +2447,56 @@ fn price_dispatcher_rapid_supersede_a_b_c_drain_and_cancellation() {
 }
 
 #[test]
-fn wait_for_shutdown_timeout_respects_timeout_without_mutating_global_flag() {
-    // Safety guard: NEVER mutate process-global SHUTDOWN_REQUESTED to true in unit tests.
-    assert!(
-        !SHUTDOWN_REQUESTED.load(Ordering::Acquire),
-        "SHUTDOWN_REQUESTED must remain false in normal test runs"
-    );
+fn shutdown_signal_permit_counter_and_trade_http_state_invariants() {
+    let shutdown = ShutdownSignal::new();
+    assert!(!shutdown.is_requested());
 
     // Zero duration returns false immediately
     let t0 = Instant::now();
-    assert!(!wait_for_shutdown_timeout(Duration::ZERO));
+    assert!(!shutdown.wait_timeout(Duration::ZERO));
     assert!(t0.elapsed() < Duration::from_millis(50));
 
     // Non-zero timeout sleeps cleanly and returns false once elapsed
     let t1 = Instant::now();
-    assert!(!wait_for_shutdown_timeout(Duration::from_millis(35)));
+    assert!(!shutdown.wait_timeout(Duration::from_millis(35)));
     assert!(
         t1.elapsed() >= Duration::from_millis(25),
-        "wait_for_shutdown_timeout returned prematurely after {:?}",
+        "ShutdownSignal::wait_timeout returned prematurely after {:?}",
         t1.elapsed()
     );
 
-    assert!(!SHUTDOWN_REQUESTED.load(Ordering::Acquire));
+    // Requesting shutdown immediately wakes a blocked waiter (< 500ms)
+    let bg_shutdown = shutdown.clone();
+    let handle = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        bg_shutdown.request();
+    });
+    let t2 = Instant::now();
+    assert!(shutdown.wait_timeout(Duration::from_secs(10)));
+    assert!(t2.elapsed() < Duration::from_millis(500));
+    handle.join().expect("notifier joined");
+    assert!(shutdown.is_requested());
+
+    // PermitCounter caps cleanly and releases permits on drop
+    let permits = PermitCounter::new();
+    let p1 = permits.try_acquire(2).expect("permit 1");
+    let p2 = permits.try_acquire(2).expect("permit 2");
+    assert!(permits.try_acquire(2).is_none());
+    drop(p1);
+    let p3 = permits.try_acquire(2).expect("permit 3");
+    drop(p2);
+    drop(p3);
+    assert_eq!(permits.active(), 0);
+
+    // TradeHttpState isolates per-client rank generations with zero shared process globals
+    let http_a = TradeHttpState::new();
+    let http_b = TradeHttpState::new();
+    let g_a = http_a.next_rank_gen("tab-1");
+    let g_b = http_b.next_rank_gen("tab-1");
+    assert!(http_a.is_rank_gen_current("tab-1", g_a));
+    assert!(http_b.is_rank_gen_current("tab-1", g_b));
+    let g_a2 = http_a.next_rank_gen("tab-1");
+    assert!(!http_a.is_rank_gen_current("tab-1", g_a));
+    assert!(http_a.is_rank_gen_current("tab-1", g_a2));
+    assert!(http_b.is_rank_gen_current("tab-1", g_b));
 }

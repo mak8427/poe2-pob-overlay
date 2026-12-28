@@ -6,47 +6,23 @@
 //! with zero polling CPU on Wayland, notifying the HUD immediately whenever the user switches to
 //! another app or virtual desktop so the overlay disappears cleanly.
 
+use crate::runtime::{ChildProcessSlot, ShutdownSignal};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-static FOCUS_WATCH_SHUTDOWN: AtomicBool = AtomicBool::new(false);
-static SWAY_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+struct SwayChildGuard<'a>(&'a ChildProcessSlot);
 
-fn sway_child_slot() -> &'static Mutex<Option<Child>> {
-    SWAY_CHILD.get_or_init(|| Mutex::new(None))
-}
-
-/// Kills and reaps any active `swaymsg -t subscribe` child process spawned by the focus watcher
-/// and signals background watcher loops to stop.
-#[allow(dead_code)]
-pub fn shutdown_focus_watcher() {
-    FOCUS_WATCH_SHUTDOWN.store(true, Ordering::Release);
-    kill_tracked_sway_child();
-}
-
-fn kill_tracked_sway_child() {
-    if let Some(slot) = SWAY_CHILD.get()
-        && let Some(mut child) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
-
-struct SwayChildGuard;
-
-impl Drop for SwayChildGuard {
+impl Drop for SwayChildGuard<'_> {
     fn drop(&mut self) {
-        kill_tracked_sway_child();
+        self.0.kill_and_reap();
     }
 }
 
@@ -145,51 +121,79 @@ impl FocusContext {
     }
 }
 
-static CURRENT_FOCUS: OnceLock<Arc<Mutex<FocusSnapshot>>> = OnceLock::new();
-
-fn focus_store() -> &'static Arc<Mutex<FocusSnapshot>> {
-    CURRENT_FOCUS.get_or_init(|| Arc::new(Mutex::new(FocusSnapshot::default())))
+/// Owned thread-safe store of the latest focused application window and active workspace.
+#[derive(Debug, Clone, Default)]
+pub struct FocusTracker {
+    inner: Arc<Mutex<FocusSnapshot>>,
 }
 
-/// Returns the latest known focused window + active workspace snapshot (instant lock, zero IPC).
-pub fn current_focus_snapshot() -> FocusSnapshot {
-    focus_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-}
+impl FocusTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-/// Returns the latest known focused window snapshot (instant lock, zero IPC).
-pub fn current_focus() -> Option<FocusContext> {
-    current_focus_snapshot().window
-}
+    /// Returns the latest known focused window + active workspace snapshot (instant lock, zero IPC).
+    pub fn current_snapshot(&self) -> FocusSnapshot {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 
-fn update_focus_and_notify<F>(next: FocusSnapshot, on_change: &F)
-where
-    F: Fn(FocusSnapshot),
-{
-    let changed = {
-        let mut guard = focus_store().lock().unwrap_or_else(|e| e.into_inner());
-        if *guard == next {
-            false
-        } else {
-            *guard = next.clone();
-            true
+    /// Returns the latest known focused window snapshot (instant lock, zero IPC).
+    pub fn current_focus(&self) -> Option<FocusContext> {
+        self.current_snapshot().window
+    }
+
+    fn update_and_notify<F>(&self, next: FocusSnapshot, on_change: &F)
+    where
+        F: Fn(FocusSnapshot),
+    {
+        let changed = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard == next {
+                false
+            } else {
+                *guard = next.clone();
+                true
+            }
+        };
+        if changed {
+            on_change(next);
         }
-    };
-    if changed {
-        on_change(next);
+    }
+
+    fn update_from_hypr<F>(&self, state: &HyprState, on_change: &F)
+    where
+        F: Fn(FocusSnapshot),
+    {
+        let next_to_emit = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if state.matches_snapshot(&guard) {
+                None
+            } else {
+                let snap = state.snapshot();
+                *guard = snap.clone();
+                Some(snap)
+            }
+        };
+        if let Some(snap) = next_to_emit {
+            on_change(snap);
+        }
     }
 }
 
 /// Spawns a single lightweight background thread watching compositor focus & workspace changes.
 /// Calls `on_change(FocusSnapshot)` immediately whenever focus moves to another window,
 /// another virtual desktop, or an empty workspace.
-pub fn start_focus_watcher<F>(on_change: F)
-where
+pub(crate) fn spawn_focus_watcher<F>(
+    shutdown: ShutdownSignal,
+    sway_child: ChildProcessSlot,
+    tracker: FocusTracker,
+    on_change: F,
+) where
     F: Fn(FocusSnapshot) + Send + Sync + 'static,
 {
-    FOCUS_WATCH_SHUTDOWN.store(false, Ordering::Release);
     let _ = thread::Builder::new()
         .name("focus-watch".into())
         .stack_size(if cfg!(debug_assertions) {
@@ -201,29 +205,29 @@ where
             // 1. Env-first compositor detection: active compositor env vars win over scanning
             //    `$XDG_RUNTIME_DIR` (preventing stale sockets from hijacking the active compositor).
             if let Some(sock) = discover_niri_socket_from_env() {
-                run_niri_loop(sock, &on_change);
+                run_niri_loop(sock, &shutdown, &tracker, &on_change);
                 return;
             }
             if let Some(sock) = discover_hyprland_socket2_from_env() {
-                run_hyprland_loop(sock, &on_change);
+                run_hyprland_loop(sock, &shutdown, &tracker, &on_change);
                 return;
             }
             if let Some(sock) = discover_sway_socket_from_env() {
-                run_sway_loop(sock, &on_change);
+                run_sway_loop(sock, &shutdown, &sway_child, &tracker, &on_change);
                 return;
             }
             // 2. Fallback: scan `$XDG_RUNTIME_DIR` for live Niri / Hyprland / Sway sockets
             //    (e.g. systemd user service launched before compositor env vars were imported).
             if let Some(sock) = discover_niri_socket_from_runtime_dir() {
-                run_niri_loop(sock, &on_change);
+                run_niri_loop(sock, &shutdown, &tracker, &on_change);
                 return;
             }
             if let Some(sock) = discover_hyprland_socket2_from_runtime_dir() {
-                run_hyprland_loop(sock, &on_change);
+                run_hyprland_loop(sock, &shutdown, &tracker, &on_change);
                 return;
             }
             if let Some(sock) = discover_sway_socket_from_runtime_dir() {
-                run_sway_loop(sock, &on_change);
+                run_sway_loop(sock, &shutdown, &sway_child, &tracker, &on_change);
                 return;
             }
             // 3. X11 fallback when no Wayland compositor socket matched.
@@ -234,7 +238,7 @@ where
                     .ok()
                     .is_none_or(|s| s.trim().is_empty())
             {
-                run_x11_poll_loop(&on_change);
+                run_x11_poll_loop(&shutdown, &tracker, &on_change);
             }
         });
 }
@@ -516,24 +520,28 @@ impl NiriState {
     }
 }
 
-fn run_niri_loop<F>(initial_sock: PathBuf, on_change: &F)
-where
+fn run_niri_loop<F>(
+    initial_sock: PathBuf,
+    shutdown: &ShutdownSignal,
+    tracker: &FocusTracker,
+    on_change: &F,
+) where
     F: Fn(FocusSnapshot),
 {
     let mut sock_path = initial_sock;
-    while !FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+    while !shutdown.is_requested() {
         if let Ok(mut stream) = UnixStream::connect(&sock_path)
             && stream.write_all(b"\"EventStream\"\n").is_ok()
         {
             let mut reader = BufReader::new(stream);
             let mut state = NiriState::default();
             let mut line = String::with_capacity(512);
-            while !FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+            while !shutdown.is_requested() {
                 match reader.read_line(&mut line) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         if state.apply_line(&line) {
-                            update_focus_and_notify(state.snapshot(), on_change);
+                            tracker.update_and_notify(state.snapshot(), on_change);
                         }
                         line.clear();
                         if line.capacity() > 16_384 {
@@ -543,11 +551,7 @@ where
                 }
             }
         }
-        if FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
-            break;
-        }
-        thread::sleep(Duration::from_secs(2));
-        if FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+        if shutdown.wait_timeout(Duration::from_secs(2)) {
             break;
         }
         if let Some(fresh) = discover_niri_socket() {
@@ -851,39 +855,25 @@ fn seed_hyprland_state(state: &mut HyprState, sock2: &Path) -> bool {
     seeded
 }
 
-fn update_focus_from_hypr<F>(state: &HyprState, on_change: &F)
-where
-    F: Fn(FocusSnapshot),
-{
-    let next_to_emit = {
-        let mut guard = focus_store().lock().unwrap_or_else(|e| e.into_inner());
-        if state.matches_snapshot(&guard) {
-            None
-        } else {
-            let snap = state.snapshot();
-            *guard = snap.clone();
-            Some(snap)
-        }
-    };
-    if let Some(snap) = next_to_emit {
-        on_change(snap);
-    }
-}
-
-fn read_hyprland_stream<R, F>(mut reader: R, state: &mut HyprState, on_change: &F)
-where
+fn read_hyprland_stream<R, F>(
+    mut reader: R,
+    state: &mut HyprState,
+    shutdown: &ShutdownSignal,
+    tracker: &FocusTracker,
+    on_change: &F,
+) where
     R: BufRead,
     F: Fn(FocusSnapshot),
 {
     let mut raw_buf = Vec::with_capacity(256);
-    while !FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+    while !shutdown.is_requested() {
         raw_buf.clear();
         match reader.read_until(b'\n', &mut raw_buf) {
             Ok(0) => break,
             Ok(_) => {
                 let line = String::from_utf8_lossy(&raw_buf);
                 if state.apply_line(&line) {
-                    update_focus_from_hypr(state, on_change);
+                    tracker.update_from_hypr(state, on_change);
                 }
                 if raw_buf.capacity() > 8192 {
                     raw_buf.shrink_to(512);
@@ -894,27 +884,27 @@ where
     }
 }
 
-fn run_hyprland_loop<F>(initial_sock: PathBuf, on_change: &F)
-where
+fn run_hyprland_loop<F>(
+    initial_sock: PathBuf,
+    shutdown: &ShutdownSignal,
+    tracker: &FocusTracker,
+    on_change: &F,
+) where
     F: Fn(FocusSnapshot),
 {
     let mut sock = initial_sock;
-    while !FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+    while !shutdown.is_requested() {
         // Connect `.socket2.sock` BEFORE seeding so events arriving during the seed query are
         // buffered in the socket stream rather than missed; never publish empty state on seed failure.
         if let Ok(stream) = UnixStream::connect(&sock) {
             let mut state = HyprState::default();
             if seed_hyprland_state(&mut state, &sock) {
-                update_focus_from_hypr(&state, on_change);
+                tracker.update_from_hypr(&state, on_change);
             }
             let reader = BufReader::new(stream);
-            read_hyprland_stream(reader, &mut state, on_change);
+            read_hyprland_stream(reader, &mut state, shutdown, tracker, on_change);
         }
-        if FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
-            break;
-        }
-        thread::sleep(Duration::from_secs(2));
-        if FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+        if shutdown.wait_timeout(Duration::from_secs(2)) {
             break;
         }
         if let Some(fresh) = discover_hyprland_socket2() {
@@ -1073,14 +1063,19 @@ fn find_sway_focused(node: &Value, current_ws: &str) -> Option<FocusContext> {
     None
 }
 
-fn run_sway_loop<F>(initial_sock: PathBuf, on_change: &F)
-where
+fn run_sway_loop<F>(
+    initial_sock: PathBuf,
+    shutdown: &ShutdownSignal,
+    sway_child: &ChildProcessSlot,
+    tracker: &FocusTracker,
+    on_change: &F,
+) where
     F: Fn(FocusSnapshot),
 {
     let mut sock = initial_sock;
-    while !FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+    while !shutdown.is_requested() {
         if let Some(snap) = query_sway_snapshot(&sock) {
-            update_focus_and_notify(snap, on_change);
+            tracker.update_and_notify(snap, on_change);
         }
         let child = Command::new("swaymsg")
             .arg("-s")
@@ -1092,24 +1087,23 @@ where
             .spawn();
         if let Ok(mut proc) = child {
             let stdout = proc.stdout.take();
-            // Track child before blocking on stdout so `shutdown_focus_watcher()` or drop
+            // Track child before blocking on stdout so `DaemonRuntime::cleanup()` or drop
             // immediately kills & reaps `swaymsg`.
-            kill_tracked_sway_child();
-            {
-                let mut slot = sway_child_slot().lock().unwrap_or_else(|e| e.into_inner());
-                *slot = Some(proc);
+            sway_child.replace(proc);
+            let _guard = SwayChildGuard(sway_child);
+            if shutdown.is_requested() {
+                break;
             }
-            let _guard = SwayChildGuard;
             if let Some(stdout) = stdout {
                 let mut reader = BufReader::new(stdout);
                 let mut raw_buf = Vec::with_capacity(256);
-                while !FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+                while !shutdown.is_requested() {
                     raw_buf.clear();
                     match reader.read_until(b'\n', &mut raw_buf) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
                             if let Some(snap) = query_sway_snapshot(&sock) {
-                                update_focus_and_notify(snap, on_change);
+                                tracker.update_and_notify(snap, on_change);
                             }
                             if raw_buf.capacity() > 8192 {
                                 raw_buf.shrink_to(512);
@@ -1119,11 +1113,7 @@ where
                 }
             }
         }
-        if FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
-            break;
-        }
-        thread::sleep(Duration::from_secs(2));
-        if FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+        if shutdown.wait_timeout(Duration::from_secs(2)) {
             break;
         }
         if let Some(fresh) = discover_sway_socket() {
@@ -1158,14 +1148,14 @@ fn query_x11_window_app_id(wid: &str, own_pid: u32) -> String {
         .unwrap_or_default()
 }
 
-fn run_x11_poll_loop<F>(on_change: &F)
+fn run_x11_poll_loop<F>(shutdown: &ShutdownSignal, tracker: &FocusTracker, on_change: &F)
 where
     F: Fn(FocusSnapshot),
 {
     let own_pid = std::process::id();
     let mut cached_wid = String::new();
     let mut cached_app_id = String::new();
-    while !FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+    while !shutdown.is_requested() {
         let ws = match Command::new("xdotool")
             .args(["get_desktop"])
             .stdin(Stdio::null())
@@ -1226,17 +1216,16 @@ where
             cached_app_id.clear();
         }
 
-        update_focus_and_notify(
+        tracker.update_and_notify(
             FocusSnapshot {
                 window,
                 active_workspace_id: ws,
             },
             on_change,
         );
-        if FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+        if shutdown.wait_timeout(Duration::from_millis(350)) {
             break;
         }
-        thread::sleep(Duration::from_millis(350));
     }
 }
 
@@ -1471,7 +1460,8 @@ mod tests {
 
     #[test]
     fn hyprland_stream_survives_non_utf8_window_title_and_continues_processing_events() {
-        FOCUS_WATCH_SHUTDOWN.store(false, Ordering::Release);
+        let shutdown = ShutdownSignal::new();
+        let tracker = FocusTracker::new();
         let mut raw_stream = Vec::new();
         raw_stream.extend_from_slice(b"workspacev2>>2,main\n");
         raw_stream.extend_from_slice(b"activewindowv2>>0x111\n");
@@ -1481,9 +1471,15 @@ mod tests {
 
         let mut state = HyprState::default();
         let emitted = std::cell::RefCell::new(Vec::new());
-        read_hyprland_stream(std::io::Cursor::new(raw_stream), &mut state, &|snap| {
-            emitted.borrow_mut().push(snap);
-        });
+        read_hyprland_stream(
+            std::io::Cursor::new(raw_stream),
+            &mut state,
+            &shutdown,
+            &tracker,
+            &|snap| {
+                emitted.borrow_mut().push(snap);
+            },
+        );
 
         // Stream MUST NOT terminate on invalid UTF-8; it must reach the subsequent firefox event!
         assert_eq!(state.window_id, "222");

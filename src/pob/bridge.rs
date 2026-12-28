@@ -16,7 +16,52 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-static ACTIVE_BRIDGE_PROC: Mutex<Option<ProcessHandle>> = Mutex::new(None);
+/// Owned emergency `SIGKILL` handle for a [`PobEngine`]'s active LuaJIT bridge child.
+///
+/// Uses PID-reuse-safe [`ProcessHandle::send_sigkill`] under an internal mutex (cleared before
+/// `Child::wait()` reaps the child), eliminating process-global bridge state.
+#[derive(Debug, Clone, Default)]
+pub struct BridgeKiller(Arc<Mutex<Option<ProcessHandle>>>);
+
+impl BridgeKiller {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn set(&self, handle: ProcessHandle) {
+        let old_handle = {
+            let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.replace(handle)
+        };
+        drop(old_handle);
+    }
+
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(ProcessHandle::pid)
+    }
+
+    pub(crate) fn clear(&self) {
+        let old_handle = {
+            let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        drop(old_handle);
+    }
+
+    /// PID-reuse-proof emergency `SIGKILL` for daemon shutdown when `Mutex<PobEngine>` is
+    /// contended. Prefers Linux `pidfd_send_signal`, falling back to `kill(pid, SIGKILL)` only
+    /// when `pidfd_open` is unsupported while the mutex prevents `kill_bridge()` from reaping.
+    pub fn kill_emergency(&self) {
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref handle) = *guard {
+            let _ = handle.send_sigkill();
+        }
+    }
+}
 
 pub(crate) type StdinWriteReq = (Vec<u8>, mpsc::SyncSender<std::io::Result<()>>);
 
@@ -298,17 +343,9 @@ impl PobEngine {
             let _ = c.kill();
             // Clear active handle *before* `c.wait()` reaps the child and
             // releases its PID back to the OS for reuse.
-            let old_handle = {
-                let mut guard = ACTIVE_BRIDGE_PROC
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if guard.as_ref().is_some_and(|h| h.pid() == pid) {
-                    guard.take()
-                } else {
-                    None
-                }
-            };
-            drop(old_handle);
+            if self.bridge_killer.pid() == Some(pid) {
+                self.bridge_killer.clear();
+            }
             let _ = c.wait();
         }
         self.loaded_path = None;
@@ -413,29 +450,9 @@ impl PobEngine {
         self.stderr_ring = stderr_ring;
         self.stdin_tx = child.stdin.take().map(spawn_stdin_writer);
         self.stdout_rx = Some(stdout_rx);
-        let handle = ProcessHandle::for_pid(child.id());
-        let old_handle = {
-            let mut guard = ACTIVE_BRIDGE_PROC
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.replace(handle)
-        };
-        drop(old_handle);
+        self.bridge_killer.set(ProcessHandle::for_pid(child.id()));
         self.child = Some(child);
         Ok(())
-    }
-
-    /// PID-reuse-proof emergency SIGKILL for daemon shutdown when `Mutex<PobEngine>` is contended.
-    /// Uses [`ProcessHandle::send_sigkill`] under `ACTIVE_BRIDGE_PROC` lock (prefers Linux
-    /// `pidfd_send_signal`, falling back to `kill(pid, SIGKILL)` only when `pidfd_open` is
-    /// unsupported while the lock prevents `kill_bridge()` from reaping the child).
-    pub(crate) fn kill_active_bridge_emergency() {
-        let guard = ACTIVE_BRIDGE_PROC
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(ref handle) = *guard {
-            let _ = handle.send_sigkill();
-        }
     }
 
     fn write_rpc_payload_timed(
@@ -731,7 +748,7 @@ mod tests {
             !fd.send_sigkill(),
             "pidfd_send_signal must fail (ESRCH) after child is reaped and never target a recycled PID"
         );
-        // No-op when no active bridge is registered
-        PobEngine::kill_active_bridge_emergency();
+        // No-op when no active bridge is registered on an owned BridgeKiller
+        BridgeKiller::new().kill_emergency();
     }
 }

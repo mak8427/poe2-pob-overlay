@@ -1,178 +1,28 @@
 use crate::cli::{prepare_sock_dir, run_sync_unlocked, runtime_sock_path};
-use crate::config::{AppConfig, PriceConfig, SyncConfig, config_path};
+use crate::config::{PriceConfig, SyncConfig, config_path};
 use crate::platform::trim_process_heap;
 use crate::pob::{PobEngine, is_poe_item, parse_item_header};
 use crate::price::{PriceService, SellStrictness};
+use crate::runtime::{DaemonRuntime, SocketGuard};
 use crate::types::{
     self, ComparisonResult, GuideProgress, ItemMeta, PriceEstimate, PriceQueryOptions,
 };
 use crate::workers::attach_base_craft_hint;
 use crate::{
-    ACTIVE_SOCKET_CONNS, CLIPBOARD_CHILD, DAEMON_ENGINE, MAX_SOCKET_CONNS, MAX_SOCKET_REQ_BYTES,
-    SHUTDOWN_REQUESTED, SOCKET_IDENTITY, UiEvent, dispatch_ui, focus_watch, lock_engine, sync,
-    watch_file_stamp, worker_stack_medium, worker_stack_small,
+    MAX_SOCKET_CONNS, MAX_SOCKET_REQ_BYTES, UiEvent, lock_engine, sync, watch_file_stamp,
+    worker_stack_medium, worker_stack_small,
 };
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LiveSyncSettings {
-    auto_sync: bool,
-    log_path: Option<PathBuf>,
-    cooldown_secs: u64,
-    zone_settle_ms: u64,
-}
-
-static LIVE_SYNC_SETTINGS: OnceLock<Mutex<LiveSyncSettings>> = OnceLock::new();
-static LIVE_SYNC_REV: AtomicU64 = AtomicU64::new(0);
-static SHUTDOWN_SIGNAL: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
-
-fn shutdown_signal() -> &'static (Mutex<bool>, Condvar) {
-    SHUTDOWN_SIGNAL.get_or_init(|| (Mutex::new(false), Condvar::new()))
-}
-
-fn notify_shutdown_signal(signal: &(Mutex<bool>, Condvar)) {
-    let (lock, cv) = signal;
-    let mut signaled = lock.lock().unwrap_or_else(|e| e.into_inner());
-    *signaled = true;
-    cv.notify_all();
-}
-
-fn wait_on_shutdown_signal(
-    signal: &(Mutex<bool>, Condvar),
-    shutdown_flag: &AtomicBool,
-    dur: Duration,
-) -> bool {
-    if shutdown_flag.load(Ordering::Acquire) {
-        return true;
-    }
-    if dur.is_zero() {
-        return shutdown_flag.load(Ordering::Acquire);
-    }
-    let (lock, cv) = signal;
-    let mut signaled = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(deadline) = Instant::now().checked_add(dur) else {
-        while !*signaled && !shutdown_flag.load(Ordering::Acquire) {
-            signaled = cv.wait(signaled).unwrap_or_else(|e| e.into_inner());
-        }
-        return true;
-    };
-    loop {
-        if *signaled || shutdown_flag.load(Ordering::Acquire) {
-            return true;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return false;
-        }
-        let (guard, timeout_res) = cv
-            .wait_timeout(signaled, remaining)
-            .unwrap_or_else(|e| e.into_inner());
-        signaled = guard;
-        if *signaled || shutdown_flag.load(Ordering::Acquire) {
-            return true;
-        }
-        if timeout_res.timed_out() && Instant::now() >= deadline {
-            return false;
-        }
-    }
-}
-
-/// Wakes every thread waiting in [`wait_for_shutdown_timeout`] immediately on daemon shutdown.
-pub(crate) fn notify_shutdown_waiters() {
-    notify_shutdown_signal(shutdown_signal());
-}
-
-/// Sleeps up to `dur` in a single condvar wait (zero intermediate CPU wakeups), returning `true`
-/// immediately if daemon shutdown is requested or `false` if `dur` elapsed without shutdown.
-pub(crate) fn wait_for_shutdown_timeout(dur: Duration) -> bool {
-    wait_on_shutdown_signal(shutdown_signal(), &SHUTDOWN_REQUESTED, dur)
-}
-
-fn live_sync_slot() -> &'static Mutex<LiveSyncSettings> {
-    LIVE_SYNC_SETTINGS.get_or_init(|| {
-        Mutex::new(LiveSyncSettings {
-            auto_sync: false,
-            log_path: None,
-            cooldown_secs: 20,
-            zone_settle_ms: 2500,
-        })
-    })
-}
-
-fn publish_live_sync_settings_from_parts(sync_cfg: &SyncConfig, log_path: Option<PathBuf>) {
-    let next = LiveSyncSettings {
-        auto_sync: sync_cfg.auto_sync,
-        log_path,
-        cooldown_secs: sync_cfg.cooldown_secs,
-        zone_settle_ms: sync_cfg.zone_settle_ms,
-    };
-    let mut guard = live_sync_slot().lock().unwrap_or_else(|e| e.into_inner());
-    if *guard != next {
-        *guard = next;
-        LIVE_SYNC_REV.fetch_add(1, Ordering::AcqRel);
-    }
-}
-
-fn publish_live_sync_settings(cfg: &AppConfig) {
-    publish_live_sync_settings_from_parts(&cfg.sync, cfg.resolve_client_log());
-}
-
-struct SocketConnGuard;
-impl Drop for SocketConnGuard {
-    fn drop(&mut self) {
-        ACTIVE_SOCKET_CONNS.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 const GUIDE_FETCH_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
-
-#[derive(Default)]
-struct GuideFetchState {
-    in_flight: Option<(String, u64)>,
-    last_failed: Option<(String, Instant)>,
-}
-
-static GUIDE_FETCH_STATE: OnceLock<Mutex<GuideFetchState>> = OnceLock::new();
-pub(crate) static GUIDE_FETCH_GEN: AtomicU64 = AtomicU64::new(0);
-
-fn guide_fetch_state() -> &'static Mutex<GuideFetchState> {
-    GUIDE_FETCH_STATE.get_or_init(|| Mutex::new(GuideFetchState::default()))
-}
-
-struct GuideFetchGuard {
-    generation: u64,
-}
-
-impl Drop for GuideFetchGuard {
-    fn drop(&mut self) {
-        let mut st = guide_fetch_state().lock().unwrap_or_else(|e| e.into_inner());
-        if st.in_flight.as_ref().is_some_and(|(_, g)| *g == self.generation) {
-            st.in_flight = None;
-        }
-    }
-}
-
-pub(crate) fn clear_guide_fetch_failure(source: &str) {
-    let trimmed = source.trim();
-    let mut st = guide_fetch_state().lock().unwrap_or_else(|e| e.into_inner());
-    if st.last_failed.as_ref().is_some_and(|(s, _)| s == trimmed) {
-        st.last_failed = None;
-    }
-}
-
-fn record_guide_fetch_failure(source: &str) {
-    let mut st = guide_fetch_state().lock().unwrap_or_else(|e| e.into_inner());
-    st.last_failed = Some((source.trim().to_string(), Instant::now()));
-}
 
 /// Single-flight background remote guide fetcher: performs ALL network HTTP (`curl`) and
 /// file I/O completely unlocked via `guide::fetch_guide_unlocked`, dispatches live loading &
@@ -182,8 +32,9 @@ pub(crate) fn spawn_background_guide_fetch(
     engine: Arc<Mutex<PobEngine>>,
     source: String,
     force: bool,
+    rt: DaemonRuntime,
 ) {
-    spawn_background_guide_fetch_with_item(engine, source, force, Vec::new(), String::new());
+    spawn_background_guide_fetch_with_item(engine, source, force, Vec::new(), String::new(), rt);
 }
 
 pub(crate) fn spawn_background_guide_fetch_with_item(
@@ -192,39 +43,21 @@ pub(crate) fn spawn_background_guide_fetch_with_item(
     force: bool,
     slots: Vec<String>,
     candidate_raw: String,
+    rt: DaemonRuntime,
 ) {
     let trimmed = source.trim().to_string();
     if trimmed.is_empty() {
         return;
     }
 
-    let my_gen = {
-        let mut st = guide_fetch_state().lock().unwrap_or_else(|e| e.into_inner());
-        if !force {
-            let cur_gen = GUIDE_FETCH_GEN.load(Ordering::Acquire);
-            if st
-                .in_flight
-                .as_ref()
-                .is_some_and(|(s, g)| s == &trimmed && *g == cur_gen)
-            {
-                return;
-            }
-            if st
-                .last_failed
-                .as_ref()
-                .is_some_and(|(s, ts)| s == &trimmed && ts.elapsed() < GUIDE_FETCH_FAILURE_COOLDOWN)
-            {
-                return;
-            }
-        } else {
-            st.last_failed = None;
-        }
-        let next = GUIDE_FETCH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-        st.in_flight = Some((trimmed.clone(), next));
-        next
+    let Some(lease) =
+        rt.guide_fetch
+            .begin_background(&trimmed, force, GUIDE_FETCH_FAILURE_COOLDOWN)
+    else {
+        return;
     };
 
-    dispatch_ui(UiEvent::GuideStatus {
+    rt.ui.send(UiEvent::GuideStatus {
         loading: true,
         source: Some(trimmed.clone()),
         status: Some(if force {
@@ -237,15 +70,16 @@ pub(crate) fn spawn_background_guide_fetch_with_item(
     });
 
     let trimmed_thread = trimmed.clone();
+    let rt_thread = rt.clone();
     let spawned = thread::Builder::new()
         .name("guide-fetch".to_string())
         .stack_size(worker_stack_medium())
         .spawn(move || {
             let trimmed = trimmed_thread;
-            let _guard = GuideFetchGuard { generation: my_gen };
+            let lease = lease;
             match crate::guide::fetch_guide_unlocked(&trimmed, force) {
                 Ok(fetched) => {
-                    if GUIDE_FETCH_GEN.load(Ordering::Acquire) != my_gen {
+                    if !lease.is_current() {
                         return;
                     }
                     let applied = {
@@ -259,8 +93,8 @@ pub(crate) fn spawn_background_guide_fetch_with_item(
                             .map(str::to_string);
                         let still_desired = desired.as_deref() == Some(trimmed.as_str());
                         if !still_desired {
-                            if GUIDE_FETCH_GEN.load(Ordering::Acquire) == my_gen {
-                                dispatch_ui(UiEvent::GuideStatus {
+                            if lease.is_current() {
+                                rt_thread.ui.send(UiEvent::GuideStatus {
                                     loading: false,
                                     source: None,
                                     status: None,
@@ -270,7 +104,7 @@ pub(crate) fn spawn_background_guide_fetch_with_item(
                             }
                             return;
                         }
-                        if GUIDE_FETCH_GEN.load(Ordering::Acquire) != my_gen {
+                        if !lease.is_current() {
                             return;
                         }
                         if !force
@@ -302,7 +136,7 @@ pub(crate) fn spawn_background_guide_fetch_with_item(
                                 });
                             match apply_err {
                                 None => {
-                                    clear_guide_fetch_failure(&trimmed);
+                                    rt_thread.guide_fetch.clear_failure(&trimmed);
                                     let gp = eng.current_guide_progress();
                                     let stage_manual = eng.active_profile().guide_stage.is_some();
                                     let matches = if !candidate_raw.is_empty() {
@@ -321,18 +155,18 @@ pub(crate) fn spawn_background_guide_fetch_with_item(
                                     eprintln!(
                                         "Warning: failed to apply fetched guide {trimmed}: {err_str}"
                                     );
-                                    record_guide_fetch_failure(&trimmed);
+                                    rt_thread.guide_fetch.record_failure(&trimmed);
                                     Err(err_str)
                                 }
                             }
                         }
                     };
-                    if GUIDE_FETCH_GEN.load(Ordering::Acquire) != my_gen {
+                    if !lease.is_current() {
                         return;
                     }
                     match applied {
                         Ok((Some(gp), slot_matches, stage_manual, refreshed)) => {
-                            dispatch_ui(UiEvent::GuideUpdate {
+                            rt_thread.ui.send(UiEvent::GuideUpdate {
                                 guide_progress: Some(gp),
                                 slot_matches,
                                 candidate_raw,
@@ -341,7 +175,7 @@ pub(crate) fn spawn_background_guide_fetch_with_item(
                             });
                         }
                         Ok((None, _, _, _)) => {
-                            dispatch_ui(UiEvent::GuideStatus {
+                            rt_thread.ui.send(UiEvent::GuideStatus {
                                 loading: false,
                                 source: Some(trimmed),
                                 status: None,
@@ -353,7 +187,7 @@ pub(crate) fn spawn_background_guide_fetch_with_item(
                             });
                         }
                         Err(err_msg) => {
-                            dispatch_ui(UiEvent::GuideStatus {
+                            rt_thread.ui.send(UiEvent::GuideStatus {
                                 loading: false,
                                 source: Some(trimmed),
                                 status: None,
@@ -364,7 +198,7 @@ pub(crate) fn spawn_background_guide_fetch_with_item(
                     }
                 }
                 Err(e) => {
-                    if GUIDE_FETCH_GEN.load(Ordering::Acquire) != my_gen {
+                    if !lease.is_current() {
                         return;
                     }
                     let still_desired = {
@@ -376,8 +210,8 @@ pub(crate) fn spawn_background_guide_fetch_with_item(
                             == Some(trimmed.as_str())
                     };
                     if !still_desired {
-                        if GUIDE_FETCH_GEN.load(Ordering::Acquire) == my_gen {
-                            dispatch_ui(UiEvent::GuideStatus {
+                        if lease.is_current() {
+                            rt_thread.ui.send(UiEvent::GuideStatus {
                                 loading: false,
                                 source: None,
                                 status: None,
@@ -387,13 +221,13 @@ pub(crate) fn spawn_background_guide_fetch_with_item(
                         }
                         return;
                     }
-                    if GUIDE_FETCH_GEN.load(Ordering::Acquire) != my_gen {
+                    if !lease.is_current() {
                         return;
                     }
                     let err_msg = e.to_string();
                     eprintln!("Warning: background guide fetch failed for {trimmed}: {err_msg}");
-                    record_guide_fetch_failure(&trimmed);
-                    dispatch_ui(UiEvent::GuideStatus {
+                    rt_thread.guide_fetch.record_failure(&trimmed);
+                    rt_thread.ui.send(UiEvent::GuideStatus {
                         loading: false,
                         source: Some(trimmed),
                         status: None,
@@ -405,12 +239,8 @@ pub(crate) fn spawn_background_guide_fetch_with_item(
             trim_process_heap();
         });
     if let Err(e) = spawned {
-        let mut st = guide_fetch_state().lock().unwrap_or_else(|e| e.into_inner());
-        if st.in_flight.as_ref().is_some_and(|(_, g)| *g == my_gen) {
-            st.in_flight = None;
-        }
         eprintln!("Warning: failed to spawn background guide fetch thread: {e}");
-        dispatch_ui(UiEvent::GuideStatus {
+        rt.ui.send(UiEvent::GuideStatus {
             loading: false,
             source: Some(trimmed),
             status: None,
@@ -423,24 +253,25 @@ pub(crate) fn spawn_background_guide_fetch_with_item(
 pub(crate) fn reload_config_and_notify_ui(
     eng: &mut PobEngine,
     price_svc: Option<&PriceService>,
+    rt: &DaemonRuntime,
 ) -> bool {
     let prev_ui = eng.config.ui.clone();
     let prev_src = eng.loaded_guide_source().map(str::to_string);
     let prev_stage = eng.current_guide_progress().map(|g| g.active_stage_index);
     if eng.reload_config_if_changed() {
-        publish_live_sync_settings(&eng.config);
+        rt.live_sync.publish_config(&eng.config);
         if let Some(svc) = price_svc {
             svc.update_config(&eng.config.price);
         }
         if eng.config.ui != prev_ui {
-            dispatch_ui(UiEvent::ReloadUiConfig(eng.config.ui.clone()));
+            rt.ui.send(UiEvent::ReloadUiConfig(eng.config.ui.clone()));
         }
         let new_src = eng.loaded_guide_source().map(str::to_string);
         let new_gp = eng.current_guide_progress();
         let new_stage = new_gp.as_ref().map(|g| g.active_stage_index);
         if new_src != prev_src || new_stage != prev_stage {
             let stage_manual = eng.active_profile().guide_stage.is_some();
-            dispatch_ui(UiEvent::GuideUpdate {
+            rt.ui.send(UiEvent::GuideUpdate {
                 guide_progress: new_gp,
                 slot_matches: Vec::new(),
                 candidate_raw: String::new(),
@@ -460,11 +291,12 @@ pub(crate) fn reload_config_and_notify_ui(
 pub(crate) fn sync_engine_after_ui_self_persist(
     eng: &mut PobEngine,
     price_svc: Option<&PriceService>,
+    rt: &DaemonRuntime,
 ) -> bool {
     let prev_src = eng.loaded_guide_source().map(str::to_string);
     let prev_stage = eng.current_guide_progress().map(|g| g.active_stage_index);
     if eng.reload_config_if_changed() {
-        publish_live_sync_settings(&eng.config);
+        rt.live_sync.publish_config(&eng.config);
         if let Some(svc) = price_svc {
             svc.update_config(&eng.config.price);
         }
@@ -473,7 +305,7 @@ pub(crate) fn sync_engine_after_ui_self_persist(
         let new_stage = new_gp.as_ref().map(|g| g.active_stage_index);
         if new_src != prev_src || new_stage != prev_stage {
             let stage_manual = eng.active_profile().guide_stage.is_some();
-            dispatch_ui(UiEvent::GuideUpdate {
+            rt.ui.send(UiEvent::GuideUpdate {
                 guide_progress: new_gp,
                 slot_matches: Vec::new(),
                 candidate_raw: String::new(),
@@ -516,8 +348,9 @@ pub(crate) fn sync_shared_economy_into(eng: &mut PobEngine, price_svc: &PriceSer
 pub(crate) fn resolve_active_league_cached(
     eng: &mut PobEngine,
     price_svc: Option<&PriceService>,
+    rt: &DaemonRuntime,
 ) -> String {
-    reload_config_and_notify_ui(eng, price_svc);
+    reload_config_and_notify_ui(eng, price_svc, rt);
     let resolved = resolve_league_with_hint(&eng.config.price, eng.cached_character_league());
     if let Some(psvc) = price_svc {
         sync_shared_economy_into(eng, psvc, &resolved);
@@ -528,8 +361,9 @@ pub(crate) fn resolve_active_league_cached(
 pub(crate) fn resolve_active_league(
     eng: &mut PobEngine,
     price_svc: Option<&PriceService>,
+    rt: &DaemonRuntime,
 ) -> String {
-    reload_config_and_notify_ui(eng, price_svc);
+    reload_config_and_notify_ui(eng, price_svc, rt);
     if let Some(ref l) = eng.config.price.league {
         let trimmed = l.trim();
         if !trimmed.is_empty() {
@@ -613,6 +447,7 @@ fn handle_control_connection(
     price_svc: Arc<PriceService>,
     craft_svc: Arc<Mutex<crate::craft::CraftService>>,
     last_base_stats: Arc<Mutex<std::collections::HashMap<String, f64>>>,
+    rt: DaemonRuntime,
 ) {
     let deadline = Instant::now() + Duration::from_secs(5);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -698,25 +533,26 @@ fn handle_control_connection(
         "ping" => {
             let (v, pending_guide) = {
                 let mut eng = lock_engine(&engine);
-                reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+                reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
                 let v = eng.ping();
                 let pending = eng.pending_remote_guide_source();
                 (v, pending)
             };
             if let Some(src) = pending_guide {
-                spawn_background_guide_fetch(engine.clone(), src, false);
+                spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
             }
             serde_json::to_vec(&v).unwrap_or_default()
         }
         "hide" => {
-            dispatch_ui(UiEvent::Hide);
+            rt.ui.send(UiEvent::Hide);
             br#"{"ok":true}"#.to_vec()
         }
         "reload_ui" => {
             let (ui_cfg, ui_notified, pending_guide) = {
                 let mut eng = lock_engine(&engine);
                 let prev_ui = eng.config.ui.clone();
-                let reloaded = reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+                let reloaded =
+                    reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
                 price_svc.update_config(&eng.config.price);
                 (
                     eng.config.ui.clone(),
@@ -725,35 +561,35 @@ fn handle_control_connection(
                 )
             };
             if !ui_notified {
-                dispatch_ui(UiEvent::ReloadUiConfig(ui_cfg));
+                rt.ui.send(UiEvent::ReloadUiConfig(ui_cfg));
             }
             if let Some(src) = pending_guide {
-                spawn_background_guide_fetch(engine.clone(), src, false);
+                spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
             }
             br#"{"ok":true}"#.to_vec()
         }
         "toggle_pin" => {
-            dispatch_ui(UiEvent::TogglePin);
+            rt.ui.send(UiEvent::TogglePin);
             br#"{"ok":true}"#.to_vec()
         }
         "toggle_compact" => {
-            dispatch_ui(UiEvent::ToggleCompact);
+            rt.ui.send(UiEvent::ToggleCompact);
             br#"{"ok":true}"#.to_vec()
         }
         "next_tab" => {
-            dispatch_ui(UiEvent::NextTab);
+            rt.ui.send(UiEvent::NextTab);
             br#"{"ok":true}"#.to_vec()
         }
         "prev_tab" => {
-            dispatch_ui(UiEvent::PrevTab);
+            rt.ui.send(UiEvent::PrevTab);
             br#"{"ok":true}"#.to_vec()
         }
         "hist_prev" => {
-            dispatch_ui(UiEvent::HistPrev);
+            rt.ui.send(UiEvent::HistPrev);
             br#"{"ok":true}"#.to_vec()
         }
         "hist_next" => {
-            dispatch_ui(UiEvent::HistNext);
+            rt.ui.send(UiEvent::HistNext);
             br#"{"ok":true}"#.to_vec()
         }
         "set_drawer" => {
@@ -775,7 +611,7 @@ fn handle_control_connection(
                 }))
                 .unwrap_or_default()
             } else {
-                dispatch_ui(UiEvent::SetDrawer {
+                rt.ui.send(UiEvent::SetDrawer {
                     drawer: drawer.clone(),
                     sub_tab: sub_tab.clone(),
                 });
@@ -788,7 +624,7 @@ fn handle_control_connection(
             }
         }
         "sync" => {
-            let v = match run_sync_unlocked(&engine, Some(price_svc.as_ref()), "rpc") {
+            let v = match run_sync_unlocked(&engine, Some(price_svc.as_ref()), "rpc", &rt) {
                 Ok(v) => {
                     let ch = v.get("character").and_then(|x| x.as_str()).unwrap_or("");
                     let lv = v.get("level").and_then(|x| x.as_i64()).unwrap_or(0);
@@ -796,7 +632,7 @@ fn handle_control_connection(
                         let eng_g = lock_engine(&engine);
                         (eng_g.current_guide_progress(), eng_g.current_archetype_report())
                     };
-                    dispatch_ui(UiEvent::SyncDone {
+                    rt.ui.send(UiEvent::SyncDone {
                         ok: true,
                         message: format!("✓ Synced {ch} (Lv {lv}) from PoE 2"),
                         guide_progress: gp,
@@ -806,7 +642,7 @@ fn handle_control_connection(
                 }
                 Err(e) => {
                     let gp = lock_engine(&engine).current_guide_progress();
-                    dispatch_ui(UiEvent::SyncDone {
+                    rt.ui.send(UiEvent::SyncDone {
                         ok: false,
                         message: format!("Sync error: {e}"),
                         guide_progress: gp,
@@ -846,7 +682,7 @@ fn handle_control_connection(
                 }
             };
             if let Some((msg, arch_rep)) = equip_notify {
-                dispatch_ui(UiEvent::EquipDone {
+                rt.ui.send(UiEvent::EquipDone {
                     ok: true,
                     message: msg,
                     item_raw: item_text.to_string(),
@@ -868,7 +704,7 @@ fn handle_control_connection(
             let plan = {
                 let mut eng = lock_engine(&engine);
                 let cfg_reloaded =
-                    reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+                    reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
                 let desired_src = eng
                     .active_profile()
                     .guide_source
@@ -899,7 +735,7 @@ fn handle_control_connection(
                     let gp = *gp;
                     let sm = lock_engine(&engine).active_profile().guide_stage.is_some();
                     if gp.is_some() {
-                        dispatch_ui(UiEvent::GuideUpdate {
+                        rt.ui.send(UiEvent::GuideUpdate {
                             guide_progress: gp.clone(),
                             slot_matches: Vec::new(),
                             candidate_raw: String::new(),
@@ -910,12 +746,8 @@ fn handle_control_connection(
                     json!({ "ok": true, "guide": gp })
                 }
                 ReloadPlan::Cleared => {
-                    {
-                        let mut st = guide_fetch_state().lock().unwrap_or_else(|e| e.into_inner());
-                        GUIDE_FETCH_GEN.fetch_add(1, Ordering::AcqRel);
-                        st.in_flight = None;
-                    }
-                    dispatch_ui(UiEvent::GuideUpdate {
+                    rt.guide_fetch.invalidate();
+                    rt.ui.send(UiEvent::GuideUpdate {
                         guide_progress: None,
                         slot_matches: Vec::new(),
                         candidate_raw: String::new(),
@@ -925,17 +757,8 @@ fn handle_control_connection(
                     json!({ "ok": true, "guide": Value::Null })
                 }
                 ReloadPlan::Fetch { desired, force } => {
-                    let my_gen = {
-                        let mut st = guide_fetch_state().lock().unwrap_or_else(|e| e.into_inner());
-                        if force {
-                            st.last_failed = None;
-                        }
-                        let next = GUIDE_FETCH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-                        st.in_flight = Some((desired.clone(), next));
-                        next
-                    };
-                    let _fetch_guard = GuideFetchGuard { generation: my_gen };
-                    dispatch_ui(UiEvent::GuideStatus {
+                    let lease = rt.guide_fetch.begin_rpc_fetch(&desired, force);
+                    rt.ui.send(UiEvent::GuideStatus {
                         loading: true,
                         source: Some(desired.clone()),
                         status: Some(if force {
@@ -949,7 +772,7 @@ fn handle_control_connection(
                     // Perform ALL network HTTP and file I/O completely unlocked!
                     let resp = match crate::guide::fetch_guide_unlocked(&desired, force) {
                         Ok(fetched) => {
-                            if GUIDE_FETCH_GEN.load(Ordering::Acquire) != my_gen {
+                            if !lease.is_current() {
                                 json!({
                                     "ok": false,
                                     "error": "Guide reload superseded by a newer request",
@@ -966,20 +789,20 @@ fn handle_control_connection(
                                     if !still_desired {
                                         let gp = eng.current_guide_progress();
                                         Err((false, gp, "Guide source changed during reload".to_string()))
-                                    } else if GUIDE_FETCH_GEN.load(Ordering::Acquire) != my_gen {
+                                    } else if !lease.is_current() {
                                         let gp = eng.current_guide_progress();
                                         Err((false, gp, "Guide reload superseded by a newer request".to_string()))
                                     } else {
                                         match eng.apply_fetched_guide_opts(&desired, fetched, !force) {
                                             Ok(()) => {
-                                                clear_guide_fetch_failure(&desired);
+                                                rt.guide_fetch.clear_failure(&desired);
                                                 let gp = eng.current_guide_progress();
                                                 let sm = eng.active_profile().guide_stage.is_some();
                                                 Ok((gp, sm))
                                             }
                                             Err(e) => {
                                                 let msg = e.to_string();
-                                                record_guide_fetch_failure(&desired);
+                                                rt.guide_fetch.record_failure(&desired);
                                                 Err((true, None, msg))
                                             }
                                         }
@@ -987,8 +810,8 @@ fn handle_control_connection(
                                 };
                                 match applied {
                                     Ok((Some(gp), sm)) => {
-                                        if GUIDE_FETCH_GEN.load(Ordering::Acquire) == my_gen {
-                                            dispatch_ui(UiEvent::GuideUpdate {
+                                        if lease.is_current() {
+                                            rt.ui.send(UiEvent::GuideUpdate {
                                                 guide_progress: Some(gp.clone()),
                                                 slot_matches: Vec::new(),
                                                 candidate_raw: String::new(),
@@ -999,8 +822,8 @@ fn handle_control_connection(
                                         json!({ "ok": true, "guide": gp })
                                     }
                                     Ok((None, _)) => {
-                                        if GUIDE_FETCH_GEN.load(Ordering::Acquire) == my_gen {
-                                            dispatch_ui(UiEvent::GuideStatus {
+                                        if lease.is_current() {
+                                            rt.ui.send(UiEvent::GuideStatus {
                                                 loading: false,
                                                 source: Some(desired),
                                                 status: None,
@@ -1014,9 +837,9 @@ fn handle_control_connection(
                                         json!({ "ok": true, "guide": Value::Null })
                                     }
                                     Err((still_desired, gp, msg)) => {
-                                        if GUIDE_FETCH_GEN.load(Ordering::Acquire) == my_gen {
+                                        if lease.is_current() {
                                             if still_desired {
-                                                dispatch_ui(UiEvent::GuideStatus {
+                                                rt.ui.send(UiEvent::GuideStatus {
                                                     loading: false,
                                                     source: Some(desired),
                                                     status: None,
@@ -1024,7 +847,7 @@ fn handle_control_connection(
                                                     stage_manual: None,
                                                 });
                                             } else {
-                                                dispatch_ui(UiEvent::GuideStatus {
+                                                rt.ui.send(UiEvent::GuideStatus {
                                                     loading: false,
                                                     source: None,
                                                     status: None,
@@ -1044,7 +867,7 @@ fn handle_control_connection(
                         }
                         Err(e) => {
                             let msg = e.to_string();
-                            if GUIDE_FETCH_GEN.load(Ordering::Acquire) == my_gen {
+                            if lease.is_current() {
                                 let still_desired = {
                                     let eng = lock_engine(&engine);
                                     eng.active_profile()
@@ -1053,10 +876,10 @@ fn handle_control_connection(
                                         .map(str::trim)
                                         == Some(desired.as_str())
                                 };
-                                if GUIDE_FETCH_GEN.load(Ordering::Acquire) == my_gen {
+                                if lease.is_current() {
                                     if still_desired {
-                                        record_guide_fetch_failure(&desired);
-                                        dispatch_ui(UiEvent::GuideStatus {
+                                        rt.guide_fetch.record_failure(&desired);
+                                        rt.ui.send(UiEvent::GuideStatus {
                                             loading: false,
                                             source: Some(desired),
                                             status: None,
@@ -1064,7 +887,7 @@ fn handle_control_connection(
                                             stage_manual: None,
                                         });
                                     } else {
-                                        dispatch_ui(UiEvent::GuideStatus {
+                                        rt.ui.send(UiEvent::GuideStatus {
                                             loading: false,
                                             source: None,
                                             status: None,
@@ -1086,13 +909,13 @@ fn handle_control_connection(
         "guide" => {
             let (v, pending_guide) = {
                 let mut eng = lock_engine(&engine);
-                reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+                reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
                 let v = json!({ "ok": true, "guide": eng.current_guide_progress() });
                 let pending = eng.pending_remote_guide_source();
                 (v, pending)
             };
             if let Some(src) = pending_guide {
-                spawn_background_guide_fetch(engine.clone(), src, false);
+                spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
             }
             serde_json::to_vec(&v).unwrap_or_default()
         }
@@ -1106,7 +929,7 @@ fn handle_control_connection(
             } else {
                 let (price_cfg, league, pending_guide) = {
                     let mut eng = lock_engine(&engine);
-                    reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+                    reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
                     let cfg = eng.config.price.clone();
                     let league = req
                         .get("league")
@@ -1114,12 +937,14 @@ fn handle_control_connection(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
-                        .unwrap_or_else(|| resolve_active_league(&mut eng, Some(price_svc.as_ref())));
+                        .unwrap_or_else(|| {
+                            resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt)
+                        });
                     let pending = eng.pending_remote_guide_source();
                     (cfg, league, pending)
                 };
                 if let Some(src) = pending_guide {
-                    spawn_background_guide_fetch(engine.clone(), src, false);
+                    spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
                 }
                 let explicit_options = req.get("options").is_some_and(|v| !v.is_null());
                 let mut opts: PriceQueryOptions = req
@@ -1158,9 +983,9 @@ fn handle_control_connection(
             if crate::maps::is_tablet_or_relic(item_text) {
                 let (price_cfg, league, sync_info, build_name, archetype_report) = {
                     let mut eng = lock_engine(&engine);
-                    reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+                    reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
                     let cfg = eng.config.price.clone();
-                    let lg = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
+                    let lg = resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt);
                     (
                         cfg,
                         lg,
@@ -1212,11 +1037,11 @@ fn handle_control_connection(
                             .unwrap_or_default()
                     });
                     if show_ui {
-                        dispatch_ui(UiEvent::TabletRelicScanned {
+                        rt.ui.send(UiEvent::TabletRelicScanned {
                             raw_text: item_text.to_string(),
                             report: Box::new(tr_report),
                         });
-                        dispatch_ui(UiEvent::Show {
+                        rt.ui.send(UiEvent::Show {
                             result: Box::new(res),
                             price_gen: None,
                         });
@@ -1230,7 +1055,7 @@ fn handle_control_connection(
             } else {
                 let (mut res, price_cfg, league, pending_guide) = {
                     let mut eng = lock_engine(&engine);
-                    reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+                    reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
                     let pre_league =
                         resolve_league_with_hint(&eng.config.price, eng.cached_character_league());
                     sync_shared_economy_into(&mut eng, price_svc.as_ref(), &pre_league);
@@ -1241,7 +1066,7 @@ fn handle_control_connection(
                         sync_shared_economy_into(&mut eng, price_svc.as_ref(), &lg);
                         lg
                     } else {
-                        resolve_active_league(&mut eng, Some(price_svc.as_ref()))
+                        resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt)
                     };
                     let pending = eng.pending_remote_guide_source();
                     (res, price_cfg, league, pending)
@@ -1251,7 +1076,7 @@ fn handle_control_connection(
                         res.base_stats.clone();
                 }
                 if let Some(src) = pending_guide {
-                    spawn_background_guide_fetch(engine.clone(), src, false);
+                    spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
                 }
                 attach_base_craft_hint(&mut res, item_text, &craft_svc);
                 if price_cfg.enabled {
@@ -1277,7 +1102,7 @@ fn handle_control_connection(
                         .unwrap_or_default()
                 });
                 if show_ui {
-                    dispatch_ui(UiEvent::Show {
+                    rt.ui.send(UiEvent::Show {
                         result: Box::new(res),
                         price_gen: None,
                     });
@@ -1300,20 +1125,21 @@ pub(crate) fn spawn_control_socket(
     price_svc: Arc<PriceService>,
     craft_svc: Arc<Mutex<crate::craft::CraftService>>,
     last_base_stats: Arc<Mutex<std::collections::HashMap<String, f64>>>,
+    rt: DaemonRuntime,
 ) {
     let sock_path = runtime_sock_path();
     let _ = thread::Builder::new()
         .name("control-socket".to_string())
         .stack_size(worker_stack_small())
         .spawn(move || {
-        if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        if rt.shutdown.is_requested() {
             return;
         }
         if let Err(e) = prepare_sock_dir(&sock_path) {
             eprintln!("failed to prepare socket dir for {:?}: {e}", sock_path);
             return;
         }
-        if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        if rt.shutdown.is_requested() {
             return;
         }
         let _ = fs::remove_file(&sock_path);
@@ -1327,34 +1153,23 @@ pub(crate) fn spawn_control_socket(
         if let Err(e) = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)) {
             eprintln!("warning: failed to chmod 0600 {:?}: {e}", sock_path);
         }
-        let bound_id = fs::metadata(&sock_path).ok().map(|m| (m.dev(), m.ino()));
+        if let Some(guard) = SocketGuard::from_bound_path(sock_path.clone())
+            && !rt.register_socket_guard_unless_shutdown(guard)
         {
-            let slot = SOCKET_IDENTITY.get_or_init(|| Mutex::new(None));
-            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
-                drop(listener);
-                if let Some((dev, ino)) = bound_id
-                    && let Ok(meta) = fs::metadata(&sock_path)
-                    && meta.dev() == dev
-                    && meta.ino() == ino
-                {
-                    let _ = fs::remove_file(&sock_path);
-                }
-                return;
-            }
-            *guard = bound_id;
+            drop(listener);
+            return;
         }
         println!("poe2-pob-overlay listening on {:?}", sock_path);
 
         loop {
-            if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+            if rt.shutdown.is_requested() {
                 break;
             }
             let mut stream = match listener.accept() {
                 Ok((s, _)) => s,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                    if rt.shutdown.is_requested() {
                         break;
                     }
                     eprintln!("control-socket: accept error ({e}); backing off briefly");
@@ -1362,38 +1177,40 @@ pub(crate) fn spawn_control_socket(
                     continue;
                 }
             };
-            if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+            if rt.shutdown.is_requested() {
                 break;
             }
-            let prev = ACTIVE_SOCKET_CONNS.fetch_add(1, Ordering::AcqRel);
-            if prev >= MAX_SOCKET_CONNS {
-                ACTIVE_SOCKET_CONNS.fetch_sub(1, Ordering::AcqRel);
+            let Some(permit) = rt.socket_permits.try_acquire(MAX_SOCKET_CONNS) else {
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
                 let _ = stream.write_all(
                     br#"{"ok":false,"error":"too many concurrent socket requests"}"#,
                 );
                 continue;
-            }
+            };
             let eng = engine.clone();
             let psvc = price_svc.clone();
             let csvc = craft_svc.clone();
             let lbs = last_base_stats.clone();
+            let conn_rt = rt.clone();
             let spawned = thread::Builder::new()
                 .name("socket-conn".to_string())
                 .stack_size(worker_stack_medium())
                 .spawn(move || {
-                    let _guard = SocketConnGuard;
-                    handle_control_connection(stream, eng, psvc, csvc, lbs);
+                    let _permit = permit;
+                    handle_control_connection(stream, eng, psvc, csvc, lbs, conn_rt);
                 });
             if let Err(e) = spawned {
-                ACTIVE_SOCKET_CONNS.fetch_sub(1, Ordering::AcqRel);
                 eprintln!("control-socket: failed to spawn connection thread: {e}");
             }
         }
     });
 }
 
-pub(crate) fn spawn_config_watcher(engine: Arc<Mutex<PobEngine>>, price_svc: Arc<PriceService>) {
+pub(crate) fn spawn_config_watcher(
+    engine: Arc<Mutex<PobEngine>>,
+    price_svc: Arc<PriceService>,
+    rt: DaemonRuntime,
+) {
     let _ = thread::Builder::new()
         .name("config-watcher".to_string())
         .stack_size(worker_stack_small())
@@ -1401,7 +1218,7 @@ pub(crate) fn spawn_config_watcher(engine: Arc<Mutex<PobEngine>>, price_svc: Arc
             let path = config_path();
             let mut last_stamp = watch_file_stamp(&path);
             loop {
-                if wait_for_shutdown_timeout(Duration::from_secs(2)) {
+                if rt.shutdown.wait_timeout(Duration::from_secs(2)) {
                     break;
                 }
                 let cur_stamp = watch_file_stamp(&path);
@@ -1409,11 +1226,11 @@ pub(crate) fn spawn_config_watcher(engine: Arc<Mutex<PobEngine>>, price_svc: Arc
                     last_stamp = cur_stamp;
                     let pending_guide = {
                         let mut eng = lock_engine(&engine);
-                        reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+                        reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
                         eng.pending_remote_guide_source()
                     };
                     if let Some(src) = pending_guide {
-                        spawn_background_guide_fetch(engine.clone(), src, false);
+                        spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
                     }
                 }
             }
@@ -1425,17 +1242,16 @@ pub(crate) fn start_client_log_watcher(
     price_svc: Arc<PriceService>,
     initial_sync_cfg: SyncConfig,
     initial_log_path: Option<PathBuf>,
+    rt: DaemonRuntime,
 ) {
-    publish_live_sync_settings_from_parts(&initial_sync_cfg, initial_log_path);
+    rt.live_sync
+        .publish_from_parts(&initial_sync_cfg, initial_log_path);
     let _ = thread::Builder::new()
         .name("client-log-sync".to_string())
         .stack_size(worker_stack_medium())
         .spawn(move || {
             let mut seen_rev: u64 = u64::MAX;
-            let mut settings = live_sync_slot()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let mut settings = rt.live_sync.snapshot();
             let mut active_log_path: Option<PathBuf> = None;
             let mut pos: u64 = 0;
             let mut open_reader: Option<(u64, BufReader<File>)> = None;
@@ -1446,16 +1262,13 @@ pub(crate) fn start_client_log_watcher(
             let mut logged_missing = false;
 
             loop {
-                if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                if rt.shutdown.is_requested() {
                     break;
                 }
-                let cur_rev = LIVE_SYNC_REV.load(Ordering::Acquire);
+                let cur_rev = rt.live_sync.revision();
                 if cur_rev != seen_rev {
                     seen_rev = cur_rev;
-                    settings = live_sync_slot()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
+                    settings = rt.live_sync.snapshot();
                     if settings.log_path != active_log_path {
                         active_log_path = settings.log_path.clone();
                         open_reader = None;
@@ -1479,7 +1292,7 @@ pub(crate) fn start_client_log_watcher(
                 if !settings.auto_sync {
                     open_reader = None;
                     pending_reason = None;
-                    if wait_for_shutdown_timeout(Duration::from_secs(2)) {
+                    if rt.shutdown.wait_timeout(Duration::from_secs(2)) {
                         break;
                     }
                     continue;
@@ -1492,25 +1305,25 @@ pub(crate) fn start_client_log_watcher(
                         );
                         logged_missing = true;
                     }
-                    if wait_for_shutdown_timeout(Duration::from_secs(2)) {
+                    if rt.shutdown.wait_timeout(Duration::from_secs(2)) {
                         break;
                     }
                     missing_log_ticks = missing_log_ticks.wrapping_add(1);
                     if missing_log_ticks.is_multiple_of(15) {
                         let pending_guide = {
                             let mut eng = lock_engine(&engine);
-                            reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
-                            publish_live_sync_settings(&eng.config);
+                            reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
+                            rt.live_sync.publish_config(&eng.config);
                             eng.pending_remote_guide_source()
                         };
                         if let Some(src) = pending_guide {
-                            spawn_background_guide_fetch(engine.clone(), src, false);
+                            spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
                         }
                     }
                     continue;
                 };
 
-                if wait_for_shutdown_timeout(Duration::from_millis(1500)) {
+                if rt.shutdown.wait_timeout(Duration::from_millis(1500)) {
                     break;
                 }
 
@@ -1531,19 +1344,19 @@ pub(crate) fn start_client_log_watcher(
                     if cooldown_ok {
                         pending_reason = None;
                         if settings.zone_settle_ms > 0
-                            && wait_for_shutdown_timeout(Duration::from_millis(
-                                settings.zone_settle_ms,
-                            ))
+                            && rt
+                                .shutdown
+                                .wait_timeout(Duration::from_millis(settings.zone_settle_ms))
                         {
                             break;
                         }
                         let (auto_sync_enabled, pending_guide) = {
                             let mut eng = lock_engine(&engine);
-                            reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+                            reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
                             (eng.config.sync.auto_sync, eng.pending_remote_guide_source())
                         };
                         if let Some(src) = pending_guide {
-                            spawn_background_guide_fetch(engine.clone(), src, false);
+                            spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
                         }
                         if !auto_sync_enabled {
                             continue;
@@ -1557,8 +1370,12 @@ pub(crate) fn start_client_log_watcher(
                             Some("level up") => "level up",
                             _ => reason,
                         };
-                        match run_sync_unlocked(&engine, Some(price_svc.as_ref()), effective_reason)
-                        {
+                        match run_sync_unlocked(
+                            &engine,
+                            Some(price_svc.as_ref()),
+                            effective_reason,
+                            &rt,
+                        ) {
                             Ok(v) => {
                                 let ch =
                                     v.get("character").and_then(|x| x.as_str()).unwrap_or("");
@@ -1571,7 +1388,7 @@ pub(crate) fn start_client_log_watcher(
                                         eng_g.current_archetype_report(),
                                     )
                                 };
-                                dispatch_ui(UiEvent::SyncDone {
+                                rt.ui.send(UiEvent::SyncDone {
                                     ok: true,
                                     message: format!(
                                         "✓ Auto-synced {ch} (Lv {lv}) ({effective_reason})"
@@ -1583,7 +1400,7 @@ pub(crate) fn start_client_log_watcher(
                             Err(e) => {
                                 eprintln!("Auto-sync ({effective_reason}) error: {e}");
                                 let gp = lock_engine(&engine).current_guide_progress();
-                                dispatch_ui(UiEvent::SyncDone {
+                                rt.ui.send(UiEvent::SyncDone {
                                     ok: false,
                                     message: format!("Auto-sync ({effective_reason}) error: {e}"),
                                     guide_progress: gp,
@@ -1597,95 +1414,4 @@ pub(crate) fn start_client_log_watcher(
                 }
             }
         });
-}
-
-pub(crate) fn cleanup_daemon_resources() {
-    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
-    notify_shutdown_waiters();
-    focus_watch::shutdown_focus_watcher();
-    if let Some(slot) = CLIPBOARD_CHILD.get()
-        && let Some(mut child) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    if let Some(engine) = DAEMON_ENGINE.get() {
-        let deadline = Instant::now() + Duration::from_millis(750);
-        loop {
-            match engine.try_lock() {
-                Ok(mut eng) => {
-                    eng.kill_bridge();
-                    break;
-                }
-                Err(std::sync::TryLockError::Poisoned(e)) => {
-                    e.into_inner().kill_bridge();
-                    break;
-                }
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    if Instant::now() >= deadline {
-                        PobEngine::kill_active_bridge_emergency();
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(25));
-                }
-            }
-        }
-    }
-    if let Some(slot) = SOCKET_IDENTITY.get()
-        && let Some((dev, ino)) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-    {
-        let sock_path = runtime_sock_path();
-        if let Ok(meta) = fs::metadata(&sock_path)
-            && meta.dev() == dev
-            && meta.ino() == ino
-        {
-            let _ = fs::remove_file(&sock_path);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shutdown_signal_waits_full_timeout_and_wakes_immediately_on_notify() {
-        let sig = Arc::new((Mutex::new(false), Condvar::new()));
-        let flag = Arc::new(AtomicBool::new(false));
-
-        // Normal timeout elapses without shutdown -> returns `false`.
-        let t0 = Instant::now();
-        assert!(!wait_on_shutdown_signal(&sig, &flag, Duration::from_millis(40)));
-        assert!(t0.elapsed() >= Duration::from_millis(30));
-
-        // Long 10s wait wakes up immediately (< 500ms) when signaled from another thread.
-        let sig_bg = Arc::clone(&sig);
-        let flag_bg = Arc::clone(&flag);
-        let notifier = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(20));
-            flag_bg.store(true, Ordering::Release);
-            notify_shutdown_signal(&sig_bg);
-        });
-        let t1 = Instant::now();
-        assert!(wait_on_shutdown_signal(&sig, &flag, Duration::from_secs(10)));
-        assert!(
-            t1.elapsed() < Duration::from_millis(500),
-            "shutdown condvar must wake immediately instead of sleeping full duration"
-        );
-        let _ = notifier.join();
-
-        // Already-signaled fast path returns `true` immediately.
-        let t2 = Instant::now();
-        assert!(wait_on_shutdown_signal(&sig, &flag, Duration::from_secs(10)));
-        assert!(t2.elapsed() < Duration::from_millis(50));
-
-        // Atomic flag set even without condvar notify still returns `true` immediately.
-        let fresh_sig = (Mutex::new(false), Condvar::new());
-        let set_flag = AtomicBool::new(true);
-        assert!(wait_on_shutdown_signal(
-            &fresh_sig,
-            &set_flag,
-            Duration::from_secs(10)
-        ));
-    }
 }

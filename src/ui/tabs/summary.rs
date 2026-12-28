@@ -12,7 +12,7 @@ use crate::types::{
 };
 use crate::ui::OverlayUi;
 use crate::ui::assets::{
-    ICON_FIXER_WARN, ICON_PRICE, currency_orb_widget, icon_button, icon_widget,
+    CdnWarmState, ICON_FIXER_WARN, ICON_PRICE, currency_orb_widget, icon_button, icon_widget,
 };
 use crate::ui::format::{
     clean_zero, drops_res_cap, fmt_diff, fmt_num, fmt_pct, format_price_alt, format_price_ex,
@@ -341,6 +341,7 @@ pub(crate) fn build_summary_body(
     ui: OverlayUi,
     tips: &TooltipManager,
     scale: f64,
+    cdn_warm: &CdnWarmState,
 ) {
     // 0. Tablet / Relic Scanner summary card if attached
     if let Some(tr) = tablet_relic {
@@ -637,7 +638,12 @@ pub(crate) fn build_summary_body(
         sell_left.set_hexpand(true);
         tips.attach(&sell_left, sell_tip);
 
-        let orb = currency_orb_widget(display_ex, p.divine_ex_rate, scale_px(20, scale, 14));
+        let orb = currency_orb_widget(
+            display_ex,
+            p.divine_ex_rate,
+            scale_px(20, scale, 14),
+            cdn_warm,
+        );
         orb.set_valign(Align::Center);
         sell_left.append(&orb);
         if has_warn {

@@ -33,7 +33,6 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Maximum nested tooltip stack depth (`0` = primary HUD tooltip, `1..=3` = nested glossary cards).
@@ -65,12 +64,6 @@ const MAX_LABEL_WIDTH_CHARS: i32 = 42;
 const FOOTER_UNLOCKED: &str = "Hold or Middle-Click to lock";
 const FOOTER_LOCKED: &str = "Hover underlined terms to inspect";
 const FOOTER_MAX_DEPTH: &str = "Max depth";
-
-static NEXT_TRIGGER_ID: AtomicU64 = AtomicU64::new(1);
-
-fn next_trigger_id() -> u64 {
-    NEXT_TRIGGER_ID.fetch_add(1, Ordering::Relaxed)
-}
 
 const DEPTH_CSS_CLASSES: [&str; MAX_DEPTH] = [
     "eu5-depth-0",
@@ -662,6 +655,7 @@ struct TooltipState {
     hover_cb: Option<Rc<dyn Fn(bool)>>,
     open_url_cb: Option<Rc<dyn Fn(String)>>,
     last_reported_hovered: bool,
+    next_trigger_id: u64,
 }
 
 fn prune_dead_hovered_triggers(st: &mut TooltipState) {
@@ -743,6 +737,7 @@ impl TooltipManager {
                 hover_cb: None,
                 open_url_cb: None,
                 last_reported_hovered: false,
+                next_trigger_id: 1,
             })),
         };
 
@@ -865,12 +860,19 @@ impl TooltipManager {
         self.attach_source(widget.as_ref(), TooltipSource::Dynamic(Box::new(builder)));
     }
 
+    fn next_trigger_id(&self) -> u64 {
+        let mut st = self.inner.borrow_mut();
+        let id = st.next_trigger_id;
+        st.next_trigger_id = st.next_trigger_id.wrapping_add(1).max(1);
+        id
+    }
+
     fn attach_source(&self, w: &Widget, source: TooltipSource) {
         if should_add_hoverable_class(w) {
             w.add_css_class("eu5-hoverable");
         }
 
-        let trigger_id = next_trigger_id();
+        let trigger_id = self.next_trigger_id();
         let mgr_w = Rc::downgrade(&self.inner);
         let trigger = Rc::new(RootTrigger {
             mgr: mgr_w.clone(),
@@ -2796,7 +2798,7 @@ fn attach_inline_keyword_hover(
 
             if let Some(kw) = hit {
                 lbl.set_cursor_from_name(Some("pointer"));
-                let tid = next_trigger_id();
+                let tid = mgr.next_trigger_id();
                 last_tid_c.set(Some(tid));
                 mgr.schedule_nested_keyword(child_depth, tid, kw, lbl.upcast(), false);
             } else {
@@ -2842,9 +2844,9 @@ fn attach_inline_keyword_hover(
             }
             if let Some(kw) = hit_test_inline_keyword(&lbl, &links_c, x, y) {
                 let tid = if last_kw_c.get() == Some(kw) {
-                    last_tid_c.get().unwrap_or_else(next_trigger_id)
+                    last_tid_c.get().unwrap_or_else(|| mgr.next_trigger_id())
                 } else {
-                    let fresh = next_trigger_id();
+                    let fresh = mgr.next_trigger_id();
                     last_kw_c.set(Some(kw));
                     last_tid_c.set(Some(fresh));
                     fresh

@@ -28,8 +28,8 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Versioned cache sub-directory; bump together with the crate version when assets change so
 /// stale files from older releases are never reused.
@@ -45,7 +45,67 @@ pub(crate) const CDN_MAX_BYTES: u64 = 262_144;
 pub(crate) const CORE_CURRENCIES: [&str; 4] = ["divine", "exalted", "chaos", "mirror"];
 const CDN_UA: &str = "poe2-pob-overlay/0.5.1 (+https://github.com/mak8427/poe2-pob-overlay)";
 const CDN_OPT_OUT_ENV: &str = "POE2_OVERLAY_NO_CDN_ICONS";
-static CDN_WARM_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Default)]
+struct CdnWarmInner {
+    warm_gen: AtomicU64,
+    started: AtomicBool,
+}
+
+/// Owned background CDN currency-icon warm-up coordinator and cache-invalidation generation.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CdnWarmState {
+    inner: Arc<CdnWarmInner>,
+}
+
+impl CdnWarmState {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(crate) fn generation(&self) -> u64 {
+        self.inner.warm_gen.load(Ordering::Acquire)
+    }
+
+    /// Spawns (once per [`CdnWarmState`]) a single lightweight background thread that warms the
+    /// local official-artwork cache for Divine / Exalted / Chaos / Mirror if missing. Non-blocking,
+    /// never panics; widgets created before it finishes simply keep the SVG fallback.
+    pub(crate) fn warm_async(&self) {
+        if self.inner.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if cdn_icons_opted_out() {
+            return;
+        }
+        let Some(dir) = cdn_dir() else {
+            return;
+        };
+        if CORE_CURRENCIES
+            .iter()
+            .all(|k| cached_icon_in(&dir, k).is_some())
+        {
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        let spawned = std::thread::Builder::new()
+            .name("cdn-icon-warm".into())
+            .spawn(move || {
+                let urls = crate::price::economy::cached_currency_icon_urls();
+                let n = warm_icons_into(&dir, &urls);
+                if n > 0 {
+                    inner.warm_gen.fetch_add(1, Ordering::Release);
+                    eprintln!(
+                        "[assets] cached {n} official currency icon(s) in {}",
+                        dir.display()
+                    );
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("[assets] cannot spawn CDN icon warm-up thread: {e}");
+        }
+    }
+}
 
 fn cdn_icons_opted_out() -> bool {
     static OPTED_OUT: OnceLock<bool> = OnceLock::new();
@@ -836,41 +896,6 @@ pub(crate) fn warm_icons_into(dir: &Path, urls: &HashMap<String, String>) -> usi
         .count()
 }
 
-/// Spawns (once per process) a single lightweight background thread that warms the local
-/// official-artwork cache for Divine / Exalted / Chaos / Mirror if missing. Non-blocking,
-/// never panics; widgets created before it finishes simply keep the SVG fallback.
-pub(crate) fn warm_cdn_icons() {
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    if STARTED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    if cdn_icons_opted_out() {
-        return;
-    }
-    let Some(dir) = cdn_dir() else {
-        return;
-    };
-    if CORE_CURRENCIES
-        .iter()
-        .all(|k| cached_icon_in(&dir, k).is_some())
-    {
-        return;
-    }
-    let spawned = std::thread::Builder::new()
-        .name("cdn-icon-warm".into())
-        .spawn(move || {
-            let urls = crate::price::economy::cached_currency_icon_urls();
-            let n = warm_icons_into(&dir, &urls);
-            if n > 0 {
-                CDN_WARM_GEN.fetch_add(1, Ordering::Release);
-                eprintln!("[assets] cached {n} official currency icon(s) in {}", dir.display());
-            }
-        });
-    if let Err(e) = spawned {
-        eprintln!("[assets] cannot spawn CDN icon warm-up thread: {e}");
-    }
-}
-
 /// Currency key matching [`currency_orb_for`] (`"divine"` at ≥ 1 Div, else `"exalted"`).
 pub(crate) fn currency_key_for(ex: f64, divine_ex_rate: f64) -> &'static str {
     if currency_orb_for(ex, divine_ex_rate) == ORB_DIVINE {
@@ -897,19 +922,18 @@ struct CdnTextureCache {
 thread_local! {
     /// Decoded official textures keyed by sanitized key (GTK main thread only) with generation
     /// invalidation. Lookup borrows `&str` with zero heap allocations on cache hit, and clears
-    /// stale entries immediately when `CDN_WARM_GEN` advances after background warm-up finishes.
+    /// stale entries immediately when [`CdnWarmState::generation`] advances after warm-up finishes.
     static TEXTURES: RefCell<CdnTextureCache> = RefCell::new(CdnTextureCache {
         warm_gen: 0,
         map: HashMap::new(),
     });
 }
 
-fn cdn_texture(key: &str) -> Option<gdk::Texture> {
+fn cdn_texture(key: &str, warm_gen: u64) -> Option<gdk::Texture> {
     if cdn_icons_opted_out() {
         return None;
     }
     let sanitized = sanitize_icon_key_cow(key)?;
-    let warm_gen = CDN_WARM_GEN.load(Ordering::Acquire);
     let cached = TEXTURES.with(|c| {
         let mut cache = c.borrow_mut();
         if cache.warm_gen != warm_gen {
@@ -948,8 +972,13 @@ fn cdn_texture(key: &str) -> Option<gdk::Texture> {
 
 /// Official cached artwork for `key` (`.webp`/`.png` → `gdk::Texture` → paintable) at
 /// `size_px`, or the embedded `svg` instantly when offline / not cached yet.
-pub(crate) fn cdn_or_svg_icon(key: &str, svg: &str, size_px: i32) -> Image {
-    let Some(tex) = cdn_texture(key) else {
+pub(crate) fn cdn_or_svg_icon(
+    key: &str,
+    svg: &str,
+    size_px: i32,
+    cdn_warm: &CdnWarmState,
+) -> Image {
+    let Some(tex) = cdn_texture(key, cdn_warm.generation()) else {
         return icon_widget(svg, size_px);
     };
     let img = Image::from_paintable(Some(&tex));
@@ -961,8 +990,8 @@ pub(crate) fn cdn_or_svg_icon(key: &str, svg: &str, size_px: i32) -> Image {
 }
 
 /// Swaps an existing image to the official artwork for `key` (or the `svg` fallback).
-pub(crate) fn set_cdn_or_svg(img: &Image, key: &str, svg: &str) {
-    match cdn_texture(key) {
+pub(crate) fn set_cdn_or_svg(img: &Image, key: &str, svg: &str, cdn_warm: &CdnWarmState) {
+    match cdn_texture(key, cdn_warm.generation()) {
         Some(tex) => {
             img.set_paintable(Some(&tex));
             if !img.has_css_class("cdn-icon") {
@@ -979,15 +1008,25 @@ pub(crate) fn set_cdn_or_svg(img: &Image, key: &str, svg: &str) {
 }
 
 /// Divine / Exalted orb for a price (official cached art, SVG fallback).
-pub(crate) fn currency_orb_widget(ex: f64, divine_ex_rate: f64, size_px: i32) -> Image {
+pub(crate) fn currency_orb_widget(
+    ex: f64,
+    divine_ex_rate: f64,
+    size_px: i32,
+    cdn_warm: &CdnWarmState,
+) -> Image {
     let key = currency_key_for(ex, divine_ex_rate);
-    cdn_or_svg_icon(key, svg_fallback_for(key), size_px)
+    cdn_or_svg_icon(key, svg_fallback_for(key), size_px, cdn_warm)
 }
 
 /// Updates an existing orb image for a new price (keeps its pixel size).
-pub(crate) fn set_currency_orb(img: &Image, ex: f64, divine_ex_rate: f64) {
+pub(crate) fn set_currency_orb(
+    img: &Image,
+    ex: f64,
+    divine_ex_rate: f64,
+    cdn_warm: &CdnWarmState,
+) {
     let key = currency_key_for(ex, divine_ex_rate);
-    set_cdn_or_svg(img, key, svg_fallback_for(key));
+    set_cdn_or_svg(img, key, svg_fallback_for(key), cdn_warm);
 }
 
 #[cfg(test)]

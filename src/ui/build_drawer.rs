@@ -4,6 +4,7 @@
 //! auto-pinned, `KeyboardMode::None` — 100% pill & button clicks with ZERO text inputs!).
 //! Built lazily on click (`UiAction::RequestBuildDoctor`) and freed cleanly on collapse/tab-switch/hide.
 
+use crate::runtime::{DoctorTag, Generation, GenerationCounter};
 use crate::types::{
     AnointOption, BuildDoctorReport, DoctorFinding, SlotTradeLink, UpgradeRoiItem,
 };
@@ -24,15 +25,23 @@ use std::rc::Rc;
 pub(crate) struct BuildDoctorUiState {
     pub expanded: bool,
     pub loading: bool,
-    pub requested_generation: u64,
+    pub requested_generation: Generation<DoctorTag>,
     pub report: Option<Rc<BuildDoctorReport>>,
+    gen_counter: GenerationCounter<DoctorTag>,
 }
 
 impl BuildDoctorUiState {
+    pub(crate) fn new(gen_counter: GenerationCounter<DoctorTag>) -> Self {
+        Self {
+            gen_counter,
+            ..Default::default()
+        }
+    }
+
     /// Marks any cached Build Doctor report stale (e.g. after `SyncDone`, `EquipDone`, or build reload)
     /// and bumps `requested_generation` so in-flight replies from the old character state are dropped.
     pub(crate) fn invalidate(&mut self) {
-        self.requested_generation = crate::next_doctor_generation();
+        self.requested_generation = self.gen_counter.invalidate();
         self.loading = false;
         self.report = None;
     }
@@ -49,11 +58,11 @@ impl BuildDoctorUiState {
 
     /// Starts a lazy Build Doctor fetch if neither a fresh report nor an in-flight request exists.
     /// Returns `Some(generation)` to dispatch via `UiAction::RequestBuildDoctor`.
-    pub(crate) fn begin_request_if_needed(&mut self) -> Option<u64> {
+    pub(crate) fn begin_request_if_needed(&mut self) -> Option<Generation<DoctorTag>> {
         if self.report.is_some() || self.loading {
             return None;
         }
-        let generation = crate::next_doctor_generation();
+        let generation = self.gen_counter.next();
         self.requested_generation = generation;
         self.loading = true;
         Some(generation)
@@ -61,7 +70,11 @@ impl BuildDoctorUiState {
 
     /// Applies an arriving report if its generation matches `requested_generation`.
     /// Returns `true` when accepted, `false` when rejected as stale.
-    pub(crate) fn apply_report(&mut self, generation: u64, report: BuildDoctorReport) -> bool {
+    pub(crate) fn apply_report(
+        &mut self,
+        generation: Generation<DoctorTag>,
+        report: BuildDoctorReport,
+    ) -> bool {
         if generation != self.requested_generation {
             return false;
         }
@@ -70,10 +83,10 @@ impl BuildDoctorUiState {
         true
     }
 
-    /// Clears `loading` when `generation` matches `requested_generation` (or is `0`).
+    /// Clears `loading` when `generation` matches `requested_generation` (or is `Generation::ZERO`).
     /// Returns `true` when `loading` transitioned from `true` to `false`.
-    pub(crate) fn clear_loading(&mut self, generation: u64) -> bool {
-        if (generation == 0 || self.requested_generation == generation) && self.loading {
+    pub(crate) fn clear_loading(&mut self, generation: Generation<DoctorTag>) -> bool {
+        if (generation.is_zero() || self.requested_generation == generation) && self.loading {
             self.loading = false;
             true
         } else {
@@ -706,14 +719,17 @@ mod tests {
         let g1 = st
             .begin_request_if_needed()
             .expect("must issue first generation");
-        assert!(g1 > 0);
+        assert!(g1.get() > 0);
         assert!(st.loading);
 
         // Duplicate request while in-flight is coalesced
         assert!(st.begin_request_if_needed().is_none());
 
         // Stale generation reply is rejected
-        assert!(!st.apply_report(g1.saturating_sub(1), sample_report("stale")));
+        assert!(!st.apply_report(
+            Generation::from_raw(g1.get().saturating_sub(1)),
+            sample_report("stale")
+        ));
         assert!(st.loading);
         assert!(st.report.is_none());
 
@@ -803,7 +819,7 @@ mod tests {
         assert!(st.loading);
 
         // Stale generation does NOT clear loading
-        assert!(!st.clear_loading(g1 + 99));
+        assert!(!st.clear_loading(Generation::from_raw(g1.get() + 99)));
         assert!(st.loading);
 
         // Matching generation clears loading cleanly
@@ -812,10 +828,10 @@ mod tests {
         // Clearing again is a no-op
         assert!(!st.clear_loading(g1));
 
-        // Generation 0 acts as unconditional worker-recovery wildcard
+        // Generation::ZERO acts as unconditional worker-recovery wildcard
         let _g2 = st.begin_request_if_needed().expect("second generation");
         assert!(st.loading);
-        assert!(st.clear_loading(0));
+        assert!(st.clear_loading(Generation::ZERO));
         assert!(!st.loading);
     }
 

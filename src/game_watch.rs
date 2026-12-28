@@ -5,9 +5,9 @@
 //! - Automatically shut down the daemon cleanly (exit code `0`) when Path of Exile 2 closes,
 //!   or after a startup grace window when launched via `--follow-game` (`poe2-pob-overlay.path`).
 
+use crate::runtime::ShutdownSignal;
 use std::fs;
 use std::io::Read;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,10 +16,6 @@ const CLOSE_MISS_THRESHOLD: u32 = 3;
 const FOLLOW_STARTUP_GRACE: Duration = Duration::from_secs(25);
 /// Hard cap for reading `/proc/<pid>/cmdline` so pathological processes never blow memory.
 const MAX_CMDLINE_BYTES: usize = 131_072;
-
-/// Last confirmed Path of Exile 2 PID (`0` = none cached).
-/// Checked in O(1) via `/proc/<pid>/cmdline` before falling back to a full `/proc` scan.
-static CACHED_POE2_PID: AtomicU32 = AtomicU32::new(0);
 
 const POE2_EXES: &[&[u8]] = &[
     b"pathofexilesteam.exe",
@@ -398,17 +394,17 @@ fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
 ///
 /// Uses an O(1) cached-PID fast path verified against `/proc/<pid>/cmdline` (immune to PID reuse)
 /// and falls back to a zero-allocation `/proc` scan only when the cached PID exits or is unset.
-fn find_poe2_pid() -> Option<u32> {
+fn find_poe2_pid_cached(cached_pid: &mut u32) -> Option<u32> {
     let own_pid = std::process::id();
     let mut overflow_buf = Vec::new();
 
     // O(1) fast path: re-verify the last known PoE 2 PID before scanning all of `/proc`.
-    let cached = CACHED_POE2_PID.load(Ordering::Relaxed);
+    let cached = *cached_pid;
     if cached != 0 && cached != own_pid {
         if pid_matches_poe2(cached, &mut overflow_buf) {
             return Some(cached);
         }
-        let _ = CACHED_POE2_PID.compare_exchange(cached, 0, Ordering::Relaxed, Ordering::Relaxed);
+        *cached_pid = 0;
     }
 
     let entries = fs::read_dir("/proc").ok()?;
@@ -422,7 +418,7 @@ fn find_poe2_pid() -> Option<u32> {
             continue;
         }
         if pid_matches_poe2(pid, &mut overflow_buf) {
-            CACHED_POE2_PID.store(pid, Ordering::Relaxed);
+            *cached_pid = pid;
             return Some(pid);
         }
     }
@@ -432,7 +428,8 @@ fn find_poe2_pid() -> Option<u32> {
 
 /// Pure-Rust, zero-fork Linux `/proc` scan returning `true` when Path of Exile 2 is running.
 pub fn is_poe2_running() -> bool {
-    find_poe2_pid().is_some()
+    let mut cached = 0u32;
+    find_poe2_pid_cached(&mut cached).is_some()
 }
 
 fn next_absent_poll_interval(
@@ -457,7 +454,7 @@ enum PidfdWaitResult {
     Shutdown,
 }
 
-fn wait_for_pid_exit_pidfd(pid: u32) -> PidfdWaitResult {
+fn wait_for_pid_exit_pidfd(pid: u32, shutdown: &ShutdownSignal) -> PidfdWaitResult {
     use crate::platform::process::{PidFd, PidFdOpenError};
 
     let pidfd = match PidFd::open(pid) {
@@ -474,17 +471,17 @@ fn wait_for_pid_exit_pidfd(pid: u32) -> PidfdWaitResult {
         return PidfdWaitResult::Exited;
     }
 
-    if crate::SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+    if shutdown.is_requested() {
         return PidfdWaitResult::Shutdown;
     }
 
     #[cfg(unix)]
     {
         use crate::platform::process::PidWaitOutcome;
-        // Block with 0 CPU wakeups until the watched PoE 2 PID exits!
-        match pidfd.wait_exit(None) {
+        // Block with 0 CPU wakeups until the watched PoE 2 PID exits or shutdown wakes us!
+        match pidfd.wait_exit(shutdown.wake_fd()) {
             PidWaitOutcome::Exited => {
-                if crate::SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                if shutdown.is_requested() {
                     PidfdWaitResult::Shutdown
                 } else {
                     PidfdWaitResult::Exited
@@ -500,10 +497,6 @@ fn wait_for_pid_exit_pidfd(pid: u32) -> PidfdWaitResult {
         let _ = pidfd;
         PidfdWaitResult::Unsupported
     }
-}
-
-fn sleep_game_watch(total: Duration) -> bool {
-    !crate::daemon::wait_for_shutdown_timeout(total)
 }
 
 #[derive(Debug, Clone)]
@@ -553,9 +546,10 @@ impl GameLifecycleState {
 ///
 /// If both `follow_game` and `exit_when_game_closes` are `false`, returns immediately
 /// without spawning a thread.
-pub fn start_game_lifecycle_watcher<F>(
+pub(crate) fn spawn_game_watcher<F>(
     follow_game: bool,
     exit_when_game_closes: bool,
+    shutdown: ShutdownSignal,
     on_shutdown: F,
 ) where
     F: FnOnce(&'static str) + Send + 'static,
@@ -577,12 +571,13 @@ pub fn start_game_lifecycle_watcher<F>(
             let mut state = GameLifecycleState::new(follow_game, exit_when_game_closes);
             let mut absent_polls: u32 = 0;
             let mut pidfd_supported = true;
+            let mut cached_pid: u32 = 0;
 
             loop {
-                if crate::SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                if shutdown.is_requested() {
                     return;
                 }
-                let found_pid = find_poe2_pid();
+                let found_pid = find_poe2_pid_cached(&mut cached_pid);
                 let running = found_pid.is_some();
                 if let Some(reason) = state.step(running, started_at.elapsed()) {
                     on_shutdown(reason);
@@ -591,17 +586,14 @@ pub fn start_game_lifecycle_watcher<F>(
                 if let Some(pid) = found_pid {
                     absent_polls = 0;
                     if pidfd_supported {
-                        match wait_for_pid_exit_pidfd(pid) {
+                        match wait_for_pid_exit_pidfd(pid, &shutdown) {
                             PidfdWaitResult::Exited => {
-                                let _ = CACHED_POE2_PID.compare_exchange(
-                                    pid,
-                                    0,
-                                    Ordering::Relaxed,
-                                    Ordering::Relaxed,
-                                );
+                                if cached_pid == pid {
+                                    cached_pid = 0;
+                                }
                                 // Brief pause so Steam reaper -> game .exe handoff doesn't count
                                 // as a close miss before the child process spawns.
-                                if !sleep_game_watch(POLL_INTERVAL) {
+                                if shutdown.wait_timeout(POLL_INTERVAL) {
                                     return;
                                 }
                                 continue;
@@ -612,7 +604,7 @@ pub fn start_game_lifecycle_watcher<F>(
                             }
                         }
                     }
-                    if !sleep_game_watch(POLL_INTERVAL) {
+                    if shutdown.wait_timeout(POLL_INTERVAL) {
                         return;
                     }
                 } else {
@@ -622,7 +614,7 @@ pub fn start_game_lifecycle_watcher<F>(
                         state.ever_seen_game,
                         absent_polls,
                     );
-                    if !sleep_game_watch(wait) {
+                    if shutdown.wait_timeout(wait) {
                         return;
                     }
                 }

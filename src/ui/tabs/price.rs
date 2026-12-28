@@ -7,8 +7,8 @@ use crate::types::{
 };
 use crate::ui::OverlayUi;
 use crate::ui::assets::{
-    ICON_CERT_ORANGE, ICON_CERT_RED, ICON_FIXER_WARN, ICON_MERCHANT, ICON_SYNC, ICON_TRADE_EXT,
-    currency_orb_widget, icon_button, icon_widget,
+    CdnWarmState, ICON_CERT_ORANGE, ICON_CERT_RED, ICON_FIXER_WARN, ICON_MERCHANT, ICON_SYNC,
+    ICON_TRADE_EXT, currency_orb_widget, icon_button, icon_widget,
 };
 use crate::ui::format::{
     diff_cls, fmt_pct, format_age_hours, format_price_alt, format_price_ex, format_wait_hours,
@@ -428,7 +428,13 @@ fn price_alt_or_fallback(ex: f64, rate: f64, fallback: &str) -> String {
 
 /// Turns a `make_kpi` box into the smoky Trade-style price hero: caption on top, then
 /// `[official orb artwork] value` (cached Divine / Exalted art, SVG fallback).
-fn kpi_with_orb(kpi: &GtkBox, ex: f64, divine_ex_rate: f64, scale: f64) {
+fn kpi_with_orb(
+    kpi: &GtkBox,
+    ex: f64,
+    divine_ex_rate: f64,
+    scale: f64,
+    cdn_warm: &CdnWarmState,
+) {
     kpi.add_css_class("price-plate");
     let Some(caption) = kpi.first_child() else {
         return;
@@ -440,7 +446,7 @@ fn kpi_with_orb(kpi: &GtkBox, ex: f64, divine_ex_rate: f64, scale: f64) {
     let row = GtkBox::new(Orientation::Horizontal, 4);
     row.add_css_class("kpi-icon-row");
     row.add_css_class("price-hero-row");
-    let img = currency_orb_widget(ex, divine_ex_rate, scale_px(20, scale, 14));
+    let img = currency_orb_widget(ex, divine_ex_rate, scale_px(20, scale, 14), cdn_warm);
     img.set_valign(Align::Center);
     row.append(&img);
     row.append(&value);
@@ -453,6 +459,7 @@ pub(crate) fn build_price_kpis(
     p: &PriceEstimate,
     tips: &TooltipManager,
     scale: f64,
+    cdn_warm: &CdnWarmState,
 ) {
     if p.loading && !p.ok {
         let sub = if p.league.is_empty() {
@@ -514,7 +521,7 @@ pub(crate) fn build_price_kpis(
         );
         fair_box.remove_css_class("sep");
         fair_box.add_css_class("price-kpi-fair");
-        kpi_with_orb(&fair_box, p.fair_ex, rate, scale);
+        kpi_with_orb(&fair_box, p.fair_ex, rate, scale, cdn_warm);
         tips.attach(&fair_box, explain_price_kpi("FAIR VALUE", p));
         container.append(&fair_box);
 
@@ -556,7 +563,7 @@ pub(crate) fn build_price_kpis(
             true,
         );
         fair_box.add_css_class("price-kpi-fair");
-        kpi_with_orb(&fair_box, p.fair_ex, rate, scale);
+        kpi_with_orb(&fair_box, p.fair_ex, rate, scale, cdn_warm);
         tips.attach(&fair_box, explain_price_kpi(tip_key, p));
         container.append(&fair_box);
 
@@ -823,6 +830,7 @@ pub(crate) fn build_price_body(
     tips: &TooltipManager,
     scale: f64,
     scroll_max_h: i32,
+    cdn_warm: &CdnWarmState,
 ) -> bool {
     let (queue_expanded, queue_len) = {
         let qs = queue_state.borrow();
@@ -929,7 +937,7 @@ pub(crate) fn build_price_body(
         );
         fair_kpi.remove_css_class("sep");
         fair_kpi.add_css_class("price-kpi-fair");
-        kpi_with_orb(&fair_kpi, p.fair_ex, rate, scale);
+        kpi_with_orb(&fair_kpi, p.fair_ex, rate, scale, cdn_warm);
         tips.attach(&fair_kpi, explain_price_kpi("FAIR VALUE", p));
         kpi_row.append(&fair_kpi);
 

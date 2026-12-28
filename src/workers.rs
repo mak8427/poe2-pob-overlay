@@ -5,7 +5,7 @@ use crate::cli::{
 use crate::clipboard::copy_text_to_wayland_clipboard;
 use crate::config::{AppConfig, PriceConfig, config_path};
 use crate::daemon::{
-    GUIDE_FETCH_GEN, attach_sell_policy, reload_config_and_notify_ui, resolve_active_league,
+    attach_sell_policy, reload_config_and_notify_ui, resolve_active_league,
     resolve_active_league_cached, resolve_league_with_hint, spawn_background_guide_fetch,
     spawn_background_guide_fetch_with_item, sync_engine_after_ui_self_persist,
 };
@@ -13,17 +13,15 @@ use crate::platform::time::now_epoch_secs;
 use crate::platform::trim_process_heap;
 use crate::pob::{PobEngine, is_poe_item};
 use crate::price::{PriceService, SellStrictness};
+use crate::runtime::{
+    BenchPobTag, CraftPlanTag, CraftTag, DaemonRuntime, DoctorTag, Generation, GenerationCounter,
+    PriceTag, ProfitVerifyTag, SummaryProfitTag, UiDispatcher,
+};
 use crate::types::{ComparisonResult, PriceEstimate, PriceQueryOptions};
 use crate::ui::UiAction;
-use crate::{
-    BENCH_POB_GEN, CRAFT_PLAN_GEN, CRAFT_REQ_GEN, DOCTOR_REQ_GEN, PROFIT_VERIFY_GEN,
-    SHUTDOWN_REQUESTED, SUMMARY_PROFIT_GEN, UiEvent,
-    dispatch_ui, lock_engine, next_price_generation, watch_file_stamp,
-    worker_stack_medium, worker_stack_small,
-};
+use crate::{UiEvent, lock_engine, watch_file_stamp, worker_stack_medium, worker_stack_small};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -32,12 +30,12 @@ pub(crate) struct PriceJob {
     pub(crate) league: String,
     pub(crate) options: PriceQueryOptions,
     pub(crate) debounce_ms: u64,
-    pub(crate) generation: u64,
+    pub(crate) generation: Generation<PriceTag>,
 }
 
 #[derive(Default)]
 pub(crate) struct ActivePriceState {
-    pub(crate) generation: u64,
+    pub(crate) generation: Generation<PriceTag>,
     pub(crate) active_raw: Option<String>,
 }
 
@@ -46,7 +44,7 @@ pub(crate) struct ActivePriceState {
 /// a newer request for the exact same `candidate_raw`.
 pub(crate) fn check_price_superseded(
     state: &Mutex<ActivePriceState>,
-    job_gen: u64,
+    job_gen: Generation<PriceTag>,
     candidate_raw: &str,
 ) -> Option<bool> {
     let st = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -62,11 +60,13 @@ pub(crate) struct PriceDispatcher {
     pub(crate) tx: mpsc::Sender<PriceJob>,
     pub(crate) state: Arc<Mutex<ActivePriceState>>,
     pub(crate) wakeup: Arc<Condvar>,
+    pub(crate) gen_counter: GenerationCounter<PriceTag>,
+    pub(crate) ui: UiDispatcher,
 }
 
 impl PriceDispatcher {
-    pub(crate) fn reserve_generation(&self, candidate_raw: &str) -> u64 {
-        let generation = next_price_generation();
+    pub(crate) fn reserve_generation(&self, candidate_raw: &str) -> Generation<PriceTag> {
+        let generation = self.gen_counter.next();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if generation > st.generation {
             st.generation = generation;
@@ -78,12 +78,12 @@ impl PriceDispatcher {
 
     pub(crate) fn enqueue_reserved_inner(
         &self,
-        generation: u64,
+        generation: Generation<PriceTag>,
         candidate_raw: String,
         league: String,
         options: PriceQueryOptions,
         debounce_ms: u64,
-    ) -> Option<(String, u64)> {
+    ) -> Option<(String, Generation<PriceTag>)> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.generation != generation {
             let should_cancel = st.active_raw.as_deref() != Some(candidate_raw.as_str());
@@ -108,7 +108,7 @@ impl PriceDispatcher {
 
     pub(crate) fn enqueue_reserved(
         &self,
-        generation: u64,
+        generation: Generation<PriceTag>,
         candidate_raw: String,
         league: String,
         options: PriceQueryOptions,
@@ -117,7 +117,7 @@ impl PriceDispatcher {
         if let Some((raw, gen_id)) =
             self.enqueue_reserved_inner(generation, candidate_raw, league, options, debounce_ms)
         {
-            dispatch_ui(UiEvent::PriceCancelled {
+            self.ui.send(UiEvent::PriceCancelled {
                 candidate_raw: raw,
                 generation: gen_id,
             });
@@ -126,12 +126,12 @@ impl PriceDispatcher {
 
     pub(crate) fn enqueue_with_generation_inner(
         &self,
-        generation: u64,
+        generation: Generation<PriceTag>,
         candidate_raw: String,
         league: String,
         options: PriceQueryOptions,
         debounce_ms: u64,
-    ) -> Option<(String, u64)> {
+    ) -> Option<(String, Generation<PriceTag>)> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if generation < st.generation {
             let should_cancel = st.active_raw.as_deref() != Some(candidate_raw.as_str());
@@ -158,7 +158,7 @@ impl PriceDispatcher {
 
     pub(crate) fn enqueue_with_generation(
         &self,
-        generation: u64,
+        generation: Generation<PriceTag>,
         candidate_raw: String,
         league: String,
         options: PriceQueryOptions,
@@ -171,7 +171,7 @@ impl PriceDispatcher {
             options,
             debounce_ms,
         ) {
-            dispatch_ui(UiEvent::PriceCancelled {
+            self.ui.send(UiEvent::PriceCancelled {
                 candidate_raw: raw,
                 generation: gen_id,
             });
@@ -179,7 +179,7 @@ impl PriceDispatcher {
     }
 
     pub(crate) fn cancel_pending(&self) {
-        let generation = next_price_generation();
+        let generation = self.gen_counter.next();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if generation > st.generation {
             st.generation = generation;
@@ -192,8 +192,8 @@ impl PriceDispatcher {
 pub(crate) fn drain_latest_price_job(
     mut job: PriceJob,
     rx: &mpsc::Receiver<PriceJob>,
-) -> (PriceJob, Vec<(String, u64)>) {
-    let mut drained: Vec<(String, u64)> = Vec::new();
+) -> (PriceJob, Vec<(String, Generation<PriceTag>)>) {
+    let mut drained: Vec<(String, Generation<PriceTag>)> = Vec::new();
     while let Ok(newer) = rx.try_recv() {
         if newer.generation >= job.generation {
             drained.push((job.candidate_raw, job.generation));
@@ -208,12 +208,14 @@ pub(crate) fn drain_latest_price_job(
 pub(crate) fn spawn_price_worker(
     price_svc: Arc<PriceService>,
     map_session: Arc<Mutex<DaemonMapSession>>,
+    rt: DaemonRuntime,
 ) -> PriceDispatcher {
     let (tx, rx) = mpsc::channel::<PriceJob>();
     let state = Arc::new(Mutex::new(ActivePriceState::default()));
     let wakeup = Arc::new(Condvar::new());
     let worker_state = state.clone();
     let worker_wakeup = wakeup.clone();
+    let worker_rt = rt.clone();
 
     let _ = thread::Builder::new()
         .name("price-worker".to_string())
@@ -231,7 +233,7 @@ pub(crate) fn spawn_price_worker(
                         if dropped_raw != job.candidate_raw
                             && active_raw.as_deref() != Some(dropped_raw.as_str())
                         {
-                            dispatch_ui(UiEvent::PriceCancelled {
+                            worker_rt.ui.send(UiEvent::PriceCancelled {
                                 candidate_raw: dropped_raw,
                                 generation: dropped_gen,
                             });
@@ -246,7 +248,7 @@ pub(crate) fn spawn_price_worker(
                         check_price_superseded(&worker_state, job.generation, &job.candidate_raw)
                     {
                         if should_cancel {
-                            dispatch_ui(UiEvent::PriceCancelled {
+                            worker_rt.ui.send(UiEvent::PriceCancelled {
                                 candidate_raw: job.candidate_raw,
                                 generation: job.generation,
                             });
@@ -264,7 +266,7 @@ pub(crate) fn spawn_price_worker(
                                 );
                                 break;
                             }
-                            if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                            if worker_rt.shutdown.is_requested() {
                                 cancel_action = Some(true);
                                 break;
                             }
@@ -290,7 +292,7 @@ pub(crate) fn spawn_price_worker(
                         drop(st);
                         if let Some(should_cancel) = cancel_action {
                             if should_cancel {
-                                dispatch_ui(UiEvent::PriceCancelled {
+                                worker_rt.ui.send(UiEvent::PriceCancelled {
                                     candidate_raw: job.candidate_raw,
                                     generation: job.generation,
                                 });
@@ -299,7 +301,7 @@ pub(crate) fn spawn_price_worker(
                         }
                     }
                     let is_cancelled = || {
-                        SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+                        worker_rt.shutdown.is_requested()
                             || worker_state
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -318,7 +320,7 @@ pub(crate) fn spawn_price_worker(
                             &job.candidate_raw,
                         ) && should_cancel
                         {
-                            dispatch_ui(UiEvent::PriceCancelled {
+                            worker_rt.ui.send(UiEvent::PriceCancelled {
                                 candidate_raw: job.candidate_raw,
                                 generation: job.generation,
                             });
@@ -331,7 +333,7 @@ pub(crate) fn spawn_price_worker(
                         check_price_superseded(&worker_state, job.generation, &job.candidate_raw)
                     {
                         if should_cancel {
-                            dispatch_ui(UiEvent::PriceCancelled {
+                            worker_rt.ui.send(UiEvent::PriceCancelled {
                                 candidate_raw: job.candidate_raw,
                                 generation: job.generation,
                             });
@@ -345,8 +347,9 @@ pub(crate) fn spawn_price_worker(
                         &job.candidate_raw,
                         &est,
                         None,
+                        &worker_rt.ui,
                     );
-                    dispatch_ui(UiEvent::PriceUpdate {
+                    worker_rt.ui.send(UiEvent::PriceUpdate {
                         candidate_raw: job.candidate_raw,
                         estimate: Box::new(est),
                         generation: job.generation,
@@ -364,7 +367,7 @@ pub(crate) fn spawn_price_worker(
                 if let Err(payload) = run {
                     let msg = panic_payload_message(payload.as_ref());
                     eprintln!("Error: price-worker panicked on gen {job_gen}: {msg}");
-                    dispatch_ui(UiEvent::PriceCancelled {
+                    worker_rt.ui.send(UiEvent::PriceCancelled {
                         candidate_raw: panic_raw,
                         generation: job_gen,
                     });
@@ -374,7 +377,7 @@ pub(crate) fn spawn_price_worker(
                         .generation
                         == job_gen
                     {
-                        dispatch_ui(UiEvent::StatusToast {
+                        worker_rt.ui.send(UiEvent::StatusToast {
                             message: format!("Price check failed: {msg}"),
                             is_err: true,
                         });
@@ -384,7 +387,13 @@ pub(crate) fn spawn_price_worker(
             }
         });
 
-    PriceDispatcher { tx, state, wakeup }
+    PriceDispatcher {
+        tx,
+        state,
+        wakeup,
+        gen_counter: rt.gens.price,
+        ui: rt.ui,
+    }
 }
 
 pub(crate) fn attach_base_craft_hint(
@@ -499,6 +508,7 @@ pub(crate) fn record_session_drop_if_valuable(
     raw: &str,
     est: &PriceEstimate,
     client_log: Option<&Path>,
+    ui: &UiDispatcher,
 ) -> bool {
     if !est.ok || est.loading || est.source == crate::price::SOURCE_OFFLINE_MODEL {
         return false;
@@ -525,7 +535,7 @@ pub(crate) fn record_session_drop_if_valuable(
         }
     };
     if let Some((snap, log_configured)) = update {
-        dispatch_ui(UiEvent::MapSessionUpdate {
+        ui.send(UiEvent::MapSessionUpdate {
             snapshot: Box::new(snap),
             log_configured,
         });
@@ -633,6 +643,7 @@ pub(crate) fn spawn_map_session_poller(
     map_session: Arc<Mutex<DaemonMapSession>>,
     initial_league: String,
     initial_client_log: Option<PathBuf>,
+    rt: DaemonRuntime,
 ) {
     let _ = thread::Builder::new()
         .name("map-session-poller".to_string())
@@ -658,7 +669,7 @@ pub(crate) fn spawn_map_session_poller(
                 ms.log_configured = client_log.is_some();
                 let init_key = MapPollerStateKey::from_session(&ms, now);
                 let snap = ms.tracker.snapshot(now);
-                dispatch_ui(UiEvent::MapSessionUpdate {
+                rt.ui.send(UiEvent::MapSessionUpdate {
                     snapshot: Box::new(snap),
                     log_configured: ms.log_configured,
                 });
@@ -666,7 +677,7 @@ pub(crate) fn spawn_map_session_poller(
             };
 
             loop {
-                if crate::daemon::wait_for_shutdown_timeout(Duration::from_secs(2)) {
+                if rt.shutdown.wait_timeout(Duration::from_secs(2)) {
                     break;
                 }
 
@@ -690,7 +701,8 @@ pub(crate) fn spawn_map_session_poller(
                 if probed_engine {
                     let (found_log, fresh_league, char_name) = {
                         let mut eng = lock_engine(&engine);
-                        let lg = resolve_active_league_cached(&mut eng, Some(price_svc.as_ref()));
+                        let lg =
+                            resolve_active_league_cached(&mut eng, Some(price_svc.as_ref()), &rt);
                         let log_opt = if client_log.is_none() || cfg_changed {
                             eng.config.resolve_client_log()
                         } else {
@@ -760,7 +772,7 @@ pub(crate) fn spawn_map_session_poller(
                     }
                 };
                 if let Some((snap, log_configured)) = to_broadcast {
-                    dispatch_ui(UiEvent::MapSessionUpdate {
+                    rt.ui.send(UiEvent::MapSessionUpdate {
                         snapshot: Box::new(snap),
                         log_configured,
                     });
@@ -811,17 +823,6 @@ pub(crate) fn ensure_wallet_loaded(
     true
 }
 
-static CRAFT_POOL_LOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-static SYNC_NOW_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-
-pub(crate) struct AtomicFlagGuard(pub(crate) &'static AtomicBool);
-
-impl Drop for AtomicFlagGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
@@ -837,6 +838,7 @@ pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> Str
 fn ensure_craft_pool_loaded(
     engine: &Arc<Mutex<PobEngine>>,
     craft_svc: &Arc<Mutex<crate::craft::CraftService>>,
+    craft_pool_load_lock: &Mutex<()>,
 ) {
     if craft_svc
         .lock()
@@ -845,8 +847,7 @@ fn ensure_craft_pool_loaded(
     {
         return;
     }
-    let _single_flight = CRAFT_POOL_LOAD_LOCK
-        .get_or_init(|| Mutex::new(()))
+    let _single_flight = craft_pool_load_lock
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if craft_svc
@@ -888,18 +889,18 @@ fn ensure_craft_pool_loaded(
 
 pub(crate) enum CraftJob {
     Report {
-        generation: u64,
+        generation: Generation<CraftTag>,
         candidate_raw: String,
         slot: String,
     },
     ProfitScreen {
-        generation: u64,
+        generation: Generation<SummaryProfitTag>,
         candidate_raw: String,
         live_price: Option<(f64, f64, f64)>,
         sell_threshold_ex: f64,
     },
     SolvePlan {
-        generation: u64,
+        generation: Generation<CraftPlanTag>,
         candidate_raw: String,
         slot: String,
         targets: Vec<crate::craft::solver::CraftTargetSpec>,
@@ -907,7 +908,7 @@ pub(crate) enum CraftJob {
         budget_ex: Option<f64>,
     },
     EvalBenchPob {
-        generation: u64,
+        generation: Generation<BenchPobTag>,
         virtual_raw: String,
         slot: String,
     },
@@ -919,6 +920,7 @@ pub(crate) fn spawn_craft_worker(
     craft_svc: Arc<Mutex<crate::craft::CraftService>>,
     wallet: Arc<Mutex<DaemonWallet>>,
     profit_verify_tx: mpsc::Sender<ProfitVerifyJob>,
+    rt: DaemonRuntime,
 ) -> mpsc::Sender<CraftJob> {
     let (tx, rx) = mpsc::channel::<CraftJob>();
     if let Err(e) = thread::Builder::new()
@@ -929,18 +931,23 @@ pub(crate) fn spawn_craft_worker(
                 // Coalesce queued jobs per kind so a newer Report never drops a SolvePlan or
                 // EvalBenchPob job (and vice versa).
                 type PendingPlanJob = (
-                    u64,
+                    Generation<CraftPlanTag>,
                     String,
                     String,
                     Vec<crate::craft::solver::CraftTargetSpec>,
                     crate::craft::solver::SolveMode,
                     Option<f64>,
                 );
-                type PendingScreenJob = (u64, String, Option<(f64, f64, f64)>, f64);
-                let mut latest_report: Option<(u64, String, String)> = None;
+                type PendingScreenJob = (
+                    Generation<SummaryProfitTag>,
+                    String,
+                    Option<(f64, f64, f64)>,
+                    f64,
+                );
+                let mut latest_report: Option<(Generation<CraftTag>, String, String)> = None;
                 let mut latest_screen: Option<PendingScreenJob> = None;
                 let mut latest_plan: Option<PendingPlanJob> = None;
-                let mut latest_bench: Option<(u64, String, String)> = None;
+                let mut latest_bench: Option<(Generation<BenchPobTag>, String, String)> = None;
 
                 let mut push_job = |j: CraftJob| match j {
                     CraftJob::Report {
@@ -993,17 +1000,18 @@ pub(crate) fn spawn_craft_worker(
 
                 // ── 1. Deterministic + M2 Craft Report ──
                 if let Some((job_gen, candidate_raw, slot)) = latest_report
-                    && CRAFT_REQ_GEN.load(Ordering::Acquire) == job_gen
+                    && rt.gens.craft.is_current(job_gen)
                 {
                     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        ensure_craft_pool_loaded(&engine, &craft_svc);
-                        if CRAFT_REQ_GEN.load(Ordering::Acquire) != job_gen {
+                        ensure_craft_pool_loaded(&engine, &craft_svc, &rt.craft_pool_load_lock);
+                        if !rt.gens.craft.is_current(job_gen) {
                             return;
                         }
 
                         let (league, build_path, sensitivities, guide_targets) = {
                             let mut eng = lock_engine(&engine);
-                            let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
+                            let league =
+                                resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt);
                             let build_path = eng.active_build_path();
                             let sensitivities = eng
                                 .current_archetype_report()
@@ -1049,13 +1057,13 @@ pub(crate) fn spawn_craft_worker(
                             (w.state.clone(), loaded)
                         };
                         if newly_loaded {
-                            dispatch_ui(UiEvent::WalletUpdated {
+                            rt.ui.send(UiEvent::WalletUpdated {
                                 wallet: Box::new(wallet_snap.clone()),
                                 refresh_craft: false,
                             });
                         }
 
-                        if CRAFT_REQ_GEN.load(Ordering::Acquire) != job_gen {
+                        if !rt.gens.craft.is_current(job_gen) {
                             return;
                         }
 
@@ -1079,7 +1087,7 @@ pub(crate) fn spawn_craft_worker(
                             live_current_price,
                         );
                         let weights_arc = Some(weights_arc);
-                        if CRAFT_REQ_GEN.load(Ordering::Acquire) != job_gen {
+                        if !rt.gens.craft.is_current(job_gen) {
                             return;
                         }
 
@@ -1120,11 +1128,11 @@ pub(crate) fn spawn_craft_worker(
                             }
                         }
 
-                        if CRAFT_REQ_GEN.load(Ordering::Acquire) != job_gen {
+                        if !rt.gens.craft.is_current(job_gen) {
                             return;
                         }
 
-                        dispatch_ui(UiEvent::CraftReportReady {
+                        rt.ui.send(UiEvent::CraftReportReady {
                             candidate_raw,
                             slot,
                             generation: job_gen,
@@ -1137,8 +1145,8 @@ pub(crate) fn spawn_craft_worker(
                     if let Err(payload) = run {
                         let msg = panic_payload_message(payload.as_ref());
                         eprintln!("Error: craft-worker panicked on report gen {job_gen}: {msg}");
-                        if CRAFT_REQ_GEN.load(Ordering::Acquire) == job_gen {
-                            dispatch_ui(UiEvent::CraftReportError {
+                        if rt.gens.craft.is_current(job_gen) {
+                            rt.ui.send(UiEvent::CraftReportError {
                                 generation: job_gen,
                                 message: format!("Craft analysis failed: {msg}"),
                             });
@@ -1150,11 +1158,11 @@ pub(crate) fn spawn_craft_worker(
                 // ── 1b. Async Background Profit Craft Screen for Summary Tab (0 ms Ctrl+C) ──
                 if let Some((screen_gen, candidate_raw, live_price, sell_threshold_ex)) =
                     latest_screen
-                    && SUMMARY_PROFIT_GEN.load(Ordering::Acquire) == screen_gen
+                    && rt.gens.summary_profit.is_current(screen_gen)
                 {
                     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        ensure_craft_pool_loaded(&engine, &craft_svc);
-                        if SUMMARY_PROFIT_GEN.load(Ordering::Acquire) != screen_gen {
+                        ensure_craft_pool_loaded(&engine, &craft_svc, &rt.craft_pool_load_lock);
+                        if !rt.gens.summary_profit.is_current(screen_gen) {
                             return;
                         }
                         let (pool_opt, weights_arc, rules_cfg) = {
@@ -1208,7 +1216,7 @@ pub(crate) fn spawn_craft_worker(
                             &elig,
                             live_anchor,
                         );
-                        if SUMMARY_PROFIT_GEN.load(Ordering::Acquire) != screen_gen {
+                        if !rt.gens.summary_profit.is_current(screen_gen) {
                             return;
                         }
                         let min_profit_ex = (0.20 * sell_threshold_ex).clamp(3.0, 25.0);
@@ -1245,8 +1253,8 @@ pub(crate) fn spawn_craft_worker(
                             div_rate,
                             true,
                         );
-                        if SUMMARY_PROFIT_GEN.load(Ordering::Acquire) == screen_gen {
-                            dispatch_ui(UiEvent::SummaryProfitScreened {
+                        if rt.gens.summary_profit.is_current(screen_gen) {
+                            rt.ui.send(UiEvent::SummaryProfitScreened {
                                 candidate_raw,
                                 generation: screen_gen,
                                 signal,
@@ -1264,11 +1272,11 @@ pub(crate) fn spawn_craft_worker(
                 // ── 2. Craft M3 Dual MDP Solver + 10k Concrete MC Verification ──
                 if let Some((plan_gen, candidate_raw, _slot, targets, mode, budget_ex)) =
                     latest_plan
-                    && CRAFT_PLAN_GEN.load(Ordering::Acquire) == plan_gen
+                    && rt.gens.craft_plan.is_current(plan_gen)
                 {
                     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        ensure_craft_pool_loaded(&engine, &craft_svc);
-                        if CRAFT_PLAN_GEN.load(Ordering::Acquire) != plan_gen {
+                        ensure_craft_pool_loaded(&engine, &craft_svc, &rt.craft_pool_load_lock);
+                        if !rt.gens.craft_plan.is_current(plan_gen) {
                             return;
                         }
 
@@ -1278,8 +1286,8 @@ pub(crate) fn spawn_craft_worker(
                             (svc.pool_arc(), wt, svc.rules_config)
                         };
                         let Some(pool) = pool_opt else {
-                            if CRAFT_PLAN_GEN.load(Ordering::Acquire) == plan_gen {
-                                dispatch_ui(UiEvent::CraftPlanError {
+                            if rt.gens.craft_plan.is_current(plan_gen) {
+                                rt.ui.send(UiEvent::CraftPlanError {
                                     generation: plan_gen,
                                     message: "Craft modifier pool failed to load from PoB 2."
                                         .to_string(),
@@ -1291,7 +1299,7 @@ pub(crate) fn spawn_craft_worker(
                         let (league, build_path) = {
                             let mut eng = lock_engine(&engine);
                             (
-                                resolve_active_league(&mut eng, Some(price_svc.as_ref())),
+                                resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt),
                                 eng.active_build_path(),
                             )
                         };
@@ -1352,11 +1360,11 @@ pub(crate) fn spawn_craft_worker(
                             seed,
                         );
 
-                        if CRAFT_PLAN_GEN.load(Ordering::Acquire) != plan_gen {
+                        if !rt.gens.craft_plan.is_current(plan_gen) {
                             return;
                         }
 
-                        dispatch_ui(UiEvent::CraftPlanReady {
+                        rt.ui.send(UiEvent::CraftPlanReady {
                             candidate_raw,
                             generation: plan_gen,
                             plan: Box::new(plan_report),
@@ -1365,8 +1373,8 @@ pub(crate) fn spawn_craft_worker(
                     if let Err(payload) = run {
                         let msg = panic_payload_message(payload.as_ref());
                         eprintln!("Error: craft-worker panicked on plan gen {plan_gen}: {msg}");
-                        if CRAFT_PLAN_GEN.load(Ordering::Acquire) == plan_gen {
-                            dispatch_ui(UiEvent::CraftPlanError {
+                        if rt.gens.craft_plan.is_current(plan_gen) {
+                            rt.ui.send(UiEvent::CraftPlanError {
                                 generation: plan_gen,
                                 message: format!("Craft planner failed: {msg}"),
                             });
@@ -1377,14 +1385,14 @@ pub(crate) fn spawn_craft_worker(
 
                 // ── 3. Virtual Bench Readonly PoB 2 Diff ──
                 if let Some((bench_gen, virtual_raw, slot)) = latest_bench
-                    && BENCH_POB_GEN.load(Ordering::Acquire) == bench_gen
+                    && rt.gens.bench_pob.is_current(bench_gen)
                 {
                     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let cmp = {
                             let mut eng = lock_engine(&engine);
                             eng.compare_item_readonly(&virtual_raw)
                         };
-                        if BENCH_POB_GEN.load(Ordering::Acquire) != bench_gen {
+                        if !rt.gens.bench_pob.is_current(bench_gen) {
                             return;
                         }
                         if let Some(ev) = cmp
@@ -1407,7 +1415,7 @@ pub(crate) fn spawn_craft_worker(
                             } else {
                                 format!("Slot: {} · {}", ev.slot, ev.verdict)
                             };
-                            dispatch_ui(UiEvent::BenchPobDeltaReady {
+                            rt.ui.send(UiEvent::BenchPobDeltaReady {
                                 generation: bench_gen,
                                 dps_pct,
                                 ehp_pct,
@@ -1415,7 +1423,7 @@ pub(crate) fn spawn_craft_worker(
                                 summary,
                             });
                         } else {
-                            dispatch_ui(UiEvent::BenchPobDeltaReady {
+                            rt.ui.send(UiEvent::BenchPobDeltaReady {
                                 generation: bench_gen,
                                 dps_pct: 0.0,
                                 ehp_pct: 0.0,
@@ -1429,8 +1437,8 @@ pub(crate) fn spawn_craft_worker(
                     if let Err(payload) = run {
                         let msg = panic_payload_message(payload.as_ref());
                         eprintln!("Error: craft-worker panicked on bench PoB gen {bench_gen}: {msg}");
-                        if BENCH_POB_GEN.load(Ordering::Acquire) == bench_gen {
-                            dispatch_ui(UiEvent::BenchPobDeltaReady {
+                        if rt.gens.bench_pob.is_current(bench_gen) {
+                            rt.ui.send(UiEvent::BenchPobDeltaReady {
                                 generation: bench_gen,
                                 dps_pct: 0.0,
                                 ehp_pct: 0.0,
@@ -1452,8 +1460,9 @@ pub(crate) fn spawn_doctor_worker(
     engine: Arc<Mutex<PobEngine>>,
     price_svc: Arc<PriceService>,
     craft_svc: Arc<Mutex<crate::craft::CraftService>>,
-) -> mpsc::Sender<u64> {
-    let (tx, rx) = mpsc::channel::<u64>();
+    rt: DaemonRuntime,
+) -> mpsc::Sender<Generation<DoctorTag>> {
+    let (tx, rx) = mpsc::channel::<Generation<DoctorTag>>();
     if let Err(e) = thread::Builder::new()
         .name("doctor-worker".to_string())
         .stack_size(worker_stack_medium())
@@ -1464,20 +1473,20 @@ pub(crate) fn spawn_doctor_worker(
                         generation = newer;
                     }
                 }
-                if DOCTOR_REQ_GEN.load(Ordering::Acquire) != generation {
+                if !rt.gens.doctor.is_current(generation) {
                     continue;
                 }
 
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // Lazily load CraftPool once so all 958 Liquid Emotion anoint recipes are available!
-                    ensure_craft_pool_loaded(&engine, &craft_svc);
-                    if DOCTOR_REQ_GEN.load(Ordering::Acquire) != generation {
+                    ensure_craft_pool_loaded(&engine, &craft_svc, &rt.craft_pool_load_lock);
+                    if !rt.gens.doctor.is_current(generation) {
                         return;
                     }
 
                     let league = {
                         let mut eng = lock_engine(&engine);
-                        resolve_active_league(&mut eng, Some(price_svc.as_ref()))
+                        resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt)
                     };
                     let eff_league = price_svc.effective_league(&league);
                     let economy_opt = price_svc.cached_snapshot(&eff_league);
@@ -1497,10 +1506,10 @@ pub(crate) fn spawn_doctor_worker(
                         )
                     };
 
-                    if DOCTOR_REQ_GEN.load(Ordering::Acquire) != generation {
+                    if !rt.gens.doctor.is_current(generation) {
                         return;
                     }
-                    dispatch_ui(UiEvent::BuildDoctorReady {
+                    rt.ui.send(UiEvent::BuildDoctorReady {
                         generation,
                         report: Box::new(report),
                     });
@@ -1508,8 +1517,8 @@ pub(crate) fn spawn_doctor_worker(
                 if let Err(payload) = run {
                     let msg = panic_payload_message(payload.as_ref());
                     eprintln!("Error: doctor-worker panicked on generation {generation}: {msg}");
-                    if DOCTOR_REQ_GEN.load(Ordering::Acquire) == generation {
-                        dispatch_ui(UiEvent::BuildDoctorError {
+                    if rt.gens.doctor.is_current(generation) {
+                        rt.ui.send(UiEvent::BuildDoctorError {
                             generation,
                             message: format!("Build Doctor failed: {msg}"),
                         });
@@ -1526,11 +1535,11 @@ pub(crate) fn spawn_doctor_worker(
 
 pub(crate) enum ProfitVerifyMode {
     CraftTab {
-        generation: u64,
+        generation: Generation<ProfitVerifyTag>,
         slot: String,
     },
     SummaryScreen {
-        generation: u64,
+        generation: Generation<SummaryProfitTag>,
         min_profit_ex: f64,
         div_rate: f64,
     },
@@ -1548,6 +1557,7 @@ pub(crate) struct ProfitVerifyJob {
 pub(crate) fn spawn_profit_verify_worker(
     engine: Arc<Mutex<PobEngine>>,
     price_svc: Arc<PriceService>,
+    rt: DaemonRuntime,
 ) -> mpsc::Sender<ProfitVerifyJob> {
     let (tx, rx) = mpsc::channel::<ProfitVerifyJob>();
     if let Err(e) = thread::Builder::new()
@@ -1588,14 +1598,14 @@ pub(crate) fn spawn_profit_verify_worker(
                         generation: job_gen,
                         slot,
                     } = job.mode
-                    && PROFIT_VERIFY_GEN.load(Ordering::Acquire) == job_gen
+                    && rt.gens.profit_verify.is_current(job_gen)
                 {
                     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let league = {
                             let mut eng = lock_engine(&engine);
-                            resolve_active_league(&mut eng, Some(price_svc.as_ref()))
+                            resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt)
                         };
-                        if PROFIT_VERIFY_GEN.load(Ordering::Acquire) != job_gen {
+                        if !rt.gens.profit_verify.is_current(job_gen) {
                             return;
                         }
                         let mut rep = job.profit_report;
@@ -1605,12 +1615,12 @@ pub(crate) fn spawn_profit_verify_worker(
                             &league,
                             job.max_probes.min(3),
                             || {
-                                PROFIT_VERIFY_GEN.load(Ordering::Acquire) != job_gen
-                                    || SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+                                !rt.gens.profit_verify.is_current(job_gen)
+                                    || rt.shutdown.is_requested()
                             },
                             |updated| {
-                                if PROFIT_VERIFY_GEN.load(Ordering::Acquire) == job_gen {
-                                    dispatch_ui(UiEvent::ProfitVerificationUpdate {
+                                if rt.gens.profit_verify.is_current(job_gen) {
+                                    rt.ui.send(UiEvent::ProfitVerificationUpdate {
                                         candidate_raw: raw.clone(),
                                         slot: slot.clone(),
                                         generation: job_gen,
@@ -1634,11 +1644,11 @@ pub(crate) fn spawn_profit_verify_worker(
                         min_profit_ex,
                         div_rate,
                     } = job.mode
-                    && SUMMARY_PROFIT_GEN.load(Ordering::Acquire) == screen_gen
+                    && rt.gens.summary_profit.is_current(screen_gen)
                 {
                     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let league = price_svc.effective_league("");
-                        if SUMMARY_PROFIT_GEN.load(Ordering::Acquire) != screen_gen {
+                        if !rt.gens.summary_profit.is_current(screen_gen) {
                             return;
                         }
                         let mut rep = job.profit_report;
@@ -1648,19 +1658,19 @@ pub(crate) fn spawn_profit_verify_worker(
                             &league,
                             job.max_probes.min(2),
                             || {
-                                SUMMARY_PROFIT_GEN.load(Ordering::Acquire) != screen_gen
-                                    || SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+                                !rt.gens.summary_profit.is_current(screen_gen)
+                                    || rt.shutdown.is_requested()
                             },
                             |_| {},
                         );
-                        if SUMMARY_PROFIT_GEN.load(Ordering::Acquire) == screen_gen {
+                        if rt.gens.summary_profit.is_current(screen_gen) {
                             let signal = crate::craft::summary_profit_signal_from_report(
                                 &rep,
                                 min_profit_ex,
                                 div_rate,
                                 false,
                             );
-                            dispatch_ui(UiEvent::SummaryProfitScreened {
+                            rt.ui.send(UiEvent::SummaryProfitScreened {
                                 candidate_raw: raw,
                                 generation: screen_gen,
                                 signal,
@@ -1692,9 +1702,10 @@ pub(crate) fn spawn_ui_action_worker(
     last_base_stats: Arc<Mutex<std::collections::HashMap<String, f64>>>,
     craft_tx: mpsc::Sender<CraftJob>,
     profit_verify_tx: mpsc::Sender<ProfitVerifyJob>,
-    doctor_tx: mpsc::Sender<u64>,
+    doctor_tx: mpsc::Sender<Generation<DoctorTag>>,
     action_rx: mpsc::Receiver<UiAction>,
     price_dispatcher: PriceDispatcher,
+    rt: DaemonRuntime,
 ) {
     let _ = thread::Builder::new()
         .name("ui-action".to_string())
@@ -1719,7 +1730,7 @@ pub(crate) fn spawn_ui_action_worker(
                             Err(e) => (false, format!("Equip failed: {e}"), None),
                         }
                     };
-                    dispatch_ui(UiEvent::EquipDone {
+                    rt.ui.send(UiEvent::EquipDone {
                         ok,
                         message: msg,
                         item_raw: item_text,
@@ -1728,96 +1739,94 @@ pub(crate) fn spawn_ui_action_worker(
                     });
                 }
                 UiAction::SyncNow => {
-                    if SYNC_NOW_IN_FLIGHT
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_err()
-                    {
-                        if SYNC_NOW_IN_FLIGHT.load(Ordering::Acquire) {
-                            dispatch_ui(UiEvent::StatusToast {
+                    let Some(in_flight_guard) = rt.sync_in_flight.try_enter() else {
+                        if rt.sync_in_flight.is_in_flight() {
+                            rt.ui.send(UiEvent::StatusToast {
                                 message: "Sync already in progress…".to_string(),
                                 is_err: false,
                             });
                         }
-                    } else {
-                        let eng_sync = engine.clone();
-                        let psvc_sync = price_svc.clone();
-                        let spawned = thread::Builder::new()
-                            .name("sync-now".to_string())
-                            .stack_size(worker_stack_medium())
-                            .spawn(move || {
-                                let (ok, msg, gp, arch_rep) = {
-                                    let _flag_guard = AtomicFlagGuard(&SYNC_NOW_IN_FLIGHT);
-                                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                        || {
-                                            match run_sync_unlocked(
-                                                &eng_sync,
-                                                Some(psvc_sync.as_ref()),
-                                                "manual",
-                                            ) {
-                                                Ok(v) => {
-                                                    let ch = v
-                                                        .get("character")
-                                                        .and_then(|x| x.as_str())
-                                                        .unwrap_or("");
-                                                    let lv = v
-                                                        .get("level")
-                                                        .and_then(|x| x.as_i64())
-                                                        .unwrap_or(0);
-                                                    let eng_g = lock_engine(&eng_sync);
-                                                    let gp = eng_g.current_guide_progress();
-                                                    let ar = eng_g.current_archetype_report();
-                                                    (
-                                                        true,
-                                                        format!(
-                                                            "✓ Synced {ch} (Lv {lv}) from PoE 2"
-                                                        ),
-                                                        gp,
-                                                        ar,
-                                                    )
-                                                }
-                                                Err(e) => {
-                                                    let gp = lock_engine(&eng_sync)
-                                                        .current_guide_progress();
-                                                    (false, format!("Sync error: {e}"), gp, None)
-                                                }
+                        return;
+                    };
+                    let eng_sync = engine.clone();
+                    let psvc_sync = price_svc.clone();
+                    let rt_sync = rt.clone();
+                    let spawned = thread::Builder::new()
+                        .name("sync-now".to_string())
+                        .stack_size(worker_stack_medium())
+                        .spawn(move || {
+                            let (ok, msg, gp, arch_rep) = {
+                                let _flag_guard = in_flight_guard;
+                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                    || {
+                                        match run_sync_unlocked(
+                                            &eng_sync,
+                                            Some(psvc_sync.as_ref()),
+                                            "manual",
+                                            &rt_sync,
+                                        ) {
+                                            Ok(v) => {
+                                                let ch = v
+                                                    .get("character")
+                                                    .and_then(|x| x.as_str())
+                                                    .unwrap_or("");
+                                                let lv = v
+                                                    .get("level")
+                                                    .and_then(|x| x.as_i64())
+                                                    .unwrap_or(0);
+                                                let eng_g = lock_engine(&eng_sync);
+                                                let gp = eng_g.current_guide_progress();
+                                                let ar = eng_g.current_archetype_report();
+                                                (
+                                                    true,
+                                                    format!(
+                                                        "✓ Synced {ch} (Lv {lv}) from PoE 2"
+                                                    ),
+                                                    gp,
+                                                    ar,
+                                                )
                                             }
-                                        },
-                                    )) {
-                                        Ok(res) => res,
-                                        Err(payload) => {
-                                            let msg = panic_payload_message(payload.as_ref());
-                                            eprintln!("Error: sync-now panicked: {msg}");
-                                            let gp = std::panic::catch_unwind(
-                                                std::panic::AssertUnwindSafe(|| {
-                                                    lock_engine(&eng_sync).current_guide_progress()
-                                                }),
-                                            )
-                                            .ok()
-                                            .flatten();
-                                            (false, format!("Sync error: {msg}"), gp, None)
+                                            Err(e) => {
+                                                let gp = lock_engine(&eng_sync)
+                                                    .current_guide_progress();
+                                                (false, format!("Sync error: {e}"), gp, None)
+                                            }
                                         }
+                                    },
+                                )) {
+                                    Ok(res) => res,
+                                    Err(payload) => {
+                                        let msg = panic_payload_message(payload.as_ref());
+                                        eprintln!("Error: sync-now panicked: {msg}");
+                                        let gp = std::panic::catch_unwind(
+                                            std::panic::AssertUnwindSafe(|| {
+                                                lock_engine(&eng_sync).current_guide_progress()
+                                            }),
+                                        )
+                                        .ok()
+                                        .flatten();
+                                        (false, format!("Sync error: {msg}"), gp, None)
                                     }
-                                };
-                                // `_flag_guard` is strictly dropped BEFORE `SyncDone` so a quick
-                                // subsequent click never races with the outgoing sync thread.
-                                dispatch_ui(UiEvent::SyncDone {
-                                    ok,
-                                    message: msg,
-                                    guide_progress: gp,
-                                    archetype_report: arch_rep.map(Box::new),
-                                });
-                                trim_process_heap();
-                            });
-                        if let Err(e) = spawned {
-                            SYNC_NOW_IN_FLIGHT.store(false, Ordering::Release);
-                            let gp = lock_engine(&engine).current_guide_progress();
-                            dispatch_ui(UiEvent::SyncDone {
-                                ok: false,
-                                message: format!("Sync error: failed to spawn sync thread: {e}"),
+                                }
+                            };
+                            // `_flag_guard` is strictly dropped BEFORE `SyncDone` so a quick
+                            // subsequent click never races with the outgoing sync thread.
+                            rt_sync.ui.send(UiEvent::SyncDone {
+                                ok,
+                                message: msg,
                                 guide_progress: gp,
-                                archetype_report: None,
+                                archetype_report: arch_rep.map(Box::new),
                             });
-                        }
+                            trim_process_heap();
+                        });
+                    if let Err(e) = spawned {
+                        let gp = lock_engine(&engine).current_guide_progress();
+                        rt.ui.send(UiEvent::SyncDone {
+                            ok: false,
+                            message: format!("Sync error: failed to spawn sync thread: {e}"),
+                            guide_progress: gp,
+                            archetype_report: None,
+                        });
                     }
                 }
                 UiAction::SetAnchor(new_anchor) => {
@@ -1829,6 +1838,7 @@ pub(crate) fn spawn_ui_action_worker(
                                     sync_engine_after_ui_self_persist(
                                         &mut eng,
                                         Some(price_svc.as_ref()),
+                                        &rt,
                                     );
                                 }
                                 Ok(false) => {}
@@ -1842,7 +1852,7 @@ pub(crate) fn spawn_ui_action_worker(
                             eng.pending_remote_guide_source()
                         };
                         if let Some(src) = pending_guide {
-                            spawn_background_guide_fetch(engine.clone(), src, false);
+                            spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
                         }
                     }
                 }
@@ -1856,6 +1866,7 @@ pub(crate) fn spawn_ui_action_worker(
                                 sync_engine_after_ui_self_persist(
                                     &mut eng,
                                     Some(price_svc.as_ref()),
+                                    &rt,
                                 );
                             }
                             Ok(false) => {}
@@ -1868,7 +1879,7 @@ pub(crate) fn spawn_ui_action_worker(
                         eng.pending_remote_guide_source()
                     };
                     if let Some(src) = pending_guide {
-                        spawn_background_guide_fetch(engine.clone(), src, false);
+                        spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
                     }
                 }
                 UiAction::SetScale(new_scale) => {
@@ -1881,6 +1892,7 @@ pub(crate) fn spawn_ui_action_worker(
                                 sync_engine_after_ui_self_persist(
                                     &mut eng,
                                     Some(price_svc.as_ref()),
+                                    &rt,
                                 );
                             }
                             Ok(false) => {}
@@ -1892,7 +1904,7 @@ pub(crate) fn spawn_ui_action_worker(
                         eng.pending_remote_guide_source()
                     };
                     if let Some(src) = pending_guide {
-                        spawn_background_guide_fetch(engine.clone(), src, false);
+                        spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
                     }
                 }
                 UiAction::SetGuideStage {
@@ -1919,7 +1931,7 @@ pub(crate) fn spawn_ui_action_worker(
                             .collect();
                         (gp, matches, refreshed)
                     };
-                    dispatch_ui(UiEvent::GuideUpdate {
+                    rt.ui.send(UiEvent::GuideUpdate {
                         guide_progress: gp,
                         slot_matches,
                         candidate_raw,
@@ -1938,6 +1950,7 @@ pub(crate) fn spawn_ui_action_worker(
                         source,
                         slots,
                         candidate_raw,
+                        &rt,
                     );
                 }
                 UiAction::PasteAndLoadGuide {
@@ -1951,10 +1964,11 @@ pub(crate) fn spawn_ui_action_worker(
                             pasted,
                             slots,
                             candidate_raw,
+                            &rt,
                         );
                     }
                     Err(err_msg) => {
-                        dispatch_ui(UiEvent::GuideStatus {
+                        rt.ui.send(UiEvent::GuideStatus {
                             loading: false,
                             source: None,
                             status: None,
@@ -1983,9 +1997,10 @@ pub(crate) fn spawn_ui_action_worker(
                             true,
                             slots,
                             candidate_raw,
+                            rt.clone(),
                         );
                     } else {
-                        dispatch_ui(UiEvent::GuideStatus {
+                        rt.ui.send(UiEvent::GuideStatus {
                             loading: false,
                             source: None,
                             status: None,
@@ -1997,7 +2012,7 @@ pub(crate) fn spawn_ui_action_worker(
                 UiAction::ClearGuide { candidate_raw } => {
                     let build_name = lock_engine(&engine).active_build_name();
                     if let Err(e) = AppConfig::persist_guide_source(None, None, Some(&build_name)) {
-                        dispatch_ui(UiEvent::GuideStatus {
+                        rt.ui.send(UiEvent::GuideStatus {
                             loading: false,
                             source: None,
                             status: None,
@@ -2005,7 +2020,7 @@ pub(crate) fn spawn_ui_action_worker(
                             stage_manual: None,
                         });
                     } else {
-                        GUIDE_FETCH_GEN.fetch_add(1, Ordering::AcqRel);
+                        rt.guide_fetch.invalidate();
                         let refreshed = {
                             let mut eng = lock_engine(&engine);
                             eng.mutate_and_reevaluate_cached(&candidate_raw, |eng| {
@@ -2014,7 +2029,7 @@ pub(crate) fn spawn_ui_action_worker(
                                 price_svc.update_config(&eng.config.price);
                             })
                         };
-                        dispatch_ui(UiEvent::GuideUpdate {
+                        rt.ui.send(UiEvent::GuideUpdate {
                             guide_progress: None,
                             slot_matches: Vec::new(),
                             candidate_raw: String::new(),
@@ -2047,7 +2062,7 @@ pub(crate) fn spawn_ui_action_worker(
                         } else {
                             format!("· Excluded {skill} from Σ Combo DPS")
                         };
-                        dispatch_ui(UiEvent::ComparisonRefreshed {
+                        rt.ui.send(UiEvent::ComparisonRefreshed {
                             result: Box::new(res),
                             status: Some(msg),
                         });
@@ -2078,7 +2093,11 @@ pub(crate) fn spawn_ui_action_worker(
                                                 &res.character.last_league,
                                             )
                                         } else {
-                                            resolve_active_league(&mut eng, Some(price_svc.as_ref()))
+                                            resolve_active_league(
+                                                &mut eng,
+                                                Some(price_svc.as_ref()),
+                                                &rt,
+                                            )
                                         };
                                         attach_sell_policy(
                                             &mut res,
@@ -2097,13 +2116,13 @@ pub(crate) fn spawn_ui_action_worker(
                     };
                     match result {
                         Ok((next_preset, refreshed)) => {
-                            dispatch_ui(UiEvent::PresetUpdate {
+                            rt.ui.send(UiEvent::PresetUpdate {
                                 preset: next_preset,
                                 refreshed,
                             });
                         }
                         Err(msg) => {
-                            dispatch_ui(UiEvent::StatusToast {
+                            rt.ui.send(UiEvent::StatusToast {
                                 message: msg,
                                 is_err: true,
                             });
@@ -2118,7 +2137,8 @@ pub(crate) fn spawn_ui_action_worker(
                 } => {
                     let (league, pending_guide, opts) = {
                         let mut eng = lock_engine(&engine);
-                        let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
+                        let league =
+                            resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt);
                         let mut opts = options.unwrap_or_else(|| PriceQueryOptions {
                             same_base: eng.config.price.same_base_default,
                             instant_only: eng.config.price.instant_only_default,
@@ -2141,7 +2161,7 @@ pub(crate) fn spawn_ui_action_worker(
                     let match_corrupted = opts.match_corrupted;
                     let clamped_ratio = opts.min_roll_ratio;
                     if let Some(src) = pending_guide {
-                        spawn_background_guide_fetch(engine.clone(), src, false);
+                        spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
                     }
                     price_dispatcher.enqueue_with_generation(
                         generation,
@@ -2153,7 +2173,7 @@ pub(crate) fn spawn_ui_action_worker(
                     if persist_prefs {
                         let persist_pending = {
                             let mut eng = lock_engine(&engine);
-                            reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+                            reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
                             match AppConfig::persist_price_prefs(
                                 same_base,
                                 instant_only,
@@ -2161,7 +2181,11 @@ pub(crate) fn spawn_ui_action_worker(
                                 clamped_ratio,
                             ) {
                                 Ok(true) => {
-                                    reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+                                    reload_config_and_notify_ui(
+                                        &mut eng,
+                                        Some(price_svc.as_ref()),
+                                        &rt,
+                                    );
                                 }
                                 Ok(false) => {}
                                 Err(e) => {
@@ -2176,7 +2200,7 @@ pub(crate) fn spawn_ui_action_worker(
                             eng.pending_remote_guide_source()
                         };
                         if let Some(src) = persist_pending {
-                            spawn_background_guide_fetch(engine.clone(), src, false);
+                            spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
                         }
                     }
                 }
@@ -2184,7 +2208,8 @@ pub(crate) fn spawn_ui_action_worker(
                     let (next_preset, price_cfg, league, build_file, pending_guide) = {
                         let mut eng = lock_engine(&engine);
                         // Reload any external config edits BEFORE reading/mutating price settings
-                        let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
+                        let league =
+                            resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt);
                         let cur = SellStrictness::from_config(
                             &eng.config.price.sell_strictness,
                             eng.config.price.sell_strictness_mult,
@@ -2220,7 +2245,7 @@ pub(crate) fn spawn_ui_action_worker(
                             eprintln!("Warning: failed to persist sell strictness: {e}");
                         } else {
                             // Refresh eng.config_mtime & propagate any concurrent external edits
-                            reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+                            reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()), &rt);
                         }
                         eng.config.price.sell_strictness = next_preset.clone();
                         eng.config.price.sell_strictness_mult = None;
@@ -2240,7 +2265,7 @@ pub(crate) fn spawn_ui_action_worker(
                         )
                     };
                     if let Some(src) = pending_guide {
-                        spawn_background_guide_fetch(engine.clone(), src, false);
+                        spawn_background_guide_fetch(engine.clone(), src, false, rt.clone());
                     }
                     let wealth = if !build_file.is_empty() {
                         Some(price_svc.estimate_build_wealth(Path::new(&build_file), &league))
@@ -2264,7 +2289,7 @@ pub(crate) fn spawn_ui_action_worker(
                         Some(&price_cfg),
                     );
                     let hint = crate::ui::format::format_sell_threshold_hint(&sd, div_rate);
-                    dispatch_ui(UiEvent::SellPolicyUpdate {
+                    rt.ui.send(UiEvent::SellPolicyUpdate {
                         threshold_ex: sd.threshold_ex,
                         hint,
                         strictness: next_preset,
@@ -2275,7 +2300,7 @@ pub(crate) fn spawn_ui_action_worker(
                     slot,
                     generation,
                 } => {
-                    if CRAFT_REQ_GEN.load(Ordering::Acquire) == generation
+                    if rt.gens.craft.is_current(generation)
                         && let Err(e) = craft_tx.send(CraftJob::Report {
                             generation,
                             candidate_raw,
@@ -2283,8 +2308,8 @@ pub(crate) fn spawn_ui_action_worker(
                         })
                     {
                         eprintln!("Error: craft-worker channel closed: {e}");
-                        if CRAFT_REQ_GEN.load(Ordering::Acquire) == generation {
-                            dispatch_ui(UiEvent::CraftReportError {
+                        if rt.gens.craft.is_current(generation) {
+                            rt.ui.send(UiEvent::CraftReportError {
                                 generation,
                                 message: "Craft worker unavailable. Restart overlay."
                                     .to_string(),
@@ -2299,7 +2324,7 @@ pub(crate) fn spawn_ui_action_worker(
                     profit_report,
                     max_probes,
                 } => {
-                    if PROFIT_VERIFY_GEN.load(Ordering::Acquire) == generation
+                    if rt.gens.profit_verify.is_current(generation)
                         && let Err(e) = profit_verify_tx.send(ProfitVerifyJob {
                             mode: ProfitVerifyMode::CraftTab { generation, slot },
                             candidate_raw,
@@ -2316,7 +2341,7 @@ pub(crate) fn spawn_ui_action_worker(
                     sell_threshold_ex,
                     generation,
                 } => {
-                    if SUMMARY_PROFIT_GEN.load(Ordering::Acquire) == generation
+                    if rt.gens.summary_profit.is_current(generation)
                         && let Err(e) = craft_tx.send(CraftJob::ProfitScreen {
                             generation,
                             candidate_raw,
@@ -2335,7 +2360,7 @@ pub(crate) fn spawn_ui_action_worker(
                     budget_ex,
                     generation,
                 } => {
-                    if CRAFT_PLAN_GEN.load(Ordering::Acquire) == generation
+                    if rt.gens.craft_plan.is_current(generation)
                         && let Err(e) = craft_tx.send(CraftJob::SolvePlan {
                             generation,
                             candidate_raw,
@@ -2346,8 +2371,8 @@ pub(crate) fn spawn_ui_action_worker(
                         })
                     {
                         eprintln!("Error: craft-worker channel closed on SolveCraftPlan: {e}");
-                        if CRAFT_PLAN_GEN.load(Ordering::Acquire) == generation {
-                            dispatch_ui(UiEvent::CraftPlanError {
+                        if rt.gens.craft_plan.is_current(generation) {
+                            rt.ui.send(UiEvent::CraftPlanError {
                                 generation,
                                 message: "Craft planner unavailable. Restart overlay."
                                     .to_string(),
@@ -2360,7 +2385,7 @@ pub(crate) fn spawn_ui_action_worker(
                     slot,
                     generation,
                 } => {
-                    if BENCH_POB_GEN.load(Ordering::Acquire) == generation
+                    if rt.gens.bench_pob.is_current(generation)
                         && let Err(e) = craft_tx.send(CraftJob::EvalBenchPob {
                             generation,
                             virtual_raw,
@@ -2368,8 +2393,8 @@ pub(crate) fn spawn_ui_action_worker(
                         })
                     {
                         eprintln!("Error: craft-worker channel closed on EvalVirtualBenchPob: {e}");
-                        if BENCH_POB_GEN.load(Ordering::Acquire) == generation {
-                            dispatch_ui(UiEvent::BenchPobDeltaReady {
+                        if rt.gens.bench_pob.is_current(generation) {
+                            rt.ui.send(UiEvent::BenchPobDeltaReady {
                                 generation,
                                 dps_pct: 0.0,
                                 ehp_pct: 0.0,
@@ -2387,7 +2412,7 @@ pub(crate) fn spawn_ui_action_worker(
                 } => {
                     let league = {
                         let mut eng = lock_engine(&engine);
-                        resolve_active_league(&mut eng, Some(price_svc.as_ref()))
+                        resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt)
                     };
                     let eff_league = price_svc.effective_league(&league);
                     let base_opt = (!base_name.trim().is_empty()).then_some(base_name.as_str());
@@ -2400,21 +2425,21 @@ pub(crate) fn spawn_ui_action_worker(
                     ) {
                         Ok((_, url)) => {
                             if is_safe_open_url(&url) {
-                                open_safe_url_detached(&url);
-                                dispatch_ui(UiEvent::StatusToast {
+                                open_safe_url_detached(&url, &rt.ui);
+                                rt.ui.send(UiEvent::StatusToast {
                                     message: "✓ Opened Trade2 Buy-Similar search".to_string(),
                                     is_err: false,
                                 });
                             } else {
                                 eprintln!("Refusing to open non-allowlisted craft buy URL: {url}");
-                                dispatch_ui(UiEvent::StatusToast {
+                                rt.ui.send(UiEvent::StatusToast {
                                     message: "Blocked unsafe Trade2 URL.".to_string(),
                                     is_err: true,
                                 });
                             }
                         }
                         Err(e) => {
-                            dispatch_ui(UiEvent::StatusToast {
+                            rt.ui.send(UiEvent::StatusToast {
                                 message: e,
                                 is_err: true,
                             });
@@ -2429,7 +2454,7 @@ pub(crate) fn spawn_ui_action_worker(
                     let (league, build_path) = {
                         let mut eng = lock_engine(&engine);
                         (
-                            resolve_active_league(&mut eng, Some(price_svc.as_ref())),
+                            resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt),
                             eng.active_build_path(),
                         )
                     };
@@ -2448,7 +2473,7 @@ pub(crate) fn spawn_ui_action_worker(
                         }
                         w.state.clone()
                     };
-                    dispatch_ui(UiEvent::WalletUpdated {
+                    rt.ui.send(UiEvent::WalletUpdated {
                         wallet: Box::new(snap),
                         refresh_craft: true,
                     });
@@ -2457,7 +2482,7 @@ pub(crate) fn spawn_ui_action_worker(
                     let (league, build_path) = {
                         let mut eng = lock_engine(&engine);
                         (
-                            resolve_active_league(&mut eng, Some(price_svc.as_ref())),
+                            resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt),
                             eng.active_build_path(),
                         )
                     };
@@ -2470,18 +2495,18 @@ pub(crate) fn spawn_ui_action_worker(
                         }
                         w.state.clone()
                     };
-                    dispatch_ui(UiEvent::WalletUpdated {
+                    rt.ui.send(UiEvent::WalletUpdated {
                         wallet: Box::new(snap),
                         refresh_craft: true,
                     });
                 }
                 UiAction::RequestBuildDoctor { generation } => {
-                    if DOCTOR_REQ_GEN.load(Ordering::Acquire) == generation
+                    if rt.gens.doctor.is_current(generation)
                         && let Err(e) = doctor_tx.send(generation)
                     {
                         eprintln!("Error: doctor-worker channel closed: {e}");
-                        if DOCTOR_REQ_GEN.load(Ordering::Acquire) == generation {
-                            dispatch_ui(UiEvent::BuildDoctorError {
+                        if rt.gens.doctor.is_current(generation) {
+                            rt.ui.send(UiEvent::BuildDoctorError {
                                 generation,
                                 message: "Build Doctor worker unavailable. Restart overlay."
                                     .to_string(),
@@ -2492,7 +2517,7 @@ pub(crate) fn spawn_ui_action_worker(
                 UiAction::CopyPriceText(text) => {
                     if let Err(err) = copy_text_to_wayland_clipboard(&text) {
                         eprintln!("Warning: {err}");
-                        dispatch_ui(UiEvent::StatusToast {
+                        rt.ui.send(UiEvent::StatusToast {
                             message: err,
                             is_err: true,
                         });
@@ -2501,7 +2526,7 @@ pub(crate) fn spawn_ui_action_worker(
                 UiAction::CopyRegexText(text) => {
                     if let Err(err) = copy_text_to_wayland_clipboard(&text) {
                         eprintln!("Warning: {err}");
-                        dispatch_ui(UiEvent::StatusToast {
+                        rt.ui.send(UiEvent::StatusToast {
                             message: err,
                             is_err: true,
                         });
@@ -2511,7 +2536,7 @@ pub(crate) fn spawn_ui_action_worker(
                     let (league, client_log, char_name) = {
                         let mut eng = lock_engine(&engine);
                         (
-                            resolve_active_league(&mut eng, Some(price_svc.as_ref())),
+                            resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt),
                             eng.config.resolve_client_log(),
                             eng.active_character_name(),
                         )
@@ -2533,11 +2558,11 @@ pub(crate) fn spawn_ui_action_worker(
                         }
                         (ms.tracker.snapshot(now), ms.log_configured)
                     };
-                    dispatch_ui(UiEvent::MapSessionUpdate {
+                    rt.ui.send(UiEvent::MapSessionUpdate {
                         snapshot: Box::new(snap),
                         log_configured,
                     });
-                    dispatch_ui(UiEvent::StatusToast {
+                    rt.ui.send(UiEvent::StatusToast {
                         message: "✓ Map session reset".to_string(),
                         is_err: false,
                     });
@@ -2546,7 +2571,7 @@ pub(crate) fn spawn_ui_action_worker(
                     let (league, client_log, char_name) = {
                         let mut eng = lock_engine(&engine);
                         (
-                            resolve_active_league(&mut eng, Some(price_svc.as_ref())),
+                            resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt),
                             eng.config.resolve_client_log(),
                             eng.active_character_name(),
                         )
@@ -2574,15 +2599,15 @@ pub(crate) fn spawn_ui_action_worker(
                         (ms.tracker.snapshot(now), ms.log_configured)
                     };
                     let ctx = build_regex_context_for_engine(&engine, &last_base_stats);
-                    dispatch_ui(UiEvent::BuildRegexContextReady(Box::new(ctx)));
-                    dispatch_ui(UiEvent::MapSessionUpdate {
+                    rt.ui.send(UiEvent::BuildRegexContextReady(Box::new(ctx)));
+                    rt.ui.send(UiEvent::MapSessionUpdate {
                         snapshot: Box::new(snap),
                         log_configured,
                     });
                 }
                 UiAction::OpenUrl(url) => {
                     if is_safe_open_url(&url) {
-                        open_safe_url_detached(&url);
+                        open_safe_url_detached(&url, &rt.ui);
                     } else {
                         eprintln!("Refusing to open non-allowlisted URL: {url}");
                     }
@@ -2592,7 +2617,7 @@ pub(crate) fn spawn_ui_action_worker(
             if let Err(payload) = act_run {
                 let msg = panic_payload_message(payload.as_ref());
                 eprintln!("Error: ui-action worker panicked: {msg}");
-                dispatch_ui(UiEvent::StatusToast {
+                rt.ui.send(UiEvent::StatusToast {
                     message: format!("Overlay action failed: {msg}"),
                     is_err: true,
                 });

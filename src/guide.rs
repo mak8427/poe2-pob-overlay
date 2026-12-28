@@ -14,7 +14,6 @@ use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 #[inline]
@@ -2654,24 +2653,12 @@ fn load_pob_tree_string_ids_from_dir(tree_root: &Path) -> HashMap<String, i64> {
     map
 }
 
-type TreeStringIdMap = Arc<HashMap<String, i64>>;
-
-fn pob_tree_string_ids() -> TreeStringIdMap {
-    static CACHE: OnceLock<Mutex<Option<TreeStringIdMap>>> = OnceLock::new();
-    let slot = CACHE.get_or_init(|| Mutex::new(None));
-    if let Some(existing) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        return Arc::clone(existing);
-    }
+fn pob_tree_string_ids() -> HashMap<String, i64> {
     let cfg = crate::config::AppConfig::try_load()
         .map(|(c, _)| c)
         .unwrap_or_default();
     let tree_root = cfg.resolve_pob_dir().join("TreeData");
-    let loaded = load_pob_tree_string_ids_from_dir(&tree_root);
-    let arc = Arc::new(loaded);
-    if !arc.is_empty() {
-        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&arc));
-    }
-    arc
+    load_pob_tree_string_ids_from_dir(&tree_root)
 }
 
 fn normalize_poe2_build_slot(slot: &str) -> Option<&'static str> {

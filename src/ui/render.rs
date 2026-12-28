@@ -5,6 +5,7 @@ use gtk4_layer_shell::LayerShell;
 use crate::craft::WalletState;
 use crate::focus_watch;
 use crate::maps::{BuildRegexContext, TabletRelicKind};
+use crate::runtime::{Generation, PriceTag};
 use crate::types::{
     ComparisonResult, GuideItemMatch, GuideProgress, PriceEstimate, SlotEvaluation,
 };
@@ -165,11 +166,15 @@ impl OverlayUi {
         st.hidden_by_focus_loss = false;
     }
 
-    pub fn show_result(&self, res: ComparisonResult, price_gen: Option<u64>) {
-        let active_ctx = focus_watch::current_focus();
+    pub(crate) fn show_result(
+        &self,
+        res: ComparisonResult,
+        price_gen: Option<Generation<PriceTag>>,
+    ) {
         let (win, collapsed, had_pin, on_craft, doctor_req, keep_maps_open) = {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
+            let active_ctx = st.focus.current_focus();
             let had_pin = super::resize::cancel_pending_resize_pin(st);
             if had_pin && st.ui_cfg.pos_x.is_some() && st.ui_cfg.pos_y.is_some() {
                 let (x, y) = st.hud_origin.get();
@@ -195,7 +200,7 @@ impl OverlayUi {
                 }
                 st.summary_profit_screen = None;
                 st.summary_profit_screened_key = None;
-                st.summary_profit_gen = crate::next_summary_profit_generation();
+                st.summary_profit_gen = st.gens.summary_profit.invalidate();
             }
             let build_changed = rc.reloaded_build
                 || st.current_result.as_ref().is_some_and(|prev| {
@@ -236,11 +241,8 @@ impl OverlayUi {
                 if let Some(req_gen) = price_gen {
                     record_price_generation(&mut st.price_generations, &rc.candidate_raw, req_gen);
                 } else if rc.price.as_ref().is_some_and(|p| p.ok && !p.loading) {
-                    record_price_generation(
-                        &mut st.price_generations,
-                        &rc.candidate_raw,
-                        crate::next_price_generation(),
-                    );
+                    let next_gen = st.gens.price.next();
+                    record_price_generation(&mut st.price_generations, &rc.candidate_raw, next_gen);
                 }
             }
             // Only keep loading spinners for `rc.candidate_raw` when this Show actually carries
@@ -885,6 +887,7 @@ impl OverlayUi {
                         &tips,
                         eff_scale,
                         price_scroll_h,
+                        &st.cdn_warm,
                     )
                 } else {
                     build_waystone_body(&panel, ws, compact, &tips, scroll_max_h);
@@ -905,6 +908,7 @@ impl OverlayUi {
                         &tips,
                         eff_scale,
                         price_scroll_h,
+                        &st.cdn_warm,
                     )
                 } else {
                     build_tablet_relic_body(&panel, tr, div_rate, compact, &tips);
@@ -922,6 +926,7 @@ impl OverlayUi {
                     &tips,
                     eff_scale,
                     price_scroll_h,
+                    &st.cdn_warm,
                 )
             } else if !res.ok || res.slots.is_empty() {
                 if panel_idx == 4 {
@@ -936,6 +941,7 @@ impl OverlayUi {
                         &tips,
                         eff_scale,
                         price_scroll_h,
+                        &st.cdn_warm,
                     )
                 } else if panel_idx == 5 {
                     build_craft_body(
@@ -1036,6 +1042,7 @@ impl OverlayUi {
                             self.clone(),
                             &tips,
                             eff_scale,
+                            &st.cdn_warm,
                         );
                         false
                     }
@@ -1068,6 +1075,7 @@ impl OverlayUi {
                         &tips,
                         eff_scale,
                         price_scroll_h,
+                        &st.cdn_warm,
                     ),
                     ActiveTab::Craft => build_craft_body(
                         &panel,
@@ -1132,7 +1140,7 @@ impl OverlayUi {
                 st.price_pill_btn.add_css_class("price-offline");
             }
             if p.ok && p.fair_ex.is_finite() && p.fair_ex > 0.0 {
-                set_currency_orb(&st.price_pill_icon, p.fair_ex, p.divine_ex_rate);
+                set_currency_orb(&st.price_pill_icon, p.fair_ex, p.divine_ex_rate, &st.cdn_warm);
                 // While refreshing live comps, never keep a stale Green checkmark from a prior
                 // quote: cap the preliminary pill indicator at Yellow/Orange/Red.
                 let cert = classify_price_certainty(p);
@@ -1160,7 +1168,7 @@ impl OverlayUi {
             let cert = classify_price_certainty(p);
             set_icon(&st.price_pill_warn, cert_icon(cert.level));
             st.price_pill_warn.set_visible(true);
-            set_currency_orb(&st.price_pill_icon, p.fair_ex, p.divine_ex_rate);
+            set_currency_orb(&st.price_pill_icon, p.fair_ex, p.divine_ex_rate, &st.cdn_warm);
 
             if offline_est {
                 st.price_pill_btn.add_css_class("price-offline");
@@ -1487,6 +1495,7 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
                         &tips,
                         eff_scale,
                         price_scroll_h,
+                        &st.cdn_warm,
                     ),
                 )
             } else {
@@ -1590,6 +1599,7 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
                         &tips,
                         eff_scale,
                         price_scroll_h,
+                        &st.cdn_warm,
                     ),
                 )
             } else {
@@ -1712,7 +1722,7 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
 
             clear_box(&st.kpi_box);
             if let Some(p) = &res.price {
-                build_price_kpis(&st.kpi_box, p, &tips, eff_scale);
+                build_price_kpis(&st.kpi_box, p, &tips, eff_scale, &st.cdn_warm);
             }
 
             // Hide PoB-only tabs (Breakdown, Full PoB, Guide) & Equip button cleanly
@@ -1734,6 +1744,7 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
                 &tips,
                 eff_scale,
                 price_scroll_h,
+                &st.cdn_warm,
             );
             Self::mount_tab_panel(&mut st, 4, panel, has_entries);
 
@@ -1785,6 +1796,7 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
                         &tips,
                         eff_scale,
                         price_scroll_h,
+                        &st.cdn_warm,
                     ),
                 )
             } else if has_craft && active_tab == ActiveTab::Craft {
@@ -2240,6 +2252,7 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
                     self.clone(),
                     &tips,
                     eff_scale,
+                    &st.cdn_warm,
                 );
                 false
             }
@@ -2272,6 +2285,7 @@ fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
                 &tips,
                 eff_scale,
                 price_scroll_h,
+                &st.cdn_warm,
             ),
             ActiveTab::Craft => build_craft_body(
                 &panel,
@@ -2307,22 +2321,28 @@ pub(super) fn should_use_on_demand_keyboard(
     is_visible && hovered && has_editable_entries
 }
 
-pub(super) fn record_price_generation(gens: &mut HashMap<String, u64>, candidate_raw: &str, generation: u64) {
-    if candidate_raw.is_empty() || generation == 0 {
+pub(super) fn record_price_generation(
+    gens: &mut HashMap<String, Generation<PriceTag>>,
+    candidate_raw: &str,
+    generation: Generation<PriceTag>,
+) {
+    if candidate_raw.is_empty() || generation.is_zero() {
         return;
     }
-    let entry = gens.entry(candidate_raw.to_string()).or_insert(0);
+    let entry = gens
+        .entry(candidate_raw.to_string())
+        .or_insert(Generation::ZERO);
     if generation > *entry {
         *entry = generation;
     }
 }
 
 pub(super) fn should_accept_price_event(
-    gens: &HashMap<String, u64>,
+    gens: &HashMap<String, Generation<PriceTag>>,
     candidate_raw: &str,
-    generation: u64,
+    generation: Generation<PriceTag>,
 ) -> bool {
-    if generation == 0 {
+    if generation.is_zero() {
         return true;
     }
     gens.get(candidate_raw)
@@ -2330,7 +2350,7 @@ pub(super) fn should_accept_price_event(
 }
 
 pub(super) fn prune_price_generations(
-    gens: &mut HashMap<String, u64>,
+    gens: &mut HashMap<String, Generation<PriceTag>>,
     history: &VecDeque<Rc<ComparisonResult>>,
     current_result: &Option<Rc<ComparisonResult>>,
 ) {
