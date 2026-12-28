@@ -715,10 +715,12 @@ impl EconomySnapshot {
             return Some((inp, out));
         }
 
-        // 2. Runes ladder: Lesser <X> Rune -> <X> Rune -> Greater <X> Rune
+        // 2. Runes ladder:
+        //    - Legacy: `Lesser <X> Rune -> <X> Rune -> Greater <X> Rune`
+        //    - PoE 2 1.0: `Lesser Rune of <Name> -> Rune of <Name> -> Greater Rune of <Name>`
         // (Greater -> Perfect is intentionally excluded in PoE 2 1.0;
         // Essences and Ancient Liquid Emotions are NOT deterministic same-type 3:1 upgrades.)
-        if low.ends_with(" rune") {
+        if low.ends_with(" rune") || low.starts_with("rune of ") || low.starts_with("lesser rune of ") {
             if let Some(rest) = low.strip_prefix("lesser ") {
                 if !rest.is_empty() && rest != "rune" {
                     return Some((
@@ -1166,11 +1168,55 @@ pub fn detect_current_league() -> Result<String> {
         return Ok(saved);
     }
 
-    let val = curl_get_json("https://api.poe2scout.com/poe2/Leagues")?;
-    let picked = pick_current_league_from_json(&val)
-        .ok_or_else(|| anyhow!("no leagues returned by poe2scout"))?;
+    let picked = if let Ok(val) = curl_get_json("https://api.poe2scout.com/poe2/Leagues")
+        && let Some(name) = pick_current_league_from_json(&val)
+    {
+        name
+    } else if let Ok(ggg_val) = curl_get_json("https://www.pathofexile.com/api/trade2/data/leagues")
+        && let Some(name) = pick_current_league_from_ggg_json(&ggg_val)
+    {
+        name
+    } else {
+        return Err(anyhow!("no leagues returned by poe2scout or GGG Trade2"));
+    };
     let _ = atomic_write_file(&league_cache, &picked);
     Ok(picked)
+}
+
+fn pick_current_league_from_ggg_json(val: &Value) -> Option<String> {
+    let arr = val.get("result")?.as_array()?;
+    let is_hc_or_ssf = |name: &str| {
+        let low = name.to_lowercase();
+        low.starts_with("hc ")
+            || low.contains("hardcore")
+            || low.contains("ssf")
+            || low.contains("ruthless")
+            || low == "standard"
+    };
+    // Prefer active Softcore PoE 2 challenge league (`realm == "poe2"`)
+    for entry in arr {
+        let realm_ok = entry
+            .get("realm")
+            .and_then(Value::as_str)
+            .is_none_or(|r| r.eq_ignore_ascii_case("poe2"));
+        if realm_ok
+            && let Some(id) = entry.get("id").and_then(Value::as_str)
+            && !id.is_empty()
+            && !is_hc_or_ssf(id)
+        {
+            return Some(id.to_string());
+        }
+    }
+    arr.iter()
+        .find(|e| {
+            e.get("realm")
+                .and_then(Value::as_str)
+                .is_none_or(|r| r.eq_ignore_ascii_case("poe2"))
+        })
+        .and_then(|e| e.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 pub(crate) fn pick_current_league_from_json(val: &Value) -> Option<String> {
@@ -1257,14 +1303,16 @@ pub(crate) fn parse_poe_ninja_overview(
                     .or_else(|| valid_pos(snap.divine_ex_rate).then_some(snap.divine_ex_rate));
                 let ch_ex = div_ex
                     .and_then(|d| rate_of("chaos").and_then(|c| safe_div(d, c)));
-                (div_ex, ch_ex, div_ex.unwrap_or(100.0))
+                // Never fabricate a 100 Ex/Div rate when Currency failed to load — return 0.0
+                // so caller skips poisoned ingestion instead of introducing 3.5x price errors!
+                (div_ex, ch_ex, div_ex.unwrap_or(0.0))
             }
             "chaos" => {
                 let ch_ex = rate_of("exalted")
                     .or_else(|| valid_pos(snap.chaos_ex_rate).then_some(snap.chaos_ex_rate));
                 let div_ex = ch_ex
                     .and_then(|c| rate_of("divine").and_then(|d| safe_div(c, d)));
-                (div_ex, ch_ex, ch_ex.unwrap_or(3.0))
+                (div_ex, ch_ex, ch_ex.unwrap_or(0.0))
             }
             _ => (None, None, 1.0),
         };
@@ -1468,25 +1516,34 @@ pub(crate) fn parse_poe2scout_uniques(val: &Value, snap: &mut EconomySnapshot) -
 #[allow(dead_code)]
 fn compute_price_log_trend(logs: Option<&Value>) -> Option<f64> {
     let arr = logs?.as_array()?;
-    let mut newest: Option<f64> = None;
-    let mut oldest = 0.0f64;
-    let mut count = 0usize;
-    for e in arr {
+    let mut pts: Vec<(&str, usize, f64)> = Vec::with_capacity(arr.len());
+    for (idx, e) in arr.iter().enumerate() {
         if let Some(p) = e.get("Price").and_then(Value::as_f64)
             && p.is_finite()
             && p > 0.0
         {
-            if newest.is_none() {
-                newest = Some(p);
-            }
-            oldest = p;
-            count += 1;
+            let ts = e
+                .get("Time")
+                .or_else(|| e.get("time"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            pts.push((ts, idx, p));
         }
     }
-    if count < 2 || oldest <= 0.0 {
+    if pts.len() < 2 {
         return None;
     }
-    let newest = newest?;
+    // Sort chronologically when ISO-8601 timestamps are present; otherwise assume API order
+    // is newest-first (preserve historical behavior).
+    let (oldest, newest) = if pts.iter().all(|(ts, _, _)| !ts.is_empty()) {
+        pts.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+        (pts.first()?.2, pts.last()?.2)
+    } else {
+        (pts.last()?.2, pts.first()?.2)
+    };
+    if oldest <= 0.0 {
+        return None;
+    }
     let pct = ((newest - oldest) / oldest) * 100.0;
     if pct.is_finite() {
         Some((pct * 10.0).round() / 10.0)
@@ -1619,13 +1676,13 @@ fn ingest_ninja_dto(dto: &NinjaOverviewDto, category: &str, snap: &mut EconomySn
                 let div_ex = rate_of("exalted")
                     .or_else(|| valid_pos(snap.divine_ex_rate).then_some(snap.divine_ex_rate));
                 let ch_ex = div_ex.and_then(|d| rate_of("chaos").and_then(|c| safe_div(d, c)));
-                (div_ex, ch_ex, div_ex.unwrap_or(100.0))
+                (div_ex, ch_ex, div_ex.unwrap_or(0.0))
             }
             "chaos" => {
                 let ch_ex = rate_of("exalted")
                     .or_else(|| valid_pos(snap.chaos_ex_rate).then_some(snap.chaos_ex_rate));
                 let div_ex = ch_ex.and_then(|c| rate_of("divine").and_then(|d| safe_div(c, d)));
-                (div_ex, ch_ex, ch_ex.unwrap_or(3.0))
+                (div_ex, ch_ex, ch_ex.unwrap_or(0.0))
             }
             _ => (None, None, 1.0),
         };

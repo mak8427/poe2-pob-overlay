@@ -233,7 +233,8 @@ struct LastClipboardParse {
 
 struct LiveCacheEntry {
     inserted_at: Instant,
-    estimate: PriceEstimate,
+    last_accessed: Instant,
+    estimate: Arc<PriceEstimate>,
 }
 
 struct WealthCacheEntry {
@@ -753,9 +754,12 @@ impl PriceService {
                 note: "Could not build a live Trade search for this craft result.".to_string(),
             };
         }
-        let effective_league = self.resolve_league(league, true);
+        // Fast-exit BEFORE blocking league/stats/economy waits or feature extraction when GGG
+        // Trade rate-limit headroom is already tight (saves CPU and protects foreground Price tab).
+        let effective_league = self.resolve_league(league, false);
         let hdr = parse_item_header(raw_text.trim_start_matches('\u{feff}'));
-        let target_features = ItemFeatures::from_clipboard_with_header(raw_text, &hdr);
+        // Use lightweight feature extraction here (no 8-model ML run needed just to build probe filters).
+        let target_features = ItemFeatures::from_clipboard_light(raw_text);
         if validate_live_trade_target(&hdr, &target_features).is_err() {
             return crate::craft::TradeProbeOutcome::Inconclusive {
                 note: "This item type cannot be checked with live Trade comparables.".to_string(),
@@ -940,7 +944,10 @@ impl PriceService {
             ..base_opts
         };
 
-        let cache_key = build_live_cache_key(&effective_league, raw_text, &opts);
+        // Isolate craft probe cache entries from foreground `live_cache` keys so stripped
+        // probe summaries (`comps: []`, `histogram: []`) can never poison the user's Price tab!
+        let probe_league_key = format!("__craft_probe__:{effective_league}");
+        let cache_key = build_live_cache_key(&probe_league_key, raw_text, &opts);
         if let Some(cached) = self.get_live_cache(&cache_key) {
             if cached.ok && cached.source != SOURCE_OFFLINE_MODEL && cached.comp_count >= 2 {
                 return crate::craft::TradeProbeOutcome::Verified {
@@ -1686,18 +1693,18 @@ impl PriceService {
             return est;
         }
 
+        // Use `offline_model_ref_divine_ex()` instead of fabricated `100.0` whenever poe.ninja
+        // Currency failed/is cold so live Divine Trade2 listings are never undervalued by 3.5x!
+        let eff_divine_ex = if snap.currency_rates_live {
+            snap.divine_ex_rate
+        } else {
+            Self::offline_model_ref_divine_ex()
+        };
         let rates = CurrencyRates {
-            divine_ex: snap.divine_ex_rate,
+            divine_ex: eff_divine_ex,
             chaos_ex: snap.chaos_ex_rate,
         };
-        let offline_rates = if snap.currency_rates_live {
-            rates.clone()
-        } else {
-            CurrencyRates {
-                divine_ex: Self::offline_model_ref_divine_ex(),
-                chaos_ex: rates.chaos_ex,
-            }
-        };
+        let offline_rates = rates.clone();
         // Reuse cached `(sha256, Arc<ItemFeatures>)` from `build_loading_placeholder` to skip
         // duplicate 8-booster v3 inference & default filter construction on every `Ctrl+C`.
         let raw_hash = sha256_digest(raw_text.as_bytes());
@@ -2581,9 +2588,10 @@ impl PriceService {
     fn get_live_cache(&self, key: &str) -> Option<PriceEstimate> {
         let mut cache = self.live_cache.lock().unwrap_or_else(|e| e.into_inner());
         let ttl = Duration::from_secs(LIVE_CACHE_TTL_SECS);
-        if let Some(entry) = cache.get(key) {
+        if let Some(entry) = cache.get_mut(key) {
             if entry.inserted_at.elapsed() < ttl {
-                return Some(entry.estimate.clone());
+                entry.last_accessed = Instant::now();
+                return Some((*entry.estimate).clone());
             }
             cache.remove(key);
         }
@@ -2596,18 +2604,20 @@ impl PriceService {
         cache.retain(|_, v| v.inserted_at.elapsed() < ttl);
         if cache.len() >= LIVE_CACHE_CAP
             && !cache.contains_key(&key)
-            && let Some(oldest_key) = cache
+            && let Some(lru_key) = cache
                 .iter()
-                .min_by_key(|(_, v)| v.inserted_at)
+                .min_by_key(|(_, v)| v.last_accessed)
                 .map(|(k, _)| k.clone())
         {
-            cache.remove(&oldest_key);
+            cache.remove(&lru_key);
         }
+        let now = Instant::now();
         cache.insert(
             key,
             Box::new(LiveCacheEntry {
-                inserted_at: Instant::now(),
-                estimate,
+                inserted_at: now,
+                last_accessed: now,
+                estimate: Arc::new(estimate),
             }),
         );
     }
@@ -2630,14 +2640,15 @@ fn build_live_cache_key_parts(
     min_roll_ratio: f64,
     custom_filters: Option<&[PriceFilterSpec]>,
 ) -> String {
+    let league_lc = league.trim().to_ascii_lowercase();
     let ratio_bits = min_roll_ratio.to_bits();
     // Fast zero-intermediate-alloc stack buffer path for standard queries (no custom filters).
-    if custom_filters.is_none() && league.len() + raw_text.len() + 48 <= 2048 {
+    if custom_filters.is_none() && league_lc.len() + raw_text.len() + 48 <= 2048 {
         let mut stack = [0u8; 2048];
         let mut cur = Cursor::new(&mut stack[..]);
         if write!(
             cur,
-            "{league}\n{}:{}:{}:{ratio_bits:016x}\n{raw_text}",
+            "{league_lc}\n{}:{}:{}:{ratio_bits:016x}\n{raw_text}",
             u8::from(same_base),
             u8::from(instant_only),
             u8::from(match_corrupted),
@@ -2822,6 +2833,12 @@ fn scan_meta_sleepers_with_features(raw_text: &str, feat: &ItemFeatures) -> Vec<
     let mut mod_int = 0.0f64;
     let mut crit_dmg_bonus = 0.0f64;
     let mut inc_crit_chance = 0.0f64;
+    // Never run rare-gear stat sleeper rules on Uniques (otherwise 1-Ex Uniques like
+    // Enfolding Dawn +100 Spirit or Wanderlust 30% MS fire false "★ SLEEPER: Never vendor!").
+    if feat.is_unique {
+        return Vec::new();
+    }
+
     let mut base_crit_chance = 0.0f64;
     let mut in_note = false;
     let mut low_stack = [0u8; 256];
@@ -2879,6 +2896,14 @@ fn scan_meta_sleepers_with_features(raw_text: &str, feat: &ItemFeatures) -> Vec<
                 continue;
             }
 
+            // Never let cheap socketed `(rune)` / `Bonded:` lines trigger Meta Sleeper alerts.
+            if crate::item_text::strip_ascii_suffix_ci(raw_line, "(rune)").is_some()
+                || raw_line
+                    .get(..7)
+                    .is_some_and(|h| h.eq_ignore_ascii_case("bonded:"))
+            {
+                continue;
+            }
             let no_tags = strip_mod_suffix_tags(raw_line);
             let clean = crate::item_text::strip_bracket_markup_cow(no_tags);
             let clean_trim = clean.trim();
@@ -2982,7 +3007,7 @@ fn scan_meta_sleepers_with_features(raw_text: &str, feat: &ItemFeatures) -> Vec<
                 {
                     if low.contains("increased") {
                         inc_crit_chance += val;
-                    } else {
+                    } else if low.starts_with('+') && low.contains("to critical") {
                         base_crit_chance += val;
                     }
                 }

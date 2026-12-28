@@ -410,7 +410,16 @@ pub fn map_item_class_to_category(item_class: &str) -> &'static str {
     if contains_ascii_ci(s, "tablet") {
         return "map.tablet";
     }
-    if contains_ascii_ci(s, "flask") || contains_ascii_ci(s, "charm") {
+    if contains_ascii_ci(s, "charm") {
+        return "flask.charm";
+    }
+    if contains_ascii_ci(s, "life flask") {
+        return "flask.life";
+    }
+    if contains_ascii_ci(s, "mana flask") {
+        return "flask.mana";
+    }
+    if contains_ascii_ci(s, "flask") {
         return "flask";
     }
     if contains_ascii_ci(s, "gem") {

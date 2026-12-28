@@ -2005,7 +2005,10 @@ pub fn build_default_filters(
             } else {
                 None
             };
-            let stat = if val.is_some() {
+            // Resolve BOTH numeric AND non-numeric boolean stats (`Upgrades Radius to Large`,
+            // `Loads an additional bolt`, `Attacks Chain an additional time`, `Cannot be Frozen`,
+            // `Corrupted Blood cannot be inflicted on you`, etc.).
+            let stat = if !is_downside {
                 normalize_cleaned_into(cleaned, &mut norm_buf);
                 stats_idx.lookup_norm_for_category_ref(&norm_buf, cat)
             } else {
@@ -2222,7 +2225,9 @@ pub fn build_default_filters(
     }
 
     // +Level of all ... Skills anchor on Weapons / Amulets / Gloves / Shields / Focus / Quivers / Helms
-    if anchor_count < 2 {
+    // Allow +Skills even when hybrid phys+ele martial weapons already used both DPS anchors.
+    let skill_anchor_cap = if is_martial_weapon { 3 } else { 2 };
+    if anchor_count < skill_anchor_cap {
         for m in &explicit_mods {
             if !m.is_downside
                 && m.low.contains("to level of all")
@@ -2250,7 +2255,7 @@ pub fn build_default_filters(
                 ) {
                     anchor_count += 1;
                     enabled_count += 1;
-                    if anchor_count >= 2 {
+                    if anchor_count >= skill_anchor_cap {
                         break;
                     }
                 }
@@ -2283,14 +2288,22 @@ pub fn build_default_filters(
     let _ = anchor_count;
 
     // -------------------------------------------------------------------------
-    // 2. High-Signal Enabled Flex Group (`enabled: true`, total enabled <= 4)
+    // 2. High-Signal Enabled Flex Group (`enabled: true`, total enabled <= 3)
+    //    On offensive slots (Weapons, Quivers, Focus, Jewels), defer generic
+    //    `pseudo_attrs` / `pseudo_ele_res` until AFTER primary offensive explicit mods
+    //    so Spell/Attack Damage, Cast/Attack Speed, Crit, Gain as Extra, Mana on Kill,
+    //    and Time-Lost Radius mods are never starved by `+28 Int` or `+26% Fire Res`!
     // -------------------------------------------------------------------------
+    let is_offensive_slot = is_martial_weapon
+        || matches!(cat, "weapon.wand" | "weapon.staff" | "weapon.sceptre" | "armour.quiver" | "armour.focus")
+        || is_jewel;
     let mut covered_life = false;
     let mut covered_ele_res = false;
     let mut covered_chaos_res = false;
     let mut covered_attrs = false;
 
-    if enabled_count < MAX_AUTO_ENABLED
+    if !is_offensive_slot
+        && enabled_count < MAX_AUTO_ENABLED
         && features.life >= 30.0
         && let Some(ref id) = stats_idx.pseudo_life
         && push_filter(
@@ -2309,7 +2322,8 @@ pub fn build_default_filters(
         enabled_count += 1;
     }
 
-    if enabled_count < MAX_AUTO_ENABLED
+    if !is_offensive_slot
+        && enabled_count < MAX_AUTO_ENABLED
         && features.total_ele_res >= 25.0
         && let Some(ref id) = stats_idx.pseudo_ele_res
         && push_filter(
@@ -2328,7 +2342,8 @@ pub fn build_default_filters(
         enabled_count += 1;
     }
 
-    if enabled_count < MAX_AUTO_ENABLED
+    if !is_offensive_slot
+        && enabled_count < MAX_AUTO_ENABLED
         && features.chaos_res >= 12.0
         && let Some(ref id) = stats_idx.pseudo_chaos_res
         && push_filter(
@@ -2347,7 +2362,8 @@ pub fn build_default_filters(
         enabled_count += 1;
     }
 
-    if enabled_count < MAX_AUTO_ENABLED
+    if !is_offensive_slot
+        && enabled_count < MAX_AUTO_ENABLED
         && features.total_attrs >= 25.0
         && let Some(ref id) = stats_idx.pseudo_attrs
         && push_filter(
@@ -2366,11 +2382,13 @@ pub fn build_default_filters(
         enabled_count += 1;
     }
 
-    // Score remaining high-priority explicit mods to fill up to `MAX_AUTO_ENABLED`
+    // Score remaining high-priority explicit mods (including non-numeric boolean chase mods!)
+    // to fill up to `MAX_AUTO_ENABLED`
     if enabled_count < MAX_AUTO_ENABLED {
         let has_weapon_dps_anchor = is_martial_weapon
             && (has_filter_id(&filters, "equip.pdps") || has_filter_id(&filters, "equip.edps"));
-        let mut scored_mods: Vec<(i32, &str, &str, f64)> = Vec::with_capacity(explicit_mods.len());
+        let mut scored_mods: Vec<(i32, &str, &str, Option<f64>)> =
+            Vec::with_capacity(explicit_mods.len());
         for m in &explicit_mods {
             if m.is_downside {
                 continue;
@@ -2406,9 +2424,6 @@ pub fn build_default_filters(
                 continue;
             }
 
-            let Some(val) = m.val else {
-                continue;
-            };
             let Some((stat_id, label)) = m.stat else {
                 continue;
             };
@@ -2418,30 +2433,83 @@ pub fn build_default_filters(
 
             let score = explicit_mod_market_priority(low);
             if score >= 50 {
-                scored_mods.push((score, stat_id, label, val));
+                scored_mods.push((score, stat_id, label, m.val));
             }
         }
 
         scored_mods.sort_by_key(|a| std::cmp::Reverse(a.0));
-        for (_score, stat_id, label, val) in scored_mods {
+        for (_score, stat_id, label, val_opt) in scored_mods {
             if enabled_count >= MAX_AUTO_ENABLED {
                 break;
             }
             if has_filter_id(&filters, stat_id) {
                 continue;
             }
-            let min_v = scaled_filter_min(val, ratio);
+            let (item_value, min_value) = match val_opt {
+                Some(v) => (v, Some(scaled_filter_min(v, ratio))),
+                None => (0.0, None),
+            };
             if push_filter(
                 &mut filters,
                 PriceFilterSpec {
                     id: stat_id.to_string(),
                     label: label.to_string(),
-                    item_value: val,
-                    min_value: Some(min_v),
+                    item_value,
+                    min_value,
                     enabled: true,
                     is_anchor: false,
                 },
             ) {
+                enabled_count += 1;
+            }
+        }
+    }
+
+    // For offensive slots that still have spare slots after scoring primary damage/speed/crit
+    // mods, allow high-value Life / Ele Res / Chaos Res / Attrs pseudos to fill remaining slots.
+    if is_offensive_slot && enabled_count < MAX_AUTO_ENABLED {
+        for (val, thresh, floor_min, id_opt, label) in [
+            (features.life, 30.0, 15.0, &stats_idx.pseudo_life, "Total Maximum Life"),
+            (
+                features.total_ele_res,
+                25.0,
+                15.0,
+                &stats_idx.pseudo_ele_res,
+                "Total Elemental Resistance",
+            ),
+            (
+                features.chaos_res,
+                12.0,
+                8.0,
+                &stats_idx.pseudo_chaos_res,
+                "Total Chaos Resistance",
+            ),
+            (
+                features.total_attrs,
+                25.0,
+                15.0,
+                &stats_idx.pseudo_attrs,
+                "Total Attributes",
+            ),
+        ] {
+            if enabled_count >= MAX_AUTO_ENABLED {
+                break;
+            }
+            if val >= thresh
+                && let Some(id) = id_opt
+                && !has_filter_id(&filters, id)
+                && push_filter(
+                    &mut filters,
+                    PriceFilterSpec {
+                        id: id.clone(),
+                        label: label.to_string(),
+                        item_value: val.round(),
+                        min_value: Some((val * ratio).floor().max(floor_min)),
+                        enabled: true,
+                        is_anchor: false,
+                    },
+                )
+            {
                 enabled_count += 1;
             }
         }
@@ -2633,7 +2701,7 @@ pub fn build_default_filters(
         );
     }
 
-    // Remaining parseable explicit modifiers on the item (in tooltip order)
+    // Remaining parseable explicit modifiers on the item (in tooltip order, including boolean mods)
     for m in &explicit_mods {
         if filters.len() >= MAX_TOTAL_FILTERS {
             break;
@@ -2641,23 +2709,23 @@ pub fn build_default_filters(
         if m.is_downside {
             continue;
         }
-        let Some(val) = m.val else {
-            continue;
-        };
         let Some((stat_id, label)) = m.stat else {
             continue;
         };
         if has_filter_id(&filters, stat_id) {
             continue;
         }
-        let min_v = scaled_filter_min(val, ratio);
+        let (item_value, min_value) = match m.val {
+            Some(val) => (val, Some(scaled_filter_min(val, ratio))),
+            None => (0.0, None),
+        };
         push_filter(
             &mut filters,
             PriceFilterSpec {
                 id: stat_id.to_string(),
                 label: label.to_string(),
-                item_value: val,
-                min_value: Some(min_v),
+                item_value,
+                min_value,
                 enabled: false,
                 is_anchor: false,
             },
@@ -2747,13 +2815,30 @@ pub fn build_default_filters(
         }
     }
 
+    // For high-iLv Normal crafting bases (no explicit mods), auto-enable `type.ilvl` breakpoint
+    // instead of falling back to an unrelated `req.lvl_max`!
+    let is_normal_base = hdr.rarity.eq_ignore_ascii_case("normal");
+    if is_normal_base
+        && features.ilvl >= 75
+        && enabled_count == 0
+        && let Some(pos) = filters.iter().position(|f| f.id == "type.ilvl")
+    {
+        filters[pos].enabled = true;
+        enabled_count += 1;
+        if pos > 0 {
+            let promoted = filters.remove(pos);
+            filters.insert(0, promoted);
+        }
+    }
+
     // If a leveling/niche rare had no endgame anchor or high-signal mod (`enabled_count == 0`),
-    // promote the single first selectable equipment stat or explicit mod (never `type.ilvl`)
-    // so default pricing starts meaningfully scoped while still auto-relaxing in Step 1/2.
+    // promote the single first real equipment/explicit/implicit/pseudo stat — NEVER metadata
+    // (`type.ilvl`, `misc.ilvl`, `req.lvl_max`) so Normal crafting bases & low-mod endgame rares
+    // never turn into Lv 12 wildcard searches!
     if enabled_count == 0
         && let Some(pos) = filters
             .iter()
-            .position(|f| f.id != "type.ilvl" && f.id != "misc.ilvl")
+            .position(|f| !matches!(f.id.as_str(), "type.ilvl" | "misc.ilvl" | "req.lvl_max"))
     {
         filters[pos].enabled = true;
         if pos > 0 {
@@ -2772,13 +2857,28 @@ fn explicit_mod_market_priority(low: &str) -> i32 {
         95
     } else if low.contains("to spirit") {
         92
-    } else if low.contains("attack speed") || low.contains("cast speed") {
+    } else if low.contains("charm slot")
+        || low.contains("upgrades radius")
+        || low.contains("loads an additional bolt")
+        || low.contains("chain an additional")
+        || low.contains("fire an additional projectile")
+    {
+        88
+    } else if low.contains("attack speed")
+        || low.contains("cast speed")
+        || low.contains("effect of small passive")
+    {
         86
     } else if low.contains("critical hit chance")
         || low.contains("critical strike chance")
         || low.contains("critical damage bonus")
     {
         84
+    } else if low.contains("mana on kill")
+        || low.contains("cannot be frozen")
+        || low.contains("corrupted blood cannot")
+    {
+        82
     } else if low.contains("rarity of items found") {
         80
     } else if low.contains("spell damage")
@@ -2786,16 +2886,24 @@ fn explicit_mod_market_priority(low: &str) -> i32 {
         || low.contains("additional arrow")
     {
         78
+    } else if low.starts_with("adds ") && low.contains("damage to attacks") {
+        76
+    } else if low.contains("to maximum life") || low.contains("resistance") {
+        70
+    } else if low.contains("bow damage")
+        || low.contains("projectile speed")
+        || low.contains("minion")
+        || low.contains("area of effect")
+    {
+        68
     } else if low.contains("to maximum mana") {
         66
     } else if low.contains("to maximum energy shield") || low.contains("increased energy shield") {
         64
     } else if low.contains("block") {
         62
-    } else if low.contains("leech") || low.contains("gain") && low.contains("as extra") {
+    } else if low.contains("leech") || (low.contains("gain") && low.contains("as extra")) {
         60
-    } else if low.contains("to maximum life") || low.contains("resistance") {
-        70
     } else {
         35
     }
@@ -2967,6 +3075,21 @@ pub fn build_trade_query(
     }
     if is_unique {
         type_f.insert("rarity".to_string(), json!({ "option": "unique" }));
+    } else if hdr.rarity.eq_ignore_ascii_case("normal") && is_live_comp_equipment_category(&features.category) {
+        // Crafting bases (`Rarity: Normal`, e.g. iLv 82 Stellar Amulet) must match Normal bases
+        // on the exact base type rather than mixing with random Rares.
+        type_f.insert("rarity".to_string(), json!({ "option": "normal" }));
+        if !query_obj.contains_key("type") {
+            let raw_base = if !hdr.base.trim().is_empty() {
+                hdr.base.trim()
+            } else {
+                features.base_type.trim()
+            };
+            let stripped = strip_item_base_prefixes(raw_base);
+            if !stripped.is_empty() {
+                query_obj.insert("type".to_string(), json!(stripped));
+            }
+        }
     } else if is_equipment_nonunique_rarity(&hdr.rarity) || hdr.rarity.trim().is_empty() {
         type_f.insert("rarity".to_string(), json!({ "option": "nonunique" }));
     }
@@ -2981,13 +3104,23 @@ pub fn build_trade_query(
         }),
     );
 
-    // Misc filters (true `features.corrupted` when matching corrupted, plus optional enabled `misc.*`)
+    // Misc filters (true `features.corrupted` when matching corrupted, plus unidentified,
+    // mirrored, sanctified, and optional enabled `misc.*`).
     let mut misc_f = Map::new();
     if opts.match_corrupted {
         misc_f.insert(
             "corrupted".to_string(),
             json!({ "option": if features.corrupted { "true" } else { "false" } }),
         );
+    }
+    if features.unidentified {
+        misc_f.insert("identified".to_string(), json!({ "option": "false" }));
+    }
+    if features.mirrored {
+        misc_f.insert("mirrored".to_string(), json!({ "option": "true" }));
+    }
+    if features.sanctified {
+        misc_f.insert("sanctified".to_string(), json!({ "option": "true" }));
     }
 
     // Separate enabled filters into type_filters, equipment_filters, misc_filters, AND stats,
@@ -3203,16 +3336,15 @@ fn relax_single_min_value(spec: &PriceFilterSpec, mult: f64) -> Option<f64> {
     spec.min_value.map(|min_v| {
         if spec.id == "req.lvl_max" {
             // Upper bound: relaxation widens allowed character level UPWARD while staying
-            // below endgame Lv 65+ gear whenever possible.
-            let bump = if mult >= 0.84 {
-                6.0
-            } else if mult >= 0.78 {
-                10.0
+            // below endgame Lv 65+ gear whenever possible — strictly aligned with `build_trade_query`!
+            let bump = if mult >= 0.80 {
+                8.0
             } else {
-                12.0
+                10.0
             };
-            if min_v < 65.0 {
-                (min_v + bump).min(65.0).round()
+            let cap = if mult >= 0.80 { 64.0 } else { 65.0 };
+            if min_v < cap {
+                (min_v + bump).min(cap).round()
             } else {
                 min_v.round()
             }
@@ -3298,10 +3430,15 @@ fn build_step2_filters(
             (keep, "Auto-relaxed to primary stat".to_string())
         } else {
             // Either <= 1 filter was enabled, OR `enabled_anchors` is empty and Step 1 was already
-            // a `COUNT(min: 1)` OR-group (stat-flex count <= 3) -> fall through directly to
-            // category + `type.ilvl` (`(ilvl - 10).max(1)`).
-            for spec in &mut next {
-                spec.enabled = false;
+            // a `COUNT(min: 1)` OR-group -> fall through to category + `type.ilvl` while STILL
+            // preserving any campaign `req.lvl_max` cap so leveling gear never leaks Lv 82 endgame!
+            for (idx, spec) in next.iter_mut().enumerate() {
+                if Some(idx) == req_lvl_idx {
+                    spec.enabled = true;
+                    spec.min_value = relax_single_min_value(spec, 0.70);
+                } else {
+                    spec.enabled = false;
+                }
             }
             if features.ilvl >= 1 {
                 let min_ilvl = (features.ilvl - 10).max(1) as f64;
@@ -3678,9 +3815,9 @@ impl TradeRateLimiter {
         }
 
         if let Some(wait_dur) = max_wait {
-            if let Some(until) = now.checked_add(wait_dur) {
-                st.cooldown_until = Some(until);
-            }
+            // Return the exact remaining sliding-window wait dynamically WITHOUT stamping a
+            // sticky `cooldown_until` (which would block recovery even after server headers
+            // confirm headroom or oldest hits expire).
             let wait = wait_dur.as_secs().max(1);
             return Err(format!(
                 "GGG Trade rate-limited (retry in {wait}s, or use Open on Trade)"
@@ -3840,21 +3977,10 @@ impl TradeRateLimiter {
                     if active_penalty > 0 {
                         let pen = active_penalty.min(3600).saturating_add(1);
                         max_cooldown = max_cooldown.max(Duration::from_secs(pen));
-                    } else {
-                        let safe_limit = max_hits.saturating_sub(2).max(1);
-                        if cur_hits >= safe_limit {
-                            // Proactive non-429 pacing when near a bucket ceiling (no server
-                            // penalty yet): keep short/60s windows strictly respected while
-                            // capping long multi-minute windows (e.g. 1200s) so a 200 OK never
-                            // self-locks the overlay for 10+ minutes.
-                            let cool = if cur_hits >= max_hits {
-                                period_secs.clamp(2, 60)
-                            } else {
-                                (period_secs / 2).clamp(2, 45)
-                            };
-                            max_cooldown = max_cooldown.max(Duration::from_secs(cool));
-                        }
                     }
+                    // On `200 OK` (`active_penalty == 0`), NEVER slam a blunt `(period / 2)`
+                    // 30–45s hard cooldown! Syncing `win.hits` right below lets `check_allowed_at`
+                    // pace accurately from the oldest tracked request's exact window expiry.
                     cur_hits
                 });
                 entries.push((max_hits, period_secs, cur_hits_opt));
@@ -4304,10 +4430,20 @@ pub(crate) fn fetch_live_comps_with_prefilters(
         Some(&payload_0_str),
     )?;
     if resp_0.status != 200 {
-        return Err(format!(
-            "GGG Trade search failed (HTTP {}). Try Open on Trade.",
-            resp_0.status
-        ));
+        let ggg_msg = serde_json::from_str::<Value>(&resp_0.body)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+        return Err(match ggg_msg {
+            Some(msg) => format!("GGG Trade search failed (HTTP {}: {msg}). Try Open on Trade.", resp_0.status),
+            None => format!("GGG Trade search failed (HTTP {}). Try Open on Trade.", resp_0.status),
+        });
     }
 
     let (mut query_id, mut ids, mut total_matches) = parse_trade_search_body(&resp_0.body)
@@ -4973,16 +5109,29 @@ fn currency_to_exalted(
                 .filter(|r| r.is_finite() && *r > 0.0)
                 .unwrap_or(3.0),
         ),
-        "alch" => Some(1.0),
+        "alch" | "alchemy" => Some(
+            rates_in_ex
+                .get("alch")
+                .or_else(|| rates_in_ex.get("alchemy"))
+                .copied()
+                .filter(|r| r.is_finite() && *r > 0.0)
+                .unwrap_or(1.0),
+        ),
         "regal" => Some(0.5),
         "vaal" => Some(1.5),
-        "annul" => Some(div * 0.15),
+        "annul" | "annulment" => Some(
+            rates_in_ex
+                .get("annul")
+                .copied()
+                .filter(|r| r.is_finite() && *r > 0.0)
+                .unwrap_or(div * 0.15),
+        ),
         "chance" => Some(2.0),
         "transmute" => Some(0.15),
-        "aug" => Some(0.15),
+        "aug" | "augment" => Some(0.15),
         "wisdom" => Some(0.05),
         "scrap" | "whetstone" => Some(0.25),
-        "artificers" => Some(0.5),
+        "artificers" | "artificer" => Some(0.5),
         "mirror" => Some(div * 1000.0),
         _ => None,
     }
@@ -6689,7 +6838,7 @@ Item Level: 82
         );
         assert_eq!(
             q_sup["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"],
-            json!("nonunique")
+            json!("normal")
         );
 
         let unid_rare = "Item Class: Boots\nRarity: Rare\nExpert Silk Slippers\n--------\nUnidentified\n";
@@ -6699,6 +6848,10 @@ Item Level: 82
         assert!(
             q_unid_rare["query"].get("type").is_none(),
             "Rare with empty hdr.base must not emit query.type"
+        );
+        assert_eq!(
+            q_unid_rare["query"]["filters"]["misc_filters"]["filters"]["identified"]["option"],
+            json!("false")
         );
 
         // 4. `parse_trade_listing` treats `account.online: false` as offline (`is_online == false`)
