@@ -33,7 +33,6 @@ use std::collections::{HashMap, HashSet};
 pub(super) fn evaluate_whittling_and_erasure_profit(
     stripped_cache: &mut StrippedExtsCache<'_>,
     base_pred: V3Prediction,
-    base_cal_ln: f64,
     pool: &CraftPool,
     item: &CraftItemState,
     precomputed_eligible: &[EligibleMod<'_>],
@@ -311,8 +310,7 @@ pub(super) fn evaluate_whittling_and_erasure_profit(
             })
         })
         .collect();
-    let strata_batch =
-        build_side_strata_batch(item, &specs, base_pred, base_cal_ln, live_div, price_cap);
+    let strata_batch = build_side_strata_batch(item, &specs, base_pred, live_div, price_cap);
     let mut rem_cache: HashMap<usize, RemTargetCache<'_>> =
         HashMap::with_capacity(rem_entries.len());
     for ((rem_idx, mut entry), st) in rem_entries.into_iter().zip(strata_batch) {
@@ -450,12 +448,13 @@ pub(super) fn fracture_mod_in_v3_extract(
         {
             let moved = sim.pure_exp_mods.remove(pos);
             let moved_clean = clean_mod_line(&moved);
-            sim.frac_mods.push(moved);
-            forced_lines.push(if moved_clean.is_empty() {
+            let final_line = if moved_clean.is_empty() {
                 cleaned
             } else {
                 moved_clean
-            });
+            };
+            sim.frac_mods.push(final_line.clone());
+            forced_lines.push(final_line);
         } else if let Some(pos) = sim
             .desec_mods
             .iter()
@@ -463,12 +462,13 @@ pub(super) fn fracture_mod_in_v3_extract(
         {
             let moved = sim.desec_mods.remove(pos);
             let moved_clean = clean_mod_line(&moved);
-            sim.frac_mods.push(moved);
-            forced_lines.push(if moved_clean.is_empty() {
+            let final_line = if moved_clean.is_empty() {
                 cleaned
             } else {
                 moved_clean
-            });
+            };
+            sim.frac_mods.push(final_line.clone());
+            forced_lines.push(final_line);
         } else {
             let _ = subtract_mod_line_by_skeleton(&mut sim.pure_exp_mods, &norm_t)
                 || subtract_mod_line_by_skeleton(&mut sim.desec_mods, &norm_t);
@@ -488,7 +488,6 @@ pub(super) fn fracture_mod_in_v3_extract(
 pub(super) fn evaluate_fracturing_orb_profit(
     base_ext: &V3RawExtract,
     base_pred: V3Prediction,
-    base_cal_ln: f64,
     item: &CraftItemState,
     current_price_ex: f64,
     price_cap: f64,
@@ -537,7 +536,7 @@ pub(super) fn evaluate_fracturing_orb_profit(
             continue;
         };
         let (fair, _, fam_sig, iqr) =
-            v3_pred_post_lcb(pred, base_pred, live_div, base_cal_ln, price_cap, item.ilvl);
+            v3_pred_post_lcb(pred, base_pred, live_div, price_cap, item.ilvl);
         if fair.is_finite() && fair > 0.0 {
             outcomes.push((p_each, fair));
             sum_sigma += p_each * fam_sig;
@@ -627,7 +626,6 @@ pub(super) fn evaluate_fracturing_orb_profit(
 pub(super) fn evaluate_annul_profit(
     stripped_cache: &mut StrippedExtsCache<'_>,
     base_pred: V3Prediction,
-    base_cal_ln: f64,
     item: &CraftItemState,
     current_price_ex: f64,
     price_cap: f64,
@@ -730,7 +728,7 @@ pub(super) fn evaluate_annul_profit(
     for (idx, pred_opt) in valid_indices.into_iter().zip(preds) {
         let val = pred_opt.and_then(|pred| {
             let (fair, _, fam_sig, iqr) =
-                v3_pred_post_lcb(pred, base_pred, live_div, base_cal_ln, price_cap, item.ilvl);
+                v3_pred_post_lcb(pred, base_pred, live_div, price_cap, item.ilvl);
             (fair.is_finite() && fair > 0.0).then_some((fair, fam_sig, iqr))
         });
         annul_cache.insert(idx, val);
@@ -810,7 +808,6 @@ pub(super) fn evaluate_annul_profit(
 pub(super) fn evaluate_quality_and_socket_value_add_profit(
     base_ext: &V3RawExtract,
     base_pred: V3Prediction,
-    base_cal_ln: f64,
     item: &CraftItemState,
     current_price_ex: f64,
     price_cap: f64,
@@ -858,7 +855,7 @@ pub(super) fn evaluate_quality_and_socket_value_add_profit(
             }
             if let Some(pred) = evaluate_v3_raw_mode(&sim, V3EvalMode::RawPointOnly) {
                 let (fair, q75, fam_sig, iqr) =
-                    v3_pred_post_lcb(pred, base_pred, live_div, base_cal_ln, price_cap, item.ilvl);
+                    v3_pred_post_lcb(pred, base_pred, live_div, price_cap, item.ilvl);
                 let gain = fair - current_price_ex;
                 let net_profit = gain - cost_ex;
                 if net_profit > 0.50 {
@@ -912,7 +909,7 @@ pub(super) fn evaluate_quality_and_socket_value_add_profit(
             sim.sockets = item.max_sockets as i64;
             if let Some(pred) = evaluate_v3_raw_mode(&sim, V3EvalMode::RawPointOnly) {
                 let (fair, q75, fam_sig, iqr) =
-                    v3_pred_post_lcb(pred, base_pred, live_div, base_cal_ln, price_cap, item.ilvl);
+                    v3_pred_post_lcb(pred, base_pred, live_div, price_cap, item.ilvl);
                 let gain = fair - current_price_ex;
                 let net_profit = gain - cost_ex;
                 if net_profit > 0.50 {

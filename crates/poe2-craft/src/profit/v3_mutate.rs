@@ -5,7 +5,8 @@ use crate::data::CraftMod;
 use crate::item_state::ResolvedCraftMod;
 use crate::sim::interpolate_stat_line;
 use poe2_core::item_text::{
-    clean_mod_line, clean_mod_multiline, first_signed_num, parse_range_avg,
+    add_same_skeleton_mod_lines, clean_mod_line, clean_mod_multiline, first_signed_num,
+    parse_range_avg,
 };
 use poe2_price::model_v3::V3RawExtract;
 
@@ -412,91 +413,6 @@ fn mod_line_skeleton(line: &str) -> String {
     out
 }
 
-fn add_mod_line_values(existing: &str, added: &str, sign: f64) -> Option<String> {
-    let mut nums_a = Vec::new();
-    let mut nums_b = Vec::new();
-    let extract_nums = |s: &str, out: &mut Vec<f64>| {
-        let bytes = s.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i].is_ascii_digit()
-                || (bytes[i] == b'-'
-                    && i + 1 < bytes.len()
-                    && bytes[i + 1].is_ascii_digit()
-                    && (i == 0 || !bytes[i - 1].is_ascii_digit()))
-            {
-                let st = i;
-                if bytes[i] == b'-' {
-                    i += 1;
-                }
-                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-                    i += 1;
-                }
-                if let Ok(v) = s[st..i].parse::<f64>() {
-                    out.push(v);
-                }
-            } else {
-                i += 1;
-            }
-        }
-    };
-    extract_nums(existing, &mut nums_a);
-    extract_nums(added, &mut nums_b);
-    if nums_a.is_empty() || nums_a.len() != nums_b.len() {
-        return None;
-    }
-    let mut out = String::with_capacity(existing.len());
-    let bytes = existing.as_bytes();
-    let mut i = 0;
-    let mut prev = 0;
-    let mut k = 0;
-    let mut any_nonzero = false;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit()
-            || (bytes[i] == b'-'
-                && i + 1 < bytes.len()
-                && bytes[i + 1].is_ascii_digit()
-                && (i == 0 || !bytes[i - 1].is_ascii_digit()))
-        {
-            out.push_str(&existing[prev..i]);
-            let was_neg = bytes[i] == b'-';
-            if was_neg {
-                i += 1;
-            }
-            let mut has_dot = false;
-            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-                if bytes[i] == b'.' {
-                    has_dot = true;
-                }
-                i += 1;
-            }
-            let raw_val = nums_a[k] + sign * nums_b[k];
-            let val = if was_neg || nums_a[k] < 0.0 || nums_b[k] < 0.0 {
-                raw_val
-            } else {
-                raw_val.max(0.0)
-            };
-            if val.abs() > 0.05 {
-                any_nonzero = true;
-            }
-            if has_dot {
-                out.push_str(&format!("{val:.1}"));
-            } else {
-                out.push_str(&format!("{}", val.round() as i64));
-            }
-            k += 1;
-            prev = i;
-        } else {
-            i += 1;
-        }
-    }
-    out.push_str(&existing[prev..]);
-    if sign < 0.0 && !any_nonzero {
-        return Some(String::new());
-    }
-    Some(out)
-}
-
 fn merge_or_push_mod_line_with_skels(
     mods: &mut Vec<String>,
     base_skels: &[String],
@@ -517,7 +433,7 @@ fn merge_or_push_mod_line_with_skels(
     });
     if let Some(pos) = found_pos
         && pos < mods.len()
-        && let Some(merged) = add_mod_line_values(&mods[pos], &new_line, 1.0)
+        && let Some(merged) = add_same_skeleton_mod_lines(&mods[pos], &new_line, 1.0)
     {
         mods[pos] = merged;
         return;
@@ -532,7 +448,7 @@ pub(super) fn subtract_mod_line_by_skeleton(mods: &mut Vec<String>, target_norm:
         return false;
     }
     if let Some(pos) = mods.iter().position(|m| mod_line_skeleton(m) == t_skel)
-        && let Some(sub) = add_mod_line_values(&mods[pos], target_norm, -1.0)
+        && let Some(sub) = add_same_skeleton_mod_lines(&mods[pos], target_norm, -1.0)
     {
         if sub.is_empty() {
             mods.remove(pos);

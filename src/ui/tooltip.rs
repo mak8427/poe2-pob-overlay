@@ -1059,7 +1059,6 @@ impl TooltipManager {
 
     /// Attaches a zero-capture lazy tooltip builder (`fn() -> RichTooltip`) that constructs
     /// `RichTooltip` only if the user actually hovers or middle-clicks `widget`.
-    #[allow(dead_code)]
     pub(crate) fn attach_lazy(&self, widget: &impl IsA<Widget>, f: fn() -> RichTooltip) {
         self.attach_source(widget.as_ref(), TooltipSource::LazyFn(f));
     }

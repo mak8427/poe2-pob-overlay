@@ -19,26 +19,15 @@ use std::path::PathBuf;
 /// Structured error type for PoB 2 crafting pool loading and parsing.
 #[derive(Debug)]
 pub enum CraftPoolError {
-    #[allow(dead_code)]
-    Io {
-        path: PathBuf,
-        source: std::io::Error,
-    },
     Json(serde_json::Error),
-    #[allow(dead_code)]
-    InvalidFormat(String),
 }
 
 impl fmt::Display for CraftPoolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io { path, source } => {
-                write!(f, "failed to read craft pool {}: {source}", path.display())
-            }
             Self::Json(source) => {
                 write!(f, "failed to parse export_craft_pool JSON bytes: {source}")
             }
-            Self::InvalidFormat(msg) => f.write_str(msg),
         }
     }
 }
@@ -46,9 +35,7 @@ impl fmt::Display for CraftPoolError {
 impl std::error::Error for CraftPoolError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io { source, .. } => Some(source),
             Self::Json(source) => Some(source),
-            Self::InvalidFormat(_) => None,
         }
     }
 }

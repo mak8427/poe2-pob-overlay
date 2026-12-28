@@ -48,7 +48,6 @@ pub(super) fn evaluate_magic_essences_profit(
     base_ext: &V3RawExtract,
     base_ctx: &BaseMutateContext,
     base_pred: V3Prediction,
-    base_cal_ln: f64,
     pool: &CraftPool,
     item: &CraftItemState,
     existing_groups: &HashSet<&str>,
@@ -203,7 +202,7 @@ pub(super) fn evaluate_magic_essences_profit(
                 continue;
             };
             let (fair_post, q75_post, fam_sig, iqr) =
-                v3_pred_post_lcb(pred, base_pred, live_div, base_cal_ln, price_cap, item.ilvl);
+                v3_pred_post_lcb(pred, base_pred, live_div, price_cap, item.ilvl);
             if fair_post.is_finite() && fair_post > 0.0 {
                 let px = fair_post;
                 let up = q75_post.max(px);
@@ -320,7 +319,6 @@ pub(super) fn evaluate_magic_essences_profit(
 pub(super) fn evaluate_perfect_essences_profit(
     stripped_cache: &mut StrippedExtsCache<'_>,
     base_pred: V3Prediction,
-    base_cal_ln: f64,
     pool: &CraftPool,
     item: &CraftItemState,
     existing_groups: &HashSet<&str>,
@@ -560,7 +558,7 @@ pub(super) fn evaluate_perfect_essences_profit(
         .map(|pred_opt| {
             let pred = pred_opt?;
             let (fair, _, fam_sig, iqr) =
-                v3_pred_post_lcb(pred, base_pred, live_div, base_cal_ln, price_cap, item.ilvl);
+                v3_pred_post_lcb(pred, base_pred, live_div, price_cap, item.ilvl);
             (fair.is_finite() && fair > 0.0).then_some((fair, fam_sig, iqr))
         })
         .collect();

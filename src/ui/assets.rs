@@ -937,6 +937,7 @@ pub(crate) fn download_icon_into(dir: &Path, key: &str, url: &str) -> io::Result
     let max_bytes = CDN_MAX_BYTES.to_string();
     let status = Command::new("curl")
         .args([
+            "-q",
             "-sS",
             "--fail",
             "--proto",

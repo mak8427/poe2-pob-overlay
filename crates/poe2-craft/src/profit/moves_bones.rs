@@ -461,7 +461,6 @@ pub(super) fn evaluate_unveil_echoes_profit(
 pub(super) fn evaluate_full_rare_bones_profit(
     stripped_cache: &mut StrippedExtsCache<'_>,
     base_pred: V3Prediction,
-    base_cal_ln: f64,
     item: &CraftItemState,
     bone_pool: &[MarketMod<'_>],
     bone_max_lvl: &GroupMaxLevels<'_>,
@@ -593,8 +592,7 @@ pub(super) fn evaluate_full_rare_bones_profit(
             })
         })
         .collect();
-    let batch_strata =
-        build_side_strata_batch(item, &specs, base_pred, base_cal_ln, live_div, price_cap);
+    let batch_strata = build_side_strata_batch(item, &specs, base_pred, live_div, price_cap);
     let mut strata_by_idx: HashMap<usize, (AffixSlot, SideStrata)> =
         HashMap::with_capacity(needed_removable.len());
     for ((idx, slot), st) in needed_removable.iter().copied().zip(batch_strata) {

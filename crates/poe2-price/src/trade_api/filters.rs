@@ -2,9 +2,8 @@ use super::stats_index::{
     TradeStatsIndex, clean_mod_line_cow, extract_mod_filter_value_cleaned,
     is_live_comp_equipment_category, normalize_cleaned_into,
 };
-use super::stats_map::fast_is_property_line;
 use crate::estimator::ItemFeatures;
-use poe2_core::affix::is_downside_mod;
+use poe2_core::affix::{is_downside_mod, is_property_line};
 use poe2_core::item_text::{first_signed_num as first_signed_number, strip_ascii_suffix_ci};
 use poe2_core::text::strip_ascii_prefix_ci;
 use poe2_core::types::{ItemHeader, ItemRarity, PriceFilterSpec, PriceQueryOptions};
@@ -246,7 +245,7 @@ fn parse_clipboard_mods<'a>(
             if l.starts_with('{') || (l.starts_with('(') && l.ends_with(')')) {
                 continue;
             }
-            if fast_is_property_line(l) || l == hdr.name || l == hdr.base {
+            if is_property_line(l) || l == hdr.name || l == hdr.base {
                 continue;
             }
 

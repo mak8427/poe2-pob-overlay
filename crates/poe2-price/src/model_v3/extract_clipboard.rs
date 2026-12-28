@@ -5,53 +5,26 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use poe2_core::item_text::{
-    clean_mod_multiline, first_signed_num, normalize_mod_skeleton, parse_range_avg,
+    add_same_skeleton_mod_lines, clean_mod_multiline, first_signed_num, normalize_mod_skeleton,
+    parse_range_avg,
 };
+use poe2_core::text::{contains_ascii_ci, ends_with_ascii_ci};
 
 use super::features_pass1::{canonical_cat_id, parse_catalyst_key};
 use super::{V3Prediction, V3RawExtract, evaluate_v3_raw};
 
 #[inline]
-fn ends_with_ascii_ci(s: &str, suffix_lower: &[u8]) -> bool {
-    let b = s.as_bytes();
-    b.len() >= suffix_lower.len()
-        && b[b.len() - suffix_lower.len()..].eq_ignore_ascii_case(suffix_lower)
-}
-
-#[inline]
-fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle_lower.len();
-    if n == 0 {
-        return true;
-    }
-    if h.len() < n {
-        return false;
-    }
-    let first = needle_lower[0];
-    let limit = h.len() - n;
-    let mut i = 0usize;
-    while i <= limit {
-        if h[i].to_ascii_lowercase() == first && h[i..i + n].eq_ignore_ascii_case(needle_lower) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-#[inline]
 fn is_non_exp_tag(s: &str) -> bool {
-    ends_with_ascii_ci(s, b"(implicit)")
-        || ends_with_ascii_ci(s, b"(rune)")
-        || ends_with_ascii_ci(s, b"(enchant)")
+    ends_with_ascii_ci(s, "(implicit)")
+        || ends_with_ascii_ci(s, "(rune)")
+        || ends_with_ascii_ci(s, "(enchant)")
 }
 
 #[inline]
 fn ends_dangling(s: &str) -> bool {
-    const DANGLING: [&[u8]; 15] = [
-        b" on", b" to", b" of", b" an", b" a", b" the", b" with", b" in", b" for", b" from",
-        b" per", b" and", b" or", b" if", b" as",
+    const DANGLING: [&str; 15] = [
+        " on", " to", " of", " an", " a", " the", " with", " in", " for", " from", " per", " and",
+        " or", " if", " as",
     ];
     DANGLING.iter().any(|w| ends_with_ascii_ci(s, w))
 }
@@ -142,25 +115,25 @@ pub fn extract_v3_from_clipboard(
             let bytes = line.as_bytes();
             if bytes[0] == b'{' && bytes[bytes.len() - 1] == b'}' {
                 saw_adv_headers = true;
-                if contains_ascii_ci(line, b"forgemarked") {
+                if contains_ascii_ci(line, "forgemarked") {
                     ext.is_forgemarked = true;
                     pending_adv_tag = Some("frac");
-                } else if contains_ascii_ci(line, b"fractured") {
+                } else if contains_ascii_ci(line, "fractured") {
                     pending_adv_tag = Some("frac");
-                } else if contains_ascii_ci(line, b"desecrated") {
+                } else if contains_ascii_ci(line, "desecrated") {
                     pending_adv_tag = Some("desec");
-                } else if contains_ascii_ci(line, b"prefix modifier")
-                    || contains_ascii_ci(line, b"suffix modifier")
+                } else if contains_ascii_ci(line, "prefix modifier")
+                    || contains_ascii_ci(line, "suffix modifier")
                 {
                     // Check explicit `{ Prefix Modifier ... }` / `{ Suffix Modifier ... }` BEFORE
                     // `implicit`/`enchant`/`rune` so mod names like "Trenchant", "Enchanter's",
                     // or "of Enchanting" route to `pure_exp_mods`, never `ench_mods` (R5-3).
                     pending_adv_tag = Some("exp");
-                } else if contains_ascii_ci(line, b"implicit") {
+                } else if contains_ascii_ci(line, "implicit") {
                     pending_adv_tag = Some("imp");
-                } else if contains_ascii_ci(line, b"enchant") {
+                } else if contains_ascii_ci(line, "enchant") {
                     pending_adv_tag = Some("ench");
-                } else if contains_ascii_ci(line, b"rune") {
+                } else if contains_ascii_ci(line, "rune") {
                     pending_adv_tag = Some("rune");
                 } else {
                     pending_adv_tag = Some("exp");
@@ -271,15 +244,15 @@ pub fn extract_v3_from_clipboard(
                     }
                     return true;
                 } else if k.eq_ignore_ascii_case("radius") {
-                    if contains_ascii_ci(rest, b"large") {
+                    if contains_ascii_ci(rest, "large") {
                         ext.jewel_radius = 3.0;
-                    } else if contains_ascii_ci(rest, b"medium") {
+                    } else if contains_ascii_ci(rest, "medium") {
                         ext.jewel_radius = 2.0;
-                    } else if contains_ascii_ci(rest, b"small") {
+                    } else if contains_ascii_ci(rest, "small") {
                         ext.jewel_radius = 1.0;
                     }
                     return true;
-                } else if contains_ascii_ci(k, b"ward") {
+                } else if contains_ascii_ci(k, "ward") {
                     if let Some(v) = first_signed_num(rest) {
                         ext.runic_ward = ext.runic_ward.max(v.abs());
                     }
@@ -357,12 +330,12 @@ pub fn extract_v3_from_clipboard(
                     }
                     return true;
                 } else if k.eq_ignore_ascii_case("grants skill") {
-                    let has_mod_tag = contains_ascii_ci(rest, b"(fractured)")
-                        || contains_ascii_ci(rest, b"(forgemarked)")
-                        || contains_ascii_ci(rest, b"(desecrated)")
-                        || contains_ascii_ci(rest, b"(implicit)")
-                        || contains_ascii_ci(rest, b"(enchant)")
-                        || contains_ascii_ci(rest, b"(rune)");
+                    let has_mod_tag = contains_ascii_ci(rest, "(fractured)")
+                        || contains_ascii_ci(rest, "(forgemarked)")
+                        || contains_ascii_ci(rest, "(desecrated)")
+                        || contains_ascii_ci(rest, "(implicit)")
+                        || contains_ascii_ci(rest, "(enchant)")
+                        || contains_ascii_ci(rest, "(rune)");
                     if !has_mod_tag {
                         ext.has_granted_skill = true;
                         ext.granted_skills.push(rest.trim().to_string());
@@ -382,19 +355,19 @@ pub fn extract_v3_from_clipboard(
             let cleaned_adv = strip_adv_roll_annotations(line);
             let mod_line = cleaned_adv.as_ref();
             let group = if mod_line.contains('(') {
-                if contains_ascii_ci(mod_line, b"(forgemarked)") {
+                if contains_ascii_ci(mod_line, "(forgemarked)") {
                     ext.is_forgemarked = true;
                     ext.n_forgemarked += 1;
                     "frac"
-                } else if contains_ascii_ci(mod_line, b"(fractured)") {
+                } else if contains_ascii_ci(mod_line, "(fractured)") {
                     "frac"
-                } else if contains_ascii_ci(mod_line, b"(desecrated)") {
+                } else if contains_ascii_ci(mod_line, "(desecrated)") {
                     "desec"
-                } else if contains_ascii_ci(mod_line, b"(implicit)") {
+                } else if contains_ascii_ci(mod_line, "(implicit)") {
                     "imp"
-                } else if contains_ascii_ci(mod_line, b"(enchant)") {
+                } else if contains_ascii_ci(mod_line, "(enchant)") {
                     "ench"
-                } else if contains_ascii_ci(mod_line, b"(rune)") {
+                } else if contains_ascii_ci(mod_line, "(rune)") {
                     "rune"
                 } else {
                     pending_adv_tag.unwrap_or("exp")
@@ -528,72 +501,6 @@ fn strip_adv_roll_annotations(s: &str) -> Cow<'_, str> {
     }
 }
 
-/// Extracts all signed numeric token spans `(start, end, val, had_plus, is_float)` from `s`.
-fn extract_numeric_spans(s: &str) -> Vec<(usize, usize, f64, bool, bool)> {
-    let bytes = s.as_bytes();
-    let mut spans = Vec::with_capacity(2);
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        let is_num_start = b.is_ascii_digit()
-            || ((b == b'+' || b == b'-') && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit());
-        if is_num_start {
-            let start = i;
-            let had_plus = b == b'+';
-            if b == b'+' || b == b'-' {
-                i += 1;
-            }
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            let mut is_float = false;
-            if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
-                is_float = true;
-                i += 1;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-            }
-            if let Ok(val) = s[start..i].parse::<f64>()
-                && val.is_finite()
-            {
-                spans.push((start, i, val, had_plus, is_float));
-            }
-        } else {
-            i += 1;
-        }
-    }
-    spans
-}
-
-fn try_sum_same_skeleton_lines(a: &str, b: &str) -> Option<String> {
-    let sa = extract_numeric_spans(a);
-    let sb = extract_numeric_spans(b);
-    if sa.is_empty() || sa.len() != sb.len() {
-        return None;
-    }
-    let mut out = String::with_capacity(a.len() + 4);
-    let mut cursor = 0usize;
-    for (pa, pb) in sa.iter().zip(sb.iter()) {
-        out.push_str(&a[cursor..pa.0]);
-        let sum = pa.2 + pb.2;
-        if (pa.3 || pb.3) && sum >= 0.0 {
-            out.push('+');
-        }
-        if !pa.4 && !pb.4 && (sum - sum.round()).abs() < 1e-6 {
-            use std::fmt::Write as _;
-            let _ = write!(out, "{}", sum.round() as i64);
-        } else {
-            let s = format!("{sum:.2}");
-            let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-            out.push_str(trimmed);
-        }
-        cursor = pa.1;
-    }
-    out.push_str(&a[cursor..]);
-    Some(out)
-}
-
 /// Merges identical-skeleton split hybrid+pure explicit lines produced by `Alt+Ctrl+C`
 /// (e.g. `60% increased Energy Shield` + `24% increased Energy Shield` -> `84% increased Energy Shield`).
 fn merge_identical_skeleton_mods(mods: &mut Vec<String>) {
@@ -606,7 +513,7 @@ fn merge_identical_skeleton_mods(mods: &mut Vec<String>) {
             continue;
         }
         if let Some(&prev_idx) = skel_to_idx.get(&skel)
-            && let Some(merged) = try_sum_same_skeleton_lines(&out[prev_idx], &line)
+            && let Some(merged) = add_same_skeleton_mod_lines(&out[prev_idx], &line, 1.0)
         {
             out[prev_idx] = merged;
             continue;

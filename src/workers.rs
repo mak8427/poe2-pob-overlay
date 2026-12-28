@@ -16,7 +16,7 @@ use crate::pob::{PobEngine, is_poe_item};
 use crate::price::{PriceService, SellStrictness};
 use crate::runtime::{
     BenchPobTag, CraftPlanTag, CraftTag, DaemonRuntime, DoctorTag, Generation, GenerationCounter,
-    PriceTag, ProfitVerifyTag, SummaryProfitTag, UiDispatcher, maybe_trim_process_heap,
+    PriceTag, ProfitVerifyTag, SummaryProfitTag, UiDispatcher,
 };
 use crate::types::{ComparisonResult, PriceEstimate, PriceQueryOptions};
 use crate::ui::UiAction;
@@ -429,7 +429,7 @@ pub(crate) fn spawn_price_worker(
                     }
                     // Reclaim transient HTTP/JSON buffers at the end of live price bursts.
                     if worker_rt.gens.price.is_current(job.generation) {
-                        maybe_trim_process_heap();
+                        worker_rt.maybe_trim_process_heap();
                     }
                 }));
                 if let Err(payload) = run {
@@ -445,7 +445,7 @@ pub(crate) fn spawn_price_worker(
                             is_err: true,
                         });
                     }
-                    maybe_trim_process_heap();
+                    worker_rt.maybe_trim_process_heap();
                 }
             }
         });
@@ -1406,7 +1406,7 @@ pub(crate) fn spawn_craft_worker(
                                 });
                             }
                         }
-                        maybe_trim_process_heap();
+                        rt.maybe_trim_process_heap();
                     }
                     continue;
                 }
@@ -1518,7 +1518,7 @@ pub(crate) fn spawn_craft_worker(
                                 });
                             }
                         }
-                        maybe_trim_process_heap();
+                        rt.maybe_trim_process_heap();
                     }
                     continue;
                 }
@@ -1731,7 +1731,7 @@ pub(crate) fn spawn_doctor_worker(
                         });
                     }
                 }
-                maybe_trim_process_heap();
+                rt.maybe_trim_process_heap();
             }
         })
     {
@@ -2078,7 +2078,7 @@ pub(crate) fn spawn_ui_action_worker(
                                 guide_progress: gp,
                                 archetype_report: arch_rep.map(Box::new),
                             });
-                            maybe_trim_process_heap();
+                            rt_sync.maybe_trim_process_heap();
                         });
                     if let Err(e) = spawned {
                         let gp = lock_engine(&engine).current_guide_progress();
@@ -2293,14 +2293,16 @@ pub(crate) fn spawn_ui_action_worker(
                             generation: None,
                         });
                     } else {
-                        let refreshed = {
+                        let (inv_gen, refreshed) = {
                             let mut eng = lock_engine(&engine);
-                            rt.guide_fetch.invalidate();
-                            eng.mutate_and_reevaluate_cached(&candidate_raw, |eng| {
-                                let _ = eng.reload_config_if_changed();
-                                eng.set_stage_override(None);
-                                price_svc.update_config(&eng.config.price);
-                            })
+                            let inv_gen = rt.guide_fetch.invalidate();
+                            let refreshed =
+                                eng.mutate_and_reevaluate_cached(&candidate_raw, |eng| {
+                                    let _ = eng.reload_config_if_changed();
+                                    eng.set_stage_override(None);
+                                    price_svc.update_config(&eng.config.price);
+                                });
+                            (inv_gen, refreshed)
                         };
                         rt.ui.send(UiEvent::GuideUpdate {
                             guide_progress: None,
@@ -2308,7 +2310,7 @@ pub(crate) fn spawn_ui_action_worker(
                             candidate_raw: String::new(),
                             stage_manual: Some(false),
                             refreshed: refreshed.map(Box::new),
-                            generation: None,
+                            generation: Some(inv_gen),
                         });
                     }
                 }

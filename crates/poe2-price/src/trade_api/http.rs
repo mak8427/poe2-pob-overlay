@@ -343,7 +343,7 @@ pub(super) fn parse_curl_http_response_owned(
 }
 
 /// Parses raw `curl -sS -D -` output containing one or more HTTP header blocks followed by body.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn parse_curl_http_response(raw: &[u8]) -> Result<HttpResponse, TradeApiError> {
     let text = String::from_utf8_lossy(raw);
     let mut rest = text.as_ref();

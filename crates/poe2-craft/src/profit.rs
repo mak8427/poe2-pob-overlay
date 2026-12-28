@@ -35,7 +35,6 @@ mod v3_mutate;
 mod verify;
 
 pub use orchestrator::recommend_profit_moves_with_live_price;
-pub use poe2_core::fmt::format_wait_short;
 pub use poe2_core::types::{ProfitVerifyProbe, TradeProbeOutcome};
 pub use verify::{
     apply_trade_probe_result, has_verifiable_profit_candidates,

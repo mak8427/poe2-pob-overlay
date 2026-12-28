@@ -2,7 +2,7 @@ use crate::cli::{prepare_sock_dir, run_sync_unlocked, runtime_sock_path};
 use crate::config::{PriceConfig, SyncConfig, config_path};
 use crate::pob::{PobEngine, is_poe_item, parse_item_header};
 use crate::price::{PriceService, SellStrictness};
-use crate::runtime::{DaemonRuntime, LazyWorkerPool, SocketGuard, maybe_trim_process_heap};
+use crate::runtime::{DaemonRuntime, Generation, GuideFetchTag, LazyWorkerPool, SocketGuard};
 use crate::types::{ComparisonResult, GuideProgress, ItemMeta, PriceEstimate, PriceQueryOptions};
 use crate::workers::{
     DaemonCraftState, PriceDispatcher, attach_base_craft_hint, panic_payload_message,
@@ -282,7 +282,7 @@ pub(crate) fn spawn_background_guide_fetch_with_item(
                     });
                 }
             }
-            maybe_trim_process_heap();
+            rt_panic.maybe_trim_process_heap();
         });
     if let Err(e) = spawned {
         eprintln!("Warning: failed to spawn background guide fetch thread: {e}");
@@ -761,7 +761,7 @@ fn handle_control_connection(
 
             enum ReloadPlan {
                 AlreadyUpToDate(Box<Option<GuideProgress>>),
-                Cleared,
+                Cleared(Generation<GuideFetchTag>),
                 Fetch { desired: String, force: bool },
             }
 
@@ -778,8 +778,8 @@ fn handle_control_connection(
 
                 match desired_src {
                     None => {
-                        rt.guide_fetch.invalidate();
-                        ReloadPlan::Cleared
+                        let inv_gen = rt.guide_fetch.invalidate();
+                        ReloadPlan::Cleared(inv_gen)
                     }
                     Some(desired) => {
                         let already_loaded = !force_refresh
@@ -813,14 +813,14 @@ fn handle_control_connection(
                     }
                     json!({ "ok": true, "guide": gp })
                 }
-                ReloadPlan::Cleared => {
+                ReloadPlan::Cleared(inv_gen) => {
                     rt.ui.send(UiEvent::GuideUpdate {
                         guide_progress: None,
                         slot_matches: Vec::new(),
                         candidate_raw: String::new(),
                         stage_manual: Some(false),
                         refreshed: None,
-                        generation: None,
+                        generation: Some(inv_gen),
                     });
                     json!({ "ok": true, "guide": Value::Null })
                 }
@@ -981,7 +981,7 @@ fn handle_control_connection(
                             json!({ "ok": false, "error": msg })
                         }
                     };
-                    maybe_trim_process_heap();
+                    rt.maybe_trim_process_heap();
                     resp
                 }
             };
@@ -1283,7 +1283,39 @@ pub(crate) fn spawn_control_socket(
                 if rt.shutdown.is_requested() {
                     break;
                 }
-                #[cfg(unix)]
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "freebsd",
+                    target_os = "openbsd"
+                ))]
+                {
+                    let expected_uid = poe2_core::platform::current_euid();
+                    match poe2_core::platform::unix_stream_peer_uid(&stream) {
+                        Some(peer_uid) if peer_uid == expected_uid => {}
+                        Some(peer_uid) => {
+                            eprintln!(
+                                "control-socket: rejecting connection from unexpected peer UID {peer_uid}"
+                            );
+                            continue;
+                        }
+                        None => {
+                            eprintln!(
+                                "control-socket: rejecting connection with unavailable peer credentials"
+                            );
+                            continue;
+                        }
+                    }
+                }
+                #[cfg(all(
+                    unix,
+                    not(any(
+                        target_os = "linux",
+                        target_os = "macos",
+                        target_os = "freebsd",
+                        target_os = "openbsd"
+                    ))
+                ))]
                 if let Some(peer_uid) = poe2_core::platform::unix_stream_peer_uid(&stream)
                     && peer_uid != poe2_core::platform::current_euid()
                 {
@@ -1518,7 +1550,7 @@ pub(crate) fn start_client_log_watcher(
                             }
                         }
                         last_sync = Some(Instant::now());
-                        maybe_trim_process_heap();
+                        rt.maybe_trim_process_heap();
                     }
                 }
             }

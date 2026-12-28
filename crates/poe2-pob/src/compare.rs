@@ -18,7 +18,8 @@ use poe2_core::affix::{
 use poe2_core::config::{BuildProfile, ScoringWeights};
 use poe2_core::types::{
     CharacterInfo, ComparisonResult, GuideItemMatch, ItemMeta, ItemProps, ItemRarity, ModKind,
-    RankedAffix, RawMod, SkillDelta, SlotDecision, UpgradeTierCode,
+    RankedAffix, RawMod, SkillDelta, SlotDecision, SlotEvaluation, UpgradeAxisFocus,
+    UpgradeTierCode,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -167,12 +168,26 @@ impl PobEngine {
                     cached.sync_info = self.sync_info();
                     self.hydrate_cached_comparison(&mut cached);
                     let mut mutated = false;
-                    if cached.item_demand.is_none() {
-                        cached.item_demand = Some(
-                            archetypes::BuildArchetypeAtlas::embedded()
-                                .match_clipboard_item(item_text),
-                        );
-                        mutated = true;
+                    let needs_demand = cached.item_demand.is_none();
+                    let needs_focus = self.cached_archetype_report.is_some()
+                        && cached.slots.iter().any(|s| s.upgrade_focus.is_none());
+                    if needs_demand || needs_focus {
+                        let atlas = archetypes::BuildArchetypeAtlas::embedded();
+                        let parsed = archetypes::ParsedDemandItem::from_clipboard(item_text);
+                        if needs_demand {
+                            cached.item_demand = Some(atlas.match_item_to_archetypes(&parsed));
+                            mutated = true;
+                        }
+                        if let Some(rep) = self.cached_archetype_report.as_ref() {
+                            for slot in &mut cached.slots {
+                                if slot.upgrade_focus.is_none() {
+                                    slot.upgrade_focus = Some(classify_slot_upgrade_focus(
+                                        atlas, rep, &parsed, slot,
+                                    ));
+                                    mutated = true;
+                                }
+                            }
+                        }
                     }
                     // Still attach potential if single-item compare requested it and cached entry came from batch
                     if compute_potential
@@ -645,13 +660,17 @@ impl PobEngine {
                 }
             };
 
-            let skills = parse_comp_skills_with_base(comp, shared_base_skills);
-
             let comp_base_stats_owned = comp
                 .get("baseStats")
                 .filter(|v| v.is_object())
                 .map(f64_map)
                 .filter(|m| !m.is_empty());
+            let slot_shared_base_skills = if comp.get("baseStats").is_some_and(Value::is_object) {
+                None
+            } else {
+                shared_base_skills
+            };
+            let skills = parse_comp_skills_with_base(comp, slot_shared_base_skills);
             let slot_base_stats: &HashMap<String, f64> =
                 comp_base_stats_owned.as_ref().unwrap_or(base_stats_ref);
 
@@ -808,14 +827,7 @@ impl PobEngine {
                 self.cached_archetype_report.as_ref(),
                 parsed_demand.as_ref(),
             ) {
-                Some(atlas.classify_upgrade_focus(
-                    rep,
-                    pd,
-                    eval.deltas.dps_pct,
-                    eval.deltas.ehp_pct,
-                    eval.deltas.move_speed_pct,
-                    eval.deltas.new_aoe_mod - eval.deltas.old_aoe_mod,
-                ))
+                Some(classify_slot_upgrade_focus(atlas, rep, pd, &eval))
             } else {
                 None
             };
@@ -1032,11 +1044,18 @@ pub(super) fn parse_comp_skills_with_base(
     let mut skills = Vec::with_capacity(arr.len());
     for (pos, sk) in arr.iter().enumerate() {
         let index = sk.get("index").and_then(|v| v.as_i64()).unwrap_or(0);
-        let base_ref = shared_base.and_then(|bs| {
-            bs.get(pos)
-                .filter(|b| b.index == index)
-                .or_else(|| bs.iter().find(|b| b.index == index))
-        });
+        // Only inherit from `shared_base` for compact wire entries that omit inline base fields
+        // (`baseDps` absent). Full skill entries (such as non-default weapon-swap baselines) omit
+        // zero `base*DotDps` keys to save wire bytes and must never inherit Weapon Set 1 DoTs.
+        let base_ref = if sk.get("baseDps").is_none() {
+            shared_base.and_then(|bs| {
+                bs.get(pos)
+                    .filter(|b| b.index == index)
+                    .or_else(|| bs.iter().find(|b| b.index == index))
+            })
+        } else {
+            None
+        };
         let base_dps = sk
             .get("baseDps")
             .and_then(|v| v.as_f64())
@@ -1166,9 +1185,291 @@ pub(super) fn parse_comp_skills_with_base(
     skills
 }
 
+fn classify_slot_upgrade_focus(
+    atlas: &archetypes::BuildArchetypeAtlas,
+    report: &archetypes::BuildArchetypeReport,
+    parsed: &archetypes::ParsedDemandItem,
+    slot: &SlotEvaluation,
+) -> UpgradeAxisFocus {
+    atlas.classify_upgrade_focus(
+        report,
+        parsed,
+        slot.deltas.dps_pct,
+        slot.deltas.ehp_pct,
+        slot.deltas.move_speed_pct,
+        slot.deltas.new_aoe_mod - slot.deltas.old_aoe_mod,
+    )
+}
+
 pub(super) fn now_epoch_f64() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{make_stub_engine, unique_test_dir};
+    use std::fs;
+    use std::path::PathBuf;
+
+    #[test]
+    fn r4_9_weapon_swap_full_skills_do_not_inherit_shared_dot_bases_while_compact_entries_do() {
+        let batch_base = json!({
+            "baseSkills": [{
+                "index": 1,
+                "name": "Gas Arrow",
+                "isMain": true,
+                "includeInFullDPS": true,
+                "baseDps": 12000.0,
+                "baseAvgHit": 1500.0,
+                "baseIgniteDps": 3200.0,
+                "baseBleedDps": 4100.0,
+                "basePoisonDps": 5600.0,
+                "baseDotDps": 12900.0,
+                "baseSpeed": 2.4,
+                "baseHitChance": 98.0,
+                "baseCritChance": 15.0,
+                "baseCritMulti": 2.5,
+                "baseManaCost": 18.0,
+                "baseAoeMod": 1.25
+            }]
+        });
+        let shared = parse_shared_base_skills(&batch_base).expect("shared base skills parse");
+
+        // 1. Direct parse_comp_skills_with_base: full skill with `baseDps` and omitted zero DoT
+        // keys must NOT inherit Weapon Set 1 DoT values from `shared`.
+        let swap_comp = json!({
+            "slot": "Weapon 1 Swap",
+            "equippedItemName": "Swap Staff",
+            "baseStats": { "TotalDPS": 8000.0, "TotalEHP": 15000.0 },
+            "newStats": { "TotalDPS": 9500.0, "TotalEHP": 15000.0 },
+            "skills": [{
+                "index": 1,
+                "name": "Spark",
+                "isMain": true,
+                "includeInFullDPS": true,
+                "baseDps": 8000.0,
+                "newDps": 9500.0,
+                "baseAvgHit": 2000.0,
+                "newAvgHit": 2375.0,
+                "baseSpeed": 4.0,
+                "newSpeed": 4.0,
+                "baseHitChance": 100.0,
+                "newHitChance": 100.0,
+                "baseCritChance": 20.0,
+                "newCritChance": 22.0,
+                "baseCritMulti": 3.0,
+                "newCritMulti": 3.0,
+                "baseManaCost": 24.0,
+                "newManaCost": 24.0,
+                "baseAoeMod": 1.0,
+                "newAoeMod": 1.0
+            }]
+        });
+        let direct_swap_skills = parse_comp_skills_with_base(&swap_comp, Some(&shared));
+        assert_eq!(direct_swap_skills.len(), 1);
+        let sk_direct = &direct_swap_skills[0];
+        assert_eq!(sk_direct.name, "Spark");
+        assert_eq!(sk_direct.base_dps, 8000.0);
+        assert_eq!(sk_direct.base_ignite_dps, 0.0);
+        assert_eq!(sk_direct.base_bleed_dps, 0.0);
+        assert_eq!(sk_direct.base_poison_dps, 0.0);
+        assert_eq!(sk_direct.base_dot_dps, 0.0);
+
+        // 2. End-to-end build_comparison_from_raw_inner with both a compact Weapon Set 1 entry
+        // (omitting `baseDps` and `baseStats`) and a non-default Weapon Set 2 swap entry (with
+        // `baseStats` + inline `baseDps` and omitted zero `base*DotDps`).
+        let mut eng = make_stub_engine(
+            Some(PathBuf::from("/tmp/fake-pob-builds/SwapDot.xml")),
+            PathBuf::from("/nonexistent/builds"),
+        );
+        let profile = eng.active_profile();
+        let weights = profile.effective_weights();
+        let shared_stats: HashMap<String, f64> =
+            HashMap::from([("TotalDPS".into(), 12000.0), ("TotalEHP".into(), 15000.0)]);
+        let raw = json!({
+            "itemName": "Storm Staff",
+            "baseName": "Voltaic Staff",
+            "itemType": "Staff",
+            "rarity": "Rare",
+            "comparisons": [
+                {
+                    "slot": "Weapon 1",
+                    "equippedItemName": "Main Bow",
+                    "newStats": { "TotalDPS": 13500.0, "TotalEHP": 15000.0 },
+                    "skills": [{
+                        "index": 1,
+                        "newDps": 13500.0,
+                        "newAvgHit": 1700.0,
+                        "newSpeed": 2.4,
+                        "newHitChance": 98.0,
+                        "newCritChance": 16.0,
+                        "newCritMulti": 2.5,
+                        "newManaCost": 18.0,
+                        "newAoeMod": 1.25,
+                        "newPoisonDps": 6100.0
+                    }]
+                },
+                swap_comp
+            ]
+        });
+
+        let res = eng
+            .build_comparison_from_raw_inner(
+                "Item Class: Staves\nRarity: Rare\nStorm Staff\nVoltaic Staff\n",
+                &raw,
+                Some(&shared_stats),
+                Some(&shared),
+                &profile,
+                &weights,
+                None,
+                "/tmp/fake-pob-builds/SwapDot.xml",
+                "SwapDot",
+                false,
+                1.0,
+                true,
+                true,
+            )
+            .expect("batch comparison succeeds");
+
+        let w1 = res
+            .slots
+            .iter()
+            .find(|s| s.slot == "Weapon 1")
+            .expect("Weapon 1 slot present");
+        assert_eq!(w1.skills.len(), 1);
+        assert_eq!(w1.skills[0].name, "Gas Arrow");
+        assert_eq!(w1.skills[0].base_dps, 12000.0);
+        assert_eq!(w1.skills[0].base_ignite_dps, 3200.0);
+        assert_eq!(w1.skills[0].base_bleed_dps, 4100.0);
+        assert_eq!(w1.skills[0].base_poison_dps, 5600.0);
+        assert_eq!(w1.skills[0].base_dot_dps, 12900.0);
+
+        let w2 = res
+            .slots
+            .iter()
+            .find(|s| s.slot == "Weapon 1 Swap")
+            .expect("Weapon 1 Swap slot present");
+        assert_eq!(w2.skills.len(), 1);
+        assert_eq!(w2.skills[0].name, "Spark");
+        assert_eq!(w2.skills[0].base_dps, 8000.0);
+        assert_eq!(w2.skills[0].base_ignite_dps, 0.0);
+        assert_eq!(w2.skills[0].base_bleed_dps, 0.0);
+        assert_eq!(w2.skills[0].base_poison_dps, 0.0);
+        assert_eq!(w2.skills[0].base_dot_dps, 0.0);
+    }
+
+    #[test]
+    fn r9_new_1_batch_slim_cache_hit_backfills_item_demand_and_upgrade_focus() {
+        let tmp_dir = unique_test_dir("r9-new-1-batch-slim-focus");
+        let builds_dir = tmp_dir.join("builds");
+        fs::create_dir_all(&builds_dir).unwrap();
+        let xml_path = builds_dir.join("FocusBuild.xml");
+        fs::write(
+            &xml_path,
+            "<PathOfBuilding2><Build level=\"88\"/></PathOfBuilding2>",
+        )
+        .unwrap();
+        let mtime = fs::metadata(&xml_path).unwrap().modified().unwrap();
+        let dir_mtime = fs::metadata(&builds_dir).unwrap().modified().ok();
+
+        let mut eng = make_stub_engine(Some(xml_path.clone()), builds_dir.clone());
+        eng.loaded_mtime = Some(mtime);
+        eng.watched_build_dirs = vec![(builds_dir, dir_mtime)];
+        eng.last_dir_scan = Some(Instant::now());
+        eng.cached_archetype_report = Some(
+            archetypes::BuildArchetypeAtlas::embedded()
+                .detect_build_archetype(&archetypes::BuildDetectionInput::default()),
+        );
+
+        let ring_text = "\
+Item Class: Rings
+Rarity: Rare
+Viper Loop
+Breach Ring
+--------
+Requirements:
+Level: 64
+--------
++65 to maximum Life
++38% to Fire Resistance
++24% to Global Critical Strike Multiplier
+";
+        let raw = json!({
+            "itemName": "Viper Loop",
+            "baseName": "Breach Ring",
+            "itemType": "Ring",
+            "rarity": "Rare",
+            "comparisons": [
+                {
+                    "slot": "Ring 1",
+                    "equippedItemName": "Old Ring 1",
+                    "newStats": { "TotalDPS": 12000.0, "TotalEHP": 22000.0, "Life": 3200.0 }
+                },
+                {
+                    "slot": "Ring 2",
+                    "equippedItemName": "Old Ring 2",
+                    "newStats": { "TotalDPS": 11500.0, "TotalEHP": 21500.0, "Life": 3150.0 }
+                }
+            ]
+        });
+        let base_stats: HashMap<String, f64> = HashMap::from([
+            ("TotalDPS".into(), 10000.0),
+            ("TotalEHP".into(), 20000.0),
+            ("Life".into(), 3000.0),
+        ]);
+        eng.last_base_stats = base_stats.clone();
+        let profile = eng.active_profile();
+        let weights = profile.effective_weights();
+
+        // Populate compare_cache with a `batch_slim` result (item_demand = None, upgrade_focus = None).
+        let slim = eng
+            .build_comparison_from_raw_inner(
+                ring_text,
+                &raw,
+                Some(&base_stats),
+                None,
+                &profile,
+                &weights,
+                None,
+                &xml_path.to_string_lossy(),
+                "FocusBuild",
+                false,
+                1.0,
+                true,
+                true,
+            )
+            .expect("batch_slim comparison succeeds");
+        assert!(slim.item_demand.is_none());
+        assert_eq!(slim.slots.len(), 2);
+        assert!(slim.slots.iter().all(|s| s.upgrade_focus.is_none()));
+
+        eng.cache_insert(&xml_path, mtime, ring_text.to_string(), &slim);
+
+        // Single-item compare() hits the cached batch_slim entry and must backfill both
+        // `item_demand` and every slot's `upgrade_focus`, persisting them back to compare_cache.
+        let hit = eng.compare(ring_text);
+        assert!(hit.ok, "cache-hit compare must succeed: {:?}", hit.error);
+        assert!(
+            hit.item_demand.is_some(),
+            "cache-hit compare must backfill item_demand"
+        );
+        assert!(
+            hit.slots.iter().all(|s| s.upgrade_focus.is_some()),
+            "cache-hit compare must backfill slot.upgrade_focus for all slots"
+        );
+
+        let persisted = eng
+            .compare_cache
+            .get(ring_text)
+            .map(|(_, v)| Arc::clone(v))
+            .expect("enriched entry remains in compare_cache");
+        assert!(persisted.item_demand.is_some());
+        assert!(persisted.slots.iter().all(|s| s.upgrade_focus.is_some()));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
 }

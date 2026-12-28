@@ -115,34 +115,6 @@ pub(super) fn is_balanced_reminder_line(s: &str) -> bool {
     false
 }
 
-/// Checks if `line` ends with `target_tag` (e.g. `"(implicit)"`, `"(rune)"`, `"(enchant)"`),
-/// stripping trailing neutral modifier tags like `(unscalable)` or `(augmented)` first.
-pub(super) fn has_trailing_source_tag(line: &str, target_tag: &str) -> bool {
-    let mut s = line.trim();
-    loop {
-        if ends_with_ascii_ci(s, target_tag) {
-            return true;
-        }
-        let mut stripped = false;
-        for neutral in [
-            "(unscalable)",
-            "(augmented)",
-            "(unmet)",
-            "(scourged)",
-            "(mutated)",
-        ] {
-            if ends_with_ascii_ci(s, neutral) {
-                s = s[..s.len() - neutral.len()].trim_end();
-                stripped = true;
-                break;
-            }
-        }
-        if !stripped {
-            return false;
-        }
-    }
-}
-
 /// Cleans an implicit/enchant/rune/granted-skill line by stripping `Alt+Ctrl+C` numeric roll
 /// annotations like `+1(1)` / `3(3)`, `(unscalable)`, and trailing source tags.
 pub(super) fn clean_non_explicit_line(line: &str) -> String {

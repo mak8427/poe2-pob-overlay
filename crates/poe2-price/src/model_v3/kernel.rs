@@ -28,6 +28,15 @@ fn has_avx2_fma_f16c() -> bool {
     })
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_byte_range(buf_len: usize, off: usize, count: usize, elem_bytes: usize) -> bool {
+    count
+        .checked_mul(elem_bytes)
+        .and_then(|bytes| off.checked_add(bytes))
+        .is_some_and(|end| end <= buf_len)
+}
+
 /// # Safety
 /// `p.add(off)` must be valid for a 2-byte read.
 #[cfg(target_arch = "x86_64")]
@@ -462,7 +471,7 @@ unsafe fn eval_coral_surv8_avx2(
         _mm256_add_ps, _mm256_div_ps, _mm256_loadu_ps, _mm256_max_ps, _mm256_min_ps, _mm256_set_ps,
         _mm256_set1_ps, _mm256_storeu_ps, _mm256_sub_ps,
     };
-    assert!(n_coral <= MAX_V4_THRESH && coral_b_off + 8 * n_coral * 4 <= b.len());
+    assert!(n_coral <= MAX_V4_THRESH && has_byte_range(b.len(), coral_b_off, n_coral, 8 * 4));
     let cb_base = b.as_ptr().wrapping_add(coral_b_off);
 
     // SAFETY: Upfront `assert!` proved `cb_base` covers `8 * n_coral * 4` bytes.
@@ -709,7 +718,7 @@ unsafe fn eval_be_xr8_avx2(
     xr: &mut [[f32; 8]],
 ) {
     use std::arch::x86_64::{_mm256_loadu_ps, _mm256_mul_ps, _mm256_storeu_ps};
-    assert!(x.len() >= d_in && xr.len() >= d_in && r_off + 8 * d_in * 4 <= b.len());
+    assert!(x.len() >= d_in && xr.len() >= d_in && has_byte_range(b.len(), r_off, d_in, 8 * 4));
     let r_base = b.as_ptr().wrapping_add(r_off);
     let x_ptr = x.as_ptr() as *const f32;
     let xr_ptr = xr.as_mut_ptr() as *mut f32;
@@ -823,13 +832,13 @@ unsafe fn eval_be_layer8_f16_avx2(
 
     let d_in = layer.d_in;
     let d_out = layer.d_out;
-    let stride = d_in * 2;
+    let stride = d_in.checked_mul(2).expect("d_in * 2 overflow");
     assert!(
         xr.len() >= d_in
             && out.len() >= d_out
-            && layer.w_off + d_out * stride <= b.len()
-            && layer.s_off + 8 * d_out * 4 <= b.len()
-            && layer.b_off + 8 * d_out * 4 <= b.len()
+            && has_byte_range(b.len(), layer.w_off, d_out, stride)
+            && has_byte_range(b.len(), layer.s_off, d_out, 8 * 4)
+            && has_byte_range(b.len(), layer.b_off, d_out, 8 * 4)
     );
 
     let w_base = b.as_ptr().wrapping_add(layer.w_off);
@@ -1105,13 +1114,13 @@ unsafe fn eval_be_layer8_f32_avx2(
     };
     let d_in = layer.d_in;
     let d_out = layer.d_out;
-    let stride = d_in * 4;
+    let stride = d_in.checked_mul(4).expect("d_in * 4 overflow");
     assert!(
         xr.len() >= d_in
             && out.len() >= d_out
-            && layer.w_off + d_out * stride <= b.len()
-            && layer.s_off + 8 * d_out * 4 <= b.len()
-            && layer.b_off + 8 * d_out * 4 <= b.len()
+            && has_byte_range(b.len(), layer.w_off, d_out, stride)
+            && has_byte_range(b.len(), layer.s_off, d_out, 8 * 4)
+            && has_byte_range(b.len(), layer.b_off, d_out, 8 * 4)
     );
     let w_base = b.as_ptr().wrapping_add(layer.w_off);
     let s_base = b.as_ptr().wrapping_add(layer.s_off);
@@ -1185,7 +1194,11 @@ unsafe fn layernorm_silu8_avx2(
         _mm256_set_m128, _mm256_set1_pd, _mm256_set1_ps, _mm256_setzero_pd, _mm256_sqrt_pd,
         _mm256_storeu_ps, _mm256_sub_pd, _mm256_sub_ps,
     };
-    assert!(buf.len() >= dim && lw_off + dim * 4 <= b.len() && lb_off + dim * 4 <= b.len());
+    assert!(
+        buf.len() >= dim
+            && has_byte_range(b.len(), lw_off, dim, 4)
+            && has_byte_range(b.len(), lb_off, dim, 4)
+    );
     let buf_ptr = buf.as_mut_ptr() as *mut f32;
     let lw_base = b.as_ptr().wrapping_add(lw_off);
     let lb_base = b.as_ptr().wrapping_add(lb_off);
@@ -1264,7 +1277,8 @@ unsafe fn eval_ord_catboost_d7_avx2(
     for (j, sub) in subs.iter().enumerate() {
         let n_trees = sub.n_trees;
         assert!(
-            sub.splits_off + n_trees * 56 <= b.len() && sub.leaves_off + n_trees * 256 <= b.len()
+            has_byte_range(b.len(), sub.splits_off, n_trees, 56)
+                && has_byte_range(b.len(), sub.leaves_off, n_trees, 256)
         );
         let sp_base = b.as_ptr().wrapping_add(sub.splits_off);
         let lv_base = b.as_ptr().wrapping_add(sub.leaves_off);
@@ -1274,11 +1288,12 @@ unsafe fn eval_ord_catboost_d7_avx2(
 
         // SAFETY: Caller proved all split `feat < N_GBDT_V4`, upfront `assert!` proved `sp_base`
         // and `lv_base` cover all `n_trees` trees, and `& 0x7F` bounds `idx < 128`.
+        // Macro expansion stays inside this `#[target_feature(enable = "avx2,fma,f16c")]` fn,
+        // avoiding both target-feature mismatch and out-of-line call overhead in the hot loop.
         unsafe {
-            #[inline(always)]
-            unsafe fn tree_idx_d7(sp: *const u8, x_ptr: *const f32) -> usize {
-                // SAFETY: Caller guarantees `sp` covers 56 bytes and all 7 `feat < N_GBDT_V4`.
-                unsafe {
+            macro_rules! tree_idx_d7 {
+                ($sp:expr) => {{
+                    let sp: *const u8 = $sp;
                     let v0 = *x_ptr.add(ptr_u16(sp, 0) as usize);
                     let v1 = *x_ptr.add(ptr_u16(sp, 8) as usize);
                     let v2 = *x_ptr.add(ptr_u16(sp, 16) as usize);
@@ -1298,16 +1313,16 @@ unsafe fn eval_ord_catboost_d7_avx2(
                         ptr_f32(sp, 4),
                     );
                     (_mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(vx, vb)) & 0x7F) as usize
-                }
+                }};
             }
 
             // 2-stage software-pipelined 4-tree batching: prefetch leaves of batch `t`
             // while computing split indices for batch `t + 4` to hide L3 leaf latency.
             if n_trees >= 4 {
-                let mut prev_l0 = tree_idx_d7(sp_base, x_ptr);
-                let mut prev_l1 = 128 + tree_idx_d7(sp_base.add(56), x_ptr);
-                let mut prev_l2 = 256 + tree_idx_d7(sp_base.add(112), x_ptr);
-                let mut prev_l3 = 384 + tree_idx_d7(sp_base.add(168), x_ptr);
+                let mut prev_l0 = tree_idx_d7!(sp_base);
+                let mut prev_l1 = 128 + tree_idx_d7!(sp_base.add(56));
+                let mut prev_l2 = 256 + tree_idx_d7!(sp_base.add(112));
+                let mut prev_l3 = 384 + tree_idx_d7!(sp_base.add(168));
                 _mm_prefetch::<_MM_HINT_T0>(lv_base.add(prev_l0 * 2) as *const i8);
                 _mm_prefetch::<_MM_HINT_T0>(lv_base.add(prev_l1 * 2) as *const i8);
                 _mm_prefetch::<_MM_HINT_T0>(lv_base.add(prev_l2 * 2) as *const i8);
@@ -1317,12 +1332,14 @@ unsafe fn eval_ord_catboost_d7_avx2(
                 while t + 4 <= n_trees {
                     if t + 8 < n_trees {
                         _mm_prefetch::<_MM_HINT_T0>(sp_base.add((t + 8) * 56) as *const i8);
+                    }
+                    if t + 10 < n_trees {
                         _mm_prefetch::<_MM_HINT_T0>(sp_base.add((t + 10) * 56) as *const i8);
                     }
-                    let cur_l0 = t * 128 + tree_idx_d7(sp_base.add(t * 56), x_ptr);
-                    let cur_l1 = (t + 1) * 128 + tree_idx_d7(sp_base.add((t + 1) * 56), x_ptr);
-                    let cur_l2 = (t + 2) * 128 + tree_idx_d7(sp_base.add((t + 2) * 56), x_ptr);
-                    let cur_l3 = (t + 3) * 128 + tree_idx_d7(sp_base.add((t + 3) * 56), x_ptr);
+                    let cur_l0 = t * 128 + tree_idx_d7!(sp_base.add(t * 56));
+                    let cur_l1 = (t + 1) * 128 + tree_idx_d7!(sp_base.add((t + 1) * 56));
+                    let cur_l2 = (t + 2) * 128 + tree_idx_d7!(sp_base.add((t + 2) * 56));
+                    let cur_l3 = (t + 3) * 128 + tree_idx_d7!(sp_base.add((t + 3) * 56));
                     _mm_prefetch::<_MM_HINT_T0>(lv_base.add(cur_l0 * 2) as *const i8);
                     _mm_prefetch::<_MM_HINT_T0>(lv_base.add(cur_l1 * 2) as *const i8);
                     _mm_prefetch::<_MM_HINT_T0>(lv_base.add(cur_l2 * 2) as *const i8);
@@ -1357,7 +1374,7 @@ unsafe fn eval_ord_catboost_d7_avx2(
             let mut acc = (acc_lanes[0] + acc_lanes[1]) + (acc_lanes[2] + acc_lanes[3]);
 
             while t < n_trees {
-                let idx = tree_idx_d7(sp_base.add(t * 56), x_ptr);
+                let idx = tree_idx_d7!(sp_base.add(t * 56));
                 let h = ptr_u16(lv_base, (t * 128 + idx) * 2) as i32;
                 acc += _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h))) as f64;
                 t += 1;
@@ -1479,10 +1496,10 @@ unsafe fn eval_ord_lgbm_avx2<const KIND: u8, const ALL_FINITE: bool>(
     for (j, sub) in subs.iter().enumerate() {
         let n_trees = sub.n_trees;
         assert!(
-            sub.meta_off + n_trees * 12 <= b.len()
-                && sub.splits_off + sub.n_splits * 16 <= b.len()
-                && sub.leaves_off + sub.n_leaves * 2 <= b.len()
-                && sub.bitmasks_off + sub.n_bitmasks * 4 <= b.len()
+            has_byte_range(b.len(), sub.meta_off, n_trees, 12)
+                && has_byte_range(b.len(), sub.splits_off, sub.n_splits, 16)
+                && has_byte_range(b.len(), sub.leaves_off, sub.n_leaves, 2)
+                && has_byte_range(b.len(), sub.bitmasks_off, sub.n_bitmasks, 4)
         );
         let meta_ptr = b.as_ptr().wrapping_add(sub.meta_off);
         let splits_ptr = b.as_ptr().wrapping_add(sub.splits_off);

@@ -2355,3 +2355,77 @@ fn r7_7_catalyst_matching_tags_covers_life_and_mana_necrotic_elemental_resistanc
         &["critical", "caster_critical"]
     );
 }
+
+#[test]
+fn r7_9_bone_advisor_handles_more_than_8_explicit_mods_without_panic() {
+    let pool = build_rich_test_pool();
+    let weights = WeightTable::builtin_clean_room();
+    let wallet = WalletState::default();
+    let eco = EconomySnapshot {
+        divine_ex_rate: 300.0,
+        ..Default::default()
+    };
+    let raw = "\
+Item Class: Body Armours
+Rarity: Rare
+Noisy Plate
+Adorned Coat
+--------
+Armour: 420
+--------
+Item Level: 82
+--------
++15 to Armour
++15% increased Armour
++15% to Fire Resistance
++15% to Cold Resistance
++15% to Lightning Resistance
++15% to Chaos Resistance
++10 to Strength
++10 to Dexterity
++10 to Intelligence
++10% increased Stun Threshold
+";
+    let mut item = CraftItemState::parse(raw, Some(&pool));
+    // Ensure a full-item state with > 8 explicit mods (10 mods -> indices 0..=9)
+    assert!(
+        item.explicit_mods.len() >= 9,
+        "expected >= 9 explicit mods, got {}",
+        item.explicit_mods.len()
+    );
+    item.open_prefixes = 0;
+    item.open_suffixes = 0;
+    for (idx, m) in item.explicit_mods.iter_mut().enumerate() {
+        m.index = idx;
+        m.slot = if idx < 5 {
+            AffixSlot::Prefix
+        } else {
+            AffixSlot::Suffix
+        };
+    }
+
+    let out = recommend_next_moves(
+        &pool,
+        &item,
+        &weights,
+        &wallet,
+        Some(&eco),
+        &[],
+        &["Life".to_string(), "Elemental Resistances".to_string()],
+        &RulesConfig::default(),
+    );
+    assert!(
+        out.next_moves
+            .iter()
+            .any(|mv| mv.action_label.contains("Rib")),
+        "expected full-item Bone evaluator to emit a Rib move across 10 mods: {:?}",
+        out.next_moves
+            .iter()
+            .map(|m| &m.action_label)
+            .collect::<Vec<_>>()
+    );
+    for mv in &out.next_moves {
+        assert!(mv.hit_prob_mid.is_finite() && (0.0..=1.0).contains(&mv.hit_prob_mid));
+        assert!(mv.ev_score.is_finite());
+    }
+}

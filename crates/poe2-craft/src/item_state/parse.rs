@@ -1,6 +1,7 @@
 //! Main PoE 2 `Ctrl+C` / `Alt+Ctrl+C` clipboard parser (`CraftItemState::parse`).
 
 use crate::data::{AffixSlot, CraftPool, parse_base_affix_caps_detailed};
+use poe2_core::item_text::has_trailing_source_tag;
 use poe2_core::text::starts_with_ascii_ci;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -9,10 +10,10 @@ use super::hybrid::detect_hybrid_ambiguity;
 use super::item_meta::{
     clean_non_explicit_line, compute_max_artificer_sockets, compute_max_quality,
     count_distinct_socketed_runes, extract_allocates_notable, extract_magic_base_fallback,
-    fallback_tags_for_item_type, has_mod_like_lines, has_trailing_source_tag,
-    infer_item_type_from_class, is_balanced_reminder_line, is_base_implicit_granted_skill,
-    is_flavour_or_reminder_section, is_metadata_or_property_section, parse_drop_tier_line,
-    parse_first_u8, parse_quality_line, strip_drop_tier_suffix,
+    fallback_tags_for_item_type, has_mod_like_lines, infer_item_type_from_class,
+    is_balanced_reminder_line, is_base_implicit_granted_skill, is_flavour_or_reminder_section,
+    is_metadata_or_property_section, parse_drop_tier_line, parse_first_u8, parse_quality_line,
+    strip_drop_tier_suffix,
 };
 use super::mods_advanced::{TierRankCache, parse_advanced_explicit_mods, parse_advanced_header};
 use super::mods_plain::{parse_plain_explicit_mods, refine_magic_mods_from_title};

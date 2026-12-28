@@ -3,6 +3,7 @@
 use crate::data::{
     CraftMod, CraftPool, ModPoolKind, is_mod_eligible_ordered, normalize_stat_skeleton,
 };
+use poe2_core::text::contains_ascii_ci;
 use std::borrow::Cow;
 use std::collections::HashSet;
 
@@ -349,20 +350,6 @@ fn is_leading_negative_sign(bytes: &[u8], digit_idx: usize) -> bool {
     digit_idx > 0
         && bytes[digit_idx - 1] == b'-'
         && (digit_idx == 1 || !bytes[digit_idx - 2].is_ascii_alphanumeric())
-}
-
-/// Zero-allocation ASCII case-insensitive substring check (`needle` must be lowercase ASCII).
-#[inline]
-fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
-    let hb = haystack.as_bytes();
-    let nb = needle_lower.as_bytes();
-    if nb.is_empty() {
-        return true;
-    }
-    if nb.len() > hb.len() {
-        return false;
-    }
-    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
 }
 
 /// Returns `true` if `m` is boosted by a PoE 2 Catalyst of `cat_kind` (e.g., `"Life Modifiers"`,

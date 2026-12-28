@@ -15,7 +15,8 @@ use super::strata::{
 };
 use super::v3_mutate::{BaseMutateContext, StrippedExtsCache};
 use super::verify::{
-    apply_ood_and_no_arbitrage_gate, sort_and_summarize_profit_report, v3_pred_to_ex,
+    apply_ood_and_no_arbitrage_gate, reanchor_profit_report_to_live_price,
+    sort_and_summarize_profit_report, v3_pred_to_ex,
 };
 use super::{ProfitCraftReport, ProfitCraftVerdict, ProfitMoveRecommendation};
 use crate::advisor::{catalyst_matching_tags, format_cost_label, price_canon_material_ex};
@@ -49,7 +50,6 @@ struct RarityEvalCtx<'a> {
     base_ext: &'a V3RawExtract,
     base_ctx: &'a BaseMutateContext,
     base_pred: V3Prediction,
-    base_cal_ln: f64,
     current_price_ex: f64,
     price_cap: f64,
     live_div: f64,
@@ -160,29 +160,12 @@ pub fn recommend_profit_moves_with_live_price(
         };
     }
 
-    let (current_price_ex, current_q25_ex, current_q75_ex, current_price_live, base_cal_ln) =
-        if let Some((lf, lq25, lq75)) = live_current_price
-            && lf.is_finite()
-            && lf > 0.0
-        {
-            let q25 = if lq25.is_finite() && lq25 > 0.0 {
-                lq25.min(lf)
-            } else {
-                lf * 0.75
-            };
-            let q75 = if lq75.is_finite() && lq75 >= lf {
-                lq75
-            } else {
-                lf * 1.35
-            };
-            let cal_ln = (lf / ml_current_price_ex).ln();
-            (lf, q25, q75, true, cal_ln)
-        } else {
-            (ml_current_price_ex, ml_q25_ex, ml_q75_ex, false, 0.0)
-        };
     let item_ilvl = if item.ilvl > 0 { item.ilvl } else { 82 };
 
-    let price_cap = (live_div * 1500.0).max(current_price_ex * 25.0 + 500.0);
+    // Always evaluate raw unanchored ML moves against `ml_current_price_ex` so every move's
+    // `ml_post_price_ex` stays strictly unanchored; when `live_current_price` is supplied,
+    // delegate live anchoring exclusively to `reanchor_profit_report_to_live_price`.
+    let price_cap = (live_div * 1500.0).max(ml_current_price_ex * 25.0 + 500.0);
     let base_bucket = normalize_base_bucket(&item.item_type);
     let existing_groups: HashSet<&str> = item
         .explicit_mods
@@ -230,8 +213,7 @@ pub fn recommend_profit_moves_with_live_price(
         base_ext: &base_ext,
         base_ctx: &base_ctx,
         base_pred,
-        base_cal_ln,
-        current_price_ex,
+        current_price_ex: ml_current_price_ex,
         price_cap,
         live_div,
         base_bucket,
@@ -253,9 +235,8 @@ pub fn recommend_profit_moves_with_live_price(
         evaluate_quality_and_socket_value_add_profit(
             &base_ext,
             base_pred,
-            base_cal_ln,
             item,
-            current_price_ex,
+            ml_current_price_ex,
             price_cap,
             wallet,
             economy,
@@ -266,17 +247,17 @@ pub fn recommend_profit_moves_with_live_price(
 
     // Apply Layer 2 Economic No-Arbitrage & OOD Sanity Gate to every candidate move.
     for mv in &mut moves {
-        apply_ood_and_no_arbitrage_gate(mv, current_price_ex, item_ilvl);
+        apply_ood_and_no_arbitrage_gate(mv, ml_current_price_ex, item_ilvl);
     }
 
     let mut report = ProfitCraftReport {
-        current_price_ex,
-        current_q25_ex,
-        current_q75_ex,
+        current_price_ex: ml_current_price_ex,
+        current_q25_ex: ml_q25_ex,
+        current_q75_ex: ml_q75_ex,
         verdict: ProfitCraftVerdict::Unavailable,
         verdict_summary: String::new(),
         moves,
-        current_price_live,
+        current_price_live: false,
         ml_current_price_ex,
         live_divine_ex: live_div,
         item_ilvl,
@@ -286,6 +267,12 @@ pub fn recommend_profit_moves_with_live_price(
         verification_note: None,
     };
     sort_and_summarize_profit_report(&mut report, true);
+    if let Some((lf, lq25, lq75)) = live_current_price
+        && lf.is_finite()
+        && lf > 0.0
+    {
+        reanchor_profit_report_to_live_price(&mut report, lf, lq25, lq75, live_div);
+    }
     report
 }
 
@@ -299,7 +286,6 @@ fn eval_magic_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRe
         base_ext,
         base_ctx,
         base_pred,
-        base_cal_ln,
         current_price_ex,
         price_cap,
         live_div,
@@ -338,7 +324,6 @@ fn eval_magic_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRe
                 base_ext,
                 base_ctx,
                 base_pred,
-                base_cal_ln,
                 None,
                 (open_magic.len() == 1).then_some(open_magic[0]),
                 item_pool_mods,
@@ -400,7 +385,6 @@ fn eval_magic_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRe
                 base_ext,
                 base_ctx,
                 base_pred,
-                base_cal_ln,
                 Some("Rare"),
                 (open_rare.len() == 1).then_some(open_rare[0]),
                 item_pool_mods,
@@ -435,7 +419,6 @@ fn eval_magic_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRe
         base_ext,
         base_ctx,
         base_pred,
-        base_cal_ln,
         pool,
         item,
         existing_groups,
@@ -464,7 +447,6 @@ fn eval_rare_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRec
         base_ext,
         base_ctx,
         base_pred,
-        base_cal_ln,
         current_price_ex,
         price_cap,
         live_div,
@@ -658,7 +640,6 @@ fn eval_rare_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRec
                 base_ext,
                 base_ctx,
                 base_pred,
-                base_cal_ln,
                 None,
                 only_side,
                 item_pool_mods,
@@ -967,7 +948,6 @@ fn eval_rare_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRec
                     base_ext,
                     base_ctx,
                     base_pred,
-                    base_cal_ln,
                     None,
                     unveil_only_side,
                     &bone_pool,
@@ -1126,7 +1106,6 @@ fn eval_rare_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRec
                         base_ext,
                         base_ctx,
                         base_pred,
-                        base_cal_ln,
                         None,
                         bone_only_side,
                         &bone_pool,
@@ -1182,7 +1161,6 @@ fn eval_rare_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRec
                 evaluate_full_rare_bones_profit(
                     &mut stripped_cache,
                     base_pred,
-                    base_cal_ln,
                     item,
                     &bone_pool,
                     &bone_max_lvl,
@@ -1205,7 +1183,6 @@ fn eval_rare_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRec
     evaluate_whittling_and_erasure_profit(
         &mut stripped_cache,
         base_pred,
-        base_cal_ln,
         pool,
         item,
         precomputed_eligible,
@@ -1226,7 +1203,6 @@ fn eval_rare_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRec
     evaluate_perfect_essences_profit(
         &mut stripped_cache,
         base_pred,
-        base_cal_ln,
         pool,
         item,
         existing_groups,
@@ -1244,7 +1220,6 @@ fn eval_rare_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRec
     evaluate_fracturing_orb_profit(
         base_ext,
         base_pred,
-        base_cal_ln,
         item,
         current_price_ex,
         price_cap,
@@ -1259,7 +1234,6 @@ fn eval_rare_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveRec
     evaluate_annul_profit(
         &mut stripped_cache,
         base_pred,
-        base_cal_ln,
         item,
         current_price_ex,
         price_cap,
@@ -1281,7 +1255,6 @@ fn eval_normal_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveR
         base_ext,
         base_ctx,
         base_pred,
-        base_cal_ln,
         current_price_ex,
         price_cap,
         live_div,
@@ -1347,7 +1320,6 @@ fn eval_normal_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveR
                 base_ext,
                 base_ctx,
                 base_pred,
-                base_cal_ln,
                 Some("Magic"),
                 magic_only_side,
                 item_pool_mods,
@@ -1385,7 +1357,6 @@ fn eval_normal_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveR
             base_ext,
             base_ctx,
             base_pred,
-            base_cal_ln,
             Some("Rare"),
             None,
             item_pool_mods,
@@ -1396,7 +1367,6 @@ fn eval_normal_rarity_moves(ctx: &RarityEvalCtx<'_>, moves: &mut Vec<ProfitMoveR
         if let Some(rec) = evaluate_alchemy_profit(
             base_ext,
             base_pred,
-            base_cal_ln,
             item,
             item_pool_mods,
             group_max_lvl,

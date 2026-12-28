@@ -468,7 +468,7 @@ pub(crate) fn handle_ui_set_guide_source(
         if eng.loaded_guide_source().map(str::trim) == Some(trimmed.as_str())
             && let Some(gp) = eng.current_guide_progress()
         {
-            rt.guide_fetch.invalidate();
+            let inv_gen = rt.guide_fetch.invalidate();
             rt.guide_fetch.clear_failure(&trimmed);
             let matches = if !candidate_raw.is_empty() {
                 slots
@@ -478,20 +478,20 @@ pub(crate) fn handle_ui_set_guide_source(
             } else {
                 Vec::new()
             };
-            Some((gp, matches, refreshed))
+            Some((gp, matches, refreshed, inv_gen))
         } else {
             None
         }
     };
 
-    if let Some((gp, slot_matches, refreshed)) = instant_loaded {
+    if let Some((gp, slot_matches, refreshed, inv_gen)) = instant_loaded {
         rt.ui.send(UiEvent::GuideUpdate {
             guide_progress: Some(gp),
             slot_matches,
             candidate_raw,
             stage_manual: Some(false),
             refreshed: refreshed.map(Box::new),
-            generation: None,
+            generation: Some(inv_gen),
         });
     } else {
         // Explicit user submit bypasses failure cooldown so invalid URLs/files always show their exact error!
@@ -1163,7 +1163,7 @@ mod tests {
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).expect("create temp config dir");
             let prev_xdg_config = env::var_os("XDG_CONFIG_HOME");
-            // SAFETY: callers hold `crate::config::test_env_lock()`.
+            // SAFETY: callers hold `crate::test_env_lock()`.
             unsafe {
                 env::set_var("XDG_CONFIG_HOME", &dir);
             }
@@ -1176,7 +1176,7 @@ mod tests {
 
     impl Drop for TempConfigEnvGuard {
         fn drop(&mut self) {
-            // SAFETY: callers hold `crate::config::test_env_lock()`.
+            // SAFETY: callers hold `crate::test_env_lock()`.
             unsafe {
                 match &self.prev_xdg_config {
                     Some(v) => env::set_var("XDG_CONFIG_HOME", v),

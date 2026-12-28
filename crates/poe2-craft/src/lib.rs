@@ -7,7 +7,7 @@
 //! the PoB 2 `export_craft_pool` data lazily on first Craft tab open.
 
 pub mod advisor;
-pub mod base_eval;
+mod base_eval;
 pub use poe2_core::craft_pool as data;
 pub mod item_state;
 pub mod profit;
@@ -88,11 +88,10 @@ pub use item_state::{
 pub use profit::{
     BuildCraftAssessment, BuildCraftWorth, ProfitCraftReport, ProfitCraftVerdict,
     ProfitMoveRecommendation, ProfitVerificationState, ProfitVerifyProbe, TradeProbeOutcome,
-    apply_trade_probe_result, assess_build_craft_worth, format_wait_short,
-    has_verifiable_profit_candidates, reanchor_profit_report_to_live_price,
-    recommend_profit_moves_with_live_price, select_next_verify_probe_index,
-    sort_and_summarize_profit_report, summary_profit_signal_from_report,
-    verify_profit_report_iterative,
+    apply_trade_probe_result, assess_build_craft_worth, has_verifiable_profit_candidates,
+    reanchor_profit_report_to_live_price, recommend_profit_moves_with_live_price,
+    select_next_verify_probe_index, sort_and_summarize_profit_report,
+    summary_profit_signal_from_report, verify_profit_report_iterative,
 };
 pub use rules::{
     AbyssalBoneTier, AbyssalLordOmen, ActionLegality, AnnulOmen, ChaosOmens, CraftAction,

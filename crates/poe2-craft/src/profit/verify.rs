@@ -5,10 +5,11 @@
 use super::ProfitVerifyProbe;
 use super::{
     ProfitCraftReport, ProfitCraftVerdict, ProfitMoveRecommendation, ProfitVerificationState,
-    TradeProbeOutcome, format_ex_compact, format_signed_ex, format_wait_short,
+    TradeProbeOutcome, format_ex_compact, format_signed_ex,
 };
 use crate::item_state::CraftItemState;
 use crate::weights::WeightProvenance;
+use poe2_core::fmt::format_wait_short;
 use poe2_price::model_v3::{V3Prediction, V3RawExtract};
 #[cfg(not(test))]
 use std::io::Write as _;
@@ -24,7 +25,7 @@ pub(super) fn v3_pred_to_ex(pred: V3Prediction, live_div: f64) -> (f64, f64, f64
     (q50_ln.exp(), q25_ln.exp(), q75_ln.exp())
 }
 
-/// Converts a simulated post-craft `V3Prediction` into a live-anchored, Layer-1 epistemic LCB
+/// Converts a simulated post-craft `V3Prediction` into an unanchored, Layer-1 epistemic LCB
 /// Exalt estimate `(lcb_post_ex, lcb_q75_ex, family_sigma, iqr_ln)`.
 ///
 /// Well-supported endgame crafts with tight cross-family agreement (`family_sigma <= 0.55`,
@@ -34,11 +35,10 @@ pub(super) fn v3_pred_post_lcb(
     pred: V3Prediction,
     base_pred: V3Prediction,
     live_div: f64,
-    base_cal_ln: f64,
     price_cap: f64,
     item_ilvl: u8,
 ) -> (f64, f64, f64, f64) {
-    let shift = (live_div / pred.ref_divine_ex).ln() + base_cal_ln;
+    let shift = (live_div / pred.ref_divine_ex).ln();
     let raw_jump_ln = (pred.q50_ln - base_pred.q50_ln).max(0.0);
     let fam_sig = if pred.family_sigma.is_finite() && pred.family_sigma >= 0.0 {
         pred.family_sigma
@@ -326,6 +326,9 @@ pub(super) fn apply_ood_and_no_arbitrage_gate(
         if mv.verdict == ProfitCraftVerdict::Profitable {
             mv.verdict = ProfitCraftVerdict::NeedsVerify;
         }
+    } else if mv.verification == ProfitVerificationState::SuspiciousOod {
+        mv.verification = ProfitVerificationState::MlEstimate;
+        mv.ood_reason = None;
     }
 }
 

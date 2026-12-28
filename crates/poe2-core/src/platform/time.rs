@@ -193,6 +193,122 @@ pub fn local_civil_to_utc_epoch(
     }
 }
 
+/// Maximum forward window (24 hours) for preferring a monotonic `>= min_epoch` candidate
+/// during DST fall-back disambiguation before falling back to symmetric proximity.
+const MONOTONIC_FORWARD_WINDOW_SECS: u64 = 86_400;
+
+/// Selects the valid candidate closest to `ref_epoch` (breaking ties toward the earlier instant).
+#[inline]
+#[cfg_attr(
+    not(all(
+        target_pointer_width = "64",
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "android"
+        )
+    )),
+    allow(dead_code)
+)]
+fn select_candidate_near(candidates: &[u64], ref_epoch: u64) -> Option<u64> {
+    candidates
+        .iter()
+        .copied()
+        .min_by_key(|&c| (c.abs_diff(ref_epoch), c))
+}
+
+/// Selects a valid candidate monotonically relative to `min_epoch`: prefers the earliest
+/// candidate `c` with `min_epoch <= c <= min_epoch.saturating_add(MONOTONIC_FORWARD_WINDOW_SECS)`
+/// so DST fall-back repeated hours with >30m gaps never jump backward in time; falls back to
+/// [`select_candidate_near`] otherwise.
+#[inline]
+#[cfg_attr(
+    not(all(
+        target_pointer_width = "64",
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "android"
+        )
+    )),
+    allow(dead_code)
+)]
+fn select_candidate_after(candidates: &[u64], min_epoch: u64) -> Option<u64> {
+    let max_forward = min_epoch.saturating_add(MONOTONIC_FORWARD_WINDOW_SECS);
+    candidates
+        .iter()
+        .copied()
+        .filter(|&c| c >= min_epoch && c <= max_forward)
+        .min()
+        .or_else(|| select_candidate_near(candidates, min_epoch))
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "android"
+    )
+))]
+fn local_civil_candidates(
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    min: u32,
+    sec: u32,
+) -> ([u64; 2], usize) {
+    use std::ffi::c_int;
+
+    let mut out = [0u64; 2];
+    let mut len = 0usize;
+    for isdst in [1, 0] {
+        let mut tm = LibcTm {
+            tm_sec: sec as c_int,
+            tm_min: min as c_int,
+            tm_hour: hour as c_int,
+            tm_mday: day as c_int,
+            tm_mon: (month - 1) as c_int,
+            tm_year: year - 1900,
+            tm_wday: 0,
+            tm_yday: 0,
+            tm_isdst: isdst,
+            tm_gmtoff: 0,
+            tm_zone: std::ptr::null(),
+        };
+        // SAFETY: `tm` is a fully initialized POSIX `struct tm` on a verified LP64 target with
+        // validated calendar ranges; `mktime` writes only through `&mut tm` and returns `-1` on
+        // unrepresentable local times. Because `mktime` invokes `tzset()` (which reads
+        // `getenv("TZ")`), callers must not mutate process environment variables concurrently.
+        let t = unsafe { mktime(&mut tm) };
+        if t < 0 {
+            continue;
+        }
+        let round_trips = tm.tm_year == year - 1900
+            && tm.tm_mon == (month - 1) as c_int
+            && tm.tm_mday == day as c_int
+            && tm.tm_hour == hour as c_int
+            && tm.tm_min == min as c_int
+            && tm.tm_sec == sec as c_int;
+        if !round_trips {
+            continue;
+        }
+        let cand = t as u64;
+        if len == 0 || out[0] != cand {
+            out[len] = cand;
+            len += 1;
+        }
+    }
+    (out, len)
+}
+
 /// Converts a local civil wall-clock date/time (`YYYY-MM-DD HH:MM:SS`) into UTC Unix
 /// seconds, disambiguating DST fall-back repeated hours by trying both `tm_isdst = 1`
 /// and `tm_isdst = 0`, keeping only candidates whose civil fields round-trip, and
@@ -221,47 +337,9 @@ pub fn local_civil_to_utc_epoch_near(
         )
     ))]
     {
-        use std::ffi::c_int;
-
-        let mut best: Option<u64> = None;
-        for isdst in [1, 0] {
-            let mut tm = LibcTm {
-                tm_sec: sec as c_int,
-                tm_min: min as c_int,
-                tm_hour: hour as c_int,
-                tm_mday: day as c_int,
-                tm_mon: (month - 1) as c_int,
-                tm_year: year - 1900,
-                tm_wday: 0,
-                tm_yday: 0,
-                tm_isdst: isdst,
-                tm_gmtoff: 0,
-                tm_zone: std::ptr::null(),
-            };
-            // SAFETY: `tm` is a fully initialized POSIX `struct tm` on a verified LP64 target with
-            // validated calendar ranges; `mktime` writes only through `&mut tm` and returns `-1` on
-            // unrepresentable local times. Because `mktime` invokes `tzset()` (which reads
-            // `getenv("TZ")`), callers must not mutate process environment variables concurrently.
-            let t = unsafe { mktime(&mut tm) };
-            if t < 0 {
-                continue;
-            }
-            let round_trips = tm.tm_year == year - 1900
-                && tm.tm_mon == (month - 1) as c_int
-                && tm.tm_mday == day as c_int
-                && tm.tm_hour == hour as c_int
-                && tm.tm_min == min as c_int
-                && tm.tm_sec == sec as c_int;
-            if !round_trips {
-                continue;
-            }
-            let cand = t as u64;
-            best = Some(match best {
-                Some(prev) if prev.abs_diff(ref_epoch) <= cand.abs_diff(ref_epoch) => prev,
-                _ => cand,
-            });
-        }
-        best.or_else(|| local_civil_to_utc_epoch(year, month, day, hour, min, sec))
+        let (candidates, len) = local_civil_candidates(year, month, day, hour, min, sec);
+        select_candidate_near(&candidates[..len], ref_epoch)
+            .or_else(|| local_civil_to_utc_epoch(year, month, day, hour, min, sec))
     }
 
     #[cfg(not(all(
@@ -276,6 +354,55 @@ pub fn local_civil_to_utc_epoch_near(
     )))]
     {
         let _ = ref_epoch;
+        local_civil_to_utc_epoch(year, month, day, hour, min, sec)
+    }
+}
+
+/// Converts a local civil wall-clock date/time (`YYYY-MM-DD HH:MM:SS`) into UTC Unix
+/// seconds for a monotonic event stream anchored at `min_epoch`: when DST fall-back
+/// produces two valid round-tripping candidates, prefers the earliest candidate
+/// `>= min_epoch` (within 24 hours) before falling back to symmetric proximity.
+pub fn local_civil_to_utc_epoch_after(
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    min: u32,
+    sec: u32,
+    min_epoch: u64,
+) -> Option<u64> {
+    if !valid_civil_bounds(year, month, day, hour, min, sec) {
+        return None;
+    }
+
+    #[cfg(all(
+        target_pointer_width = "64",
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "android"
+        )
+    ))]
+    {
+        let (candidates, len) = local_civil_candidates(year, month, day, hour, min, sec);
+        select_candidate_after(&candidates[..len], min_epoch)
+            .or_else(|| local_civil_to_utc_epoch(year, month, day, hour, min, sec))
+    }
+
+    #[cfg(not(all(
+        target_pointer_width = "64",
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "android"
+        )
+    )))]
+    {
+        let _ = min_epoch;
         local_civil_to_utc_epoch(year, month, day, hour, min, sec)
     }
 }
@@ -331,5 +458,93 @@ pub fn utc_epoch_to_local_civil(epoch: u64) -> Option<(i32, u32, u32, u32, u32, 
         let min = (rem % 3600) / 60;
         let sec = rem % 60;
         Some((year, month, day, hour, min, sec))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dst_fallback_monotonic_selection_prefers_forward_candidate_over_backward_gap() {
+        // Simulated Europe/Berlin DST fall-back on 2024-10-27 (CEST UTC+2 -> CET UTC+1).
+        // Repeated local wall-clock hour: 02:00:00..02:59:59.
+        // 02:00:00 CEST = 2024-10-27 00:00:00 UTC = 1_729_987_200.
+        let dst_0200: u64 = 1_729_987_200;
+
+        // Case 1 (R9-3 >30m gap across fall-back): 02:55 CEST -> 02:50 CET (+55m forward).
+        // Ambiguous candidates for `02:50`: 02:50 CEST (-5m) and 02:50 CET (+55m).
+        // Symmetric `near` jumps 5m backward; monotonic `after` picks +55m forward.
+        let prev_0255_cest = dst_0200 + 55 * 60;
+        let cand_0250_cest = dst_0200 + 50 * 60;
+        let cand_0250_cet = cand_0250_cest + 3600;
+        assert_eq!(
+            select_candidate_near(&[cand_0250_cest, cand_0250_cet], prev_0255_cest),
+            Some(cand_0250_cest)
+        );
+        assert_eq!(
+            select_candidate_after(&[cand_0250_cest, cand_0250_cet], prev_0255_cest),
+            Some(cand_0250_cet)
+        );
+
+        // Case 2: 02:20 CEST -> 02:05 CET (+45m forward vs -15m backward).
+        let prev_0220_cest = dst_0200 + 20 * 60;
+        let cand_0205_cest = dst_0200 + 5 * 60;
+        let cand_0205_cet = cand_0205_cest + 3600;
+        assert_eq!(
+            select_candidate_after(&[cand_0205_cest, cand_0205_cet], prev_0220_cest),
+            Some(cand_0205_cet)
+        );
+
+        // Case 3: 02:55 CEST -> 02:10 CET (+15m forward vs -45m backward).
+        let cand_0210_cest = dst_0200 + 10 * 60;
+        let cand_0210_cet = cand_0210_cest + 3600;
+        assert_eq!(
+            select_candidate_after(&[cand_0210_cest, cand_0210_cet], prev_0255_cest),
+            Some(cand_0210_cet)
+        );
+
+        // Case 4: Same-second events on first pass and second pass stay on their respective pass.
+        let cand_0255_cet = prev_0255_cest + 3600;
+        assert_eq!(
+            select_candidate_after(&[prev_0255_cest, cand_0255_cet], prev_0255_cest),
+            Some(prev_0255_cest)
+        );
+        assert_eq!(
+            select_candidate_after(&[prev_0255_cest, cand_0255_cet], cand_0255_cet),
+            Some(cand_0255_cet)
+        );
+
+        // Case 5: Both candidates >= min_epoch (01:55 CEST -> 02:35): picks earliest >= min_epoch.
+        let prev_0155_cest = dst_0200 - 5 * 60;
+        let cand_0235_cest = dst_0200 + 35 * 60;
+        let cand_0235_cet = cand_0235_cest + 3600;
+        assert_eq!(
+            select_candidate_after(&[cand_0235_cest, cand_0235_cet], prev_0155_cest),
+            Some(cand_0235_cest)
+        );
+
+        // Case 6: Fallback to symmetric `near` when both candidates are < min_epoch
+        // or beyond the 24h monotonic window.
+        let after_both = cand_0250_cet + 600;
+        assert_eq!(
+            select_candidate_after(&[cand_0250_cest, cand_0250_cet], after_both),
+            Some(cand_0250_cet)
+        );
+        let far_before = dst_0200 - 2 * 86_400;
+        assert_eq!(
+            select_candidate_after(&[cand_0250_cest, cand_0250_cet], far_before),
+            Some(cand_0250_cest)
+        );
+
+        // Out-of-range civil bounds still return None.
+        assert_eq!(
+            local_civil_to_utc_epoch_after(1969, 12, 31, 23, 59, 59, 0),
+            None
+        );
+        assert_eq!(
+            local_civil_to_utc_epoch_after(2025, 13, 1, 0, 0, 0, 1_700_000_000),
+            None
+        );
     }
 }

@@ -277,7 +277,12 @@ pub(super) fn evaluate_abyssal_bones(
     let mut filt_buf: Vec<&PreparedMod<'_>> = Vec::with_capacity(prepared_bone.len());
     let mut active_bone_pool: Vec<&PreparedMod<'_>> = Vec::with_capacity(prepared_bone.len());
     let mut lord_post_refs: Vec<&PreparedMod<'_>> = Vec::with_capacity(64);
-    let mut post_groups_stack: [&str; 8] = [""; 8];
+    let mut post_groups_buf: Vec<&str> = Vec::with_capacity(item.explicit_mods.len());
+    let mut rem_indices: Vec<usize> = Vec::with_capacity(item.explicit_mods.len());
+    // Full-item Bone `necro` dedup: per-`rem_idx` unveil outcome depends only on
+    // `(bone_tier, lord, rem_idx)`, so allocate once and `.fill(None)` per `bone_tier`!
+    let mut full_rem_cache: Vec<Option<(ProbabilityEstimate, f64, String)>> =
+        vec![None; item.explicit_mods.len()];
     let mut bone_candidates: Vec<(f64, NextMoveRecommendation)> = Vec::new();
 
     for &lord in &lord_options {
@@ -302,10 +307,7 @@ pub(super) fn evaluate_abyssal_bones(
             (AbyssalBoneTier::Ancient, anc_bone_name.as_str()),
         ] {
             let floor = orb_level_floor(CurrencyOrb::AbyssalBone(bone_tier));
-            // Full-item Bone `necro` dedup: per-`rem_idx` unveil outcome depends only on
-            // `(bone_tier, lord, rem_idx)`, so reuse lazily across `necro = None, Sinistral, Dextral`!
-            let mut full_rem_cache: [Option<(ProbabilityEstimate, f64, String)>; 8] =
-                Default::default();
+            full_rem_cache.fill(None);
 
             for &necro in &necro_sides {
                 let action = CraftAction::DesecrateApply {
@@ -346,21 +348,18 @@ pub(super) fn evaluate_abyssal_bones(
                     if is_full {
                         // Full-item Abyssal Bone: average unveil over EACH removable mod index with
                         // THAT removed mod's group and `added_tags` removed (cached across necro modes!).
-                        let mut rem_indices: [usize; 8] = [0; 8];
-                        let mut rem_len = 0usize;
-                        for m in &item.explicit_mods {
+                        rem_indices.clear();
+                        for (idx, m) in item.explicit_mods.iter().enumerate() {
                             if !m.is_fractured
                                 && necro.map(|s| m.slot == s.target_slot()).unwrap_or(true)
-                                && rem_len < rem_indices.len()
                             {
-                                rem_indices[rem_len] = m.index;
-                                rem_len += 1;
+                                rem_indices.push(idx);
                             }
                         }
-                        if rem_len == 0 {
+                        if rem_indices.is_empty() {
                             continue;
                         }
-                        let p_rem = 1.0 / (rem_len as f64);
+                        let p_rem = 1.0 / (rem_indices.len() as f64);
                         let mut p3_mid = 0.0f64;
                         let mut p3_lo = 0.0f64;
                         let mut p3_hi = 0.0f64;
@@ -373,21 +372,17 @@ pub(super) fn evaluate_abyssal_bones(
                         let mut sample_note = String::new();
                         let mut rem_val_sum = 0.0f64;
 
-                        for (step_idx, &rem_idx) in rem_indices[..rem_len].iter().enumerate() {
+                        for (step_idx, &rem_idx) in rem_indices.iter().enumerate() {
                             rem_val_sum += existing_values.get(rem_idx).copied().unwrap_or(0.0);
-                            if rem_idx < full_rem_cache.len() && full_rem_cache[rem_idx].is_none() {
+                            if full_rem_cache.get(rem_idx).is_some_and(Option::is_none) {
                                 let rem_mod = &item.explicit_mods[rem_idx];
-                                let mut pg_len = 0usize;
+                                post_groups_buf.clear();
                                 for (i, m) in item.explicit_mods.iter().enumerate() {
-                                    if i != rem_idx
-                                        && !m.group.is_empty()
-                                        && pg_len < post_groups_stack.len()
-                                    {
-                                        post_groups_stack[pg_len] = m.group.as_str();
-                                        pg_len += 1;
+                                    if i != rem_idx && !m.group.is_empty() {
+                                        post_groups_buf.push(m.group.as_str());
                                     }
                                 }
-                                let post_groups = &post_groups_stack[..pg_len];
+                                let post_groups = post_groups_buf.as_slice();
                                 let unveil_slots = match rem_mod.slot {
                                     AffixSlot::Prefix => [AffixSlot::Prefix],
                                     AffixSlot::Suffix => [AffixSlot::Suffix],
@@ -404,8 +399,10 @@ pub(super) fn evaluate_abyssal_bones(
                                         &mut filt_buf,
                                     );
                                 } else {
-                                    let prep =
-                                        post_removal_bone_mods[rem_idx].as_deref().unwrap_or(&[]);
+                                    let prep = post_removal_bone_mods
+                                        .get(rem_idx)
+                                        .and_then(|o| o.as_deref())
+                                        .unwrap_or(&[]);
                                     if let Some(l) = lord {
                                         lord_post_refs.clear();
                                         for pm in prep.iter() {
@@ -444,7 +441,9 @@ pub(super) fn evaluate_abyssal_bones(
                                 full_rem_cache[rem_idx] = Some((pi, vi, note));
                             }
 
-                            if let Some((p_i, val_i, ref note_i)) = full_rem_cache[rem_idx] {
+                            if let Some((p_i, val_i, note_i)) =
+                                full_rem_cache.get(rem_idx).and_then(Option::as_ref)
+                            {
                                 p3_mid += p_rem * p_i.mid;
                                 p3_lo += p_rem * p_i.low;
                                 p3_hi += p_rem * p_i.high;
@@ -462,7 +461,7 @@ pub(super) fn evaluate_abyssal_bones(
 
                         let p3_m = clamp_prob(p3_mid);
                         let ec_m = clamp_prob(ec_mid);
-                        let avg_rem_v = rem_val_sum / (rem_len as f64);
+                        let avg_rem_v = rem_val_sum / (rem_indices.len() as f64);
                         let avg_hit = if hit_prob_sum > 0.0 {
                             hit_val_weighted / hit_prob_sum
                         } else {

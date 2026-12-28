@@ -303,7 +303,23 @@ pub(super) fn apply_window_layout(
     }
 }
 
-type PendingPinPersist = ((i32, i32), mpsc::Sender<UiAction>);
+pub(super) struct PendingTeardown {
+    pub(super) had_pin: bool,
+    pin_pos: Option<(i32, i32)>,
+    scale: Option<f64>,
+    tx: mpsc::Sender<UiAction>,
+}
+
+impl PendingTeardown {
+    pub(super) fn flush(self) {
+        if let Some((x, y)) = self.pin_pos {
+            let _ = self.tx.send(UiAction::SetPosition { x, y });
+        }
+        if let Some(scale) = self.scale {
+            let _ = self.tx.send(UiAction::SetScale(scale));
+        }
+    }
+}
 
 impl OverlayUi {
     pub(super) fn apply_layer_keyboard_mode(
@@ -373,7 +389,8 @@ impl OverlayUi {
     }
 
     /// Drops heavy cached Craft Bench payloads (stale `EconomySnapshot`, and on unpinned hide
-    /// also the per-item `DeterministicCraftReport`, `CachedPoolIndex`, and `VirtualBenchState`).
+    /// also the per-item `DeterministicCraftReport`, `CachedPoolIndex`, `VirtualBenchState`, and
+    /// mounted sub-tab handles holding strong `Rc<DeterministicCraftReport>` refs).
     fn evict_craft_heavy_payloads(st: &mut UiState, full_hide: bool) {
         let mut cs = st.craft_state.borrow_mut();
         cs.economy = None;
@@ -383,6 +400,8 @@ impl OverlayUi {
             cs.cached_pool_index = None;
             cs.bench = None;
             cs.bench_for_raw = None;
+            cs.plan_left_box = None;
+            cs.bench_handles = None;
         }
     }
 
@@ -509,10 +528,9 @@ impl OverlayUi {
     }
 
     /// Shared teardown helper (R10-2): cancels all pending transient UI timers and any
-    /// in-flight `after_paint` resize pin, returning `(had_pin, optional SetPosition persist)`.
-    pub(super) fn cancel_transient_timers_and_pin(
-        st: &mut UiState,
-    ) -> (bool, Option<PendingPinPersist>) {
+    /// in-flight `after_paint` resize pin, returning pending debounced position/scale writes
+    /// to flush after dropping the `RefCell` borrow.
+    pub(super) fn cancel_transient_timers_and_pin(st: &mut UiState) -> PendingTeardown {
         if let Some(id) = st.hide_timer.take() {
             id.remove();
         }
@@ -525,22 +543,28 @@ impl OverlayUi {
         if let Some(id) = st.summary_profit_timer.take() {
             id.remove();
         }
-        if let Some(id) = st.scale_persist_timer.take() {
+        let scale = st.scale_persist_timer.take().map(|id| {
             id.remove();
-        }
+            st.ui_cfg.scale
+        });
         let had_pin = super::resize::cancel_pending_resize_pin(st);
-        let pin_persist = if had_pin && st.ui_cfg.pos_x.is_some() && st.ui_cfg.pos_y.is_some() {
-            Some((st.hud_origin.get(), st.action_tx.clone()))
+        let pin_pos = if had_pin && st.ui_cfg.pos_x.is_some() && st.ui_cfg.pos_y.is_some() {
+            Some(st.hud_origin.get())
         } else {
             None
         };
-        (had_pin, pin_persist)
+        PendingTeardown {
+            had_pin,
+            pin_pos,
+            scale,
+            tx: st.action_tx.clone(),
+        }
     }
 
     pub fn hide(&self) {
-        let (win, tips, drag_grip, resize_grip, collapsed, interrupted, had_pin, pin_persist) = {
+        let (win, tips, drag_grip, resize_grip, collapsed, interrupted, teardown) = {
             let mut st = self.state.borrow_mut();
-            let (had_pin, pin_persist) = Self::cancel_transient_timers_and_pin(&mut st);
+            let teardown = Self::cancel_transient_timers_and_pin(&mut st);
             st.hovered = false;
             st.dragging = false;
             let interrupted = st.resize_drag.take().map(|_| {
@@ -562,8 +586,7 @@ impl OverlayUi {
                 st.resize_grip.clone(),
                 collapsed,
                 interrupted,
-                had_pin,
-                pin_persist,
+                teardown,
             )
         };
         if let Some((card, preview, icons)) = interrupted {
@@ -573,12 +596,10 @@ impl OverlayUi {
                 icon.set_visible(true);
             }
             self.refresh_window_width_only();
-        } else if collapsed || had_pin {
+        } else if collapsed || teardown.had_pin {
             self.refresh_window_width_only();
         }
-        if let Some(((x, y), tx)) = pin_persist {
-            let _ = tx.send(UiAction::SetPosition { x, y });
-        }
+        teardown.flush();
         drag_grip.remove_css_class("dragging");
         resize_grip.remove_css_class("resizing");
         tips.set_suppressed(false);
@@ -887,10 +908,7 @@ impl OverlayUi {
     // Focus loss suspends the current comparison even when unpinned. An explicit
     // close clears this flag, and a standalone drawer has no item to restore.
     fn suspend_for_focus_loss(st: &mut UiState) -> (ApplicationWindow, TooltipManager) {
-        let (_had_pin, pin_persist) = Self::cancel_transient_timers_and_pin(st);
-        if let Some(((x, y), tx)) = pin_persist {
-            let _ = tx.send(UiAction::SetPosition { x, y });
-        }
+        Self::cancel_transient_timers_and_pin(st).flush();
         st.hovered = false;
         st.hidden_by_focus_loss = st.current_result.is_some();
         Self::collapse_all_drawers_in_state(st);
@@ -1236,8 +1254,7 @@ impl OverlayUi {
                         && !st2.tips.is_any_hovered()
                     {
                         st2.hovered = false;
-                        let (had_pin, pin_persist) =
-                            Self::cancel_transient_timers_and_pin(&mut st2);
+                        let teardown = Self::cancel_transient_timers_and_pin(&mut st2);
                         let collapsed = Self::collapse_all_drawers_in_state(&mut st2);
                         Self::clear_tab_panels(&mut st2);
                         Self::evict_craft_heavy_payloads(&mut st2, true);
@@ -1245,20 +1262,18 @@ impl OverlayUi {
                         Some((
                             st2.win.clone(),
                             st2.tips.clone(),
-                            collapsed || had_pin,
-                            pin_persist,
+                            collapsed || teardown.had_pin,
+                            teardown,
                         ))
                     } else {
                         None
                     }
                 };
-                if let Some((win, tips, need_width_refresh, pin_persist)) = to_hide {
+                if let Some((win, tips, need_width_refresh, teardown)) = to_hide {
                     if need_width_refresh {
                         ui_c.refresh_window_width_only();
                     }
-                    if let Some(((x, y), tx)) = pin_persist {
-                        let _ = tx.send(UiAction::SetPosition { x, y });
-                    }
+                    teardown.flush();
                     tips.hide_all();
                     if gtk4_layer_shell::is_supported() && win.is_layer_window() {
                         win.set_keyboard_mode(KeyboardMode::None);

@@ -24,13 +24,12 @@ use crate::ui::maps_drawer::build_tablet_relic_scanner_card;
 use crate::ui::scaling::scale_px;
 use crate::ui::tooltip::TooltipManager;
 use crate::ui::tooltip_content::{
-    RichTooltip, explain_axis_chip, explain_copied_anoint, explain_guide_match, explain_hero_kpi,
+    RichTooltip, explain_axis_chip, explain_copied_anoint, explain_guide_match,
     explain_stat_metric, explain_tablet_relic_report, explain_waystone_kpi, explain_waystone_mod,
     glossary_tooltip,
 };
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Grid, Label, Orientation};
-use std::rc::Rc;
 
 /// Persistent Hero KPI slot created once in `OverlayUi::build` and mutated in-place on
 /// equipment renders (eliminating widget teardown and `SlotEvaluation` deep clones on `Ctrl+C`).
@@ -245,177 +244,6 @@ pub(crate) fn update_hero_kpi_slots(slots: &[HeroKpiSlot; 4], eval: &SlotEvaluat
         )
     };
     slots[3].update(r_lbl, &r_val, &r_sub, r_tone);
-}
-
-#[allow(dead_code)]
-pub(crate) fn build_hero_kpis(container: &GtkBox, eval: &SlotEvaluation, tips: &TooltipManager) {
-    let d = &eval.deltas;
-    let eval_rc = Rc::new(eval.clone());
-    // 1. Offense KPI (Combo if multi-skill else Main DPS)
-    let (dps_lbl, dps_pct, old_v, new_v) = if eval.skills.len() > 1 && d.rotation_old_dps > 0.0 {
-        (
-            "COMBO DPS",
-            d.rotation_dps_pct,
-            d.rotation_old_dps,
-            d.rotation_new_dps,
-        )
-    } else {
-        ("DPS", d.dps_pct, d.old_dps, d.new_dps)
-    };
-    let disabled = old_v > 0.0 && new_v <= 0.0;
-    let dps_tone = if disabled {
-        "neg"
-    } else if dps_pct > 0.5 {
-        "pos"
-    } else if dps_pct < -0.5 {
-        "neg"
-    } else {
-        ""
-    };
-    let dps_val = if disabled {
-        "OFF".to_string()
-    } else {
-        fmt_pct(dps_pct)
-    };
-    let dps_box = make_kpi(
-        dps_lbl,
-        &dps_val,
-        &format!("{} → {}", fmt_num(old_v), fmt_num(new_v)),
-        dps_tone,
-        true,
-    );
-    {
-        let ev = Rc::clone(&eval_rc);
-        tips.attach_dynamic(&dps_box, move || Some(explain_hero_kpi(dps_lbl, &ev)));
-    }
-    container.append(&dps_box);
-
-    // 2. EHP KPI (supports ∞ EHP)
-    let (ehp_val, ehp_sub, ehp_tone) = if d.new_ehp_inf && !d.old_ehp_inf {
-        (
-            "∞".to_string(),
-            format!("{} → ∞", fmt_num(d.old_ehp)),
-            "pos",
-        )
-    } else if d.old_ehp_inf && !d.new_ehp_inf {
-        (
-            "-∞".to_string(),
-            format!("∞ → {}", fmt_num(d.new_ehp)),
-            "neg",
-        )
-    } else if d.old_ehp_inf && d.new_ehp_inf {
-        ("∞".to_string(), "∞ → ∞".to_string(), "")
-    } else {
-        let tone = if d.ehp_pct > 1.0 {
-            "pos"
-        } else if d.ehp_pct < -1.0 {
-            "neg"
-        } else {
-            ""
-        };
-        (
-            fmt_pct(d.ehp_pct),
-            format!("{} → {}", fmt_num(d.old_ehp), fmt_num(d.new_ehp)),
-            tone,
-        )
-    };
-    let ehp_box = make_kpi("EFF. HP", &ehp_val, &ehp_sub, ehp_tone, false);
-    {
-        let ev = Rc::clone(&eval_rc);
-        tips.attach_dynamic(&ehp_box, move || Some(explain_hero_kpi("EFF. HP", &ev)));
-    }
-    container.append(&ehp_box);
-
-    // 3. Worst Max Hit KPI
-    let wm_diff = d.new_worst_max_hit - d.old_worst_max_hit;
-    let wm_tone = if wm_diff > 10.0 {
-        "pos"
-    } else if wm_diff < -10.0 {
-        "neg"
-    } else {
-        ""
-    };
-    let max_box = make_kpi(
-        "MAX HIT",
-        &fmt_diff(wm_diff, "", None),
-        &format!(
-            "{} → {}",
-            fmt_num(d.old_worst_max_hit),
-            fmt_num(d.new_worst_max_hit)
-        ),
-        wm_tone,
-        false,
-    );
-    {
-        let ev = Rc::clone(&eval_rc);
-        tips.attach_dynamic(&max_box, move || Some(explain_hero_kpi("MAX HIT", &ev)));
-    }
-    container.append(&max_box);
-
-    // 4. Resists / Spirit KPI (accurate old_cap vs new_cap resist uncap check)
-    let res_sum = d.fire_res + d.cold_res + d.light_res + d.chaos_res;
-    let drops_cap = drops_res_cap(
-        d.old_fire_res,
-        d.fire_res_max_old,
-        d.new_fire_res,
-        d.fire_res_max_new,
-    ) || drops_res_cap(
-        d.old_cold_res,
-        d.cold_res_max_old,
-        d.new_cold_res,
-        d.cold_res_max_new,
-    ) || drops_res_cap(
-        d.old_light_res,
-        d.light_res_max_old,
-        d.new_light_res,
-        d.light_res_max_new,
-    );
-    let spirit_break = d.old_spirit_unreserved >= 0.0 && d.new_spirit_unreserved < 0.0;
-    let (r_lbl, r_val, r_sub, r_tone) = if spirit_break {
-        (
-            "SPIRIT ⚠",
-            fmt_diff(d.spirit, "", None),
-            format!("free {:.0}", clean_zero(d.new_spirit_unreserved, 0.5)),
-            "neg",
-        )
-    } else if drops_cap {
-        (
-            "RESISTS ⚠",
-            "UNCAP".to_string(),
-            format!(
-                "F{:.0} C{:.0} L{:.0}",
-                d.new_fire_res, d.new_cold_res, d.new_light_res
-            ),
-            "warn",
-        )
-    } else if d.spirit.abs() >= 1.0 && res_sum.abs() < 5.0 {
-        (
-            "SPIRIT",
-            fmt_diff(d.spirit, "", None),
-            format!("{:.0} → {:.0}", d.old_spirit, d.new_spirit),
-            if d.spirit > 0.0 { "pos" } else { "neg" },
-        )
-    } else {
-        let tone = if res_sum >= 5.0 {
-            "pos"
-        } else if res_sum <= -5.0 {
-            "neg"
-        } else {
-            ""
-        };
-        (
-            "RESISTS",
-            fmt_diff(res_sum, "%", None),
-            format!(
-                "F{:.0} C{:.0} L{:.0}",
-                d.new_fire_res, d.new_cold_res, d.new_light_res
-            ),
-            tone,
-        )
-    };
-    let res_box = make_kpi(r_lbl, &r_val, &r_sub, r_tone, false);
-    tips.attach_dynamic(&res_box, move || Some(explain_hero_kpi(r_lbl, &eval_rc)));
-    container.append(&res_box);
 }
 
 pub(crate) fn build_waystone_kpis(container: &GtkBox, ws: &WaystoneReport, tips: &TooltipManager) {

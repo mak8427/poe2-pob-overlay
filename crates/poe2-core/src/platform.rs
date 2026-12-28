@@ -17,7 +17,7 @@ pub use fs_lock::FileLock;
 pub use memory::{configure_glibc_allocator, trim_process_heap};
 #[cfg(unix)]
 pub use process::{current_euid, unix_stream_peer_uid};
-pub use time::local_civil_to_utc_epoch_near;
+pub use time::{local_civil_to_utc_epoch_after, local_civil_to_utc_epoch_near};
 
 #[cfg(test)]
 mod tests {

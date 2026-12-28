@@ -9,9 +9,9 @@ use super::query::{
 };
 use super::rate_limit::RateScope;
 use super::stats_index::{clean_mod_line_cow, strip_local_suffix};
-use super::stats_map::fast_is_property_line;
 use super::*;
 use crate::estimator::{ItemFeatures, MarketListing};
+use poe2_core::affix::is_property_line;
 use poe2_core::item_text::{parse_item_header, strip_ascii_suffix_ci};
 use poe2_core::types::{ItemHeader, PriceFilterSpec, PriceQueryOptions};
 use serde_json::{Value, json};
@@ -37,7 +37,7 @@ fn extract_clipboard_mod_lines(raw_text: &str, hdr: &ItemHeader) -> Vec<String> 
             if l.starts_with('{') || (l.starts_with('(') && l.ends_with(')')) {
                 continue;
             }
-            if fast_is_property_line(l) || l == hdr.name || l == hdr.base {
+            if is_property_line(l) || l == hdr.name || l == hdr.base {
                 continue;
             }
             if strip_ascii_suffix_ci(l, "(implicit)").is_some()

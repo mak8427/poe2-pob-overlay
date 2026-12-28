@@ -226,7 +226,7 @@ impl TradeRateLimiter {
         Ok(())
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn begin_in_flight_at(&mut self, bucket: &str, now: Instant) {
         let st = self.bucket_mut(bucket);
         for win in st.windows.values_mut() {

@@ -178,6 +178,7 @@ fn non_ui_price_config_changed(prev: &AppConfig, next: &AppConfig) -> bool {
         || prev.trade.port != next.trade.port
         || prev.trade.divine_exalt_rate.to_bits() != next.trade.divine_exalt_rate.to_bits()
         || prev.trade.chaos_exalt_rate.to_bits() != next.trade.chaos_exalt_rate.to_bits()
+        || prev.price.league != next.price.league
         || prev.waystone.danger_mods != next.waystone.danger_mods
         || !build_profile_eq(&prev.default_profile, &next.default_profile)
         || prev.profiles.len() != next.profiles.len()

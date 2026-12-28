@@ -541,13 +541,17 @@ impl SessionTracker {
                     bytes_read = bytes_read.saturating_add(n);
 
                     let line = String::from_utf8_lossy(&line_buf);
-                    let ref_epoch = if self.last_event_epoch > 0 {
-                        self.last_event_epoch
+                    let parsed = if self.last_event_epoch > 0 {
+                        parse_client_log_line_local_after(
+                            &line,
+                            self.last_event_epoch,
+                            self.last_event_epoch,
+                        )
                     } else {
-                        now_epoch_secs()
+                        let now = now_epoch_secs();
+                        parse_client_log_line_local_near(&line, now, now)
                     };
-                    if let Some(ev) = parse_client_log_line_local_near(&line, ref_epoch, ref_epoch)
-                    {
+                    if let Some(ev) = parsed {
                         self.apply_event(ev);
                         events_processed += 1;
                     }
@@ -1224,7 +1228,7 @@ pub fn classify_zone(zone: &str) -> ZoneKind {
 /// Rejects player chat lines (`@From`, `@To`, `#`, `$`, `%`, `&`) so chat messages
 /// containing `"You have entered ..."` or `"has been slain."` can never spoof events.
 pub fn parse_client_log_line(raw_line: &str, fallback_epoch: u64) -> Option<ClientLogEvent> {
-    parse_client_log_line_with_tz(raw_line, fallback_epoch, None)
+    parse_client_log_line_with_tz(raw_line, fallback_epoch, LogTimestampMode::Utc)
 }
 
 /// Like [`parse_client_log_line`], converting PoE 2's OS-local wall-clock `Client.txt`
@@ -1239,13 +1243,39 @@ pub fn parse_client_log_line_local(raw_line: &str, fallback_epoch: u64) -> Optio
 }
 
 /// Like [`parse_client_log_line_local`], disambiguating DST fall-back repeated local hours
-/// against `ref_epoch` (`now_epoch_secs()` for live polling or `last_event_epoch` for replay).
+/// closest to `ref_epoch` (e.g. `now_epoch_secs()` for the first live event).
 pub fn parse_client_log_line_local_near(
     raw_line: &str,
     fallback_epoch: u64,
     ref_epoch: u64,
 ) -> Option<ClientLogEvent> {
-    parse_client_log_line_with_tz(raw_line, fallback_epoch, Some(ref_epoch))
+    parse_client_log_line_with_tz(
+        raw_line,
+        fallback_epoch,
+        LogTimestampMode::LocalNear(ref_epoch),
+    )
+}
+
+/// Like [`parse_client_log_line_local`], disambiguating DST fall-back repeated local hours
+/// monotonically forward from `min_epoch` (e.g. `last_event_epoch` during sequential `Client.txt`
+/// tailing/replay so gaps > 30m across fall-back never jump backward in time).
+pub fn parse_client_log_line_local_after(
+    raw_line: &str,
+    fallback_epoch: u64,
+    min_epoch: u64,
+) -> Option<ClientLogEvent> {
+    parse_client_log_line_with_tz(
+        raw_line,
+        fallback_epoch,
+        LogTimestampMode::LocalAfter(min_epoch),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum LogTimestampMode {
+    Utc,
+    LocalNear(u64),
+    LocalAfter(u64),
 }
 
 fn parse_generating_level_seed(payload: &str) -> Option<(String, u64)> {
@@ -1264,7 +1294,7 @@ fn parse_generating_level_seed(payload: &str) -> Option<(String, u64)> {
 fn parse_client_log_line_with_tz(
     raw_line: &str,
     fallback_epoch: u64,
-    local_ref_epoch: Option<u64>,
+    tz_mode: LogTimestampMode,
 ) -> Option<ClientLogEvent> {
     let line = raw_line.trim_end_matches(['\r', '\n']).trim();
     if line.is_empty() {
@@ -1286,13 +1316,17 @@ fn parse_client_log_line_with_tz(
         return None;
     }
 
-    // Defer `parse_poe_log_timestamp_local_near` (`libc::mktime` / `stat("/etc/localtime")`)
+    // Defer local timezone conversion (`libc::mktime` / `stat("/etc/localtime")`)
     // strictly until AFTER a session event pattern matches.
     let parse_ts = || {
-        if let Some(ref_epoch) = local_ref_epoch {
-            parse_poe_log_timestamp_local_near(line, ref_epoch)
-        } else {
-            parse_poe_log_timestamp(line)
+        match tz_mode {
+            LogTimestampMode::Utc => parse_poe_log_timestamp(line),
+            LogTimestampMode::LocalNear(ref_epoch) => {
+                parse_poe_log_timestamp_local_near(line, ref_epoch)
+            }
+            LogTimestampMode::LocalAfter(min_epoch) => {
+                parse_poe_log_timestamp_local_after(line, min_epoch)
+            }
         }
         .unwrap_or(fallback_epoch)
     };
@@ -1440,6 +1474,14 @@ pub fn parse_poe_log_timestamp_local_near(line: &str, ref_epoch: u64) -> Option<
     local_civil_to_utc_epoch_near(year, month, day, hour, min, sec, ref_epoch)
 }
 
+/// Parses a leading `YYYY/MM/DD HH:MM:SS` PoE 2 `Client.txt` local wall-clock timestamp into
+/// UTC Unix seconds, disambiguating DST fall-back repeated hours monotonically at or after
+/// `min_epoch`.
+pub fn parse_poe_log_timestamp_local_after(line: &str, min_epoch: u64) -> Option<u64> {
+    let (year, month, day, hour, min, sec) = parse_poe_log_civil(line)?;
+    local_civil_to_utc_epoch_after(year, month, day, hour, min, sec, min_epoch)
+}
+
 /// Converts a local civil wall-clock date/time (`YYYY-MM-DD HH:MM:SS`) into UTC Unix
 /// seconds via [`poe2_core::platform::local_civil_to_utc_epoch_near`] anchored to now.
 pub fn local_civil_to_utc_epoch(
@@ -1471,6 +1513,27 @@ pub fn local_civil_to_utc_epoch_near(
     let sec_u32 = u32::try_from(sec).ok()?;
     poe2_core::platform::local_civil_to_utc_epoch_near(
         year_i32, month, day, hour_u32, min_u32, sec_u32, ref_epoch,
+    )
+}
+
+/// Converts a local civil wall-clock date/time (`YYYY-MM-DD HH:MM:SS`) into UTC Unix
+/// seconds via [`poe2_core::platform::local_civil_to_utc_epoch_after`], disambiguating DST
+/// fall-back repeated hours monotonically at or after `min_epoch`.
+pub fn local_civil_to_utc_epoch_after(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u64,
+    min: u64,
+    sec: u64,
+    min_epoch: u64,
+) -> Option<u64> {
+    let year_i32 = i32::try_from(year).ok()?;
+    let hour_u32 = u32::try_from(hour).ok()?;
+    let min_u32 = u32::try_from(min).ok()?;
+    let sec_u32 = u32::try_from(sec).ok()?;
+    poe2_core::platform::local_civil_to_utc_epoch_after(
+        year_i32, month, day, hour_u32, min_u32, sec_u32, min_epoch,
     )
 }
 
@@ -2083,6 +2146,37 @@ mod tests {
             Some(t1 + 3600)
         );
 
+        // Verify >30m gap across DST fall-back (e.g. :55 first pass -> :50 second pass = +55m):
+        // symmetric `abs_diff` would jump -5m backward, while monotonic `poll_client_log` /
+        // `parse_poe_log_timestamp_local_after` must advance +55m forward.
+        let t_enter_late = fallback_start + 55 * 60; // :55 first pass
+        let t_exit_late = fallback_start + 110 * 60; // :50 second pass (+55m later)
+        let late_exit_line = format!("{} 1 1 [INFO Client 1] : exit", fmt_stamp(t_exit_late));
+        assert_eq!(
+            parse_poe_log_timestamp_local_after(&late_exit_line, t_enter_late),
+            Some(t_exit_late)
+        );
+        let wide_gap_path = temp_test_path("dst_fallback_wide_gap");
+        let wide_gap_contents = format!(
+            "{s0} 1 1 [INFO Client 1] : You have entered Limestone Hideout.\n\
+             {s1} 1 1 [INFO Client 1] : You have entered Blooming Field.\n\
+             {s2} 1 1 [INFO Client 1] : You have entered Limestone Hideout.\n",
+            s0 = fmt_stamp(t0),
+            s1 = fmt_stamp(t_enter_late),
+            s2 = fmt_stamp(t_exit_late),
+        );
+        fs::write(&wide_gap_path, &wide_gap_contents).unwrap();
+        let mut wide_tracker = SessionTracker::new("Conquerors", 100.0);
+        assert_eq!(wide_tracker.poll_client_log(&wide_gap_path), 3);
+        assert_eq!(wide_tracker.last_event_epoch, t_exit_late);
+        wide_tracker.tick(t_exit_late + PORTAL_RESUME_WINDOW_SECS + 1);
+        assert_eq!(wide_tracker.completed_maps.len(), 1);
+        assert_eq!(
+            wide_tracker.completed_maps[0].duration_secs,
+            t_exit_late - t_enter_late
+        );
+
+        let _ = fs::remove_file(&wide_gap_path);
         let _ = fs::remove_file(&log_path);
     }
 

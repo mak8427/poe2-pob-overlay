@@ -1,7 +1,6 @@
 use super::stats_index::{
     normalize_cleaned_into, normalize_mod_template_into, strip_jewel_suffix, strip_local_suffix,
 };
-use poe2_core::affix::is_property_line;
 use poe2_core::item_text::strip_bracket_markup_into;
 use std::sync::Arc;
 
@@ -33,20 +32,6 @@ fn hash_str(s: &str) -> u64 {
     h = h.wrapping_mul(0xff51afd7ed558ccd);
     h ^= h >> 33;
     h
-}
-
-#[inline]
-pub(super) fn fast_is_property_line(trimmed: &str) -> bool {
-    let Some(&b0) = trimmed.as_bytes().first() else {
-        return true;
-    };
-    if (b0 == b'+' || b0.is_ascii_digit()) && !trimmed.ends_with(':') {
-        return false;
-    }
-    if b0 == b'-' && !trimmed.starts_with("---") && !trimmed.contains(':') {
-        return false;
-    }
-    is_property_line(trimmed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

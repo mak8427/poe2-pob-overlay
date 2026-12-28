@@ -76,7 +76,7 @@ struct ScopedEnvVar {
 impl ScopedEnvVar {
     fn set<V: AsRef<OsStr>>(key: &'static str, val: V) -> Self {
         let prev = std::env::var_os(key);
-        // SAFETY: callers always hold `crate::config::test_env_lock()`.
+        // SAFETY: callers always hold `crate::test_env_lock()`.
         unsafe {
             std::env::set_var(key, val);
         }
@@ -85,7 +85,7 @@ impl ScopedEnvVar {
 
     fn remove(key: &'static str) -> Self {
         let prev = std::env::var_os(key);
-        // SAFETY: callers always hold `crate::config::test_env_lock()`.
+        // SAFETY: callers always hold `crate::test_env_lock()`.
         unsafe {
             std::env::remove_var(key);
         }
@@ -95,7 +95,7 @@ impl ScopedEnvVar {
 
 impl Drop for ScopedEnvVar {
     fn drop(&mut self) {
-        // SAFETY: callers always hold `crate::config::test_env_lock()`.
+        // SAFETY: callers always hold `crate::test_env_lock()`.
         unsafe {
             match &self.prev {
                 Some(v) => std::env::set_var(self.key, v),

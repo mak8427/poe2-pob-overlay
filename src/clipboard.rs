@@ -807,7 +807,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("create temp cache dir");
             let prev_xdg_cache = std::env::var_os("XDG_CACHE_HOME");
-            // SAFETY: callers hold `crate::config::test_env_lock()`.
+            // SAFETY: callers hold `crate::test_env_lock()`.
             unsafe {
                 std::env::set_var("XDG_CACHE_HOME", &dir);
             }
@@ -820,7 +820,7 @@ mod tests {
 
     impl Drop for TempCacheEnvGuard {
         fn drop(&mut self) {
-            // SAFETY: callers hold `crate::config::test_env_lock()`.
+            // SAFETY: callers hold `crate::test_env_lock()`.
             unsafe {
                 match &self.prev_xdg_cache {
                     Some(v) => std::env::set_var("XDG_CACHE_HOME", v),

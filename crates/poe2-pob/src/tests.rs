@@ -10,7 +10,7 @@ use poe2_core::types::{ItemRarity, SlotDecision, SlotEvaluation, StatDeltas, Upg
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-fn unique_test_dir(prefix: &str) -> PathBuf {
+pub(crate) fn unique_test_dir(prefix: &str) -> PathBuf {
     let seq = poe2_core::platform::next_unique_id();
     let dir = std::env::temp_dir().join(format!(
         "poe2-overlay-{prefix}-{}-{seq}",
@@ -20,7 +20,7 @@ fn unique_test_dir(prefix: &str) -> PathBuf {
     dir
 }
 
-fn make_stub_engine(loaded_path: Option<PathBuf>, builds_dir: PathBuf) -> PobEngine {
+pub(crate) fn make_stub_engine(loaded_path: Option<PathBuf>, builds_dir: PathBuf) -> PobEngine {
     let (tx, _rx) = mpsc::channel();
     PobEngine {
         config: AppConfig::default(),
@@ -1976,7 +1976,7 @@ fn apply_reloaded_config_preserves_cache_on_ui_or_price_only_changes_and_reeval_
     eng.cache_insert(&xml_path, mtime, "item-ui".to_string(), &res);
     assert_eq!(eng.compare_cache.len(), 1);
 
-    // UI + Price only change must preserve compare_cache
+    // UI + non-league Price only change must preserve compare_cache
     let mut ui_price_cfg = eng.config.clone();
     ui_price_cfg.ui.theme = "poe2".to_string();
     ui_price_cfg.ui.scale = 1.25;
@@ -1987,6 +1987,19 @@ fn apply_reloaded_config_preserves_cache_on_ui_or_price_only_changes_and_reeval_
         1,
         "UI/price-only config reload must NOT clear compare_cache"
     );
+
+    // Changing `[price] league` MUST clear compare_cache (affects breakage economy snapshot)
+    let mut league_cfg = eng.config.clone();
+    league_cfg.price.league = Some("Standard".to_string());
+    eng.apply_reloaded_config(league_cfg, None);
+    assert!(
+        eng.compare_cache.is_empty(),
+        "[price] league change must clear compare_cache"
+    );
+
+    // Re-insert so we also test profile preset change invalidation
+    eng.cache_insert(&xml_path, mtime, "item-ui".to_string(), &res);
+    assert_eq!(eng.compare_cache.len(), 1);
 
     // Profile preset change MUST clear compare_cache and update reevaluate_comparison_for_stage
     let mut prof_cfg = eng.config.clone();

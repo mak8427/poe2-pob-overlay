@@ -19,6 +19,7 @@ use economy::{
     EconomyHit, EconomySnapshot, detect_current_league, fetch_or_load_economy,
     load_cached_detected_league, load_cached_economy,
 };
+use estimator::EstimatorOutput;
 use poe2_core::config::PriceConfig;
 use poe2_core::fmt::format_wait_short;
 use poe2_core::item_text::{
@@ -1095,58 +1096,10 @@ impl PriceService {
                 };
                 let est =
                     estimate_market_price(&target_features, &live.listings, &rates, &est_params);
-                // Break circular OOD self-confirmation: whenever `estimator.rs` retains significant
-                // offline ML prior (`live_weight < 0.65`) because ML was far higher than the real
-                // surviving Trade2 inliers, cap `eff_fair` by the pure empirical inlier ceiling!
-                let mut inlier_prices: Vec<f64> = est
-                    .comps
-                    .iter()
-                    .filter(|c| {
-                        c.rejected_reason.is_none() && c.price_ex.is_finite() && c.price_ex > 0.0
-                    })
-                    .map(|c| c.price_ex)
-                    .collect();
-                inlier_prices.sort_by(|a, b| a.total_cmp(b));
-                let emp_q = |p: f64| -> f64 {
-                    if inlier_prices.is_empty() {
-                        return 0.0;
-                    }
-                    let idx = ((inlier_prices.len() - 1) as f64 * p).round() as usize;
-                    inlier_prices[idx.min(inlier_prices.len() - 1)]
-                };
-                let emp_med = emp_q(0.50);
-                // Layer-3 Ground-Truth Invariant: NEVER allow `estimator.rs`'s `POE2M4` hedonic
-                // adjustment (`x.ln_price + beta * (h_target - x.h_score)`) to inflate a Craft
-                // Profit verification probe above the raw anti-fixer Trade2 listing median!
-                // When 3+ verified non-fixer listings match the forced crafted mod(s), their raw
-                // listing median IS the true competitive substitution ceiling (zero ML circularity).
-                let use_empirical_ceiling = est.ok
-                    && inlier_prices.len() >= 3
-                    && emp_med > 0.0
-                    && ((est.live_weight < 0.15 && live.total_matches >= 10)
-                        || est.fair_ex > emp_med * 1.15);
 
-                if est.ok
-                    && ((est.live_weight >= 0.15 && est.comp_count >= 2) || use_empirical_ceiling)
+                if let Some((eff_fair, eff_q25, eff_q75, eff_w, eff_comps)) =
+                    resolve_craft_probe_live_estimate(&est, live.total_matches)
                 {
-                    let (eff_fair, eff_q25, eff_q75, eff_w, eff_comps) = if use_empirical_ceiling {
-                        (
-                            est.fair_ex.min(emp_med),
-                            est.quick_sell_ex.min(emp_q(0.25).max(0.05)),
-                            est.patient_ex.min(emp_q(0.75).max(emp_med)),
-                            est.live_weight.max(0.75),
-                            inlier_prices.len().max(est.comp_count),
-                        )
-                    } else {
-                        (
-                            est.fair_ex,
-                            est.quick_sell_ex,
-                            est.patient_ex,
-                            est.live_weight,
-                            est.comp_count,
-                        )
-                    };
-
                     // Post-Query Selection-Bias Guard: reject false Trade2 verification when
                     // the returned listings are far stronger endgame items (higher iLv, DPS,
                     // +Skills, or Defence) than our probed craft (survivorship bias from people
@@ -3355,6 +3308,63 @@ pub fn estimate_from_json_snapshot(input_json: &str) -> Result<String, EconomyEr
     Ok(serde_json::to_string(&outputs)?)
 }
 
+/// Applies the craft-probe empirical ceiling to prevent circular `POE2M4` ML self-confirmation
+/// whenever `estimator.rs` blends an inflated offline prior into 2+ verified non-fixer listings.
+fn resolve_craft_probe_live_estimate(
+    est: &EstimatorOutput,
+    total_matches: u64,
+) -> Option<(f64, f64, f64, f64, usize)> {
+    // Break circular OOD self-confirmation: whenever `estimator.rs` retains significant
+    // offline ML prior (`live_weight < 0.65`) because ML was far higher than the real
+    // surviving Trade2 inliers, cap `eff_fair` by the pure empirical inlier ceiling!
+    let mut inlier_prices: Vec<f64> = est
+        .comps
+        .iter()
+        .filter(|c| c.rejected_reason.is_none() && c.price_ex.is_finite() && c.price_ex > 0.0)
+        .map(|c| c.price_ex)
+        .collect();
+    inlier_prices.sort_by(|a, b| a.total_cmp(b));
+    let emp_q = |p: f64| -> f64 {
+        if inlier_prices.is_empty() {
+            return 0.0;
+        }
+        let idx = ((inlier_prices.len() - 1) as f64 * p).round() as usize;
+        inlier_prices[idx.min(inlier_prices.len() - 1)]
+    };
+    let emp_med = emp_q(0.50);
+    // Layer-3 Ground-Truth Invariant: NEVER allow `estimator.rs`'s `POE2M4` hedonic
+    // adjustment (`x.ln_price + beta * (h_target - x.h_score)`) to inflate a Craft
+    // Profit verification probe above the raw anti-fixer Trade2 listing median!
+    // When 2+ verified non-fixer listings match the forced crafted mod(s), their raw
+    // listing median IS the true competitive substitution ceiling (zero ML circularity).
+    let use_empirical_ceiling = est.ok
+        && inlier_prices.len() >= 2
+        && emp_med > 0.0
+        && ((est.live_weight < 0.15 && total_matches >= 10) || est.fair_ex > emp_med * 1.15);
+
+    if est.ok && ((est.live_weight >= 0.15 && est.comp_count >= 2) || use_empirical_ceiling) {
+        if use_empirical_ceiling {
+            Some((
+                est.fair_ex.min(emp_med),
+                est.quick_sell_ex.min(emp_q(0.25).max(0.05)),
+                est.patient_ex.min(emp_q(0.75).max(emp_med)),
+                est.live_weight.max(0.75),
+                inlier_prices.len().max(est.comp_count),
+            ))
+        } else {
+            Some((
+                est.fair_ex,
+                est.quick_sell_ex,
+                est.patient_ex,
+                est.live_weight,
+                est.comp_count,
+            ))
+        }
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5311,5 +5321,62 @@ Item Level: 82
             }
             other => panic!("expected Inconclusive for unmapped forced mod, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn r8_new_2_two_inlier_empirical_ceiling_caps_inflated_ml_prior() {
+        let mk_comp = |price_ex: f64| ComparableListing {
+            price_ex,
+            ..ComparableListing::default()
+        };
+
+        // 2 live inliers at [10, 20] ex, but estimator blended an inflated ML prior to 120 ex.
+        let inflated_2 = EstimatorOutput {
+            ok: true,
+            quick_sell_ex: 80.0,
+            fair_ex: 120.0,
+            patient_ex: 160.0,
+            live_weight: 0.35,
+            comp_count: 2,
+            comps: vec![mk_comp(10.0), mk_comp(20.0)],
+            ..EstimatorOutput::default()
+        };
+        let (fair, q25, q75, w, comps) =
+            resolve_craft_probe_live_estimate(&inflated_2, 2).expect("2-comp verified");
+        assert!((fair - 20.0).abs() < 1e-9, "fair={fair}");
+        assert!((q25 - 10.0).abs() < 1e-9, "q25={q25}");
+        assert!((q75 - 20.0).abs() < 1e-9, "q75={q75}");
+        assert!((w - 0.75).abs() < 1e-9, "w={w}");
+        assert_eq!(comps, 2);
+
+        // Low live_weight (< 0.15) with >= 10 total matches and 2 inliers also engages ceiling.
+        let low_weight_2 = EstimatorOutput {
+            ok: true,
+            quick_sell_ex: 15.0,
+            fair_ex: 21.0,
+            patient_ex: 30.0,
+            live_weight: 0.10,
+            comp_count: 2,
+            comps: vec![mk_comp(10.0), mk_comp(20.0)],
+            ..EstimatorOutput::default()
+        };
+        let (fair_lw, _, _, w_lw, comps_lw) =
+            resolve_craft_probe_live_estimate(&low_weight_2, 12).expect("low-weight 2-comp");
+        assert!((fair_lw - 20.0).abs() < 1e-9, "fair_lw={fair_lw}");
+        assert!((w_lw - 0.75).abs() < 1e-9, "w_lw={w_lw}");
+        assert_eq!(comps_lw, 2);
+
+        // Single inlier must still NOT satisfy the empirical ceiling or verification threshold.
+        let single_inlier = EstimatorOutput {
+            ok: true,
+            quick_sell_ex: 80.0,
+            fair_ex: 120.0,
+            patient_ex: 160.0,
+            live_weight: 0.35,
+            comp_count: 1,
+            comps: vec![mk_comp(10.0)],
+            ..EstimatorOutput::default()
+        };
+        assert!(resolve_craft_probe_live_estimate(&single_inlier, 12).is_none());
     }
 }

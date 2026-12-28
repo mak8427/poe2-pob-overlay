@@ -1780,7 +1780,6 @@ Adds 28 to 50 Fire Damage to Attacks
     evaluate_full_rare_bones_profit(
         &mut stripped,
         base_pred,
-        0.0,
         &item,
         &bone_pool,
         &bone_max,
@@ -1812,7 +1811,6 @@ Adds 28 to 50 Fire Damage to Attacks
     evaluate_whittling_and_erasure_profit(
         &mut stripped,
         base_pred,
-        0.0,
         &pool,
         &item,
         &elig,
@@ -2131,4 +2129,232 @@ Item Level: 82
             seq_pred.map(|p| p.q50_ln.to_bits())
         );
     }
+}
+
+#[test]
+fn r8_new_1_live_created_report_matches_none_plus_reanchor_without_double_scaling() {
+    let pool = build_m3_test_pool();
+    let eco = build_m3_test_economy();
+    let wallet = WalletState::default();
+    let weights = WeightTable::builtin_clean_room();
+    let raw = "\
+Item Class: Rings
+Rarity: Rare
+Storm Coil
+Ruby Ring
+--------
+Item Level: 82
+--------
++28% to Fire Resistance (implicit)
+--------
++95 to maximum Life
++42% to Cold Resistance
++38% to Lightning Resistance
+";
+    let item = CraftItemState::parse(raw, Some(&pool));
+    let tag_refs = item.effective_tag_refs();
+    let elig = pool.eligible_mods_for_item(
+        &tag_refs,
+        82,
+        &[ModPoolKind::Item, ModPoolKind::Veiled],
+        None,
+        true,
+    );
+
+    let cold = recommend_profit_moves_with_live_price(
+        raw,
+        &pool,
+        &item,
+        &weights,
+        &wallet,
+        Some(&eco),
+        &RulesConfig::default(),
+        &elig,
+        None,
+    );
+    assert!(
+        !cold.moves.is_empty(),
+        "Rare ring should yield profit moves"
+    );
+    assert!(!cold.current_price_live);
+    let ml_cur = cold.ml_current_price_ex;
+    let div = cold.live_divine_ex;
+    assert!(ml_cur.is_finite() && ml_cur > 0.0);
+
+    let assert_reports_match = |ctx: &str, a: &ProfitCraftReport, b: &ProfitCraftReport| {
+        assert_eq!(a.verdict, b.verdict, "{ctx}: verdict mismatch");
+        assert_eq!(
+            a.current_price_live, b.current_price_live,
+            "{ctx}: current_price_live mismatch"
+        );
+        assert!(
+            (a.current_price_ex - b.current_price_ex).abs() < 1e-6,
+            "{ctx}: current_price_ex {} vs {}",
+            a.current_price_ex,
+            b.current_price_ex
+        );
+        assert!(
+            (a.ml_current_price_ex - b.ml_current_price_ex).abs() < 1e-9,
+            "{ctx}: ml_current_price_ex {} vs {}",
+            a.ml_current_price_ex,
+            b.ml_current_price_ex
+        );
+        assert_eq!(a.moves.len(), b.moves.len(), "{ctx}: move count mismatch");
+        for (ma, mb) in a.moves.iter().zip(b.moves.iter()) {
+            assert_eq!(ma.action_label, mb.action_label, "{ctx}: ranking mismatch");
+            assert!(
+                (ma.ml_post_price_ex - mb.ml_post_price_ex).abs() < 1e-9,
+                "{ctx} ({}): ml_post_price_ex {} vs {}",
+                ma.action_label,
+                ma.ml_post_price_ex,
+                mb.ml_post_price_ex
+            );
+            assert!(
+                (ma.expected_post_price_ex - mb.expected_post_price_ex).abs() < 1e-5,
+                "{ctx} ({}): expected_post_price_ex {} vs {}",
+                ma.action_label,
+                ma.expected_post_price_ex,
+                mb.expected_post_price_ex
+            );
+            assert!(
+                (ma.expected_value_gain_ex - mb.expected_value_gain_ex).abs() < 1e-5,
+                "{ctx} ({}): expected_value_gain_ex {} vs {}",
+                ma.action_label,
+                ma.expected_value_gain_ex,
+                mb.expected_value_gain_ex
+            );
+            assert!(
+                (ma.net_profit_ex - mb.net_profit_ex).abs() < 1e-5,
+                "{ctx} ({}): net_profit_ex {} vs {}",
+                ma.action_label,
+                ma.net_profit_ex,
+                mb.net_profit_ex
+            );
+            assert!(
+                (ma.profit_prob - mb.profit_prob).abs() < 1e-6,
+                "{ctx} ({}): profit_prob {} vs {}",
+                ma.action_label,
+                ma.profit_prob,
+                mb.profit_prob
+            );
+            assert!(
+                (ma.upside_price_ex - mb.upside_price_ex).abs() < 1e-5,
+                "{ctx} ({}): upside_price_ex {} vs {}",
+                ma.action_label,
+                ma.upside_price_ex,
+                mb.upside_price_ex
+            );
+            assert_eq!(
+                ma.verdict, mb.verdict,
+                "{ctx} ({}): move verdict mismatch",
+                ma.action_label
+            );
+            assert_eq!(
+                ma.verification, mb.verification,
+                "{ctx} ({}): verification mismatch",
+                ma.action_label
+            );
+            assert_eq!(
+                ma.ood_reason, mb.ood_reason,
+                "{ctx} ({}): ood_reason mismatch",
+                ma.action_label
+            );
+            match (&ma.verify_probe, &mb.verify_probe) {
+                (Some(pa), Some(pb)) => assert!(
+                    (pa.ml_probe_price_ex - pb.ml_probe_price_ex).abs() < 1e-5,
+                    "{ctx} ({}): probe price {} vs {}",
+                    ma.action_label,
+                    pa.ml_probe_price_ex,
+                    pb.ml_probe_price_ex
+                ),
+                (None, None) => {}
+                _ => panic!("{ctx} ({}): probe presence mismatch", ma.action_label),
+            }
+        }
+    };
+
+    // Test BOTH lf1 > ml_cur (4.0x) AND lf1 < ml_cur (0.25x, clamped >= 0.5 Ex)
+    let lf1_hi = ml_cur * 4.0 + 5.0;
+    let lf1_lo = (ml_cur * 0.25).max(0.5);
+    let lf2_hi = ml_cur * 2.5 + 3.0;
+    let lf2_lo = (ml_cur * 0.45).max(0.75);
+
+    for (tag, lf1) in [("lf1 > ml_cur", lf1_hi), ("lf1 < ml_cur", lf1_lo)] {
+        let live_created = recommend_profit_moves_with_live_price(
+            raw,
+            &pool,
+            &item,
+            &weights,
+            &wallet,
+            Some(&eco),
+            &RulesConfig::default(),
+            &elig,
+            Some((lf1, lf1 * 0.8, lf1 * 1.25)),
+        );
+        // Direct equivalence: Some(lf1) == None + reanchor(lf1)
+        let mut from_none_lf1 = cold.clone();
+        assert!(reanchor_profit_report_to_live_price(
+            &mut from_none_lf1,
+            lf1,
+            lf1 * 0.8,
+            lf1 * 1.25,
+            div,
+        ));
+        assert_reports_match(&format!("{tag} direct"), &live_created, &from_none_lf1);
+
+        // Immutable raw ML post price preserved on live-created report
+        for mv in &live_created.moves {
+            let cold_mv = cold
+                .moves
+                .iter()
+                .find(|m| m.action_label == mv.action_label)
+                .expect("move exists in cold report");
+            assert!(
+                (mv.ml_post_price_ex - cold_mv.ml_post_price_ex).abs() < 1e-9,
+                "{tag} ({}): ml_post_price_ex must stay unanchored ({} vs {})",
+                mv.action_label,
+                mv.ml_post_price_ex,
+                cold_mv.ml_post_price_ex
+            );
+        }
+
+        // Re-anchor equivalence: Some(lf1) + reanchor(lf2) == None + reanchor(lf2)
+        for (tag2, lf2) in [("-> lf2_hi", lf2_hi), ("-> lf2_lo", lf2_lo)] {
+            let mut from_live = live_created.clone();
+            assert!(reanchor_profit_report_to_live_price(
+                &mut from_live,
+                lf2,
+                lf2 * 0.8,
+                lf2 * 1.25,
+                div,
+            ));
+            let mut from_none = cold.clone();
+            assert!(reanchor_profit_report_to_live_price(
+                &mut from_none,
+                lf2,
+                lf2 * 0.8,
+                lf2 * 1.25,
+                div,
+            ));
+            assert_reports_match(&format!("{tag} {tag2}"), &from_live, &from_none);
+        }
+    }
+}
+
+#[test]
+fn r8_new_3_fracture_desecrated_strips_tag_from_frac_mods() {
+    let base = V3RawExtract {
+        category: "accessory.ring".into(),
+        rarity: "Rare".into(),
+        desecrated: true,
+        desec_mods: vec!["+40% to Chaos Resistance (desecrated)".into()],
+        pure_exp_mods: vec!["+90 to maximum Life".into()],
+        ..Default::default()
+    };
+    let (sim, forced) = fracture_mod_in_v3_extract(&base, "+40% to Chaos Resistance (desecrated)");
+    assert!(sim.fractured);
+    assert!(!sim.desecrated);
+    assert!(sim.desec_mods.is_empty());
+    assert_eq!(sim.frac_mods, vec!["+40% to Chaos Resistance".to_string()]);
+    assert_eq!(forced, vec!["+40% to Chaos Resistance".to_string()]);
 }

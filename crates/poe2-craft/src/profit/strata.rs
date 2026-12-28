@@ -241,13 +241,12 @@ pub(super) struct SideStrataSpec<'a> {
 }
 
 /// Evaluates a batch of `SideStrataSpec`s in a single parallel `eval_v3_raw_point_batch` pass,
-/// applying Layer 1 epistemic LCB damping + live-price anchoring and storing deferred probe data
+/// applying Layer 1 epistemic LCB damping and storing deferred probe data
 /// (deferring `render_post_craft_clipboard` strictly to winning probes).
 pub(super) fn build_side_strata_batch(
     item: &CraftItemState,
     specs: &[SideStrataSpec<'_>],
     base_pred: V3Prediction,
-    base_cal_ln: f64,
     live_div: f64,
     price_cap: f64,
 ) -> Vec<SideStrata> {
@@ -326,7 +325,7 @@ pub(super) fn build_side_strata_batch(
             continue;
         };
         let (fair, _, fam_sig, iqr) =
-            v3_pred_post_lcb(pred, base_pred, live_div, base_cal_ln, price_cap, item.ilvl);
+            v3_pred_post_lcb(pred, base_pred, live_div, price_cap, item.ilvl);
         if fair.is_finite() && fair > 0.0 {
             let snippet = short_mod_snippet(&meta.rep.em.mod_entry.joined_stats());
             let forced_lines: Vec<String> = meta
@@ -356,14 +355,13 @@ pub(super) fn build_side_strata_batch(
 }
 
 /// Evaluates `v4` ONCE per `(side, stratum)` representative mod (<= 8 total calls),
-/// applying Layer 1 epistemic LCB damping + live-price anchoring.
+/// applying Layer 1 epistemic LCB damping.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_side_strata(
     item: &CraftItemState,
     base_ext: &V3RawExtract,
     base_ctx: &BaseMutateContext,
     base_pred: V3Prediction,
-    base_cal_ln: f64,
     new_rarity: Option<&str>,
     only_side: Option<AffixSlot>,
     mods: &[MarketMod<'_>],
@@ -379,7 +377,7 @@ pub(super) fn build_side_strata(
         mods,
         as_desecrated,
     };
-    build_side_strata_batch(item, &[spec], base_pred, base_cal_ln, live_div, price_cap)
+    build_side_strata_batch(item, &[spec], base_pred, live_div, price_cap)
         .into_iter()
         .next()
         .unwrap_or_else(|| SideStrata {
@@ -848,7 +846,6 @@ pub(super) fn evaluate_stratified_double_roll(
 pub(super) fn evaluate_alchemy_profit(
     base_ext: &V3RawExtract,
     base_pred: V3Prediction,
-    base_cal_ln: f64,
     item: &CraftItemState,
     mods: &[MarketMod<'_>],
     group_max_lvl: &GroupMaxLevels<'_>,
@@ -889,7 +886,7 @@ pub(super) fn evaluate_alchemy_profit(
     let mut rare_base_ext = base_ext.clone();
     rare_base_ext.rarity = "Rare".to_string();
     let rare_base_price = evaluate_v3_raw_mode(&rare_base_ext, V3EvalMode::RawPointOnly)
-        .map(|p| v3_pred_post_lcb(p, base_pred, live_div, base_cal_ln, price_cap, item.ilvl).0)
+        .map(|p| v3_pred_post_lcb(p, base_pred, live_div, price_cap, item.ilvl).0)
         .filter(|&x| x.is_finite() && x > 0.0)
         .unwrap_or(current_price_ex)
         .min(price_cap);

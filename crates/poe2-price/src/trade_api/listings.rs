@@ -9,7 +9,7 @@ use std::collections::HashMap;
 // Typed Streaming DTOs for `/fetch` Response Parsing (Zero `serde_json::Value` DOM!)
 // =============================================================================
 
-fn de_opt_cow_str<'de, D: serde::Deserializer<'de>>(
+pub(super) fn de_opt_cow_str<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Cow<'de, str>>, D::Error> {
     struct OptCowVis;

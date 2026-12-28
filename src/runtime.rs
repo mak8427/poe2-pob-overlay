@@ -731,11 +731,13 @@ impl GuideFetchCoordinator {
         }
     }
 
-    /// Supersedes any in-flight guide fetch and clears the active in-flight marker.
-    pub(crate) fn invalidate(&self) {
+    /// Supersedes any in-flight guide fetch, clears the active in-flight marker, and returns the
+    /// newly bumped generation token so callers can stamp their clearing `UiEvent::GuideUpdate`.
+    pub(crate) fn invalidate(&self) -> Generation<GuideFetchTag> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = self.gen_counter.invalidate();
+        let next = self.gen_counter.invalidate();
         st.in_flight = None;
+        next
     }
 
     pub(crate) fn clear_failure(&self, source: &str) {
@@ -816,7 +818,7 @@ impl LazyWorkerPool {
         let should_spawn = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             st.queue.push_back(Box::new(job));
-            if st.idle_workers > 0 {
+            if st.idle_workers >= st.queue.len() {
                 self.inner.cv.notify_one();
                 false
             } else if st.live_workers < self.inner.max_workers {
@@ -840,6 +842,7 @@ impl LazyWorkerPool {
                     let _ = st.queue.pop_back();
                     return Err(err);
                 }
+                self.inner.cv.notify_one();
             }
         }
         Ok(())
@@ -878,26 +881,6 @@ impl LazyWorkerPool {
             };
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
         }
-    }
-}
-
-/// Throttles steady-state `malloc_trim(0)` calls to at most once every 30 seconds so rapid bursts
-/// of background worker completions do not stall on repeated glibc arena scans.
-pub(crate) fn maybe_trim_process_heap() {
-    static LAST_TRIM: Mutex<Option<Instant>> = Mutex::new(None);
-    const MIN_TRIM_INTERVAL: Duration = Duration::from_secs(30);
-    let should_trim = {
-        let mut guard = LAST_TRIM.lock().unwrap_or_else(|e| e.into_inner());
-        match *guard {
-            Some(prev) if prev.elapsed() < MIN_TRIM_INTERVAL => false,
-            _ => {
-                *guard = Some(Instant::now());
-                true
-            }
-        }
-    };
-    if should_trim {
-        crate::platform::trim_process_heap();
     }
 }
 
@@ -989,6 +972,7 @@ pub(crate) struct DaemonRuntimeInner {
     pub(crate) engine: Mutex<Option<Arc<Mutex<PobEngine>>>>,
     pub(crate) bridge_killer: Mutex<Option<BridgeKiller>>,
     pub(crate) socket_guard: Mutex<Option<SocketGuard>>,
+    last_heap_trim: Mutex<Option<Instant>>,
     config_rev: AtomicU64,
     fg_engine_waiters: AtomicUsize,
     fg_engine_lock: Mutex<()>,
@@ -1032,6 +1016,7 @@ impl DaemonRuntime {
                 engine: Mutex::new(None),
                 bridge_killer: Mutex::new(None),
                 socket_guard: Mutex::new(None),
+                last_heap_trim: Mutex::new(None),
                 config_rev: AtomicU64::new(0),
                 fg_engine_waiters: AtomicUsize::new(0),
                 fg_engine_lock: Mutex::new(()),
@@ -1048,6 +1033,28 @@ impl DaemonRuntime {
     #[inline]
     pub(crate) fn config_revision(&self) -> u64 {
         self.config_rev.load(Ordering::Acquire)
+    }
+
+    /// Throttles steady-state `malloc_trim(0)` calls to at most once every 30 seconds so rapid
+    /// bursts of background worker completions do not stall on repeated glibc arena scans.
+    pub(crate) fn maybe_trim_process_heap(&self) {
+        const MIN_TRIM_INTERVAL: Duration = Duration::from_secs(30);
+        let should_trim = {
+            let mut guard = self
+                .last_heap_trim
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match *guard {
+                Some(prev) if prev.elapsed() < MIN_TRIM_INTERVAL => false,
+                _ => {
+                    *guard = Some(Instant::now());
+                    true
+                }
+            }
+        };
+        if should_trim {
+            crate::platform::trim_process_heap();
+        }
     }
 
     /// Acquires `engine` with foreground priority so background batch chunks yield until this
@@ -1542,5 +1549,74 @@ mod tests {
         assert!(reg_file.exists(), "victim regular file must remain intact");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazy_worker_pool_spawns_second_worker_on_burst_with_one_idle_worker() {
+        use std::sync::Barrier;
+
+        for iter in 0..8 {
+            let shutdown = ShutdownSignal::new();
+            let pool = LazyWorkerPool::new(
+                "test-burst",
+                256 * 1024,
+                2,
+                Duration::from_secs(5),
+                shutdown.clone(),
+            );
+
+            // Warm up 1 worker and wait deterministically until it is parked idle.
+            let (warm_tx, warm_rx) = mpsc::channel();
+            pool.execute(move || {
+                let _ = warm_tx.send(());
+            })
+            .expect("submit warmup job");
+            warm_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("warmup job completed");
+
+            let idle_deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                {
+                    let st = pool.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.live_workers == 1 && st.idle_workers == 1 && st.queue.is_empty() {
+                        break;
+                    }
+                }
+                assert!(
+                    Instant::now() < idle_deadline,
+                    "iter {iter}: warmup worker never became idle"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+
+            // Submit 2 jobs back-to-back that synchronize on a 2-thread Barrier.
+            // If Job 2 fails to spawn a 2nd worker because `idle_workers` is still 1,
+            // Job 1 will deadlock waiting at the barrier and this test will fail on timeout.
+            let barrier = Arc::new(Barrier::new(2));
+            let (done_tx, done_rx) = mpsc::channel();
+            for job_id in 0..2 {
+                let b = Arc::clone(&barrier);
+                let tx = done_tx.clone();
+                pool.execute(move || {
+                    b.wait();
+                    let _ = tx.send(job_id);
+                })
+                .expect("submit burst job");
+            }
+
+            for n in 0..2 {
+                done_rx
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "iter {iter}: burst job {n} starved/deadlocked with 1 idle worker ({e})"
+                        )
+                    });
+            }
+
+            shutdown.request();
+            pool.inner.cv.notify_all();
+        }
     }
 }
