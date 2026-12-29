@@ -41,7 +41,10 @@ jobs:
           bash -n scripts/check.sh
 
       - name: Python syntax check (py_compile)
-        run: python3 -m py_compile tests/*.py
+        run: python3 -m py_compile tests/*.py scripts/*.py
+
+      - name: Code length gate (Google-style file & function limits)
+        run: python3 scripts/check_code_length.py
 
       - name: LuaJIT syntax check (luajit -bl)
         run: |
@@ -102,13 +105,16 @@ jobs:
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Cache Cargo registry & build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --all -- --check
+
       - name: Run cargo clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run cargo test
         run: |
@@ -122,4 +128,4 @@ jobs:
           XDG_CACHE_HOME="$test_home/.cache" \
           XDG_DATA_HOME="$test_home/.local/share" \
           POE2_OVERLAY_CONFIG="" \
-          cargo test --locked
+          cargo test --workspace --locked

@@ -33,26 +33,30 @@ for arg in "$@"; do
     esac
 done
 
-echo "[1/6] Clippy (--all-targets -D warnings)..."
-cargo clippy --all-targets -- -D warnings
+echo "[1/7] Formatting & Clippy (--workspace --all-targets -D warnings)..."
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 
-echo "[2/6] Unit & Golden Invariant tests..."
-cargo test --quiet
+echo "[2/7] Unit & Golden Invariant tests (--workspace)..."
+cargo test --workspace --quiet
 
-echo "[3/6] LuaJIT bytecode syntax check..."
+echo "[3/7] Code length gate (Google-style file & function limits)..."
+python3 scripts/check_code_length.py
+
+echo "[4/7] LuaJIT bytecode syntax check..."
 if command -v luajit >/dev/null 2>&1; then
     luajit -bl lua/pob_bridge.lua >/dev/null
 else
     echo "  (skipped: luajit not found in PATH)"
 fi
 
-echo "[4/6] Shell script syntax check..."
+echo "[5/7] Shell script syntax check..."
 bash -n install.sh uninstall.sh packaging/poe2-pob-launch scripts/setup-pob2.sh scripts/check.sh
 
-echo "[5/6] Python syntax check..."
-python3 -m py_compile tests/*.py
+echo "[6/7] Python syntax check..."
+python3 -m py_compile tests/*.py scripts/*.py
 
-echo "[6/6] JavaScript syntax check..."
+echo "[7/7] JavaScript syntax check..."
 if command -v node >/dev/null 2>&1; then
     node --check assets/trade_ranker.js
 else
