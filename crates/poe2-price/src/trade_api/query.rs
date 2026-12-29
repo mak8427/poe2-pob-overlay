@@ -109,32 +109,44 @@ fn strip_item_base_prefixes(raw: &str) -> &str {
     }
 }
 
-/// Builds a rate-limit-friendly GGG Trade2 JSON search payload with strict-first iterative steps:
-/// - Always uses `status: "available"` (Instant Buyout + In-Person) unless `opts.instant_only` (`"securable"`).
-/// - Always sets `trade_filters.filters.collapse = {"option": "true"}`.
-/// - NEVER emits `type: "weight"`.
-/// - `relax_step == 0`: **Strict `AND`** for ALL enabled filters (truthful exact match, like Exiled Exchange 2).
-/// - `relax_step == 1`: **Strict `AND`** for ALL enabled filters, softening roll minimums by `0.85×` and dropping `same_base`.
-/// - `relax_step == 2`: **Anchor `AND` + Flex `COUNT(min: n - 1)`**, softening roll minimums by `0.80×` and dropping `same_base`.
-/// - `relax_step >= 3`: Pre-relaxed `build_step2_filters` (`0.70×` core anchors / category + `iLvl - 10`) in `AND`.
-pub fn build_trade_query(
+fn clean_non_equipment_query_type<'a>(
+    hdr: &'a ItemHeader,
+    features: &'a ItemFeatures,
+) -> Option<&'a str> {
+    match hdr.rarity {
+        ItemRarity::Gem | ItemRarity::Currency => {
+            let raw = if !hdr.base.trim().is_empty() {
+                hdr.base.trim()
+            } else {
+                hdr.name.trim()
+            };
+            (!raw.is_empty()).then_some(raw)
+        }
+        ItemRarity::Normal => {
+            let raw = if !hdr.base.trim().is_empty() {
+                hdr.base.trim()
+            } else {
+                features.base_type.trim()
+            };
+            let stripped = strip_item_base_prefixes(raw);
+            (!stripped.is_empty()).then_some(stripped)
+        }
+        ItemRarity::Rare => {
+            let base = hdr.base.trim();
+            (!base.is_empty()).then_some(base)
+        }
+        _ => None,
+    }
+}
+
+fn populate_query_identity(
+    query_obj: &mut Map<String, Value>,
     hdr: &ItemHeader,
     features: &ItemFeatures,
-    filters: &[PriceFilterSpec],
     opts: &PriceQueryOptions,
     relax_step: u8,
-) -> Value {
-    let status_opt = if opts.instant_only {
-        "securable"
-    } else {
-        "available"
-    };
-
-    let mut query_obj = Map::new();
-    query_obj.insert("status".to_string(), json!({ "option": status_opt }));
-
-    let is_unique = hdr.rarity.is_unique_like();
-    if is_unique {
+) {
+    if hdr.rarity.is_unique_like() {
         let is_unidentified =
             hdr.base.trim().is_empty() || hdr.base.eq_ignore_ascii_case(&hdr.name);
         if is_unidentified {
@@ -156,40 +168,10 @@ pub fn build_trade_query(
             }
         }
     } else if !is_live_comp_equipment_category(&features.category) {
-        // Defense-in-depth when called directly for non-equipment items (e.g. Gems, Djinn Baryas,
-        // Inscribed Ultimatums, Currency): pin exact `query.type` whenever a clean non-affixed
-        // item name is available instead of emitting a nameless wildcard search.
-        let clean_type: Option<&str> = match hdr.rarity {
-            ItemRarity::Gem | ItemRarity::Currency => {
-                let raw = if !hdr.base.trim().is_empty() {
-                    hdr.base.trim()
-                } else {
-                    hdr.name.trim()
-                };
-                (!raw.is_empty()).then_some(raw)
-            }
-            ItemRarity::Normal => {
-                let raw = if !hdr.base.trim().is_empty() {
-                    hdr.base.trim()
-                } else {
-                    features.base_type.trim()
-                };
-                let stripped = strip_item_base_prefixes(raw);
-                (!stripped.is_empty()).then_some(stripped)
-            }
-            ItemRarity::Rare => {
-                let base = hdr.base.trim();
-                (!base.is_empty()).then_some(base)
-            }
-            _ => None,
-        };
-        if let Some(qt) = clean_type {
+        if let Some(qt) = clean_non_equipment_query_type(hdr, features) {
             query_obj.insert("type".to_string(), json!(qt));
         }
     } else if opts.same_base && relax_step == 0 {
-        // Only emit `query.type` for clean base types:
-        // - Identified Rares (`hdr.base` non-empty)
-        // - Normal items after stripping leading `"Superior "` / `"Exceptional "` / `"Synthesised "` / `"Corrupted "`
         // NEVER emit affixed Magic names like `"Fleet Expert Silk Slippers of the Fox"`.
         let query_type: Option<&str> = match hdr.rarity {
             ItemRarity::Rare => {
@@ -211,11 +193,14 @@ pub fn build_trade_query(
             query_obj.insert("type".to_string(), json!(qt));
         }
     }
+}
 
-    // Build filter groups
-    let mut filters_obj = Map::new();
-
-    // Type filters (category + rarity: unique vs nonunique + optional `type.ilvl`)
+fn build_base_type_and_misc_filters(
+    query_obj: &mut Map<String, Value>,
+    hdr: &ItemHeader,
+    features: &ItemFeatures,
+    opts: &PriceQueryOptions,
+) -> (Map<String, Value>, Map<String, Value>) {
     let mut type_f = Map::new();
     if !features.category.is_empty() {
         type_f.insert(
@@ -223,13 +208,11 @@ pub fn build_trade_query(
             json!({ "option": features.category }),
         );
     }
-    if is_unique {
+    if hdr.rarity.is_unique_like() {
         type_f.insert("rarity".to_string(), json!({ "option": "unique" }));
     } else if hdr.rarity == ItemRarity::Normal
         && is_live_comp_equipment_category(&features.category)
     {
-        // Crafting bases (`Rarity: Normal`, e.g. iLv 82 Stellar Amulet) must match Normal bases
-        // on the exact base type rather than mixing with random Rares.
         type_f.insert("rarity".to_string(), json!({ "option": "normal" }));
         if !query_obj.contains_key("type") {
             let raw_base = if !hdr.base.trim().is_empty() {
@@ -246,18 +229,6 @@ pub fn build_trade_query(
         type_f.insert("rarity".to_string(), json!({ "option": "nonunique" }));
     }
 
-    // Trade filters: ALWAYS enable server-side 1-per-account dedup (`collapse: true`)
-    filters_obj.insert(
-        "trade_filters".to_string(),
-        json!({
-            "filters": {
-                "collapse": { "option": "true" }
-            }
-        }),
-    );
-
-    // Misc filters (true `features.corrupted` when matching corrupted, plus unidentified,
-    // mirrored, sanctified, and optional enabled `misc.*`).
     let mut misc_f = Map::new();
     if opts.match_corrupted {
         misc_f.insert(
@@ -274,140 +245,135 @@ pub fn build_trade_query(
     if features.sanctified {
         misc_f.insert("sanctified".to_string(), json!({ "option": "true" }));
     }
+    (type_f, misc_f)
+}
 
-    // Separate enabled filters into type_filters, equipment_filters, misc_filters, AND stats,
-    // and (at `relax_step == 2` only, when `custom_filters` is None) COUNT(n - 1) flexible stats.
-    // Step 0 & Step 1 ALWAYS use strict `AND` for every checked filter (matching Exiled Exchange 2
-    // truthfulness); Step 1 softens roll minimums by 0.85x, Step 2 softens by 0.80x and allows
-    // dropping 1 flex mod, and Step 3+ uses pre-relaxed `build_step2_filters` minimums directly.
-    let relax_mult = match relax_step {
-        1 => 0.82,
-        2 => 0.78,
-        _ => 1.0,
-    };
-    let use_count_for_flex = relax_step == 2 && opts.custom_filters.is_none();
-    let mut equip_f = Map::new();
-    let mut req_f = Map::new();
-    let mut and_stats: Vec<Value> = Vec::new();
-    let mut count_stats: Vec<Value> = Vec::new();
-
-    let mut stat_max_caps: HashMap<String, f64> = HashMap::new();
-    for spec in filters.iter().filter(|f| f.enabled) {
-        if let Some(base_id) = spec.id.strip_suffix("#max")
-            && let Some(cap_v) = spec.min_value
-        {
-            stat_max_caps.insert(base_id.to_string(), cap_v);
+fn route_non_stat_filter(
+    spec: &PriceFilterSpec,
+    relax_step: u8,
+    relax_mult: f64,
+    type_f: &mut Map<String, Value>,
+    misc_f: &mut Map<String, Value>,
+    equip_f: &mut Map<String, Value>,
+    req_f: &mut Map<String, Value>,
+) -> bool {
+    if spec.id == "req.lvl_max" {
+        if let Some(max_v) = spec.min_value {
+            let adj = match relax_step {
+                1 if max_v < 64.0 => (max_v + 8.0).min(64.0),
+                2 if max_v < 65.0 => (max_v + 10.0).min(65.0),
+                _ => max_v,
+            }
+            .round()
+            .max(1.0) as i64;
+            req_f.insert("lvl".to_string(), json!({ "max": adj }));
         }
+        return true;
     }
-
-    for spec in filters.iter().filter(|f| f.enabled) {
-        if spec.id.ends_with("#max") {
-            continue;
-        }
-        if spec.id == "req.lvl_max" {
-            if let Some(max_v) = spec.min_value {
-                let adj = match relax_step {
-                    1 if max_v < 64.0 => (max_v + 8.0).min(64.0),
-                    2 if max_v < 65.0 => (max_v + 10.0).min(65.0),
-                    _ => max_v,
-                }
-                .round()
-                .max(1.0) as i64;
-                req_f.insert("lvl".to_string(), json!({ "max": adj }));
-            }
-            continue;
-        }
-        if let Some(equip_key) = spec.id.strip_prefix("equip.") {
-            let mut val_obj = Map::new();
-            if let Some(min_v) = spec.min_value {
-                let adj = (min_v * relax_mult).floor().max(1.0);
-                val_obj.insert("min".to_string(), json!(adj));
-            }
-            equip_f.insert(equip_key.to_string(), Value::Object(val_obj));
-            continue;
-        }
-        // Optional upper-bound Item Level cap (`type.ilvl_max`) used by Craft Profit probes so
-        // leveling gear (e.g. iLv 15–29) never compares against iLv 82 endgame crafts.
-        if spec.id == "type.ilvl_max" {
-            if let Some(max_v) = spec.min_value {
-                let adj = max_v.round().max(1.0) as i64;
-                let entry = type_f
-                    .entry("ilvl".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert("max".to_string(), json!(adj));
-                }
-            }
-            continue;
-        }
-        // Official GGG `/api/trade2/data/filters` places `ilvl` inside `type_filters.filters.ilvl`
-        // (support both canonical `"type.ilvl"` and legacy `"misc.ilvl"`).
-        if spec.id == "type.ilvl" || spec.id == "misc.ilvl" {
-            if let Some(min_v) = spec.min_value {
-                let adj = (min_v * relax_mult).floor().max(1.0) as i64;
-                let entry = type_f
-                    .entry("ilvl".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert("min".to_string(), json!(adj));
-                }
-            }
-            continue;
-        }
-        if let Some(type_key) = spec.id.strip_prefix("type.") {
-            let mut val_obj = Map::new();
-            if let Some(min_v) = spec.min_value {
-                let adj = (min_v * relax_mult).floor().max(1.0) as i64;
-                val_obj.insert("min".to_string(), json!(adj));
-            }
-            type_f.insert(type_key.to_string(), Value::Object(val_obj));
-            continue;
-        }
-        if let Some(misc_key) = spec.id.strip_prefix("misc.") {
-            if misc_key == "fractured_item" {
-                misc_f.insert("fractured_item".to_string(), json!({ "option": "true" }));
-                continue;
-            }
-            let mut val_obj = Map::new();
-            if let Some(min_v) = spec.min_value {
-                let adj = (min_v * relax_mult).floor().max(1.0) as i64;
-                val_obj.insert("min".to_string(), json!(adj));
-            }
-            misc_f.insert(misc_key.to_string(), Value::Object(val_obj));
-            continue;
-        }
-
-        let mut stat_val = Map::with_capacity(2);
+    if let Some(equip_key) = spec.id.strip_prefix("equip.") {
+        let mut val_obj = Map::new();
         if let Some(min_v) = spec.min_value {
-            let adj = if relax_step == 1 || relax_step == 2 {
-                if contains_ascii_ci(&spec.label, "level of all") {
-                    (min_v - 1.0).max(1.0)
-                } else if min_v >= 5.0 {
-                    (min_v * relax_mult).floor().max(1.0)
-                } else {
-                    ((min_v * relax_mult) * 10.0).floor().max(1.0) / 10.0
-                }
-            } else {
-                min_v
-            };
-            stat_val.insert("min".to_string(), json!(adj));
+            val_obj.insert(
+                "min".to_string(),
+                json!((min_v * relax_mult).floor().max(1.0)),
+            );
         }
-        if let Some(&max_v) = stat_max_caps.get(&spec.id) {
-            stat_val.insert("max".to_string(), json!(max_v));
-        }
-
-        let mut entry_map = Map::with_capacity(2);
-        entry_map.insert("id".to_string(), Value::String(spec.id.clone()));
-        entry_map.insert("value".to_string(), Value::Object(stat_val));
-        let entry = Value::Object(entry_map);
-
-        if !use_count_for_flex || spec.is_anchor {
-            and_stats.push(entry);
-        } else {
-            count_stats.push(entry);
-        }
+        equip_f.insert(equip_key.to_string(), Value::Object(val_obj));
+        return true;
     }
+    if spec.id == "type.ilvl_max" {
+        if let Some(max_v) = spec.min_value {
+            let adj = max_v.round().max(1.0) as i64;
+            let entry = type_f
+                .entry("ilvl".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("max".to_string(), json!(adj));
+            }
+        }
+        return true;
+    }
+    if spec.id == "type.ilvl" || spec.id == "misc.ilvl" {
+        if let Some(min_v) = spec.min_value {
+            let adj = (min_v * relax_mult).floor().max(1.0) as i64;
+            let entry = type_f
+                .entry("ilvl".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("min".to_string(), json!(adj));
+            }
+        }
+        return true;
+    }
+    if let Some(type_key) = spec.id.strip_prefix("type.") {
+        let mut val_obj = Map::new();
+        if let Some(min_v) = spec.min_value {
+            let adj = (min_v * relax_mult).floor().max(1.0) as i64;
+            val_obj.insert("min".to_string(), json!(adj));
+        }
+        type_f.insert(type_key.to_string(), Value::Object(val_obj));
+        return true;
+    }
+    if let Some(misc_key) = spec.id.strip_prefix("misc.") {
+        if misc_key == "fractured_item" {
+            misc_f.insert("fractured_item".to_string(), json!({ "option": "true" }));
+            return true;
+        }
+        let mut val_obj = Map::new();
+        if let Some(min_v) = spec.min_value {
+            let adj = (min_v * relax_mult).floor().max(1.0) as i64;
+            val_obj.insert("min".to_string(), json!(adj));
+        }
+        misc_f.insert(misc_key.to_string(), Value::Object(val_obj));
+        return true;
+    }
+    false
+}
 
+fn build_stat_filter_entry(
+    spec: &PriceFilterSpec,
+    relax_step: u8,
+    relax_mult: f64,
+    max_cap: Option<f64>,
+) -> Value {
+    let mut stat_val = Map::with_capacity(2);
+    if let Some(min_v) = spec.min_value {
+        let adj = if relax_step == 1 || relax_step == 2 {
+            if contains_ascii_ci(&spec.label, "level of all") {
+                (min_v - 1.0).max(1.0)
+            } else if min_v >= 5.0 {
+                (min_v * relax_mult).floor().max(1.0)
+            } else {
+                ((min_v * relax_mult) * 10.0).floor().max(1.0) / 10.0
+            }
+        } else {
+            min_v
+        };
+        stat_val.insert("min".to_string(), json!(adj));
+    }
+    if let Some(max_v) = max_cap {
+        stat_val.insert("max".to_string(), json!(max_v));
+    }
+    let mut entry_map = Map::with_capacity(2);
+    entry_map.insert("id".to_string(), Value::String(spec.id.clone()));
+    entry_map.insert("value".to_string(), Value::Object(stat_val));
+    Value::Object(entry_map)
+}
+
+fn assemble_trade_filters_and_stats(
+    query_obj: &mut Map<String, Value>,
+    type_f: Map<String, Value>,
+    misc_f: Map<String, Value>,
+    equip_f: Map<String, Value>,
+    req_f: Map<String, Value>,
+    and_stats: Vec<Value>,
+    count_stats: Vec<Value>,
+) {
+    let mut filters_obj = Map::new();
+    filters_obj.insert(
+        "trade_filters".to_string(),
+        json!({ "filters": { "collapse": { "option": "true" } } }),
+    );
     if !type_f.is_empty() {
         filters_obj.insert("type_filters".to_string(), json!({ "filters": type_f }));
     }
@@ -423,19 +389,14 @@ pub fn build_trade_query(
     if !req_f.is_empty() {
         filters_obj.insert("req_filters".to_string(), json!({ "filters": req_f }));
     }
-
     query_obj.insert("filters".to_string(), Value::Object(filters_obj));
 
     let mut stats_groups: Vec<Value> = Vec::new();
     if !and_stats.is_empty() {
-        stats_groups.push(json!({
-            "type": "and",
-            "filters": and_stats
-        }));
+        stats_groups.push(json!({ "type": "and", "filters": and_stats }));
     }
     if !count_stats.is_empty() {
-        let n = count_stats.len();
-        let k = n.saturating_sub(1).max(1);
+        let k = count_stats.len().saturating_sub(1).max(1);
         stats_groups.push(json!({
             "type": "count",
             "value": { "min": k },
@@ -443,13 +404,94 @@ pub fn build_trade_query(
         }));
     }
     if stats_groups.is_empty() {
-        stats_groups.push(json!({
-            "type": "and",
-            "filters": []
-        }));
+        stats_groups.push(json!({ "type": "and", "filters": [] }));
     }
     query_obj.insert("stats".to_string(), Value::Array(stats_groups));
+}
 
+/// Builds a rate-limit-friendly GGG Trade2 JSON search payload with strict-first iterative steps:
+/// - Always uses `status: "available"` (Instant Buyout + In-Person) unless `opts.instant_only` (`"securable"`).
+/// - Always sets `trade_filters.filters.collapse = {"option": "true"}`.
+/// - NEVER emits `type: "weight"`.
+/// - `relax_step == 0`: **Strict `AND`** for ALL enabled filters (truthful exact match, like Exiled Exchange 2).
+/// - `relax_step == 1`: **Strict `AND`** for ALL enabled filters, softening roll minimums by `0.82×` and dropping `same_base`.
+/// - `relax_step == 2`: **Anchor `AND` + Flex `COUNT(min: n - 1)`**, softening roll minimums by `0.78×` and dropping `same_base`.
+/// - `relax_step >= 3`: Pre-relaxed `build_step2_filters` (`0.70×` core anchors / category + `iLvl - 10`) in `AND`.
+pub fn build_trade_query(
+    hdr: &ItemHeader,
+    features: &ItemFeatures,
+    filters: &[PriceFilterSpec],
+    opts: &PriceQueryOptions,
+    relax_step: u8,
+) -> Value {
+    let status_opt = if opts.instant_only {
+        "securable"
+    } else {
+        "available"
+    };
+    let mut query_obj = Map::new();
+    query_obj.insert("status".to_string(), json!({ "option": status_opt }));
+    populate_query_identity(&mut query_obj, hdr, features, opts, relax_step);
+
+    let (mut type_f, mut misc_f) =
+        build_base_type_and_misc_filters(&mut query_obj, hdr, features, opts);
+    let mut equip_f = Map::new();
+    let mut req_f = Map::new();
+    let mut and_stats: Vec<Value> = Vec::new();
+    let mut count_stats: Vec<Value> = Vec::new();
+
+    let relax_mult = match relax_step {
+        1 => 0.82,
+        2 => 0.78,
+        _ => 1.0,
+    };
+    let use_count_for_flex = relax_step == 2 && opts.custom_filters.is_none();
+    let mut stat_max_caps: HashMap<&str, f64> = HashMap::new();
+    for spec in filters.iter().filter(|f| f.enabled) {
+        if let Some(base_id) = spec.id.strip_suffix("#max")
+            && let Some(cap_v) = spec.min_value
+        {
+            stat_max_caps.insert(base_id, cap_v);
+        }
+    }
+
+    for spec in filters
+        .iter()
+        .filter(|f| f.enabled && !f.id.ends_with("#max"))
+    {
+        if route_non_stat_filter(
+            spec,
+            relax_step,
+            relax_mult,
+            &mut type_f,
+            &mut misc_f,
+            &mut equip_f,
+            &mut req_f,
+        ) {
+            continue;
+        }
+        let entry = build_stat_filter_entry(
+            spec,
+            relax_step,
+            relax_mult,
+            stat_max_caps.get(spec.id.as_str()).copied(),
+        );
+        if !use_count_for_flex || spec.is_anchor {
+            and_stats.push(entry);
+        } else {
+            count_stats.push(entry);
+        }
+    }
+
+    assemble_trade_filters_and_stats(
+        &mut query_obj,
+        type_f,
+        misc_f,
+        equip_f,
+        req_f,
+        and_stats,
+        count_stats,
+    );
     json!({
         "query": Value::Object(query_obj),
         "sort": { "price": "asc" }

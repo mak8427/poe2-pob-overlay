@@ -62,6 +62,364 @@ fn should_merge_line(prev: &str, rl: &str) -> bool {
     false
 }
 
+#[derive(Default)]
+struct ClipboardParseState {
+    in_flavor_or_note: bool,
+    saw_adv_headers: bool,
+}
+
+enum StateLineAction {
+    Consumed,
+    Unidentified,
+    Unhandled,
+}
+
+fn classify_adv_header_tag(line: &str, ext: &mut V3RawExtract) -> &'static str {
+    if contains_ascii_ci(line, "forgemarked") {
+        ext.is_forgemarked = true;
+        "frac"
+    } else if contains_ascii_ci(line, "fractured") {
+        "frac"
+    } else if contains_ascii_ci(line, "desecrated") {
+        "desec"
+    } else if contains_ascii_ci(line, "prefix modifier")
+        || contains_ascii_ci(line, "suffix modifier")
+    {
+        // Check explicit `{ Prefix Modifier ... }` / `{ Suffix Modifier ... }` BEFORE
+        // `implicit`/`enchant`/`rune` so mod names like "Trenchant", "Enchanter's",
+        // or "of Enchanting" route to `pure_exp_mods`, never `ench_mods` (R5-3).
+        "exp"
+    } else if contains_ascii_ci(line, "implicit") {
+        "imp"
+    } else if contains_ascii_ci(line, "enchant") {
+        "ench"
+    } else if contains_ascii_ci(line, "rune") {
+        "rune"
+    } else {
+        "exp"
+    }
+}
+
+fn handle_state_flag_line(line: &str, ext: &mut V3RawExtract) -> StateLineAction {
+    if line.eq_ignore_ascii_case("twice corrupted") {
+        ext.double_corrupted = true;
+        ext.corrupted = true;
+    } else if line.eq_ignore_ascii_case("corrupted") {
+        ext.corrupted = true;
+    } else if line.eq_ignore_ascii_case("sanctified") {
+        ext.sanctified = true;
+    } else if line.eq_ignore_ascii_case("mirrored") {
+        ext.mirrored = true;
+    } else if line.eq_ignore_ascii_case("forgemarked") {
+        ext.is_forgemarked = true;
+    } else if line.eq_ignore_ascii_case("desecrated")
+        || line.eq_ignore_ascii_case("desecrated prefix")
+        || line.eq_ignore_ascii_case("desecrated suffix")
+        || line.eq_ignore_ascii_case("unrevealed desecrated prefix")
+        || line.eq_ignore_ascii_case("unrevealed desecrated suffix")
+    {
+        ext.desecrated = true;
+    } else if line.eq_ignore_ascii_case("fractured item") {
+        ext.fractured = true;
+    } else if line.eq_ignore_ascii_case("unidentified") {
+        return StateLineAction::Unidentified;
+    } else {
+        return StateLineAction::Unhandled;
+    }
+    StateLineAction::Consumed
+}
+
+fn parse_req_section_line(line: &str, ext: &mut V3RawExtract) {
+    let Some((k_raw, rest)) = line.split_once(':') else {
+        return;
+    };
+    let k = k_raw.trim();
+    if k.eq_ignore_ascii_case("level") {
+        if let Some(v) = first_signed_num(rest) {
+            ext.req_level = v.abs().round() as i64;
+        }
+    } else if k.eq_ignore_ascii_case("str") || k.eq_ignore_ascii_case("strength") {
+        if let Some(v) = first_signed_num(rest) {
+            ext.req_str = v.abs().round() as i64;
+        }
+    } else if k.eq_ignore_ascii_case("dex") || k.eq_ignore_ascii_case("dexterity") {
+        if let Some(v) = first_signed_num(rest) {
+            ext.req_dex = v.abs().round() as i64;
+        }
+    } else if (k.eq_ignore_ascii_case("int") || k.eq_ignore_ascii_case("intelligence"))
+        && let Some(v) = first_signed_num(rest)
+    {
+        ext.req_int = v.abs().round() as i64;
+    }
+}
+
+fn apply_clipboard_combat_prop(k: &str, rest: &str, ext: &mut V3RawExtract) -> bool {
+    if k.eq_ignore_ascii_case("armour") {
+        if let Some(v) = first_signed_num(rest) {
+            ext.armour = v.abs();
+        }
+    } else if k.eq_ignore_ascii_case("evasion rating") || k.eq_ignore_ascii_case("evasion") {
+        if let Some(v) = first_signed_num(rest) {
+            ext.evasion = v.abs();
+        }
+    } else if k.eq_ignore_ascii_case("energy shield") {
+        if let Some(v) = first_signed_num(rest) {
+            ext.prop_es = v.abs();
+        }
+    } else if k.eq_ignore_ascii_case("block chance") || k.eq_ignore_ascii_case("chance to block") {
+        if let Some(v) = first_signed_num(rest) {
+            ext.block = v.abs();
+        }
+    } else if k.eq_ignore_ascii_case("spirit") {
+        if let Some(v) = first_signed_num(rest) {
+            ext.prop_spirit = v.abs();
+        }
+    } else if k.eq_ignore_ascii_case("physical damage") {
+        ext.phys_avg += parse_range_avg(rest);
+    } else if k.eq_ignore_ascii_case("elemental damage")
+        || k.eq_ignore_ascii_case("fire damage")
+        || k.eq_ignore_ascii_case("cold damage")
+        || k.eq_ignore_ascii_case("lightning damage")
+    {
+        ext.ele_avg += parse_range_avg(rest);
+    } else if k.eq_ignore_ascii_case("chaos damage") {
+        ext.chaos_avg += parse_range_avg(rest);
+    } else if k.eq_ignore_ascii_case("attacks per second") {
+        if let Some(v) = first_signed_num(rest) {
+            ext.aps = v.abs();
+        }
+    } else if k.eq_ignore_ascii_case("critical hit chance")
+        || k.eq_ignore_ascii_case("critical strike chance")
+    {
+        if let Some(v) = first_signed_num(rest) {
+            ext.crit_base = v.abs();
+        }
+    } else {
+        return false;
+    }
+    true
+}
+
+fn handle_key_value_line(
+    k: &str,
+    rest: &str,
+    ext: &mut V3RawExtract,
+    in_flavor_or_note: &mut bool,
+) -> bool {
+    if k.eq_ignore_ascii_case("note") {
+        *in_flavor_or_note = true;
+    } else if k.eq_ignore_ascii_case("requires") || k.eq_ignore_ascii_case("requirements") {
+        parse_inline_requirements(rest, ext);
+    } else if k.eq_ignore_ascii_case("item level") {
+        if let Some(v) = first_signed_num(rest) {
+            ext.ilvl = v.round() as i64;
+        }
+    } else if k.eq_ignore_ascii_case("quality") {
+        if let Some(v) = first_signed_num(rest) {
+            ext.quality = ext.quality.max(v.abs());
+        }
+    } else if let Some(cat_k) = parse_catalyst_key(k) {
+        if let Some(v) = first_signed_num(rest) {
+            ext.catalyst_qual = ext.catalyst_qual.max(v.abs());
+            ext.quality = ext.quality.max(v.abs());
+            ext.catalyst_type = cat_k;
+        }
+    } else if k.eq_ignore_ascii_case("radius") {
+        if contains_ascii_ci(rest, "large") {
+            ext.jewel_radius = 3.0;
+        } else if contains_ascii_ci(rest, "medium") {
+            ext.jewel_radius = 2.0;
+        } else if contains_ascii_ci(rest, "small") {
+            ext.jewel_radius = 1.0;
+        }
+    } else if contains_ascii_ci(k, "ward") {
+        if let Some(v) = first_signed_num(rest) {
+            ext.runic_ward = ext.runic_ward.max(v.abs());
+        }
+    } else if k.eq_ignore_ascii_case("reload time") {
+        if let Some(v) = first_signed_num(rest) {
+            ext.reload_time = ext.reload_time.max(v.abs());
+        }
+    } else if k.eq_ignore_ascii_case("sockets") {
+        let mut sa = 0i64;
+        let mut jw = 0i64;
+        for tok in rest.split(|c: char| c.is_whitespace() || c == '-') {
+            if matches!(tok, "S" | "A") {
+                sa += 1;
+            } else if tok == "J" {
+                jw += 1;
+            }
+        }
+        ext.sockets = ext.sockets.max(sa);
+        ext.jewel_sockets = ext.jewel_sockets.max(jw);
+    } else if apply_clipboard_combat_prop(k, rest, ext) {
+        return true;
+    } else if k.eq_ignore_ascii_case("grants skill") {
+        let has_mod_tag = contains_ascii_ci(rest, "(fractured)")
+            || contains_ascii_ci(rest, "(forgemarked)")
+            || contains_ascii_ci(rest, "(desecrated)")
+            || contains_ascii_ci(rest, "(implicit)")
+            || contains_ascii_ci(rest, "(enchant)")
+            || contains_ascii_ci(rest, "(rune)");
+        if !has_mod_tag {
+            ext.has_granted_skill = true;
+            ext.granted_skills.push(rest.trim().to_string());
+            return true;
+        }
+        return false;
+    } else {
+        return k.eq_ignore_ascii_case("weapon range")
+            || k.eq_ignore_ascii_case("limited to")
+            || k.eq_ignore_ascii_case("stack size");
+    }
+    true
+}
+
+fn push_classified_mod_line(
+    line: &str,
+    pending_adv_tag: Option<&'static str>,
+    ext: &mut V3RawExtract,
+) {
+    let cleaned_adv = strip_adv_roll_annotations(line);
+    let mod_line = cleaned_adv.as_ref();
+    let group = if mod_line.contains('(') {
+        if contains_ascii_ci(mod_line, "(forgemarked)") {
+            ext.is_forgemarked = true;
+            ext.n_forgemarked += 1;
+            "frac"
+        } else if contains_ascii_ci(mod_line, "(fractured)") {
+            "frac"
+        } else if contains_ascii_ci(mod_line, "(desecrated)") {
+            "desec"
+        } else if contains_ascii_ci(mod_line, "(implicit)") {
+            "imp"
+        } else if contains_ascii_ci(mod_line, "(enchant)") {
+            "ench"
+        } else if contains_ascii_ci(mod_line, "(rune)") {
+            "rune"
+        } else {
+            pending_adv_tag.unwrap_or("exp")
+        }
+    } else {
+        pending_adv_tag.unwrap_or("exp")
+    };
+    match group {
+        "frac" => ext.frac_mods.push(mod_line.to_string()),
+        "desec" => ext.desec_mods.push(mod_line.to_string()),
+        "imp" => ext.imp_mods.push(mod_line.to_string()),
+        "ench" => ext.ench_mods.push(mod_line.to_string()),
+        "rune" => ext.rune_mods.push(mod_line.to_string()),
+        _ => ext.pure_exp_mods.push(mod_line.to_string()),
+    }
+}
+
+fn process_clipboard_line(
+    line: &str,
+    name: &str,
+    base_type: &str,
+    in_reqs: &mut bool,
+    pending_adv_tag: &mut Option<&'static str>,
+    state: &mut ClipboardParseState,
+    ext: &mut V3RawExtract,
+) -> bool {
+    if state.in_flavor_or_note {
+        return true;
+    }
+    let bytes = line.as_bytes();
+    if bytes[0] == b'{' && bytes[bytes.len() - 1] == b'}' {
+        state.saw_adv_headers = true;
+        *pending_adv_tag = Some(classify_adv_header_tag(line, ext));
+        return true;
+    }
+    if bytes[0] == b'(' && bytes[bytes.len() - 1] == b')' {
+        return true;
+    }
+    if line.eq_ignore_ascii_case("requirements:") {
+        *in_reqs = true;
+        return true;
+    }
+    match handle_state_flag_line(line, ext) {
+        StateLineAction::Consumed => return true,
+        StateLineAction::Unidentified => return false,
+        StateLineAction::Unhandled => {}
+    }
+    if *in_reqs {
+        parse_req_section_line(line, ext);
+        return true;
+    }
+    if let Some(rest) = line
+        .get(..9)
+        .filter(|h| h.eq_ignore_ascii_case("requires "))
+        .map(|_| &line[9..])
+    {
+        parse_inline_requirements(rest, ext);
+        return true;
+    }
+    if let Some((k_raw, rest)) = line.split_once(':')
+        && handle_key_value_line(k_raw.trim(), rest, ext, &mut state.in_flavor_or_note)
+    {
+        return true;
+    }
+    if line == name || line == base_type || poe2_core::affix::is_property_line(line) {
+        return true;
+    }
+    push_classified_mod_line(line, *pending_adv_tag, ext);
+    true
+}
+
+fn process_clipboard_section<'a>(
+    first_line: &'a str,
+    lines_iter: impl Iterator<Item = &'a str>,
+    name: &str,
+    base_type: &str,
+    state: &mut ClipboardParseState,
+    ext: &mut V3RawExtract,
+) -> bool {
+    let mut in_reqs = false;
+    let mut pending_adv_tag: Option<&'static str> = None;
+
+    // Streaming `Option<Cow<'_, str>>` line merger: non-wrapped lines stay `Cow::Borrowed`
+    // (zero heap allocations per line), only allocating when a multiline wrap occurs.
+    let mut pending: Option<Cow<'a, str>> = Some(Cow::Borrowed(first_line));
+    for rl in lines_iter {
+        if let Some(prev) = pending.as_mut()
+            && should_merge_line(prev.as_ref(), rl)
+        {
+            let buf = prev.to_mut();
+            buf.push(' ');
+            buf.push_str(rl);
+            continue;
+        }
+        if let Some(done) = pending.replace(Cow::Borrowed(rl))
+            && !process_clipboard_line(
+                done.as_ref(),
+                name,
+                base_type,
+                &mut in_reqs,
+                &mut pending_adv_tag,
+                state,
+                ext,
+            )
+        {
+            return false;
+        }
+    }
+    if let Some(done) = pending
+        && !process_clipboard_line(
+            done.as_ref(),
+            name,
+            base_type,
+            &mut in_reqs,
+            &mut pending_adv_tag,
+            state,
+            ext,
+        )
+    {
+        return false;
+    }
+    true
+}
+
 /// Parses PoE 2 `Ctrl+C` / `Alt+Ctrl+C` clipboard text into a reusable `V3RawExtract`
 /// (shared by both offline pricing and profit-crafting simulation).
 pub fn extract_v3_from_clipboard(
@@ -88,8 +446,7 @@ pub fn extract_v3_from_clipboard(
         ..Default::default()
     };
 
-    let mut in_flavor_or_note = false;
-    let mut saw_adv_headers = false;
+    let mut state = ClipboardParseState::default();
     let mut sec_idx = 0usize;
 
     for raw_sec in raw.split("--------") {
@@ -102,313 +459,14 @@ pub fn extract_v3_from_clipboard(
         if idx == 0 {
             continue;
         }
-        let mut in_reqs = false;
-        let mut pending_adv_tag: Option<&'static str> = None;
-
-        // Streaming `Option<Cow<'_, str>>` line merger: non-wrapped lines stay `Cow::Borrowed`
-        // (zero heap allocations per line), only allocating when a multiline wrap occurs.
-        let mut pending: Option<Cow<'_, str>> = Some(Cow::Borrowed(first_line));
-        let mut process_line = |line: &str| -> bool {
-            if in_flavor_or_note {
-                return true;
-            }
-            let bytes = line.as_bytes();
-            if bytes[0] == b'{' && bytes[bytes.len() - 1] == b'}' {
-                saw_adv_headers = true;
-                if contains_ascii_ci(line, "forgemarked") {
-                    ext.is_forgemarked = true;
-                    pending_adv_tag = Some("frac");
-                } else if contains_ascii_ci(line, "fractured") {
-                    pending_adv_tag = Some("frac");
-                } else if contains_ascii_ci(line, "desecrated") {
-                    pending_adv_tag = Some("desec");
-                } else if contains_ascii_ci(line, "prefix modifier")
-                    || contains_ascii_ci(line, "suffix modifier")
-                {
-                    // Check explicit `{ Prefix Modifier ... }` / `{ Suffix Modifier ... }` BEFORE
-                    // `implicit`/`enchant`/`rune` so mod names like "Trenchant", "Enchanter's",
-                    // or "of Enchanting" route to `pure_exp_mods`, never `ench_mods` (R5-3).
-                    pending_adv_tag = Some("exp");
-                } else if contains_ascii_ci(line, "implicit") {
-                    pending_adv_tag = Some("imp");
-                } else if contains_ascii_ci(line, "enchant") {
-                    pending_adv_tag = Some("ench");
-                } else if contains_ascii_ci(line, "rune") {
-                    pending_adv_tag = Some("rune");
-                } else {
-                    pending_adv_tag = Some("exp");
-                }
-                return true;
-            }
-            if bytes[0] == b'(' && bytes[bytes.len() - 1] == b')' {
-                return true;
-            }
-            if line.eq_ignore_ascii_case("requirements:") {
-                in_reqs = true;
-                return true;
-            }
-            if line.eq_ignore_ascii_case("twice corrupted") {
-                ext.double_corrupted = true;
-                ext.corrupted = true;
-                return true;
-            }
-            if line.eq_ignore_ascii_case("corrupted") {
-                ext.corrupted = true;
-                return true;
-            }
-            if line.eq_ignore_ascii_case("sanctified") {
-                ext.sanctified = true;
-                return true;
-            }
-            if line.eq_ignore_ascii_case("mirrored") {
-                ext.mirrored = true;
-                return true;
-            }
-            if line.eq_ignore_ascii_case("forgemarked") {
-                ext.is_forgemarked = true;
-                return true;
-            }
-            if line.eq_ignore_ascii_case("desecrated")
-                || line.eq_ignore_ascii_case("desecrated prefix")
-                || line.eq_ignore_ascii_case("desecrated suffix")
-                || line.eq_ignore_ascii_case("unrevealed desecrated prefix")
-                || line.eq_ignore_ascii_case("unrevealed desecrated suffix")
-            {
-                ext.desecrated = true;
-                return true;
-            }
-            if line.eq_ignore_ascii_case("fractured item") {
-                ext.fractured = true;
-                return true;
-            }
-            if line.eq_ignore_ascii_case("unidentified") {
-                return false;
-            }
-            if in_reqs {
-                if let Some((k_raw, rest)) = line.split_once(':') {
-                    let k = k_raw.trim();
-                    if k.eq_ignore_ascii_case("level") {
-                        if let Some(v) = first_signed_num(rest) {
-                            ext.req_level = v.abs().round() as i64;
-                        }
-                    } else if k.eq_ignore_ascii_case("str") || k.eq_ignore_ascii_case("strength") {
-                        if let Some(v) = first_signed_num(rest) {
-                            ext.req_str = v.abs().round() as i64;
-                        }
-                    } else if k.eq_ignore_ascii_case("dex") || k.eq_ignore_ascii_case("dexterity") {
-                        if let Some(v) = first_signed_num(rest) {
-                            ext.req_dex = v.abs().round() as i64;
-                        }
-                    } else if (k.eq_ignore_ascii_case("int")
-                        || k.eq_ignore_ascii_case("intelligence"))
-                        && let Some(v) = first_signed_num(rest)
-                    {
-                        ext.req_int = v.abs().round() as i64;
-                    }
-                }
-                return true;
-            }
-            if let Some(rest) = line
-                .get(..9)
-                .filter(|h| h.eq_ignore_ascii_case("requires "))
-                .map(|_| &line[9..])
-            {
-                parse_inline_requirements(rest, &mut ext);
-                return true;
-            }
-            if let Some((k_raw, rest)) = line.split_once(':') {
-                let k = k_raw.trim();
-                if k.eq_ignore_ascii_case("note") {
-                    in_flavor_or_note = true;
-                    return true;
-                } else if k.eq_ignore_ascii_case("requires")
-                    || k.eq_ignore_ascii_case("requirements")
-                {
-                    parse_inline_requirements(rest, &mut ext);
-                    return true;
-                } else if k.eq_ignore_ascii_case("item level") {
-                    if let Some(v) = first_signed_num(rest) {
-                        ext.ilvl = v.round() as i64;
-                    }
-                    return true;
-                } else if k.eq_ignore_ascii_case("quality") {
-                    if let Some(v) = first_signed_num(rest) {
-                        ext.quality = ext.quality.max(v.abs());
-                    }
-                    return true;
-                } else if let Some(cat_k) = parse_catalyst_key(k) {
-                    if let Some(v) = first_signed_num(rest) {
-                        ext.catalyst_qual = ext.catalyst_qual.max(v.abs());
-                        ext.quality = ext.quality.max(v.abs());
-                        ext.catalyst_type = cat_k;
-                    }
-                    return true;
-                } else if k.eq_ignore_ascii_case("radius") {
-                    if contains_ascii_ci(rest, "large") {
-                        ext.jewel_radius = 3.0;
-                    } else if contains_ascii_ci(rest, "medium") {
-                        ext.jewel_radius = 2.0;
-                    } else if contains_ascii_ci(rest, "small") {
-                        ext.jewel_radius = 1.0;
-                    }
-                    return true;
-                } else if contains_ascii_ci(k, "ward") {
-                    if let Some(v) = first_signed_num(rest) {
-                        ext.runic_ward = ext.runic_ward.max(v.abs());
-                    }
-                    return true;
-                } else if k.eq_ignore_ascii_case("reload time") {
-                    if let Some(v) = first_signed_num(rest) {
-                        ext.reload_time = ext.reload_time.max(v.abs());
-                    }
-                    return true;
-                } else if k.eq_ignore_ascii_case("sockets") {
-                    let mut sa = 0i64;
-                    let mut jw = 0i64;
-                    for tok in rest.split(|c: char| c.is_whitespace() || c == '-') {
-                        if matches!(tok, "S" | "A") {
-                            sa += 1;
-                        } else if tok == "J" {
-                            jw += 1;
-                        }
-                    }
-                    ext.sockets = ext.sockets.max(sa);
-                    ext.jewel_sockets = ext.jewel_sockets.max(jw);
-                    return true;
-                } else if k.eq_ignore_ascii_case("armour") {
-                    if let Some(v) = first_signed_num(rest) {
-                        ext.armour = v.abs();
-                    }
-                    return true;
-                } else if k.eq_ignore_ascii_case("evasion rating")
-                    || k.eq_ignore_ascii_case("evasion")
-                {
-                    if let Some(v) = first_signed_num(rest) {
-                        ext.evasion = v.abs();
-                    }
-                    return true;
-                } else if k.eq_ignore_ascii_case("energy shield") {
-                    if let Some(v) = first_signed_num(rest) {
-                        ext.prop_es = v.abs();
-                    }
-                    return true;
-                } else if k.eq_ignore_ascii_case("block chance")
-                    || k.eq_ignore_ascii_case("chance to block")
-                {
-                    if let Some(v) = first_signed_num(rest) {
-                        ext.block = v.abs();
-                    }
-                    return true;
-                } else if k.eq_ignore_ascii_case("spirit") {
-                    if let Some(v) = first_signed_num(rest) {
-                        ext.prop_spirit = v.abs();
-                    }
-                    return true;
-                } else if k.eq_ignore_ascii_case("physical damage") {
-                    ext.phys_avg += parse_range_avg(rest);
-                    return true;
-                } else if k.eq_ignore_ascii_case("elemental damage")
-                    || k.eq_ignore_ascii_case("fire damage")
-                    || k.eq_ignore_ascii_case("cold damage")
-                    || k.eq_ignore_ascii_case("lightning damage")
-                {
-                    ext.ele_avg += parse_range_avg(rest);
-                    return true;
-                } else if k.eq_ignore_ascii_case("chaos damage") {
-                    ext.chaos_avg += parse_range_avg(rest);
-                    return true;
-                } else if k.eq_ignore_ascii_case("attacks per second") {
-                    if let Some(v) = first_signed_num(rest) {
-                        ext.aps = v.abs();
-                    }
-                    return true;
-                } else if k.eq_ignore_ascii_case("critical hit chance")
-                    || k.eq_ignore_ascii_case("critical strike chance")
-                {
-                    if let Some(v) = first_signed_num(rest) {
-                        ext.crit_base = v.abs();
-                    }
-                    return true;
-                } else if k.eq_ignore_ascii_case("grants skill") {
-                    let has_mod_tag = contains_ascii_ci(rest, "(fractured)")
-                        || contains_ascii_ci(rest, "(forgemarked)")
-                        || contains_ascii_ci(rest, "(desecrated)")
-                        || contains_ascii_ci(rest, "(implicit)")
-                        || contains_ascii_ci(rest, "(enchant)")
-                        || contains_ascii_ci(rest, "(rune)");
-                    if !has_mod_tag {
-                        ext.has_granted_skill = true;
-                        ext.granted_skills.push(rest.trim().to_string());
-                        return true;
-                    }
-                } else if k.eq_ignore_ascii_case("weapon range")
-                    || k.eq_ignore_ascii_case("limited to")
-                    || k.eq_ignore_ascii_case("stack size")
-                {
-                    return true;
-                }
-            }
-
-            if line == name || line == base_type || poe2_core::affix::is_property_line(line) {
-                return true;
-            }
-            let cleaned_adv = strip_adv_roll_annotations(line);
-            let mod_line = cleaned_adv.as_ref();
-            let group = if mod_line.contains('(') {
-                if contains_ascii_ci(mod_line, "(forgemarked)") {
-                    ext.is_forgemarked = true;
-                    ext.n_forgemarked += 1;
-                    "frac"
-                } else if contains_ascii_ci(mod_line, "(fractured)") {
-                    "frac"
-                } else if contains_ascii_ci(mod_line, "(desecrated)") {
-                    "desec"
-                } else if contains_ascii_ci(mod_line, "(implicit)") {
-                    "imp"
-                } else if contains_ascii_ci(mod_line, "(enchant)") {
-                    "ench"
-                } else if contains_ascii_ci(mod_line, "(rune)") {
-                    "rune"
-                } else {
-                    pending_adv_tag.unwrap_or("exp")
-                }
-            } else {
-                pending_adv_tag.unwrap_or("exp")
-            };
-            match group {
-                "frac" => ext.frac_mods.push(mod_line.to_string()),
-                "desec" => ext.desec_mods.push(mod_line.to_string()),
-                "imp" => ext.imp_mods.push(mod_line.to_string()),
-                "ench" => ext.ench_mods.push(mod_line.to_string()),
-                "rune" => ext.rune_mods.push(mod_line.to_string()),
-                _ => ext.pure_exp_mods.push(mod_line.to_string()),
-            }
-            true
-        };
-
-        for rl in lines_iter {
-            if let Some(prev) = pending.as_mut()
-                && should_merge_line(prev.as_ref(), rl)
-            {
-                let buf = prev.to_mut();
-                buf.push(' ');
-                buf.push_str(rl);
-                continue;
-            }
-            if let Some(done) = pending.replace(Cow::Borrowed(rl))
-                && !process_line(done.as_ref())
-            {
-                return None;
-            }
-        }
-        if let Some(done) = pending
-            && !process_line(done.as_ref())
-        {
+        if !process_clipboard_section(
+            first_line, lines_iter, name, base_type, &mut state, &mut ext,
+        ) {
             return None;
         }
     }
 
-    if saw_adv_headers && ext.pure_exp_mods.len() >= 2 {
+    if state.saw_adv_headers && ext.pure_exp_mods.len() >= 2 {
         merge_identical_skeleton_mods(&mut ext.pure_exp_mods);
     }
 

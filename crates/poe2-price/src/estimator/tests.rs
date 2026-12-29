@@ -2953,3 +2953,221 @@ fn p3_robust_half_mads_zero_sort_merge_matches_naive() {
         assert!(sig_l >= 0.14 && sig_r >= 0.14);
     }
 }
+
+#[test]
+fn phoenix_grasp_dual_tier_pool_keeps_ip_floor_and_mature_instant_buyout() {
+    let phoenix_clip = "\
+Item Class: Gloves
+Rarity: Rare
+Phoenix Grasp
+Rope Cuffs
+--------
+Armour: 14 (augmented)
+Energy Shield: 7 (augmented)
+--------
+Requirements:
+Level: 8
+--------
+Item Level: 11
+--------
+10% increased Armour and Energy Shield
+Adds 2 to 3 Fire damage to Attacks
++23 to maximum Life
++1 to Level of all Melee Skills
++12 to Dexterity
+";
+    let target = ItemFeatures::from_clipboard(phoenix_clip);
+    let rates = CurrencyRates {
+        divine_ex: 367.0,
+        chaos_ex: 18.28,
+    };
+    let params = EstimatorParams {
+        query_total: Some(120),
+        ..Default::default()
+    };
+
+    // Exact 20-listing bimodal pool:
+    // - 9 active online single-listing In-Person sellers at 1–18 Ex (real leveling floor)
+    // - 1 mature (52m = 0.87h) binding Instant Buyout at 1 Chaos (18.28 Ex)
+    // - 10 segregated upper-tier Instant dump-tab listings at 4–10 Chaos (73–183 Ex)
+    let mut listings = Vec::with_capacity(20);
+    for (i, &(p, age_h)) in [
+        (1.0, 24.0),
+        (1.0, 36.0),
+        (1.0, 48.0),
+        (2.0, 18.0),
+        (2.0, 30.0),
+        (3.0, 12.0),
+        (5.0, 16.0),
+        (10.0, 8.0),
+        (18.0, 6.0),
+    ]
+    .iter()
+    .enumerate()
+    {
+        listings.push(mk_listing(
+            p,
+            &format!("ip_floor_{i}"),
+            false,
+            false,
+            age_h,
+            target.clone(),
+        ));
+    }
+    listings.push(mk_listing(
+        18.28,
+        "mature_inst_52m",
+        true,
+        false,
+        52.0 / 60.0,
+        target.clone(),
+    ));
+    for (i, &p) in [
+        73.12, 73.12, 91.4, 91.4, 109.68, 127.96, 146.24, 164.52, 182.8, 182.8,
+    ]
+    .iter()
+    .enumerate()
+    {
+        listings.push(mk_listing(
+            p,
+            &format!("inst_dump_{i}"),
+            true,
+            false,
+            4.0 + (i as f64),
+            target.clone(),
+        ));
+    }
+
+    let out = estimate_market_price(&target, &listings, &rates, &params);
+    assert!(out.ok);
+    let fixer_rejects = out
+        .comps
+        .iter()
+        .filter(|c| {
+            c.rejected_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("price-fixer"))
+        })
+        .count();
+    assert_eq!(
+        fixer_rejects, 0,
+        "Dual-tier IP floor sellers must NOT be stripped as price-fixers: comps={:?}",
+        out.comps
+    );
+    let mature_inst = out
+        .comps
+        .iter()
+        .find(|c| c.seller_hash == "mature_inst_52m")
+        .expect("mature 52m instant buyout must be present");
+    assert!(
+        mature_inst.rejected_reason.is_none(),
+        "Mature 52m binding Instant Buyout (18.28 Ex) must NOT be rejected: {:?}",
+        mature_inst.rejected_reason
+    );
+    assert!(
+        out.fair_ex <= 6.0,
+        "Phoenix Grasp dual-tier pool must stay near leveling floor (<= 6.0 Ex), got fair={:.2} Ex",
+        out.fair_ex
+    );
+}
+
+#[test]
+fn morbid_blow_dual_tier_1ex_ip_vs_1div_instant_dump_tabs_stays_at_floor() {
+    let morbid_clip = "\
+Item Class: One Hand Maces
+Rarity: Rare
+Morbid Blow
+Warpick
+--------
+Physical Damage: 25-44 (augmented)
+Critical Hit Chance: 6.50%
+Attacks per Second: 1.35
+--------
+Requirements:
+Level: 22
+Str: 42
+--------
+Item Level: 29
+--------
+48% increased Physical Damage
++58 to Accuracy Rating
++1 to Level of all Melee Skills
++16 to Strength
+Grants 3 Life per Enemy Hit
+";
+    let target = ItemFeatures::from_clipboard(morbid_clip);
+    let rates = CurrencyRates {
+        divine_ex: 367.0,
+        chaos_ex: 18.28,
+    };
+    let params = EstimatorParams {
+        query_total: Some(163),
+        ..Default::default()
+    };
+
+    // Exact 20-listing bimodal pool:
+    // - 10 active online single-listing In-Person sellers at 1–4 Ex
+    // - 10 segregated upper-tier Instant dump tabs at 274–400 Ex (~1 Div)
+    let mut listings = Vec::with_capacity(20);
+    for (i, &(p, age_h)) in [
+        (1.0, 48.0),
+        (1.0, 36.0),
+        (1.0, 24.0),
+        (1.0, 18.0),
+        (2.0, 30.0),
+        (2.0, 20.0),
+        (2.0, 12.0),
+        (3.0, 10.0),
+        (3.0, 8.0),
+        (4.0, 6.0),
+    ]
+    .iter()
+    .enumerate()
+    {
+        listings.push(mk_listing(
+            p,
+            &format!("morbid_ip_{i}"),
+            false,
+            false,
+            age_h,
+            target.clone(),
+        ));
+    }
+    for (i, &p) in [
+        274.0, 290.0, 310.0, 330.0, 350.0, 367.0, 367.0, 367.0, 385.0, 400.0,
+    ]
+    .iter()
+    .enumerate()
+    {
+        listings.push(mk_listing(
+            p,
+            &format!("morbid_inst_dump_{i}"),
+            true,
+            false,
+            3.0 + (i as f64),
+            target.clone(),
+        ));
+    }
+
+    let out = estimate_market_price(&target, &listings, &rates, &params);
+    assert!(out.ok);
+    let fixer_rejects = out
+        .comps
+        .iter()
+        .filter(|c| {
+            c.rejected_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("price-fixer"))
+        })
+        .count();
+    assert_eq!(
+        fixer_rejects, 0,
+        "Morbid Blow 1–4 Ex IP floor sellers must NOT be stripped as price-fixers: comps={:?}",
+        out.comps
+    );
+    assert!(
+        out.fair_ex <= 5.0,
+        "Morbid Blow must price at 1–5 Ex floor (not ~367 Ex dump tabs!), got fair={:.2} Ex",
+        out.fair_ex
+    );
+}

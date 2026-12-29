@@ -512,673 +512,837 @@ pub(super) fn fmt_i64_stack(v: i64, buf: &mut [u8; 24]) -> &[u8] {
     &buf[idx..]
 }
 
-impl Poe2M3Model {
-    pub(super) fn parse(blob: &'static [u8]) -> Option<Self> {
-        if blob.len() < 64 {
-            return None;
-        }
-        let is_v4 = &blob[0..8] == b"POE2M4\0\0";
-        let is_v3 = &blob[0..8] == b"POE2M3\0\0";
-        if !is_v4 && !is_v3 {
-            return None;
-        }
-        let version = read_u16(blob, 8);
-        let n_static = read_u16(blob, 10) as usize;
-        let n_gbdt = read_u16(blob, 12) as usize;
-        let n_models = read_u16(blob, 14) as usize;
-        let ref_divine_ex = read_f32(blob, 16);
-        let hash_seed = read_u32(blob, 20);
-        let cqr_50 = read_f32(blob, 24);
-        let cqr_80 = read_f32(blob, 28);
-        let total_bytes = read_u32(blob, 32) as usize;
-        let expected_crc = read_u32(blob, 36);
-        let sec_static_off = read_u32(blob, 40) as usize;
-        let sec_lin_off = read_u32(blob, 44) as usize;
-        let sec_te_off = read_u32(blob, 48) as usize;
-        let sec_model_off = read_u32(blob, 52) as usize;
+struct ModelHeader {
+    is_v4: bool,
+    n_models: usize,
+    ref_divine_ex: f32,
+    hash_seed: u32,
+    cqr_50: f32,
+    cqr_80: f32,
+    total_bytes: usize,
+    sec_static_off: usize,
+    sec_lin_off: usize,
+    sec_te_off: usize,
+    sec_model_off: usize,
+}
 
-        let hdr_ok = if is_v4 {
-            version == 4 && n_gbdt == N_GBDT_V4 && n_models >= 1
-        } else {
-            version == 3 && n_gbdt == N_GBDT_V3 && n_models >= 8
-        };
-        if !hdr_ok
-            || n_static != N_STATIC_V3
-            || total_bytes != blob.len()
-            || sec_static_off != 64
-            || sec_lin_off > sec_te_off
-            || sec_te_off > sec_model_off
-            || sec_model_off > total_bytes
-            || !ref_divine_ex.is_finite()
-            || ref_divine_ex <= 1.0
-            || !cqr_50.is_finite()
-            || !cqr_80.is_finite()
-        {
+struct StaticSection<'a> {
+    base_off: usize,
+    base_count: usize,
+    base_names_blob: &'a [u8],
+    mod_meta_off: usize,
+    mod_meta_count: usize,
+    roll_q_off: usize,
+    roll_q_count: usize,
+    roll_ms_off: usize,
+    roll_ms_count: usize,
+}
+
+struct LinearSection {
+    b_huber: f32,
+    b_l1: f32,
+    b_nat: f32,
+    b_ridge: f32,
+    blend_w: [f32; 6],
+    blend_bias: f32,
+    cat_sigma: [f32; N_CATS + 1],
+    tok_off: usize,
+    tok_count: usize,
+}
+
+struct TeSection {
+    med_g: f32,
+    iqr_g: f32,
+    te_off: usize,
+    te_count: usize,
+}
+
+fn parse_model_header(blob: &[u8]) -> Option<ModelHeader> {
+    if blob.len() < 64 {
+        return None;
+    }
+    let is_v4 = &blob[0..8] == b"POE2M4\0\0";
+    let is_v3 = &blob[0..8] == b"POE2M3\0\0";
+    if !is_v4 && !is_v3 {
+        return None;
+    }
+    let version = read_u16(blob, 8);
+    let n_static = read_u16(blob, 10) as usize;
+    let n_gbdt = read_u16(blob, 12) as usize;
+    let n_models = read_u16(blob, 14) as usize;
+    let ref_divine_ex = read_f32(blob, 16);
+    let hash_seed = read_u32(blob, 20);
+    let cqr_50 = read_f32(blob, 24);
+    let cqr_80 = read_f32(blob, 28);
+    let total_bytes = read_u32(blob, 32) as usize;
+    let expected_crc = read_u32(blob, 36);
+    let sec_static_off = read_u32(blob, 40) as usize;
+    let sec_lin_off = read_u32(blob, 44) as usize;
+    let sec_te_off = read_u32(blob, 48) as usize;
+    let sec_model_off = read_u32(blob, 52) as usize;
+
+    let hdr_ok = if is_v4 {
+        version == 4 && n_gbdt == N_GBDT_V4 && n_models >= 1
+    } else {
+        version == 3 && n_gbdt == N_GBDT_V3 && n_models >= 8
+    };
+    if !hdr_ok
+        || n_static != N_STATIC_V3
+        || total_bytes != blob.len()
+        || sec_static_off != 64
+        || sec_lin_off > sec_te_off
+        || sec_te_off > sec_model_off
+        || sec_model_off > total_bytes
+        || !ref_divine_ex.is_finite()
+        || ref_divine_ex <= 1.0
+        || !cqr_50.is_finite()
+        || !cqr_80.is_finite()
+    {
+        return None;
+    }
+    #[cfg(any(debug_assertions, test))]
+    if ieee_crc32(&blob[40..]) != expected_crc {
+        return None;
+    }
+    #[cfg(not(any(debug_assertions, test)))]
+    let _ = expected_crc;
+
+    Some(ModelHeader {
+        is_v4,
+        n_models,
+        ref_divine_ex,
+        hash_seed,
+        cqr_50,
+        cqr_80,
+        total_bytes,
+        sec_static_off,
+        sec_lin_off,
+        sec_te_off,
+        sec_model_off,
+    })
+}
+
+fn parse_static_section(
+    blob: &'static [u8],
+    start: usize,
+    end: usize,
+) -> Option<StaticSection<'static>> {
+    let mut off = start;
+    if off + 4 > end {
+        return None;
+    }
+    let base_count = read_u32(blob, off) as usize;
+    off += 4;
+    let base_off = off;
+    off = off.checked_add(base_count.checked_mul(56)?)?;
+    if off + 8 > end {
+        return None;
+    }
+    let _n_base_names = read_u32(blob, off) as usize;
+    let bnames_len = read_u32(blob, off + 4) as usize;
+    off += 8;
+    if off + bnames_len > end {
+        return None;
+    }
+    let base_names_blob = &blob[off..off + bnames_len];
+    off += bnames_len;
+    while !off.is_multiple_of(4) {
+        off += 1;
+    }
+    if off + 4 > end {
+        return None;
+    }
+    let mod_meta_count = read_u32(blob, off) as usize;
+    off += 4;
+    let mod_meta_off = off;
+    off = off.checked_add(mod_meta_count.checked_mul(12)?)?;
+    if off + 4 > end {
+        return None;
+    }
+    let roll_q_count = read_u32(blob, off) as usize;
+    off += 4;
+    let roll_q_off = off;
+    off = off.checked_add(roll_q_count.checked_mul(28)?)?;
+    if off + 4 > end {
+        return None;
+    }
+    let roll_ms_count = read_u32(blob, off) as usize;
+    off += 4;
+    let roll_ms_off = off;
+    off = off.checked_add(roll_ms_count.checked_mul(12)?)?;
+    if off != end {
+        return None;
+    }
+    Some(StaticSection {
+        base_off,
+        base_count,
+        base_names_blob,
+        mod_meta_off,
+        mod_meta_count,
+        roll_q_off,
+        roll_q_count,
+        roll_ms_off,
+        roll_ms_count,
+    })
+}
+
+fn parse_linear_section(blob: &[u8], start: usize, end: usize) -> Option<LinearSection> {
+    let mut off = start;
+    if off + 16 + 28 + (N_CATS + 1) * 4 + 4 > end {
+        return None;
+    }
+    let b_huber = read_f32(blob, off);
+    let b_l1 = read_f32(blob, off + 4);
+    let b_nat = read_f32(blob, off + 8);
+    let b_ridge = read_f32(blob, off + 12);
+    off += 16;
+    if !b_huber.is_finite() || !b_l1.is_finite() || !b_nat.is_finite() || !b_ridge.is_finite() {
+        return None;
+    }
+
+    let mut blend_w = [0.0f32; 6];
+    for w in &mut blend_w {
+        *w = read_f32(blob, off);
+        off += 4;
+    }
+    let blend_bias = read_f32(blob, off);
+    off += 4;
+
+    let mut cat_sigma = [1.0f32; N_CATS + 1];
+    for s in &mut cat_sigma {
+        let v = read_f32(blob, off);
+        *s = if v.is_finite() && v > 0.2 { v } else { 1.0 };
+        off += 4;
+    }
+    let tok_count = read_u32(blob, off) as usize;
+    off += 4;
+    let tok_off = off;
+    off = off.checked_add(tok_count.checked_mul(24)?)?;
+    if off != end {
+        return None;
+    }
+    Some(LinearSection {
+        b_huber,
+        b_l1,
+        b_nat,
+        b_ridge,
+        blend_w,
+        blend_bias,
+        cat_sigma,
+        tok_off,
+        tok_count,
+    })
+}
+
+fn parse_te_section(blob: &[u8], start: usize, end: usize) -> Option<TeSection> {
+    let mut off = start;
+    if off + 12 > end {
+        return None;
+    }
+    let med_g = read_f32(blob, off);
+    let iqr_g = read_f32(blob, off + 4);
+    let te_count = read_u32(blob, off + 8) as usize;
+    off += 12;
+    if !med_g.is_finite() || !iqr_g.is_finite() {
+        return None;
+    }
+    let te_off = off;
+    off = off.checked_add(te_count.checked_mul(16)?)?;
+    if off != end {
+        return None;
+    }
+    Some(TeSection {
+        med_g,
+        iqr_g,
+        te_off,
+        te_count,
+    })
+}
+
+fn parse_v4_tabm_hl_coral(blob: &[u8], start: usize, end_off: usize) -> Option<V4ModelKind> {
+    let mut off = start;
+    if off + 20 > end_off {
+        return None;
+    }
+    let d_num = read_u16(blob, off) as usize;
+    let k_ens = read_u16(blob, off + 2) as usize;
+    let n_cats = read_u16(blob, off + 4) as usize;
+    let cat_dim = read_u16(blob, off + 6) as usize;
+    let h1 = read_u16(blob, off + 8) as usize;
+    let h2 = read_u16(blob, off + 10) as usize;
+    let n_hl = read_u16(blob, off + 12) as usize;
+    let n_coral = read_u16(blob, off + 14) as usize;
+    let hl_weight = read_f32(blob, off + 16);
+    off += 20;
+    if d_num != N_GBDT_V4 - 1
+        || k_ens == 0
+        || k_ens > MAX_V4_K
+        || h1 == 0
+        || h1 > MAX_V4_H
+        || h2 == 0
+        || h2 > MAX_V4_H
+        || d_num + cat_dim > MAX_V4_H
+        || n_hl == 0
+        || n_hl > MAX_V4_BINS
+        || n_coral == 0
+        || n_coral > MAX_V4_THRESH
+        || n_cats == 0
+        || !hl_weight.is_finite()
+        || !(0.0..=1.0).contains(&hl_weight)
+    {
+        return None;
+    }
+    let mu_off = off;
+    off = off.checked_add(d_num.checked_mul(4)?)?;
+    let inv_sd_off = off;
+    off = off.checked_add(d_num.checked_mul(4)?)?;
+    let edges_off = off;
+    off = off.checked_add((n_hl + 1).checked_mul(4)?)?;
+    let coral_thresh_off = off;
+    off = off.checked_add(n_coral.checked_mul(4)?)?;
+    if off > end_off {
+        return None;
+    }
+    let mut prev_e = f32::NEG_INFINITY;
+    for j in 0..=n_hl {
+        let e = read_f32(blob, edges_off + j * 4);
+        if !e.is_finite() || e < prev_e {
+            return None;
+        }
+        prev_e = e;
+    }
+    for c in 0..n_coral {
+        if !read_f32(blob, coral_thresh_off + c * 4).is_finite() {
+            return None;
+        }
+    }
+    let trunk = parse_tabm_trunk_off(&mut off, end_off, d_num, k_ens, n_cats, cat_dim, h1, h2)?;
+    let hl_head = parse_be_layer_off(&mut off, end_off, h2, n_hl, k_ens, true)?;
+    let coral_w = parse_be_layer_off(&mut off, end_off, h2, 1, k_ens, false)?;
+    let coral_b_off = off;
+    off = align4_checked(off.checked_add(k_ens.checked_mul(n_coral)?.checked_mul(4)?)?)?;
+    if off != end_off {
+        return None;
+    }
+    Some(V4ModelKind::TabMHlCoral {
+        d_num,
+        k_ens,
+        n_hl,
+        n_coral,
+        hl_weight,
+        mu_off,
+        inv_sd_off,
+        edges_off,
+        coral_thresh_off,
+        trunk,
+        hl_head,
+        coral_w,
+        coral_b_off,
+    })
+}
+
+fn parse_v4_tabm_automoe(blob: &[u8], start: usize, end_off: usize) -> Option<V4ModelKind> {
+    let mut off = start;
+    if off + 16 > end_off {
+        return None;
+    }
+    let d_num = read_u16(blob, off) as usize;
+    let k_ens = read_u16(blob, off + 2) as usize;
+    let n_cats = read_u16(blob, off + 4) as usize;
+    let cat_dim = read_u16(blob, off + 6) as usize;
+    let h1 = read_u16(blob, off + 8) as usize;
+    let h2 = read_u16(blob, off + 10) as usize;
+    let n_exp = read_u16(blob, off + 12) as usize;
+    off += 16;
+    if d_num != N_GBDT_V4 - 1
+        || k_ens == 0
+        || k_ens > MAX_V4_K
+        || h1 == 0
+        || h1 > MAX_V4_H
+        || h2 == 0
+        || h2 > MAX_V4_H
+        || d_num + cat_dim > MAX_V4_H
+        || n_exp == 0
+        || n_exp > MAX_V4_EXP
+        || n_cats == 0
+    {
+        return None;
+    }
+    let mu_off = off;
+    off = off.checked_add(d_num.checked_mul(4)?)?;
+    let inv_sd_off = off;
+    off = off.checked_add(d_num.checked_mul(4)?)?;
+    let trunk = parse_tabm_trunk_off(&mut off, end_off, d_num, k_ens, n_cats, cat_dim, h1, h2)?;
+    let gate = parse_be_layer_off(&mut off, end_off, h2, n_exp, k_ens, true)?;
+    let anchors_off = off;
+    off = off.checked_add(k_ens.checked_mul(n_exp)?.checked_mul(4)?)?;
+    let exp_mu = parse_be_layer_off(&mut off, end_off, h2, n_exp, k_ens, true)?;
+    let exp_b = parse_be_layer_off(&mut off, end_off, h2, n_exp, k_ens, true)?;
+    let exp_b_bias_off = off;
+    off = align4_checked(off.checked_add(k_ens.checked_mul(n_exp)?.checked_mul(4)?)?)?;
+    if off != end_off {
+        return None;
+    }
+    Some(V4ModelKind::TabMAutoMoE {
+        d_num,
+        k_ens,
+        n_exp,
+        mu_off,
+        inv_sd_off,
+        trunk,
+        gate,
+        anchors_off,
+        exp_mu,
+        exp_b,
+        exp_b_bias_off,
+    })
+}
+
+fn parse_v4_ord_catboost(blob: &[u8], start: usize, end_off: usize) -> Option<V4ModelKind> {
+    let mut off = start;
+    if off + 4 > end_off {
+        return None;
+    }
+    let n_th = read_u16(blob, off) as usize;
+    let depth = read_u16(blob, off + 2) as usize;
+    off += 4;
+    if n_th == 0 || n_th > MAX_V4_THRESH || depth == 0 || depth > 12 {
+        return None;
+    }
+    let thresh_off = off;
+    off = off.checked_add(n_th.checked_mul(4)?)?;
+    if off > end_off {
+        return None;
+    }
+    for j in 0..n_th {
+        if !read_f32(blob, thresh_off + j * 4).is_finite() {
+            return None;
+        }
+    }
+    let mut subs = Vec::with_capacity(n_th);
+    let leaf_stride = 1usize << depth;
+    for _ in 0..n_th {
+        if off + 12 > end_off {
+            return None;
+        }
+        let bias = read_f32(blob, off);
+        let scale = read_f32(blob, off + 4);
+        let n_trees = read_u32(blob, off + 8) as usize;
+        off += 12;
+        if !bias.is_finite() || !scale.is_finite() {
+            return None;
+        }
+        let splits_off = off;
+        off = off.checked_add(n_trees.checked_mul(depth)?.checked_mul(8)?)?;
+        let leaves_off = off;
+        off = align4_checked(off.checked_add(n_trees.checked_mul(leaf_stride)?.checked_mul(2)?)?)?;
+        if off > end_off {
             return None;
         }
         #[cfg(any(debug_assertions, test))]
-        if ieee_crc32(&blob[40..]) != expected_crc {
-            return None;
-        }
-        #[cfg(not(any(debug_assertions, test)))]
-        let _ = expected_crc;
+        validate_oblivious_splits(blob, n_trees, depth, splits_off, N_GBDT_V4)?;
+        subs.push(OrdCbSub {
+            bias,
+            scale,
+            n_trees,
+            splits_off,
+            leaves_off,
+        });
+    }
+    off = align4_checked(off)?;
+    if off != end_off {
+        return None;
+    }
+    let splits_ok = OnceLock::new();
+    #[cfg(any(debug_assertions, test))]
+    let _ = splits_ok.set(true);
+    Some(V4ModelKind::OrdCatBoost {
+        depth,
+        thresh_off,
+        subs,
+        splits_ok,
+    })
+}
 
-        // --- SEC_STATIC ---
-        let mut off = sec_static_off;
-        if off + 4 > sec_lin_off {
+fn parse_v4_ord_lgbm(blob: &[u8], start: usize, end_off: usize) -> Option<V4ModelKind> {
+    let mut off = start;
+    if off + 4 > end_off {
+        return None;
+    }
+    let n_th = read_u16(blob, off) as usize;
+    off += 4;
+    if n_th == 0 || n_th > MAX_V4_THRESH {
+        return None;
+    }
+    let thresh_off = off;
+    off = off.checked_add(n_th.checked_mul(4)?)?;
+    if off > end_off {
+        return None;
+    }
+    for j in 0..n_th {
+        if !read_f32(blob, thresh_off + j * 4).is_finite() {
             return None;
         }
-        let base_count = read_u32(blob, off) as usize;
-        off += 4;
-        let base_off = off;
-        off = off.checked_add(base_count.checked_mul(56)?)?;
-        if off + 8 > sec_lin_off {
+    }
+    let mut subs = Vec::with_capacity(n_th);
+    for _ in 0..n_th {
+        if off + 20 > end_off {
             return None;
         }
-        let _n_base_names = read_u32(blob, off) as usize;
-        let bnames_len = read_u32(blob, off + 4) as usize;
+        let init_score = read_f32(blob, off);
+        let n_trees = read_u32(blob, off + 4) as usize;
+        let n_splits = read_u32(blob, off + 8) as usize;
+        let n_leaves = read_u32(blob, off + 12) as usize;
+        let n_bitmasks = read_u32(blob, off + 16) as usize;
+        off += 20;
+        if !init_score.is_finite() {
+            return None;
+        }
+        let meta_off = off;
+        off = off.checked_add(n_trees.checked_mul(12)?)?;
+        let splits_off = off;
+        off = off.checked_add(n_splits.checked_mul(16)?)?;
+        let leaves_off = off;
+        off = align4_checked(off.checked_add(n_leaves.checked_mul(2)?)?)?;
+        let bitmasks_off = off;
+        off = off.checked_add(n_bitmasks.checked_mul(4)?)?;
+        if off > end_off {
+            return None;
+        }
+        subs.push(OrdLgbSub {
+            init_score,
+            n_trees,
+            n_splits,
+            n_leaves,
+            n_bitmasks,
+            meta_off,
+            splits_off,
+            leaves_off,
+            bitmasks_off,
+        });
+    }
+    off = align4_checked(off)?;
+    if off != end_off {
+        return None;
+    }
+    let fast_kind = OnceLock::new();
+    #[cfg(any(debug_assertions, test))]
+    {
+        let kind = validate_ord_lgb_subs(blob, &subs)?;
+        let _ = fast_kind.set(Some(kind));
+    }
+    Some(V4ModelKind::OrdLgbm {
+        thresh_off,
+        subs,
+        fast_kind,
+    })
+}
+
+fn parse_v4_backend(
+    blob: &[u8],
+    start: usize,
+    total_bytes: usize,
+    n_models: usize,
+) -> Option<V4Backend> {
+    let mut off = start;
+    if off + 12 > total_bytes {
+        return None;
+    }
+    let grid_lo = read_f32(blob, off);
+    let grid_hi = read_f32(blob, off + 4);
+    let n_grid = read_u16(blob, off + 8) as usize;
+    let m_hdr = read_u16(blob, off + 10) as usize;
+    off += 12;
+    if m_hdr != n_models
+        || !(2..=MAX_V4_GRID).contains(&n_grid)
+        || !grid_lo.is_finite()
+        || !grid_hi.is_finite()
+        || grid_hi <= grid_lo
+    {
+        return None;
+    }
+    if off.checked_add(n_models.checked_mul(16)?)? > total_bytes {
+        return None;
+    }
+    let mut read_vec_f32 = |n: usize| -> Vec<f32> {
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            v.push(read_f32(blob, off));
+            off += 4;
+        }
+        v
+    };
+    let raw_w = read_vec_f32(n_models);
+    let raw_temp = read_vec_f32(n_models);
+    let nat_w = read_vec_f32(n_models);
+    let nat_temp = read_vec_f32(n_models);
+
+    let weights_ok = |ws: &[f32]| -> bool {
+        ws.iter().all(|&w| w.is_finite() && w >= 0.0) && ws.iter().copied().sum::<f32>() > 1e-6
+    };
+    let temps_ok = |ts: &[f32]| -> bool { ts.iter().all(|&t| t.is_finite() && t > 0.0) };
+    if !weights_ok(&raw_w) || !weights_ok(&nat_w) || !temps_ok(&raw_temp) || !temps_ok(&nat_temp) {
+        return None;
+    }
+
+    let mut grid = Vec::with_capacity(n_grid);
+    let span = (grid_hi as f64) - (grid_lo as f64);
+    let denom = (n_grid - 1) as f64;
+    for i in 0..n_grid {
+        grid.push(((grid_lo as f64) + span * (i as f64) / denom) as f32);
+    }
+
+    let mut models = Vec::with_capacity(n_models);
+    for _ in 0..n_models {
+        if off + 8 > total_bytes {
+            return None;
+        }
+        let kind = blob[off];
+        let blen = read_u32(blob, off + 4) as usize;
         off += 8;
-        if off + bnames_len > sec_lin_off {
+        let end_off = off.checked_add(blen)?;
+        if end_off > total_bytes {
             return None;
         }
-        let base_names_blob = &blob[off..off + bnames_len];
-        off += bnames_len;
-        while !off.is_multiple_of(4) {
-            off += 1;
-        }
-        if off + 4 > sec_lin_off {
-            return None;
-        }
-        let mod_meta_count = read_u32(blob, off) as usize;
-        off += 4;
-        let mod_meta_off = off;
-        off = off.checked_add(mod_meta_count.checked_mul(12)?)?;
-        if off + 4 > sec_lin_off {
-            return None;
-        }
-        let roll_q_count = read_u32(blob, off) as usize;
-        off += 4;
-        let roll_q_off = off;
-        off = off.checked_add(roll_q_count.checked_mul(28)?)?;
-        if off + 4 > sec_lin_off {
-            return None;
-        }
-        let roll_ms_count = read_u32(blob, off) as usize;
-        off += 4;
-        let roll_ms_off = off;
-        off = off.checked_add(roll_ms_count.checked_mul(12)?)?;
-        if off != sec_lin_off {
-            return None;
-        }
+        let model = match kind {
+            KIND_TABM_HL_CORAL => parse_v4_tabm_hl_coral(blob, off, end_off)?,
+            KIND_TABM_AUTOMOE => parse_v4_tabm_automoe(blob, off, end_off)?,
+            KIND_ORD_CATBOOST => parse_v4_ord_catboost(blob, off, end_off)?,
+            KIND_ORD_LGBM => parse_v4_ord_lgbm(blob, off, end_off)?,
+            _ => return None,
+        };
+        off = end_off;
+        models.push(model);
+    }
+    if off != total_bytes {
+        return None;
+    }
+    Some(V4Backend {
+        grid_lo,
+        grid_hi,
+        grid,
+        raw_w,
+        raw_temp,
+        nat_w,
+        nat_temp,
+        models,
+    })
+}
 
-        // --- SEC_LINEAR ---
-        if off + 16 + 28 + (N_CATS + 1) * 4 + 4 > sec_te_off {
+#[allow(clippy::too_many_arguments)]
+fn parse_v3_standard_booster(
+    blob: &[u8],
+    off: &mut usize,
+    total_bytes: usize,
+    init_score: f32,
+    n_trees: usize,
+    n_splits: usize,
+    n_leaves: usize,
+    n_bitmasks: usize,
+) -> Option<BoosterKind> {
+    if !init_score.is_finite() {
+        return None;
+    }
+    let meta_off = *off;
+    *off = off.checked_add(n_trees.checked_mul(12)?)?;
+    let splits_off = *off;
+    *off = off.checked_add(n_splits.checked_mul(16)?)?;
+    let leaves_off = *off;
+    *off = off.checked_add(n_leaves.checked_mul(4)?)?;
+    let bitmasks_off = *off;
+    *off = off.checked_add(n_bitmasks.checked_mul(4)?)?;
+    if *off > total_bytes {
+        return None;
+    }
+    #[cfg(any(debug_assertions, test))]
+    validate_standard_trees(
+        blob, n_trees, n_splits, n_leaves, n_bitmasks, meta_off, splits_off, N_GBDT_V3,
+    )?;
+    #[cfg(not(any(debug_assertions, test)))]
+    let _ = blob;
+    Some(BoosterKind::Standard {
+        init_score,
+        n_trees,
+        meta_off,
+        splits_off,
+        leaves_off,
+        bitmasks_off,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_v3_oblivious_booster(
+    blob: &[u8],
+    off: &mut usize,
+    total_bytes: usize,
+    bias: f32,
+    scale: f32,
+    n_trees: usize,
+    depth: usize,
+    total_leaves: usize,
+) -> Option<BoosterKind> {
+    if !bias.is_finite()
+        || !scale.is_finite()
+        || depth > 16
+        || total_leaves != n_trees.checked_mul(1usize << depth)?
+    {
+        return None;
+    }
+    let splits_off = *off;
+    *off = off.checked_add(n_trees.checked_mul(depth)?.checked_mul(8)?)?;
+    let leaves_off = *off;
+    *off = off.checked_add(total_leaves.checked_mul(4)?)?;
+    if *off > total_bytes {
+        return None;
+    }
+    #[cfg(any(debug_assertions, test))]
+    validate_oblivious_splits(blob, n_trees, depth, splits_off, N_GBDT_V3)?;
+    #[cfg(not(any(debug_assertions, test)))]
+    let _ = blob;
+    Some(BoosterKind::Oblivious {
+        bias,
+        scale,
+        n_trees,
+        depth,
+        splits_off,
+        leaves_off,
+    })
+}
+
+fn parse_v3_resmlp_booster(
+    off: &mut usize,
+    total_bytes: usize,
+    d_in: usize,
+    h1: usize,
+    h2: usize,
+    skip_col: usize,
+) -> Option<BoosterKind> {
+    if d_in != N_GBDT_V3 || h1 == 0 || h2 == 0 || h1 > 512 || h2 > 512 || skip_col >= d_in {
+        return None;
+    }
+    let n_floats = d_in
+        .checked_mul(2)?
+        .checked_add(h1.checked_mul(d_in)?)?
+        .checked_add(h1.checked_mul(3)?)?
+        .checked_add(h2.checked_mul(h1)?)?
+        .checked_add(h2.checked_mul(3)?)?
+        .checked_add(h2)?
+        .checked_add(1)?;
+    let data_off = *off;
+    *off = off.checked_add(n_floats.checked_mul(4)?)?;
+    if *off > total_bytes {
+        return None;
+    }
+    Some(BoosterKind::ResMlp {
+        d_in,
+        h1,
+        h2,
+        skip_col,
+        data_off,
+    })
+}
+
+fn parse_v3_boosters(
+    blob: &[u8],
+    start: usize,
+    total_bytes: usize,
+    n_models: usize,
+) -> Option<Vec<BoosterKind>> {
+    let mut off = start;
+    let mut boosters = Vec::with_capacity(n_models);
+    for _ in 0..n_models {
+        if off + 24 > total_bytes {
             return None;
         }
-        let b_huber = read_f32(blob, off);
-        let b_l1 = read_f32(blob, off + 4);
-        let b_nat = read_f32(blob, off + 8);
-        let b_ridge = read_f32(blob, off + 12);
-        off += 16;
-        if !b_huber.is_finite() || !b_l1.is_finite() || !b_nat.is_finite() || !b_ridge.is_finite() {
-            return None;
-        }
+        let kind = blob[off];
+        let init_score = read_f32(blob, off + 4);
+        let a0 = read_u32(blob, off + 8) as usize;
+        let a1 = read_u32(blob, off + 12) as usize;
+        let a2 = read_u32(blob, off + 16);
+        let a3 = read_u32(blob, off + 20) as usize;
+        off += 24;
+        let booster = match kind {
+            0 => parse_v3_standard_booster(
+                blob,
+                &mut off,
+                total_bytes,
+                init_score,
+                a0,
+                a1,
+                a2 as usize,
+                a3,
+            )?,
+            1 => parse_v3_oblivious_booster(
+                blob,
+                &mut off,
+                total_bytes,
+                init_score,
+                f32::from_bits(a2),
+                a0,
+                a1,
+                a3,
+            )?,
+            2 => parse_v3_resmlp_booster(&mut off, total_bytes, a0, a1, a2 as usize, a3)?,
+            _ => return None,
+        };
+        boosters.push(booster);
+    }
+    if off != total_bytes {
+        return None;
+    }
+    Some(boosters)
+}
 
-        let mut blend_w = [0.0f32; 6];
-        for w in &mut blend_w {
-            *w = read_f32(blob, off);
-            off += 4;
-        }
-        let blend_bias = read_f32(blob, off);
-        off += 4;
+impl Poe2M3Model {
+    pub(super) fn parse(blob: &'static [u8]) -> Option<Self> {
+        let hdr = parse_model_header(blob)?;
+        let stat = parse_static_section(blob, hdr.sec_static_off, hdr.sec_lin_off)?;
+        let lin = parse_linear_section(blob, hdr.sec_lin_off, hdr.sec_te_off)?;
+        let te = parse_te_section(blob, hdr.sec_te_off, hdr.sec_model_off)?;
 
-        let mut cat_sigma = [1.0f32; N_CATS + 1];
-        for s in &mut cat_sigma {
-            let v = read_f32(blob, off);
-            *s = if v.is_finite() && v > 0.2 { v } else { 1.0 };
-            off += 4;
-        }
-        let tok_count = read_u32(blob, off) as usize;
-        off += 4;
-        let tok_off = off;
-        off = off.checked_add(tok_count.checked_mul(24)?)?;
-        if off != sec_te_off {
-            return None;
-        }
-
-        // --- SEC_TE ---
-        if off + 12 > sec_model_off {
-            return None;
-        }
-        let med_g = read_f32(blob, off);
-        let iqr_g = read_f32(blob, off + 4);
-        let te_count = read_u32(blob, off + 8) as usize;
-        off += 12;
-        if !med_g.is_finite() || !iqr_g.is_finite() {
-            return None;
-        }
-        let te_off = off;
-        off = off.checked_add(te_count.checked_mul(16)?)?;
-        if off != sec_model_off {
-            return None;
-        }
-
-        let backend = if is_v4 {
-            // --- SEC_V4 (0..1 CDF Meta Header + Compact FP16 Models) ---
-            if off + 12 > total_bytes {
-                return None;
-            }
-            let grid_lo = read_f32(blob, off);
-            let grid_hi = read_f32(blob, off + 4);
-            let n_grid = read_u16(blob, off + 8) as usize;
-            let m_hdr = read_u16(blob, off + 10) as usize;
-            off += 12;
-            if m_hdr != n_models
-                || !(2..=MAX_V4_GRID).contains(&n_grid)
-                || !grid_lo.is_finite()
-                || !grid_hi.is_finite()
-                || grid_hi <= grid_lo
-            {
-                return None;
-            }
-            if off.checked_add(n_models.checked_mul(16)?)? > total_bytes {
-                return None;
-            }
-            let mut read_vec_f32 = |n: usize| -> Vec<f32> {
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    v.push(read_f32(blob, off));
-                    off += 4;
-                }
-                v
-            };
-            let raw_w = read_vec_f32(n_models);
-            let raw_temp = read_vec_f32(n_models);
-            let nat_w = read_vec_f32(n_models);
-            let nat_temp = read_vec_f32(n_models);
-
-            let weights_ok = |ws: &[f32]| -> bool {
-                ws.iter().all(|&w| w.is_finite() && w >= 0.0)
-                    && ws.iter().copied().sum::<f32>() > 1e-6
-            };
-            let temps_ok = |ts: &[f32]| -> bool { ts.iter().all(|&t| t.is_finite() && t > 0.0) };
-            if !weights_ok(&raw_w)
-                || !weights_ok(&nat_w)
-                || !temps_ok(&raw_temp)
-                || !temps_ok(&nat_temp)
-            {
-                return None;
-            }
-
-            let mut grid = Vec::with_capacity(n_grid);
-            let span = (grid_hi as f64) - (grid_lo as f64);
-            let denom = (n_grid - 1) as f64;
-            for i in 0..n_grid {
-                grid.push(((grid_lo as f64) + span * (i as f64) / denom) as f32);
-            }
-
-            let mut models = Vec::with_capacity(n_models);
-            for _ in 0..n_models {
-                if off + 8 > total_bytes {
-                    return None;
-                }
-                let kind = blob[off];
-                let blen = read_u32(blob, off + 4) as usize;
-                off += 8;
-                let end_off = off.checked_add(blen)?;
-                if end_off > total_bytes {
-                    return None;
-                }
-                match kind {
-                    KIND_TABM_HL_CORAL => {
-                        if off + 20 > end_off {
-                            return None;
-                        }
-                        let d_num = read_u16(blob, off) as usize;
-                        let k_ens = read_u16(blob, off + 2) as usize;
-                        let n_cats = read_u16(blob, off + 4) as usize;
-                        let cat_dim = read_u16(blob, off + 6) as usize;
-                        let h1 = read_u16(blob, off + 8) as usize;
-                        let h2 = read_u16(blob, off + 10) as usize;
-                        let n_hl = read_u16(blob, off + 12) as usize;
-                        let n_coral = read_u16(blob, off + 14) as usize;
-                        let hl_weight = read_f32(blob, off + 16);
-                        off += 20;
-                        if d_num != N_GBDT_V4 - 1
-                            || k_ens == 0
-                            || k_ens > MAX_V4_K
-                            || h1 == 0
-                            || h1 > MAX_V4_H
-                            || h2 == 0
-                            || h2 > MAX_V4_H
-                            || d_num + cat_dim > MAX_V4_H
-                            || n_hl == 0
-                            || n_hl > MAX_V4_BINS
-                            || n_coral == 0
-                            || n_coral > MAX_V4_THRESH
-                            || n_cats == 0
-                            || !hl_weight.is_finite()
-                            || !(0.0..=1.0).contains(&hl_weight)
-                        {
-                            return None;
-                        }
-                        let mu_off = off;
-                        off = off.checked_add(d_num.checked_mul(4)?)?;
-                        let inv_sd_off = off;
-                        off = off.checked_add(d_num.checked_mul(4)?)?;
-                        let edges_off = off;
-                        off = off.checked_add((n_hl + 1).checked_mul(4)?)?;
-                        let coral_thresh_off = off;
-                        off = off.checked_add(n_coral.checked_mul(4)?)?;
-                        if off > end_off {
-                            return None;
-                        }
-                        let mut prev_e = f32::NEG_INFINITY;
-                        for j in 0..=n_hl {
-                            let e = read_f32(blob, edges_off + j * 4);
-                            if !e.is_finite() || e < prev_e {
-                                return None;
-                            }
-                            prev_e = e;
-                        }
-                        for c in 0..n_coral {
-                            if !read_f32(blob, coral_thresh_off + c * 4).is_finite() {
-                                return None;
-                            }
-                        }
-                        let trunk = parse_tabm_trunk_off(
-                            &mut off, end_off, d_num, k_ens, n_cats, cat_dim, h1, h2,
-                        )?;
-                        let hl_head = parse_be_layer_off(&mut off, end_off, h2, n_hl, k_ens, true)?;
-                        let coral_w = parse_be_layer_off(&mut off, end_off, h2, 1, k_ens, false)?;
-                        let coral_b_off = off;
-                        off = align4_checked(
-                            off.checked_add(k_ens.checked_mul(n_coral)?.checked_mul(4)?)?,
-                        )?;
-                        if off != end_off {
-                            return None;
-                        }
-                        models.push(V4ModelKind::TabMHlCoral {
-                            d_num,
-                            k_ens,
-                            n_hl,
-                            n_coral,
-                            hl_weight,
-                            mu_off,
-                            inv_sd_off,
-                            edges_off,
-                            coral_thresh_off,
-                            trunk,
-                            hl_head,
-                            coral_w,
-                            coral_b_off,
-                        });
-                    }
-                    KIND_TABM_AUTOMOE => {
-                        if off + 16 > end_off {
-                            return None;
-                        }
-                        let d_num = read_u16(blob, off) as usize;
-                        let k_ens = read_u16(blob, off + 2) as usize;
-                        let n_cats = read_u16(blob, off + 4) as usize;
-                        let cat_dim = read_u16(blob, off + 6) as usize;
-                        let h1 = read_u16(blob, off + 8) as usize;
-                        let h2 = read_u16(blob, off + 10) as usize;
-                        let n_exp = read_u16(blob, off + 12) as usize;
-                        off += 16;
-                        if d_num != N_GBDT_V4 - 1
-                            || k_ens == 0
-                            || k_ens > MAX_V4_K
-                            || h1 == 0
-                            || h1 > MAX_V4_H
-                            || h2 == 0
-                            || h2 > MAX_V4_H
-                            || d_num + cat_dim > MAX_V4_H
-                            || n_exp == 0
-                            || n_exp > MAX_V4_EXP
-                            || n_cats == 0
-                        {
-                            return None;
-                        }
-                        let mu_off = off;
-                        off = off.checked_add(d_num.checked_mul(4)?)?;
-                        let inv_sd_off = off;
-                        off = off.checked_add(d_num.checked_mul(4)?)?;
-                        let trunk = parse_tabm_trunk_off(
-                            &mut off, end_off, d_num, k_ens, n_cats, cat_dim, h1, h2,
-                        )?;
-                        let gate = parse_be_layer_off(&mut off, end_off, h2, n_exp, k_ens, true)?;
-                        let anchors_off = off;
-                        off = off.checked_add(k_ens.checked_mul(n_exp)?.checked_mul(4)?)?;
-                        let exp_mu = parse_be_layer_off(&mut off, end_off, h2, n_exp, k_ens, true)?;
-                        let exp_b = parse_be_layer_off(&mut off, end_off, h2, n_exp, k_ens, true)?;
-                        let exp_b_bias_off = off;
-                        off = align4_checked(
-                            off.checked_add(k_ens.checked_mul(n_exp)?.checked_mul(4)?)?,
-                        )?;
-                        if off != end_off {
-                            return None;
-                        }
-                        models.push(V4ModelKind::TabMAutoMoE {
-                            d_num,
-                            k_ens,
-                            n_exp,
-                            mu_off,
-                            inv_sd_off,
-                            trunk,
-                            gate,
-                            anchors_off,
-                            exp_mu,
-                            exp_b,
-                            exp_b_bias_off,
-                        });
-                    }
-                    KIND_ORD_CATBOOST => {
-                        if off + 4 > end_off {
-                            return None;
-                        }
-                        let n_th = read_u16(blob, off) as usize;
-                        let depth = read_u16(blob, off + 2) as usize;
-                        off += 4;
-                        if n_th == 0 || n_th > MAX_V4_THRESH || depth == 0 || depth > 12 {
-                            return None;
-                        }
-                        let thresh_off = off;
-                        off = off.checked_add(n_th.checked_mul(4)?)?;
-                        if off > end_off {
-                            return None;
-                        }
-                        for j in 0..n_th {
-                            if !read_f32(blob, thresh_off + j * 4).is_finite() {
-                                return None;
-                            }
-                        }
-                        let mut subs = Vec::with_capacity(n_th);
-                        let leaf_stride = 1usize << depth;
-                        for _ in 0..n_th {
-                            if off + 12 > end_off {
-                                return None;
-                            }
-                            let bias = read_f32(blob, off);
-                            let scale = read_f32(blob, off + 4);
-                            let n_trees = read_u32(blob, off + 8) as usize;
-                            off += 12;
-                            if !bias.is_finite() || !scale.is_finite() {
-                                return None;
-                            }
-                            let splits_off = off;
-                            off = off.checked_add(n_trees.checked_mul(depth)?.checked_mul(8)?)?;
-                            let leaves_off = off;
-                            off = align4_checked(
-                                off.checked_add(n_trees.checked_mul(leaf_stride)?.checked_mul(2)?)?,
-                            )?;
-                            if off > end_off {
-                                return None;
-                            }
-                            #[cfg(any(debug_assertions, test))]
-                            validate_oblivious_splits(blob, n_trees, depth, splits_off, N_GBDT_V4)?;
-                            subs.push(OrdCbSub {
-                                bias,
-                                scale,
-                                n_trees,
-                                splits_off,
-                                leaves_off,
-                            });
-                        }
-                        off = align4_checked(off)?;
-                        if off != end_off {
-                            return None;
-                        }
-                        let splits_ok = OnceLock::new();
-                        #[cfg(any(debug_assertions, test))]
-                        let _ = splits_ok.set(true);
-                        models.push(V4ModelKind::OrdCatBoost {
-                            depth,
-                            thresh_off,
-                            subs,
-                            splits_ok,
-                        });
-                    }
-                    KIND_ORD_LGBM => {
-                        if off + 4 > end_off {
-                            return None;
-                        }
-                        let n_th = read_u16(blob, off) as usize;
-                        off += 4;
-                        if n_th == 0 || n_th > MAX_V4_THRESH {
-                            return None;
-                        }
-                        let thresh_off = off;
-                        off = off.checked_add(n_th.checked_mul(4)?)?;
-                        if off > end_off {
-                            return None;
-                        }
-                        for j in 0..n_th {
-                            if !read_f32(blob, thresh_off + j * 4).is_finite() {
-                                return None;
-                            }
-                        }
-                        let mut subs = Vec::with_capacity(n_th);
-                        for _ in 0..n_th {
-                            if off + 20 > end_off {
-                                return None;
-                            }
-                            let init_score = read_f32(blob, off);
-                            let n_trees = read_u32(blob, off + 4) as usize;
-                            let n_splits = read_u32(blob, off + 8) as usize;
-                            let n_leaves = read_u32(blob, off + 12) as usize;
-                            let n_bitmasks = read_u32(blob, off + 16) as usize;
-                            off += 20;
-                            if !init_score.is_finite() {
-                                return None;
-                            }
-                            let meta_off = off;
-                            off = off.checked_add(n_trees.checked_mul(12)?)?;
-                            let splits_off = off;
-                            off = off.checked_add(n_splits.checked_mul(16)?)?;
-                            let leaves_off = off;
-                            off = align4_checked(off.checked_add(n_leaves.checked_mul(2)?)?)?;
-                            let bitmasks_off = off;
-                            off = off.checked_add(n_bitmasks.checked_mul(4)?)?;
-                            if off > end_off {
-                                return None;
-                            }
-                            subs.push(OrdLgbSub {
-                                init_score,
-                                n_trees,
-                                n_splits,
-                                n_leaves,
-                                n_bitmasks,
-                                meta_off,
-                                splits_off,
-                                leaves_off,
-                                bitmasks_off,
-                            });
-                        }
-                        off = align4_checked(off)?;
-                        if off != end_off {
-                            return None;
-                        }
-                        let fast_kind = OnceLock::new();
-                        #[cfg(any(debug_assertions, test))]
-                        {
-                            let kind = validate_ord_lgb_subs(blob, &subs)?;
-                            let _ = fast_kind.set(Some(kind));
-                        }
-                        models.push(V4ModelKind::OrdLgbm {
-                            thresh_off,
-                            subs,
-                            fast_kind,
-                        });
-                    }
-                    _ => return None,
-                }
-            }
-            if off != total_bytes {
-                return None;
-            }
-            ModelBackend::V4(V4Backend {
-                grid_lo,
-                grid_hi,
-                grid,
-                raw_w,
-                raw_temp,
-                nat_w,
-                nat_temp,
-                models,
-            })
+        let backend = if hdr.is_v4 {
+            ModelBackend::V4(parse_v4_backend(
+                blob,
+                hdr.sec_model_off,
+                hdr.total_bytes,
+                hdr.n_models,
+            )?)
         } else {
-            // --- SEC_GBDT (Legacy POE2M3) ---
-            let mut boosters = Vec::with_capacity(n_models);
-            for _ in 0..n_models {
-                if off + 24 > total_bytes {
-                    return None;
-                }
-                let kind = blob[off];
-                let init_score = read_f32(blob, off + 4);
-                let a0 = read_u32(blob, off + 8) as usize;
-                let a1 = read_u32(blob, off + 12) as usize;
-                let a2 = read_u32(blob, off + 16);
-                let a3 = read_u32(blob, off + 20) as usize;
-                off += 24;
-                match kind {
-                    0 => {
-                        let n_trees = a0;
-                        let n_splits = a1;
-                        let n_leaves = a2 as usize;
-                        let n_bitmasks = a3;
-                        if !init_score.is_finite() {
-                            return None;
-                        }
-                        let meta_off = off;
-                        off = off.checked_add(n_trees.checked_mul(12)?)?;
-                        let splits_off = off;
-                        off = off.checked_add(n_splits.checked_mul(16)?)?;
-                        let leaves_off = off;
-                        off = off.checked_add(n_leaves.checked_mul(4)?)?;
-                        let bitmasks_off = off;
-                        off = off.checked_add(n_bitmasks.checked_mul(4)?)?;
-                        if off > total_bytes {
-                            return None;
-                        }
-                        #[cfg(any(debug_assertions, test))]
-                        validate_standard_trees(
-                            blob, n_trees, n_splits, n_leaves, n_bitmasks, meta_off, splits_off,
-                            N_GBDT_V3,
-                        )?;
-                        boosters.push(BoosterKind::Standard {
-                            init_score,
-                            n_trees,
-                            meta_off,
-                            splits_off,
-                            leaves_off,
-                            bitmasks_off,
-                        });
-                    }
-                    1 => {
-                        let n_trees = a0;
-                        let depth = a1;
-                        let scale = f32::from_bits(a2);
-                        let total_leaves = a3;
-                        if !init_score.is_finite()
-                            || !scale.is_finite()
-                            || depth > 16
-                            || total_leaves != n_trees.checked_mul(1usize << depth)?
-                        {
-                            return None;
-                        }
-                        let splits_off = off;
-                        off = off.checked_add(n_trees.checked_mul(depth)?.checked_mul(8)?)?;
-                        let leaves_off = off;
-                        off = off.checked_add(total_leaves.checked_mul(4)?)?;
-                        if off > total_bytes {
-                            return None;
-                        }
-                        #[cfg(any(debug_assertions, test))]
-                        validate_oblivious_splits(blob, n_trees, depth, splits_off, N_GBDT_V3)?;
-                        boosters.push(BoosterKind::Oblivious {
-                            bias: init_score,
-                            scale,
-                            n_trees,
-                            depth,
-                            splits_off,
-                            leaves_off,
-                        });
-                    }
-                    2 => {
-                        let d_in = a0;
-                        let h1 = a1;
-                        let h2 = a2 as usize;
-                        let skip_col = a3;
-                        if d_in != N_GBDT_V3
-                            || h1 == 0
-                            || h2 == 0
-                            || h1 > 512
-                            || h2 > 512
-                            || skip_col >= d_in
-                        {
-                            return None;
-                        }
-                        let n_floats = d_in
-                            .checked_mul(2)?
-                            .checked_add(h1.checked_mul(d_in)?)?
-                            .checked_add(h1.checked_mul(3)?)?
-                            .checked_add(h2.checked_mul(h1)?)?
-                            .checked_add(h2.checked_mul(3)?)?
-                            .checked_add(h2)?
-                            .checked_add(1)?;
-                        let data_off = off;
-                        off = off.checked_add(n_floats.checked_mul(4)?)?;
-                        if off > total_bytes {
-                            return None;
-                        }
-                        boosters.push(BoosterKind::ResMlp {
-                            d_in,
-                            h1,
-                            h2,
-                            skip_col,
-                            data_off,
-                        });
-                    }
-                    _ => return None,
-                }
-            }
-            if off != total_bytes {
-                return None;
-            }
+            let boosters =
+                parse_v3_boosters(blob, hdr.sec_model_off, hdr.total_bytes, hdr.n_models)?;
             ModelBackend::V3 {
-                blend_w,
-                blend_bias,
+                blend_w: lin.blend_w,
+                blend_bias: lin.blend_bias,
                 boosters,
             }
         };
 
         Some(Self {
             blob,
-            ref_divine_ex,
-            hash_seed,
-            cqr_50,
-            cqr_80,
-            base_off,
-            base_count,
-            base_names_blob,
-            mod_meta_off,
-            mod_meta_count,
-            roll_q_off,
-            roll_q_count,
-            roll_ms_off,
-            roll_ms_count,
-            b_huber,
-            b_l1,
-            b_nat,
-            b_ridge,
-            cat_sigma,
-            tok_off,
-            tok_count,
-            med_g,
-            iqr_g,
-            te_off,
-            te_count,
+            ref_divine_ex: hdr.ref_divine_ex,
+            hash_seed: hdr.hash_seed,
+            cqr_50: hdr.cqr_50,
+            cqr_80: hdr.cqr_80,
+            base_off: stat.base_off,
+            base_count: stat.base_count,
+            base_names_blob: stat.base_names_blob,
+            mod_meta_off: stat.mod_meta_off,
+            mod_meta_count: stat.mod_meta_count,
+            roll_q_off: stat.roll_q_off,
+            roll_q_count: stat.roll_q_count,
+            roll_ms_off: stat.roll_ms_off,
+            roll_ms_count: stat.roll_ms_count,
+            b_huber: lin.b_huber,
+            b_l1: lin.b_l1,
+            b_nat: lin.b_nat,
+            b_ridge: lin.b_ridge,
+            cat_sigma: lin.cat_sigma,
+            tok_off: lin.tok_off,
+            tok_count: lin.tok_count,
+            med_g: te.med_g,
+            iqr_g: te.iqr_g,
+            te_off: te.te_off,
+            te_count: te.te_count,
             backend,
         })
     }

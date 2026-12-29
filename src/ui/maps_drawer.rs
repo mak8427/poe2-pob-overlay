@@ -751,46 +751,40 @@ fn update_kpi_labels(
     }
 }
 
-fn populate_session_lists(
-    container: &GtkBox,
-    st: &MapsDrawerUiState,
-    div_rate: f64,
-    tips: &TooltipManager,
-) -> Option<glib::WeakRef<Label>> {
-    clear_box(container);
-    let sess = &st.session;
-    let mut live_dur_weak = None;
-
-    if !st.client_log_configured {
-        let warn_card = GtkBox::new(Orientation::Horizontal, 6);
-        warn_card.add_css_class("drawer-card");
-        warn_card.add_css_class("warn");
-        let wl = Label::new(Some(
-            "Set client_log_path in config.toml for live map timers (Ctrl+C loot tracking still works).",
-        ));
-        wl.set_xalign(0.0);
-        wl.set_wrap(true);
-        wl.set_max_width_chars(48);
-        wl.add_css_class("subtitle");
-        warn_card.append(&wl);
-        tips.attach_dynamic(&warn_card, || {
-            Some(
-                RichTooltip::new(
-                    "Configure PoE 2 Client.txt",
-                    "waystone",
-                    "Link your PoE 2 Client.txt log to enable live [[map_session|map timers and pace]].",
-                )
-                .section(
-                    "Setup",
-                    "• Set **client_log_path** under **[sync]** in config.toml to your game's logs/Client.txt.\n✓ Unlocks zone detection, clear times, Maps/hr, and death tracking.\n◈ Ctrl+C drop logging works even without Client.txt.",
-                )
-                .keywords(&["map_session"]),
+fn build_client_log_hint_card(tips: &TooltipManager) -> GtkBox {
+    let warn_card = GtkBox::new(Orientation::Horizontal, 6);
+    warn_card.add_css_class("drawer-card");
+    warn_card.add_css_class("warn");
+    let wl = Label::new(Some(
+        "Set client_log_path in config.toml for live map timers (Ctrl+C loot tracking still works).",
+    ));
+    wl.set_xalign(0.0);
+    wl.set_wrap(true);
+    wl.set_max_width_chars(48);
+    wl.add_css_class("subtitle");
+    warn_card.append(&wl);
+    tips.attach_dynamic(&warn_card, || {
+        Some(
+            RichTooltip::new(
+                "Configure PoE 2 Client.txt",
+                "waystone",
+                "Link your PoE 2 Client.txt log to enable live [[map_session|map timers and pace]].",
             )
-        });
-        container.append(&warn_card);
-    }
+            .section(
+                "Setup",
+                "• Set **client_log_path** under **[sync]** in config.toml to your game's logs/Client.txt.\n✓ Unlocks zone detection, clear times, Maps/hr, and death tracking.\n◈ Ctrl+C drop logging works even without Client.txt.",
+            )
+            .keywords(&["map_session"]),
+        )
+    });
+    warn_card
+}
 
-    // Recent Maps Mini-Table (Active pinned at row 0 + last 5 completed)
+fn build_recent_maps_section(
+    container: &GtkBox,
+    sess: &MapSessionSnapshot,
+    div_rate: f64,
+) -> Option<glib::WeakRef<Label>> {
     let maps_hdr = Label::new(Some("RECENT MAPS"));
     maps_hdr.add_css_class("section-header");
     maps_hdr.set_xalign(0.0);
@@ -803,92 +797,96 @@ fn populate_session_lists(
         empty.set_max_width_chars(48);
         empty.add_css_class("subtitle");
         container.append(&empty);
-    } else {
-        let mlist = GtkBox::new(Orientation::Vertical, 2);
-        if sess.in_map {
-            let live_row = GtkBox::new(Orientation::Horizontal, 6);
-            live_row.add_css_class("drawer-row");
-            live_row.add_css_class("live");
-
-            let z_name = if sess.active_zone.trim().is_empty() {
-                "Active Map"
-            } else {
-                sess.active_zone.trim()
-            };
-            let zl = Label::new(Some(&format!("● {z_name}")));
-            zl.set_xalign(0.0);
-            zl.set_hexpand(true);
-            zl.set_ellipsize(EllipsizeMode::End);
-            zl.set_max_width_chars(22);
-            zl.add_css_class("tbl-new");
-            live_row.append(&zl);
-
-            let dur_l = Label::new(Some(&fmt_mm_ss(sess.active_map_secs)));
-            dur_l.add_css_class("diff-pos");
-            dur_l.set_xalign(1.0);
-            live_dur_weak = Some(dur_l.downgrade());
-            live_row.append(&dur_l);
-
-            let tag_l = Label::new(Some("LIVE"));
-            tag_l.add_css_class("diff-pos");
-            live_row.append(&tag_l);
-            mlist.append(&live_row);
-        }
-
-        for run in sess.recent_maps.iter().take(5) {
-            let row = GtkBox::new(Orientation::Horizontal, 6);
-            row.add_css_class("drawer-row");
-            if run.deaths > 0 {
-                row.add_css_class("rip");
-            }
-
-            let zl = Label::new(Some(&run.zone));
-            zl.set_xalign(0.0);
-            zl.set_hexpand(true);
-            zl.set_ellipsize(EllipsizeMode::End);
-            zl.set_max_width_chars(20);
-            zl.add_css_class("tbl-name");
-            row.append(&zl);
-
-            let dur_l = Label::new(Some(&fmt_mm_ss(run.duration_secs)));
-            dur_l.add_css_class("tbl-num");
-            dur_l.set_xalign(1.0);
-            row.append(&dur_l);
-
-            let loot_txt = if run.loot_ex > 0.05 {
-                format_price_ex(run.loot_ex, div_rate)
-            } else {
-                "—".to_string()
-            };
-            let loot_l = Label::new(Some(&loot_txt));
-            loot_l.add_css_class(if run.loot_ex >= div_rate {
-                "diff-pos"
-            } else {
-                "tbl-num"
-            });
-            loot_l.set_xalign(1.0);
-            loot_l.set_width_chars(7);
-            row.append(&loot_l);
-
-            let res_l = if run.deaths == 0 {
-                let l = Label::new(Some("✓"));
-                l.add_css_class("diff-pos");
-                l
-            } else {
-                let l = Label::new(Some(&format!("✕ {}d", run.deaths)));
-                l.add_css_class("diff-neg");
-                l
-            };
-            res_l.set_xalign(1.0);
-            res_l.set_width_chars(4);
-            row.append(&res_l);
-
-            mlist.append(&row);
-        }
-        container.append(&mlist);
+        return None;
     }
 
-    // Notable Drops (Ctrl+C)
+    let mut live_dur_weak = None;
+    let mlist = GtkBox::new(Orientation::Vertical, 2);
+    if sess.in_map {
+        let live_row = GtkBox::new(Orientation::Horizontal, 6);
+        live_row.add_css_class("drawer-row");
+        live_row.add_css_class("live");
+
+        let z_name = if sess.active_zone.trim().is_empty() {
+            "Active Map"
+        } else {
+            sess.active_zone.trim()
+        };
+        let zl = Label::new(Some(&format!("● {z_name}")));
+        zl.set_xalign(0.0);
+        zl.set_hexpand(true);
+        zl.set_ellipsize(EllipsizeMode::End);
+        zl.set_max_width_chars(22);
+        zl.add_css_class("tbl-new");
+        live_row.append(&zl);
+
+        let dur_l = Label::new(Some(&fmt_mm_ss(sess.active_map_secs)));
+        dur_l.add_css_class("diff-pos");
+        dur_l.set_xalign(1.0);
+        live_dur_weak = Some(dur_l.downgrade());
+        live_row.append(&dur_l);
+
+        let tag_l = Label::new(Some("LIVE"));
+        tag_l.add_css_class("diff-pos");
+        live_row.append(&tag_l);
+        mlist.append(&live_row);
+    }
+
+    for run in sess.recent_maps.iter().take(5) {
+        let row = GtkBox::new(Orientation::Horizontal, 6);
+        row.add_css_class("drawer-row");
+        if run.deaths > 0 {
+            row.add_css_class("rip");
+        }
+
+        let zl = Label::new(Some(&run.zone));
+        zl.set_xalign(0.0);
+        zl.set_hexpand(true);
+        zl.set_ellipsize(EllipsizeMode::End);
+        zl.set_max_width_chars(20);
+        zl.add_css_class("tbl-name");
+        row.append(&zl);
+
+        let dur_l = Label::new(Some(&fmt_mm_ss(run.duration_secs)));
+        dur_l.add_css_class("tbl-num");
+        dur_l.set_xalign(1.0);
+        row.append(&dur_l);
+
+        let loot_txt = if run.loot_ex > 0.05 {
+            format_price_ex(run.loot_ex, div_rate)
+        } else {
+            "—".to_string()
+        };
+        let loot_l = Label::new(Some(&loot_txt));
+        loot_l.add_css_class(if run.loot_ex >= div_rate {
+            "diff-pos"
+        } else {
+            "tbl-num"
+        });
+        loot_l.set_xalign(1.0);
+        loot_l.set_width_chars(7);
+        row.append(&loot_l);
+
+        let res_l = if run.deaths == 0 {
+            let l = Label::new(Some("✓"));
+            l.add_css_class("diff-pos");
+            l
+        } else {
+            let l = Label::new(Some(&format!("✕ {}d", run.deaths)));
+            l.add_css_class("diff-neg");
+            l
+        };
+        res_l.set_xalign(1.0);
+        res_l.set_width_chars(4);
+        row.append(&res_l);
+
+        mlist.append(&row);
+    }
+    container.append(&mlist);
+    live_dur_weak
+}
+
+fn build_notable_drops_section(container: &GtkBox, sess: &MapSessionSnapshot, div_rate: f64) {
     let drops_hdr_row = GtkBox::new(Orientation::Horizontal, 6);
     let dhdr = Label::new(Some("NOTABLE DROPS (CTRL+C)"));
     dhdr.add_css_class("section-header");
@@ -910,48 +908,62 @@ fn populate_session_lists(
         empty.set_max_width_chars(48);
         empty.add_css_class("subtitle");
         container.append(&empty);
-    } else {
-        let dlist = GtkBox::new(Orientation::Vertical, 2);
-        for drop in sess.notable_drops.iter().take(5) {
-            let is_div = drop.value_ex >= div_rate;
-            let row = GtkBox::new(Orientation::Horizontal, 6);
-            row.add_css_class("drawer-row");
-            if is_div {
-                row.add_css_class("divine");
-            }
-
-            let display_item = if drop.stack_size > 1 {
-                format!("{}× {}", drop.stack_size, drop.item_name)
-            } else {
-                drop.item_name.clone()
-            };
-            let il = Label::new(Some(&display_item));
-            il.set_xalign(0.0);
-            il.set_hexpand(true);
-            il.set_ellipsize(EllipsizeMode::End);
-            il.set_max_width_chars(24);
-            il.add_css_class("tbl-new");
-            row.append(&il);
-
-            if !drop.zone.trim().is_empty() {
-                let zl = Label::new(Some(drop.zone.trim()));
-                zl.set_ellipsize(EllipsizeMode::End);
-                zl.set_max_width_chars(14);
-                zl.add_css_class("subtitle");
-                row.append(&zl);
-            }
-
-            let vl = Label::new(Some(&format_price_ex(drop.value_ex, div_rate)));
-            vl.set_xalign(1.0);
-            vl.set_width_chars(7);
-            vl.add_css_class(if is_div { "diff-pos" } else { "tbl-new" });
-            row.append(&vl);
-
-            dlist.append(&row);
-        }
-        container.append(&dlist);
+        return;
     }
 
+    let dlist = GtkBox::new(Orientation::Vertical, 2);
+    for drop in sess.notable_drops.iter().take(5) {
+        let is_div = drop.value_ex >= div_rate;
+        let row = GtkBox::new(Orientation::Horizontal, 6);
+        row.add_css_class("drawer-row");
+        if is_div {
+            row.add_css_class("divine");
+        }
+
+        let display_item = if drop.stack_size > 1 {
+            format!("{}× {}", drop.stack_size, drop.item_name)
+        } else {
+            drop.item_name.clone()
+        };
+        let il = Label::new(Some(&display_item));
+        il.set_xalign(0.0);
+        il.set_hexpand(true);
+        il.set_ellipsize(EllipsizeMode::End);
+        il.set_max_width_chars(24);
+        il.add_css_class("tbl-new");
+        row.append(&il);
+
+        if !drop.zone.trim().is_empty() {
+            let zl = Label::new(Some(drop.zone.trim()));
+            zl.set_ellipsize(EllipsizeMode::End);
+            zl.set_max_width_chars(14);
+            zl.add_css_class("subtitle");
+            row.append(&zl);
+        }
+
+        let vl = Label::new(Some(&format_price_ex(drop.value_ex, div_rate)));
+        vl.set_xalign(1.0);
+        vl.set_width_chars(7);
+        vl.add_css_class(if is_div { "diff-pos" } else { "tbl-new" });
+        row.append(&vl);
+
+        dlist.append(&row);
+    }
+    container.append(&dlist);
+}
+
+fn populate_session_lists(
+    container: &GtkBox,
+    st: &MapsDrawerUiState,
+    div_rate: f64,
+    tips: &TooltipManager,
+) -> Option<glib::WeakRef<Label>> {
+    clear_box(container);
+    if !st.client_log_configured {
+        container.append(&build_client_log_hint_card(tips));
+    }
+    let live_dur_weak = build_recent_maps_section(container, &st.session, div_rate);
+    build_notable_drops_section(container, &st.session, div_rate);
     live_dur_weak
 }
 
@@ -1011,30 +1023,79 @@ fn build_chip_flow(
     flow
 }
 
-/// Renders the native in-HUD `Maps & Session` header drawer (`~840px`, `KeyboardMode::None`)
-/// and returns weak handles for fast in-place updates on chip clicks and 5s session ticks.
-pub(crate) fn build_maps_drawer(
-    body: &GtkBox,
-    state: Rc<RefCell<MapsDrawerUiState>>,
-    ui: OverlayUi,
-    tips: &TooltipManager,
-    scroll_max_h: i32,
-) -> MapsDrawerHandles {
-    let snap_state = state.borrow().clone();
-    let compiled = snap_state.compile_active();
-    let compiled_regex_ref = Rc::new(RefCell::new(compiled.regex.clone()));
-    let copy_reset_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-    let active_mode = snap_state.mode;
-    let empty_set = HashSet::new();
-    let selected_set = snap_state
-        .selected_ids
-        .get(&active_mode)
-        .unwrap_or(&empty_set);
-    let dropped_set: HashSet<&'static str> = compiled.dropped_ids.iter().copied().collect();
-    let sess = &snap_state.session;
-    let div_rate = effective_div_rate(sess.divine_exalt_rate);
+struct RegexCardHandles {
+    count_l: Label,
+    budget_bar: ProgressBar,
+    preview_lbl: Label,
+    copy_btn: Button,
+    clear_btn: Button,
+    status_l: Label,
+}
 
-    // ── 1. Unified Top Bar (.drawer-topbar + rule()) ──
+struct RegexColumnParts {
+    column: GtkBox,
+    chip_btns: Vec<(&'static RegexRule, glib::WeakRef<Button>)>,
+    incl_count_lbl: Option<glib::WeakRef<Label>>,
+    card: RegexCardHandles,
+}
+
+struct SessionKpiHandles {
+    mhr: (glib::WeakRef<Label>, glib::WeakRef<Label>),
+    avg: (glib::WeakRef<Label>, glib::WeakRef<Label>),
+    dhr: (glib::WeakRef<Label>, glib::WeakRef<Label>),
+    rip: (glib::WeakRef<Label>, glib::WeakRef<Label>),
+}
+
+fn build_maps_zone_pill(
+    state: &Rc<RefCell<MapsDrawerUiState>>,
+    sess: &MapSessionSnapshot,
+    tips: &TooltipManager,
+) -> Label {
+    let zone_pill = Label::new(Some(&format_zone_pill_text(sess)));
+    zone_pill.add_css_class("maps-zone-pill");
+    if sess.in_map {
+        zone_pill.add_css_class("in-map");
+    }
+    zone_pill.set_valign(Align::Center);
+    zone_pill.set_ellipsize(EllipsizeMode::End);
+    zone_pill.set_max_width_chars(28);
+    let st_c = Rc::clone(state);
+    tips.attach_dynamic(&zone_pill, move || {
+        let in_map = st_c.try_borrow().ok()?.session.in_map;
+        Some(
+            RichTooltip::new(
+                if in_map {
+                    "Active Map Run"
+                } else {
+                    "Current Zone"
+                },
+                "waystone",
+                if in_map {
+                    "Tracking your active [[map_session|map run]] live from Client.txt."
+                } else {
+                    "Waiting in Hideout or Town for your next [[waystone|Waystone]] map."
+                },
+            )
+            .section(
+                "Timer Rules",
+                if in_map {
+                    "✓ Quick hideout dumps under **90s** pause and resume this same map.\n• Clear time and deaths log automatically when you finish."
+                } else {
+                    "• Enter any Waystone map in PoE 2 to start the clear timer automatically.\n◈ Press Ctrl+C on drops worth **1+ Ex** to log session loot."
+                },
+            )
+            .keywords(&["map_session", "waystone"]),
+        )
+    });
+    zone_pill
+}
+
+fn build_maps_topbar(
+    state: &Rc<RefCell<MapsDrawerUiState>>,
+    sess: &MapSessionSnapshot,
+    ui: &OverlayUi,
+    tips: &TooltipManager,
+) -> (GtkBox, Label) {
     let top_bar = GtkBox::new(Orientation::Horizontal, 6);
     top_bar.add_css_class("drawer-topbar");
 
@@ -1061,45 +1122,7 @@ pub(crate) fn build_maps_drawer(
     sp.set_hexpand(true);
     top_bar.append(&sp);
 
-    // Live Zone Pill
-    let zone_pill = Label::new(Some(&format_zone_pill_text(sess)));
-    zone_pill.add_css_class("maps-zone-pill");
-    if sess.in_map {
-        zone_pill.add_css_class("in-map");
-    }
-    zone_pill.set_valign(Align::Center);
-    zone_pill.set_ellipsize(EllipsizeMode::End);
-    zone_pill.set_max_width_chars(28);
-    {
-        let st_c = Rc::clone(&state);
-        tips.attach_dynamic(&zone_pill, move || {
-            let in_map = st_c.try_borrow().ok()?.session.in_map;
-            Some(
-                RichTooltip::new(
-                    if in_map {
-                        "Active Map Run"
-                    } else {
-                        "Current Zone"
-                    },
-                    "waystone",
-                    if in_map {
-                        "Tracking your active [[map_session|map run]] live from Client.txt."
-                    } else {
-                        "Waiting in Hideout or Town for your next [[waystone|Waystone]] map."
-                    },
-                )
-                .section(
-                    "Timer Rules",
-                    if in_map {
-                        "✓ Quick hideout dumps under **90s** pause and resume this same map.\n• Clear time and deaths log automatically when you finish."
-                    } else {
-                        "• Enter any Waystone map in PoE 2 to start the clear timer automatically.\n◈ Press Ctrl+C on drops worth **1+ Ex** to log session loot."
-                    },
-                )
-                .keywords(&["map_session", "waystone"]),
-            )
-        });
-    }
+    let zone_pill = build_maps_zone_pill(state, sess, tips);
     top_bar.append(&zone_pill);
 
     let reset_sess_btn = Button::with_label("Reset Session");
@@ -1146,260 +1169,39 @@ pub(crate) fn build_maps_drawer(
     }
     top_bar.append(&close_btn);
 
-    body.append(&top_bar);
-    body.append(&rule());
+    (top_bar, zone_pill)
+}
 
-    // ── 2. 2-Column Layout (.drawer-cols, spacing: 12, homogeneous: true) ──
-    let cols = GtkBox::new(Orientation::Horizontal, 12);
-    cols.add_css_class("drawer-cols");
-    cols.set_homogeneous(true);
+fn build_reset_to_build_button(ui: &OverlayUi, tips: &TooltipManager) -> Button {
+    let rb = Button::with_label("Reset to Build");
+    rb.add_css_class("drawer-act-btn");
+    rb.set_valign(Align::Center);
+    tips.attach(
+        &rb,
+        RichTooltip::new(
+            "Reset Chips to Active Build",
+            "control",
+            "Rebuild this mode's [[stash_regex|search chips]] from your active PoB 2 character.",
+        )
+        .section(
+            "Auto-Detected Rules",
+            "🛡 Reads your PoB 2 defenses, [[waystone|Waystone]] danger list, and build archetype.\n✓ Replaces manual edits in this tab only.",
+        )
+        .keywords(&["stash_regex", "waystone"]),
+    );
+    let ui_c = ui.clone();
+    rb.connect_clicked(move |_| ui_c.reset_maps_regex_to_build());
+    rb
+}
 
-    // ═══════════════════════════════════════════════════════════════════════
-    // LEFT COLUMN — Build-Aware <=250ch Stash & Vendor Regex Builder
-    // ═══════════════════════════════════════════════════════════════════════
-    let left = GtkBox::new(Orientation::Vertical, 5);
-
-    // 1. 4 Mode Pills
-    let mode_row = GtkBox::new(Orientation::Horizontal, 4);
-    for &m in RegexMode::ALL {
-        let btn = Button::with_label(short_mode_pill_label(m));
-        btn.add_css_class("drawer-subtab");
-        if m == active_mode {
-            btn.add_css_class("active");
-        }
-        btn.set_valign(Align::Center);
-        tips.attach(&btn, explain_maps_regex_mode(m));
-        let ui_c = ui.clone();
-        btn.connect_clicked(move |_| ui_c.set_maps_regex_mode(m));
-        mode_row.append(&btn);
-    }
-    left.append(&mode_row);
-
-    let mode_rules = rules_for_mode(active_mode);
-    let excl_rules: Vec<&'static RegexRule> = mode_rules
-        .iter()
-        .copied()
-        .filter(|r| {
-            r.exclude || matches!(r.category, RegexCategory::Brick | RegexCategory::Caution)
-        })
-        .collect();
-    let incl_rules: Vec<&'static RegexRule> = mode_rules
-        .iter()
-        .copied()
-        .filter(|r| {
-            !r.exclude && !matches!(r.category, RegexCategory::Brick | RegexCategory::Caution)
-        })
-        .collect();
-
-    let make_reset_build_btn = || {
-        let rb = Button::with_label("Reset to Build");
-        rb.add_css_class("drawer-act-btn");
-        rb.set_valign(Align::Center);
-        tips.attach(
-            &rb,
-            RichTooltip::new(
-                "Reset Chips to Active Build",
-                "control",
-                "Rebuild this mode's [[stash_regex|search chips]] from your active PoB 2 character.",
-            )
-            .section(
-                "Auto-Detected Rules",
-                "🛡 Reads your PoB 2 defenses, [[waystone|Waystone]] danger list, and build archetype.\n✓ Replaces manual edits in this tab only.",
-            )
-            .keywords(&["stash_regex", "waystone"]),
-        );
-        let ui_c = ui.clone();
-        rb.connect_clicked(move |_| ui_c.reset_maps_regex_to_build());
-        rb
-    };
-
-    let mut chip_btns: Vec<(&'static RegexRule, glib::WeakRef<Button>)> =
-        Vec::with_capacity(mode_rules.len());
-
-    // 2. Exclusions (Bricks / Cautions)
-    if !excl_rules.is_empty() {
-        let ehdr = GtkBox::new(Orientation::Horizontal, 6);
-        ehdr.set_margin_top(3);
-        let elbl = Label::new(Some(if active_mode == RegexMode::Waystones {
-            "AVOID · PERSONAL BRICKS"
-        } else {
-            "AVOID · EXCLUSIONS"
-        }));
-        elbl.add_css_class("section-header");
-        elbl.set_margin_top(0);
-        elbl.set_xalign(0.0);
-        elbl.set_hexpand(true);
-        elbl.set_valign(Align::Center);
-        ehdr.append(&elbl);
-        ehdr.append(&make_reset_build_btn());
-        left.append(&ehdr);
-
-        let brick_flow = build_chip_flow(
-            &excl_rules,
-            true,
-            selected_set,
-            &dropped_set,
-            &state,
-            &ui,
-            tips,
-            &mut chip_btns,
-        );
-        left.append(&brick_flow);
-    }
-
-    // 3. Inclusions (Juice / Targets)
-    let mut incl_count_lbl = None;
-    if !incl_rules.is_empty() {
-        let active_incl = incl_rules
-            .iter()
-            .filter(|r| snap_state.is_selected(r.id))
-            .count();
-        let ihdr = GtkBox::new(Orientation::Horizontal, 6);
-        ihdr.set_margin_top(4);
-        let ilbl = Label::new(Some(if active_mode == RegexMode::VendorGear {
-            "HIGHLIGHT · VENDOR & DUMP TARGETS"
-        } else {
-            "INCLUDE · JUICE & TARGETS"
-        }));
-        ilbl.add_css_class("section-header");
-        ilbl.set_margin_top(0);
-        ilbl.set_xalign(0.0);
-        ilbl.set_hexpand(true);
-        ilbl.set_valign(Align::Center);
-        ihdr.append(&ilbl);
-
-        let cnt_l = Label::new(Some(&format!("{active_incl} active")));
-        cnt_l.add_css_class("subtitle");
-        cnt_l.set_valign(Align::Center);
-        incl_count_lbl = Some(cnt_l.downgrade());
-        ihdr.append(&cnt_l);
-
-        if excl_rules.is_empty() {
-            ihdr.append(&make_reset_build_btn());
-        }
-        left.append(&ihdr);
-
-        let juice_flow = build_chip_flow(
-            &incl_rules,
-            false,
-            selected_set,
-            &dropped_set,
-            &state,
-            &ui,
-            tips,
-            &mut chip_btns,
-        );
-        left.append(&juice_flow);
-    }
-
-    // 4. Compiled POE 2 SEARCH REGEX Card (.drawer-card)
-    let regex_card = GtkBox::new(Orientation::Vertical, 4);
-    regex_card.add_css_class("drawer-card");
-    regex_card.add_css_class("gold");
-
-    let rhdr = GtkBox::new(Orientation::Horizontal, 6);
-    let rtitle = Label::new(Some("POE 2 SEARCH REGEX"));
-    rtitle.add_css_class("section-header");
-    rtitle.set_margin_top(0);
-    rtitle.set_xalign(0.0);
-    rtitle.set_hexpand(true);
-    rtitle.set_valign(Align::Center);
-    rhdr.append(&rtitle);
-
-    let total_dropped = compiled.dropped_ids.len() + compiled.dropped_custom_count;
-    let has_dropped = total_dropped > 0;
-    let is_over = compiled.byte_len > MAX_POE2_REGEX_LEN || has_dropped;
-    let is_warn = !is_over && compiled.byte_len >= 210;
-
-    let count_l = Label::new(Some(&format!(
-        "{} / {} ch",
-        compiled.byte_len, compiled.max_len
-    )));
-    count_l.add_css_class("maps-char-count");
-    if is_over {
-        count_l.add_css_class("over");
-    } else if is_warn {
-        count_l.add_css_class("warn");
-    }
-    count_l.set_valign(Align::Center);
-    {
-        let st_c = Rc::clone(&state);
-        tips.attach_dynamic(&count_l, move || {
-            let comp = st_c.try_borrow().ok()?.compile_active();
-            Some(explain_maps_regex_budget(
-                comp.byte_len,
-                comp.max_len,
-                comp.dropped_ids.len() + comp.dropped_custom_count,
-            ))
-        });
-    }
-    rhdr.append(&count_l);
-    regex_card.append(&rhdr);
-
-    // 4px budget bar
-    let bar = ProgressBar::new();
-    bar.add_css_class("maps-budget-bar");
-    if is_over {
-        bar.add_css_class("over");
-    } else if is_warn {
-        bar.add_css_class("warn");
-    }
-    bar.set_show_text(false);
-    let frac = if compiled.max_len > 0 {
-        (compiled.byte_len as f64 / compiled.max_len as f64).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    bar.set_fraction(frac);
-    {
-        let st_c = Rc::clone(&state);
-        tips.attach_dynamic(&bar, move || {
-            let comp = st_c.try_borrow().ok()?.compile_active();
-            Some(explain_maps_regex_budget(
-                comp.byte_len,
-                comp.max_len,
-                comp.dropped_ids.len() + comp.dropped_custom_count,
-            ))
-        });
-    }
-    regex_card.append(&bar);
-
-    // Monospace preview box (selectable = false -> KeyboardMode::None always!)
-    let preview_box = GtkBox::new(Orientation::Vertical, 0);
-    preview_box.add_css_class("maps-regex-box");
-    let preview_lbl = if compiled.regex.is_empty() {
-        let l = Label::new(Some("Select chips above to build a PoE 2 stash search…"));
-        l.add_css_class("maps-regex-placeholder");
-        l
-    } else {
-        let l = Label::new(Some(&format_display_regex(&compiled.regex)));
-        l.add_css_class("maps-regex-text");
-        l
-    };
-    preview_lbl.set_xalign(0.0);
-    preview_lbl.set_wrap(true);
-    preview_lbl.set_wrap_mode(WrapMode::WordChar);
-    preview_lbl.set_selectable(false);
-    preview_lbl.set_max_width_chars(46);
-    preview_box.append(&preview_lbl);
-    {
-        let st_c = Rc::clone(&state);
-        tips.attach_dynamic(&preview_box, move || {
-            let comp = st_c.try_borrow().ok()?.compile_active();
-            Some(
-                RichTooltip::new("Compiled PoE 2 Search Query", "waystone", &comp.plain_summary)
-                    .badge(format!("{} / {} ch", comp.byte_len, comp.max_len))
-                    .section(
-                        "How to Use",
-                        "✓ Click **Copy Regex** below, then press **Ctrl+F** and **Ctrl+V** in your Stash or Vendor.\n• Exclusions (!) dim bricks; includes highlight matching items in your [[stash_regex|search box]].",
-                    )
-                    .keywords(&["stash_regex"]),
-            )
-        });
-    }
-    regex_card.append(&preview_box);
-
-    // Copy + Clear + Status row
+fn build_regex_action_row(
+    compiled: &CompiledRegex,
+    has_selected: bool,
+    compiled_regex_ref: &Rc<RefCell<String>>,
+    copy_reset_timer: &Rc<RefCell<Option<glib::SourceId>>>,
+    ui: &OverlayUi,
+    tips: &TooltipManager,
+) -> (GtkBox, Button, Button, Label) {
     let act_row = GtkBox::new(Orientation::Horizontal, 6);
     let copy_btn = Button::with_label("Copy Regex");
     copy_btn.add_css_class("maps-copy-btn");
@@ -1420,8 +1222,8 @@ pub(crate) fn build_maps_drawer(
     );
     {
         let ui_c = ui.clone();
-        let regex_ref = Rc::clone(&compiled_regex_ref);
-        let timer_ref = Rc::clone(&copy_reset_timer);
+        let regex_ref = Rc::clone(compiled_regex_ref);
+        let timer_ref = Rc::clone(copy_reset_timer);
         copy_btn.connect_clicked(move |btn| {
             let regex_now = regex_ref.borrow().clone();
             if regex_now.is_empty() {
@@ -1450,7 +1252,7 @@ pub(crate) fn build_maps_drawer(
     let clear_btn = Button::with_label("Clear");
     clear_btn.add_css_class("drawer-act-btn");
     clear_btn.set_valign(Align::Center);
-    clear_btn.set_sensitive(!compiled.regex.is_empty() || !selected_set.is_empty());
+    clear_btn.set_sensitive(!compiled.regex.is_empty() || has_selected);
     tips.attach(
         &clear_btn,
         RichTooltip::new(
@@ -1474,35 +1276,354 @@ pub(crate) fn build_maps_drawer(
     act_sp.set_hexpand(true);
     act_row.append(&act_sp);
 
-    let (status_txt, status_cls) = regex_status_parts(&compiled);
+    let (status_txt, status_cls) = regex_status_parts(compiled);
     let status_l = Label::new(Some(&status_txt));
     status_l.add_css_class(status_cls);
     status_l.set_valign(Align::Center);
     status_l.set_xalign(1.0);
     act_row.append(&status_l);
+
+    (act_row, copy_btn, clear_btn, status_l)
+}
+
+fn build_regex_budget_header(
+    compiled: &CompiledRegex,
+    state: &Rc<RefCell<MapsDrawerUiState>>,
+    tips: &TooltipManager,
+) -> (GtkBox, Label, ProgressBar) {
+    let rhdr = GtkBox::new(Orientation::Horizontal, 6);
+    let rtitle = Label::new(Some("POE 2 SEARCH REGEX"));
+    rtitle.add_css_class("section-header");
+    rtitle.set_margin_top(0);
+    rtitle.set_xalign(0.0);
+    rtitle.set_hexpand(true);
+    rtitle.set_valign(Align::Center);
+    rhdr.append(&rtitle);
+
+    let total_dropped = compiled.dropped_ids.len() + compiled.dropped_custom_count;
+    let is_over = compiled.byte_len > MAX_POE2_REGEX_LEN || total_dropped > 0;
+    let is_warn = !is_over && compiled.byte_len >= 210;
+
+    let count_l = Label::new(Some(&format!(
+        "{} / {} ch",
+        compiled.byte_len, compiled.max_len
+    )));
+    count_l.add_css_class("maps-char-count");
+    if is_over {
+        count_l.add_css_class("over");
+    } else if is_warn {
+        count_l.add_css_class("warn");
+    }
+    count_l.set_valign(Align::Center);
+    {
+        let st_c = Rc::clone(state);
+        tips.attach_dynamic(&count_l, move || {
+            let comp = st_c.try_borrow().ok()?.compile_active();
+            Some(explain_maps_regex_budget(
+                comp.byte_len,
+                comp.max_len,
+                comp.dropped_ids.len() + comp.dropped_custom_count,
+            ))
+        });
+    }
+    rhdr.append(&count_l);
+
+    let bar = ProgressBar::new();
+    bar.add_css_class("maps-budget-bar");
+    if is_over {
+        bar.add_css_class("over");
+    } else if is_warn {
+        bar.add_css_class("warn");
+    }
+    bar.set_show_text(false);
+    let frac = if compiled.max_len > 0 {
+        (compiled.byte_len as f64 / compiled.max_len as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    bar.set_fraction(frac);
+    {
+        let st_c = Rc::clone(state);
+        tips.attach_dynamic(&bar, move || {
+            let comp = st_c.try_borrow().ok()?.compile_active();
+            Some(explain_maps_regex_budget(
+                comp.byte_len,
+                comp.max_len,
+                comp.dropped_ids.len() + comp.dropped_custom_count,
+            ))
+        });
+    }
+    (rhdr, count_l, bar)
+}
+
+fn build_regex_preview_card(
+    compiled: &CompiledRegex,
+    has_selected: bool,
+    compiled_regex_ref: &Rc<RefCell<String>>,
+    copy_reset_timer: &Rc<RefCell<Option<glib::SourceId>>>,
+    state: &Rc<RefCell<MapsDrawerUiState>>,
+    ui: &OverlayUi,
+    tips: &TooltipManager,
+) -> (GtkBox, RegexCardHandles) {
+    let regex_card = GtkBox::new(Orientation::Vertical, 4);
+    regex_card.add_css_class("drawer-card");
+    regex_card.add_css_class("gold");
+
+    let (rhdr, count_l, bar) = build_regex_budget_header(compiled, state, tips);
+    regex_card.append(&rhdr);
+    regex_card.append(&bar);
+
+    let preview_box = GtkBox::new(Orientation::Vertical, 0);
+    preview_box.add_css_class("maps-regex-box");
+    let preview_lbl = if compiled.regex.is_empty() {
+        let l = Label::new(Some("Select chips above to build a PoE 2 stash search…"));
+        l.add_css_class("maps-regex-placeholder");
+        l
+    } else {
+        let l = Label::new(Some(&format_display_regex(&compiled.regex)));
+        l.add_css_class("maps-regex-text");
+        l
+    };
+    preview_lbl.set_xalign(0.0);
+    preview_lbl.set_wrap(true);
+    preview_lbl.set_wrap_mode(WrapMode::WordChar);
+    preview_lbl.set_selectable(false);
+    preview_lbl.set_max_width_chars(46);
+    preview_box.append(&preview_lbl);
+    {
+        let st_c = Rc::clone(state);
+        tips.attach_dynamic(&preview_box, move || {
+            let comp = st_c.try_borrow().ok()?.compile_active();
+            Some(
+                RichTooltip::new("Compiled PoE 2 Search Query", "waystone", &comp.plain_summary)
+                    .badge(format!("{} / {} ch", comp.byte_len, comp.max_len))
+                    .section(
+                        "How to Use",
+                        "✓ Click **Copy Regex** below, then press **Ctrl+F** and **Ctrl+V** in your Stash or Vendor.\n• Exclusions (!) dim bricks; includes highlight matching items in your [[stash_regex|search box]].",
+                    )
+                    .keywords(&["stash_regex"]),
+            )
+        });
+    }
+    regex_card.append(&preview_box);
+
+    let (act_row, copy_btn, clear_btn, status_l) = build_regex_action_row(
+        compiled,
+        has_selected,
+        compiled_regex_ref,
+        copy_reset_timer,
+        ui,
+        tips,
+    );
     regex_card.append(&act_row);
 
+    let handles = RegexCardHandles {
+        count_l,
+        budget_bar: bar,
+        preview_lbl,
+        copy_btn,
+        clear_btn,
+        status_l,
+    };
+    (regex_card, handles)
+}
+
+struct RegexChipHandles {
+    chip_btns: Vec<(&'static RegexRule, glib::WeakRef<Button>)>,
+    incl_count_lbl: Option<glib::WeakRef<Label>>,
+}
+
+fn append_regex_chip_sections(
+    left: &GtkBox,
+    snap_state: &MapsDrawerUiState,
+    selected_set: &HashSet<String>,
+    dropped_set: &HashSet<&'static str>,
+    state: &Rc<RefCell<MapsDrawerUiState>>,
+    ui: &OverlayUi,
+    tips: &TooltipManager,
+) -> RegexChipHandles {
+    let active_mode = snap_state.mode;
+    let mode_rules = rules_for_mode(active_mode);
+    let excl_rules: Vec<&'static RegexRule> = mode_rules
+        .iter()
+        .copied()
+        .filter(|r| {
+            r.exclude || matches!(r.category, RegexCategory::Brick | RegexCategory::Caution)
+        })
+        .collect();
+    let incl_rules: Vec<&'static RegexRule> = mode_rules
+        .iter()
+        .copied()
+        .filter(|r| {
+            !r.exclude && !matches!(r.category, RegexCategory::Brick | RegexCategory::Caution)
+        })
+        .collect();
+
+    let mut chip_btns: Vec<(&'static RegexRule, glib::WeakRef<Button>)> =
+        Vec::with_capacity(mode_rules.len());
+
+    if !excl_rules.is_empty() {
+        let ehdr = GtkBox::new(Orientation::Horizontal, 6);
+        ehdr.set_margin_top(3);
+        let elbl = Label::new(Some(if active_mode == RegexMode::Waystones {
+            "AVOID · PERSONAL BRICKS"
+        } else {
+            "AVOID · EXCLUSIONS"
+        }));
+        elbl.add_css_class("section-header");
+        elbl.set_margin_top(0);
+        elbl.set_xalign(0.0);
+        elbl.set_hexpand(true);
+        elbl.set_valign(Align::Center);
+        ehdr.append(&elbl);
+        ehdr.append(&build_reset_to_build_button(ui, tips));
+        left.append(&ehdr);
+
+        let brick_flow = build_chip_flow(
+            &excl_rules,
+            true,
+            selected_set,
+            dropped_set,
+            state,
+            ui,
+            tips,
+            &mut chip_btns,
+        );
+        left.append(&brick_flow);
+    }
+
+    let mut incl_count_lbl = None;
+    if !incl_rules.is_empty() {
+        let active_incl = incl_rules
+            .iter()
+            .filter(|r| snap_state.is_selected(r.id))
+            .count();
+        let ihdr = GtkBox::new(Orientation::Horizontal, 6);
+        ihdr.set_margin_top(4);
+        let ilbl = Label::new(Some(if active_mode == RegexMode::VendorGear {
+            "HIGHLIGHT · VENDOR & DUMP TARGETS"
+        } else {
+            "INCLUDE · JUICE & TARGETS"
+        }));
+        ilbl.add_css_class("section-header");
+        ilbl.set_margin_top(0);
+        ilbl.set_xalign(0.0);
+        ilbl.set_hexpand(true);
+        ilbl.set_valign(Align::Center);
+        ihdr.append(&ilbl);
+
+        let cnt_l = Label::new(Some(&format!("{active_incl} active")));
+        cnt_l.add_css_class("subtitle");
+        cnt_l.set_valign(Align::Center);
+        incl_count_lbl = Some(cnt_l.downgrade());
+        ihdr.append(&cnt_l);
+
+        if excl_rules.is_empty() {
+            ihdr.append(&build_reset_to_build_button(ui, tips));
+        }
+        left.append(&ihdr);
+
+        let juice_flow = build_chip_flow(
+            &incl_rules,
+            false,
+            selected_set,
+            dropped_set,
+            state,
+            ui,
+            tips,
+            &mut chip_btns,
+        );
+        left.append(&juice_flow);
+    }
+
+    RegexChipHandles {
+        chip_btns,
+        incl_count_lbl,
+    }
+}
+
+fn build_regex_builder_column(
+    snap_state: &MapsDrawerUiState,
+    compiled: &CompiledRegex,
+    compiled_regex_ref: &Rc<RefCell<String>>,
+    copy_reset_timer: &Rc<RefCell<Option<glib::SourceId>>>,
+    state: &Rc<RefCell<MapsDrawerUiState>>,
+    ui: &OverlayUi,
+    tips: &TooltipManager,
+) -> RegexColumnParts {
+    let active_mode = snap_state.mode;
+    let empty_set = HashSet::new();
+    let selected_set = snap_state
+        .selected_ids
+        .get(&active_mode)
+        .unwrap_or(&empty_set);
+    let dropped_set: HashSet<&'static str> = compiled.dropped_ids.iter().copied().collect();
+
+    let left = GtkBox::new(Orientation::Vertical, 5);
+
+    let mode_row = GtkBox::new(Orientation::Horizontal, 4);
+    for &m in RegexMode::ALL {
+        let btn = Button::with_label(short_mode_pill_label(m));
+        btn.add_css_class("drawer-subtab");
+        if m == active_mode {
+            btn.add_css_class("active");
+        }
+        btn.set_valign(Align::Center);
+        tips.attach(&btn, explain_maps_regex_mode(m));
+        let ui_c = ui.clone();
+        btn.connect_clicked(move |_| ui_c.set_maps_regex_mode(m));
+        mode_row.append(&btn);
+    }
+    left.append(&mode_row);
+
+    let chips = append_regex_chip_sections(
+        &left,
+        snap_state,
+        selected_set,
+        &dropped_set,
+        state,
+        ui,
+        tips,
+    );
+
+    let (regex_card, card) = build_regex_preview_card(
+        compiled,
+        !selected_set.is_empty(),
+        compiled_regex_ref,
+        copy_reset_timer,
+        state,
+        ui,
+        tips,
+    );
     left.append(&regex_card);
 
-    // ═══════════════════════════════════════════════════════════════════════
-    // RIGHT COLUMN — Scanner + Live Session Div/hr & Pace
-    // ═══════════════════════════════════════════════════════════════════════
-    let right = GtkBox::new(Orientation::Vertical, 5);
-    right.add_css_class("drawer-col-right");
-
-    // 1. Conditional Tablet / Relic Scanner Card slot (updated in-place on Tablet/Relic scan)
-    let scanner_slot = GtkBox::new(Orientation::Vertical, 0);
-    if let Some(ref tr) = snap_state.last_tablet_relic {
-        build_tablet_relic_scanner_card(&scanner_slot, tr, div_rate, tips);
-    } else {
-        scanner_slot.set_visible(false);
+    RegexColumnParts {
+        column: left,
+        chip_btns: chips.chip_btns,
+        incl_count_lbl: chips.incl_count_lbl,
+        card,
     }
-    right.append(&scanner_slot);
+}
 
-    // 2. Live Session KPI Strip (4 hairline-separated .kpi columns, mutated in-place on 5s ticks)
+fn build_session_kpi_strip(
+    state: &Rc<RefCell<MapsDrawerUiState>>,
+    sess: &MapSessionSnapshot,
+    div_rate: f64,
+    tips: &TooltipManager,
+) -> (GtkBox, SessionKpiHandles) {
     let kpi_strip = GtkBox::new(Orientation::Horizontal, 0);
     kpi_strip.add_css_class("drawer-kpi-strip");
     kpi_strip.set_homogeneous(true);
+
+    let attach_kpi_tip = |widget: &GtkBox, key: &'static str| {
+        let st_c = Rc::clone(state);
+        tips.attach_dynamic(widget, move || {
+            Some(explain_maps_session_kpi(
+                key,
+                &st_c.try_borrow().ok()?.session,
+            ))
+        });
+    };
 
     let mhr_val = if sess.maps_per_hour > 0.05 {
         format!("{:.1}", sess.maps_per_hour)
@@ -1520,15 +1641,7 @@ pub(crate) fn build_maps_drawer(
         },
         true,
     );
-    {
-        let st_c = Rc::clone(&state);
-        tips.attach_dynamic(&mhr_k, move || {
-            Some(explain_maps_session_kpi(
-                "MAPS/HR",
-                &st_c.try_borrow().ok()?.session,
-            ))
-        });
-    }
+    attach_kpi_tip(&mhr_k, "MAPS/HR");
     kpi_strip.append(&mhr_k);
 
     let avg_val = if sess.avg_map_secs >= 1.0 {
@@ -1543,15 +1656,7 @@ pub(crate) fn build_maps_drawer(
         "",
         false,
     );
-    {
-        let st_c = Rc::clone(&state);
-        tips.attach_dynamic(&avg_k, move || {
-            Some(explain_maps_session_kpi(
-                "AVG TIME",
-                &st_c.try_borrow().ok()?.session,
-            ))
-        });
-    }
+    attach_kpi_tip(&avg_k, "AVG TIME");
     kpi_strip.append(&avg_k);
 
     let dhr_val = format_pace_rate(sess.div_per_hour, sess.ex_per_hour);
@@ -1567,15 +1672,7 @@ pub(crate) fn build_maps_drawer(
         if sess.div_per_hour >= 1.0 { "pos" } else { "" },
         false,
     );
-    {
-        let st_c = Rc::clone(&state);
-        tips.attach_dynamic(&dhr_k, move || {
-            Some(explain_maps_session_kpi(
-                "DIV/HR",
-                &st_c.try_borrow().ok()?.session,
-            ))
-        });
-    }
+    attach_kpi_tip(&dhr_k, "DIV/HR");
     kpi_strip.append(&dhr_k);
 
     let (rip_k, rip_v, rip_s) = make_maps_kpi(
@@ -1589,45 +1686,91 @@ pub(crate) fn build_maps_drawer(
         if sess.deaths == 0 { "pos" } else { "neg" },
         false,
     );
-    {
-        let st_c = Rc::clone(&state);
-        tips.attach_dynamic(&rip_k, move || {
-            Some(explain_maps_session_kpi(
-                "DEATHS",
-                &st_c.try_borrow().ok()?.session,
-            ))
-        });
-    }
+    attach_kpi_tip(&rip_k, "DEATHS");
     kpi_strip.append(&rip_k);
+
+    let handles = SessionKpiHandles {
+        mhr: (mhr_v.downgrade(), mhr_s.downgrade()),
+        avg: (avg_v.downgrade(), avg_s.downgrade()),
+        dhr: (dhr_v.downgrade(), dhr_s.downgrade()),
+        rip: (rip_v.downgrade(), rip_s.downgrade()),
+    };
+    (kpi_strip, handles)
+}
+
+/// Renders the native in-HUD `Maps & Session` header drawer (`~840px`, `KeyboardMode::None`)
+/// and returns weak handles for fast in-place updates on chip clicks and 5s session ticks.
+pub(crate) fn build_maps_drawer(
+    body: &GtkBox,
+    state: Rc<RefCell<MapsDrawerUiState>>,
+    ui: OverlayUi,
+    tips: &TooltipManager,
+    scroll_max_h: i32,
+) -> MapsDrawerHandles {
+    let snap_state = state.borrow().clone();
+    let compiled = snap_state.compile_active();
+    let compiled_regex_ref = Rc::new(RefCell::new(compiled.regex.clone()));
+    let copy_reset_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let div_rate = effective_div_rate(snap_state.session.divine_exalt_rate);
+
+    let (top_bar, zone_pill) = build_maps_topbar(&state, &snap_state.session, &ui, tips);
+    body.append(&top_bar);
+    body.append(&rule());
+
+    let cols = GtkBox::new(Orientation::Horizontal, 12);
+    cols.add_css_class("drawer-cols");
+    cols.set_homogeneous(true);
+
+    let left_parts = build_regex_builder_column(
+        &snap_state,
+        &compiled,
+        &compiled_regex_ref,
+        &copy_reset_timer,
+        &state,
+        &ui,
+        tips,
+    );
+
+    let right = GtkBox::new(Orientation::Vertical, 5);
+    right.add_css_class("drawer-col-right");
+
+    let scanner_slot = GtkBox::new(Orientation::Vertical, 0);
+    if let Some(ref tr) = snap_state.last_tablet_relic {
+        build_tablet_relic_scanner_card(&scanner_slot, tr, div_rate, tips);
+    } else {
+        scanner_slot.set_visible(false);
+    }
+    right.append(&scanner_slot);
+
+    let (kpi_strip, kpis) = build_session_kpi_strip(&state, &snap_state.session, div_rate, tips);
     right.append(&kpi_strip);
 
-    // 3. Replaceable live session lists container (Recent Maps + Notable Drops + Client.txt hint)
     let session_lists_box = GtkBox::new(Orientation::Vertical, 5);
     let live_dur_lbl = populate_session_lists(&session_lists_box, &snap_state, div_rate, tips);
     right.append(&session_lists_box);
 
-    cols.append(&left);
+    cols.append(&left_parts.column);
     cols.append(&right);
     wrap_scroll_scaled(body, &cols, (scroll_max_h - 48).max(200));
 
     MapsDrawerHandles {
-        mode: active_mode,
+        mode: snap_state.mode,
         compiled_regex: compiled_regex_ref,
         copy_reset_timer,
         zone_pill: zone_pill.downgrade(),
-        chip_btns,
-        incl_count_lbl,
-        count_l: count_l.downgrade(),
-        budget_bar: bar.downgrade(),
-        preview_lbl: preview_lbl.downgrade(),
-        copy_btn: copy_btn.downgrade(),
-        clear_btn: clear_btn.downgrade(),
-        status_l: status_l.downgrade(),
+        chip_btns: left_parts.chip_btns,
+        incl_count_lbl: left_parts.incl_count_lbl,
+        count_l: left_parts.card.count_l.downgrade(),
+        budget_bar: left_parts.card.budget_bar.downgrade(),
+        preview_lbl: left_parts.card.preview_lbl.downgrade(),
+        copy_btn: left_parts.card.copy_btn.downgrade(),
+        clear_btn: left_parts.card.clear_btn.downgrade(),
+        status_l: left_parts.card.status_l.downgrade(),
         scanner_slot: scanner_slot.downgrade(),
-        kpi_mhr: (mhr_v.downgrade(), mhr_s.downgrade()),
-        kpi_avg: (avg_v.downgrade(), avg_s.downgrade()),
-        kpi_dhr: (dhr_v.downgrade(), dhr_s.downgrade()),
-        kpi_rip: (rip_v.downgrade(), rip_s.downgrade()),
+        kpi_mhr: kpis.mhr,
+        kpi_avg: kpis.avg,
+        kpi_dhr: kpis.dhr,
+        kpi_rip: kpis.rip,
         session_lists_box: session_lists_box.downgrade(),
         live_dur_lbl,
         last_session_sig: SessionListsSig::from_state(&snap_state),

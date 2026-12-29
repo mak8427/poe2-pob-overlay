@@ -43,7 +43,7 @@ DEFAULT_SOCK = Path(
 
 DEFAULT_WATCHED_PATHS = (
     "crates/poe2-price/",
-    "crates/poe2-craft/src/profit.rs",
+    "crates/poe2-craft/src/profit/",
     "crates/poe2-core/src/types.rs",
     "assets/pricing/",
     "tests/fixtures/live_pricing_dataset_cases.json",
@@ -240,6 +240,16 @@ def evaluate_case(case: dict, est: dict) -> list[str]:
         if not any(n in hay for n in needles):
             enabled_lbls = [f.get("label") or f.get("id") for f in enabled_filters]
             failures.append(f"none of expected filters {needles} enabled; got {enabled_lbls}")
+
+    if "must_not_enable_filter_substr" in asserts and active_filters:
+        forbidden = [n.lower() for n in asserts["must_not_enable_filter_substr"]]
+        for f in enabled_filters:
+            entry = f"{f.get('id', '')} {f.get('label', '')}".lower()
+            for bad in forbidden:
+                if bad in entry:
+                    failures.append(
+                        f"forbidden filter {bad!r} was auto-enabled: {f.get('id')}({f.get('label')})"
+                    )
 
     # Ensure no raw rune markers leaked into enabled filter labels
     for f in enabled_filters:

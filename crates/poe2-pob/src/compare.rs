@@ -90,6 +90,171 @@ impl PobEngine {
         }
     }
 
+    fn compare_waystone_fast(
+        &mut self,
+        item_text: &str,
+        t0: Instant,
+        persist_state: bool,
+    ) -> ComparisonResult {
+        let header = parse_item_header(item_text);
+        let _ = self.ensure_build_fresh_in_place();
+        let report = evaluate_waystone(
+            item_text,
+            &header,
+            &self.last_base_stats,
+            &self.config.waystone.danger_mods,
+        );
+        let profile = self.active_profile();
+        let build_file = self
+            .loaded_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+        let mut result = build_waystone_comparison(
+            item_text,
+            header,
+            report,
+            self.last_base_stats.clone(),
+            self.character.clone(),
+            build_file,
+            self.active_build_name(),
+            profile.build_match.clone(),
+            profile.preset.clone(),
+            profile.pinned_stats.clone(),
+            self.sync_info(),
+            now_epoch_f64(),
+            elapsed_ms,
+        );
+        result.archetype_report = self.current_archetype_report();
+        if persist_state {
+            self.persist_comparison(Arc::new(result.clone()));
+        }
+        result
+    }
+
+    fn try_cached_comparison(
+        &mut self,
+        item_text: &str,
+        loaded_mtime: Option<SystemTime>,
+        t0: Instant,
+        compute_potential: bool,
+    ) -> Option<ComparisonResult> {
+        let (lp, mt) = (self.loaded_path.as_deref()?, loaded_mtime?);
+        if !self.cache_stamp_matches(lp, mt) {
+            return None;
+        }
+        self.cache_tick = self.cache_tick.wrapping_add(1);
+        let tick = self.cache_tick;
+        let arc_cached = {
+            let entry = self.compare_cache.get_mut(item_text)?;
+            entry.0 = tick;
+            Arc::clone(&entry.1)
+        };
+
+        let mut cached = (*arc_cached).clone();
+        cached.reloaded_build = false;
+        cached.elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+        cached.timestamp = now_epoch_f64();
+        cached.sync_info = self.sync_info();
+        self.hydrate_cached_comparison(&mut cached);
+
+        let mut mutated = false;
+        let needs_demand = cached.item_demand.is_none();
+        let needs_focus = self.cached_archetype_report.is_some()
+            && cached.slots.iter().any(|s| s.upgrade_focus.is_none());
+        if needs_demand || needs_focus {
+            let atlas = archetypes::BuildArchetypeAtlas::embedded();
+            let parsed = archetypes::ParsedDemandItem::from_clipboard(item_text);
+            if needs_demand {
+                cached.item_demand = Some(atlas.match_item_to_archetypes(&parsed));
+                mutated = true;
+            }
+            if let Some(rep) = self.cached_archetype_report.as_ref() {
+                for slot in &mut cached.slots {
+                    if slot.upgrade_focus.is_none() {
+                        slot.upgrade_focus =
+                            Some(classify_slot_upgrade_focus(atlas, rep, &parsed, slot));
+                        mutated = true;
+                    }
+                }
+            }
+        }
+        // Still attach potential if single-item compare requested it and cached entry came from batch
+        if compute_potential
+            && cached.slots.iter().any(|s| s.potential.is_none())
+            && self.attach_item_potentials(
+                item_text,
+                Some(cached.item_meta.props.rune_count),
+                &mut cached.slots,
+            )
+        {
+            mutated = true;
+        }
+        let arc_out = Arc::new(cached.clone());
+        self.last_active_comparison = Some((item_text.to_string(), Arc::clone(&arc_out)));
+        if mutated && let Some(xml_path) = self.loaded_path.clone() {
+            self.cache_insert(&xml_path, mt, item_text.to_string(), &cached);
+        }
+        self.persist_comparison(arc_out);
+        Some(cached)
+    }
+
+    fn prepare_inline_potential(
+        &self,
+        item_text: &str,
+        loaded_mtime: Option<SystemTime>,
+        pre_char_level: Option<u32>,
+    ) -> Option<(String, String, i64)> {
+        normalize_item_potential_with_runes_detailed(item_text, pre_char_level, None).filter(
+            |(norm_text, _, _)| {
+                // If Q20 potential is already in compare_cache (e.g. from Trade Page Ranker),
+                // skip asking Lua to recompute it inline.
+                let already_cached =
+                    if let (Some(lp), Some(mt)) = (self.loaded_path.as_deref(), loaded_mtime) {
+                        self.cache_stamp_matches(lp, mt)
+                            && self.compare_cache.contains_key(norm_text.as_str())
+                    } else {
+                        false
+                    };
+                !already_cached
+            },
+        )
+    }
+
+    fn attach_post_rpc_potential(
+        &mut self,
+        item_text: &str,
+        raw: &Value,
+        inline_potential: Option<&(String, String, i64)>,
+        pre_char_level: Option<u32>,
+        result: &mut ComparisonResult,
+    ) {
+        let post_char_level = (self.character.level > 0).then_some(self.character.level as u32);
+        let actual_runes = result.item_meta.props.rune_count;
+        let applied_inline = if let (Some((norm_text, label, expected_used_runes)), Some(pot_raw)) =
+            (inline_potential, raw.get("potentialResult"))
+            && actual_runes == *expected_used_runes
+            && post_char_level == pre_char_level
+            && let Ok((pot_slots, armour_new, phys_dps_new)) =
+                self.evaluate_potential_from_raw(pot_raw, norm_text)
+        {
+            apply_potential_from_slots(
+                &pot_slots,
+                armour_new,
+                phys_dps_new,
+                label,
+                &mut result.slots,
+            );
+            true
+        } else {
+            false
+        };
+        if !applied_inline {
+            self.attach_item_potentials(item_text, Some(actual_runes), &mut result.slots);
+        }
+    }
+
     fn compare_inner(
         &mut self,
         item_text: &str,
@@ -111,41 +276,7 @@ impl PobEngine {
             && first_line.starts_with("Item Class:")
             && contains_ascii_ci(first_line, "waystone")
         {
-            let header = parse_item_header(item_text);
-            let _ = self.ensure_build_fresh_in_place();
-            let report = evaluate_waystone(
-                item_text,
-                &header,
-                &self.last_base_stats,
-                &self.config.waystone.danger_mods,
-            );
-            let profile = self.active_profile();
-            let build_file = self
-                .loaded_path
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
-            let mut result = build_waystone_comparison(
-                item_text,
-                header,
-                report,
-                self.last_base_stats.clone(),
-                self.character.clone(),
-                build_file,
-                self.active_build_name(),
-                profile.build_match.clone(),
-                profile.preset.clone(),
-                profile.pinned_stats.clone(),
-                self.sync_info(),
-                now_epoch_f64(),
-                elapsed_ms,
-            );
-            result.archetype_report = self.current_archetype_report();
-            if persist_state {
-                self.persist_comparison(Arc::new(result.clone()));
-            }
-            return Ok(result);
+            return Ok(self.compare_waystone_fast(item_text, t0, persist_state));
         }
 
         let reloaded = self.ensure_build_fresh_in_place()?;
@@ -153,83 +284,18 @@ impl PobEngine {
 
         // O(1) zero-allocation LRU cache check (skipped when `!persist_state` so readonly
         // Virtual Bench diffs never read/mutate `compare_cache` or advance LRU ticks).
-        if persist_state && let (Some(lp), Some(mt)) = (self.loaded_path.as_deref(), loaded_mtime) {
-            let stamp_ok = self.cache_stamp_matches(lp, mt);
-            if stamp_ok {
-                self.cache_tick = self.cache_tick.wrapping_add(1);
-                let tick = self.cache_tick;
-                if let Some(entry) = self.compare_cache.get_mut(item_text) {
-                    entry.0 = tick;
-                    let arc_cached = Arc::clone(&entry.1);
-                    let mut cached = (*arc_cached).clone();
-                    cached.reloaded_build = false;
-                    cached.elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
-                    cached.timestamp = now_epoch_f64();
-                    cached.sync_info = self.sync_info();
-                    self.hydrate_cached_comparison(&mut cached);
-                    let mut mutated = false;
-                    let needs_demand = cached.item_demand.is_none();
-                    let needs_focus = self.cached_archetype_report.is_some()
-                        && cached.slots.iter().any(|s| s.upgrade_focus.is_none());
-                    if needs_demand || needs_focus {
-                        let atlas = archetypes::BuildArchetypeAtlas::embedded();
-                        let parsed = archetypes::ParsedDemandItem::from_clipboard(item_text);
-                        if needs_demand {
-                            cached.item_demand = Some(atlas.match_item_to_archetypes(&parsed));
-                            mutated = true;
-                        }
-                        if let Some(rep) = self.cached_archetype_report.as_ref() {
-                            for slot in &mut cached.slots {
-                                if slot.upgrade_focus.is_none() {
-                                    slot.upgrade_focus = Some(classify_slot_upgrade_focus(
-                                        atlas, rep, &parsed, slot,
-                                    ));
-                                    mutated = true;
-                                }
-                            }
-                        }
-                    }
-                    // Still attach potential if single-item compare requested it and cached entry came from batch
-                    if compute_potential
-                        && cached.slots.iter().any(|s| s.potential.is_none())
-                        && self.attach_item_potentials(
-                            item_text,
-                            Some(cached.item_meta.props.rune_count),
-                            &mut cached.slots,
-                        )
-                    {
-                        mutated = true;
-                    }
-                    let arc_out = Arc::new(cached.clone());
-                    self.last_active_comparison =
-                        Some((item_text.to_string(), Arc::clone(&arc_out)));
-                    if mutated && let Some(xml_path) = self.loaded_path.clone() {
-                        self.cache_insert(&xml_path, mt, item_text.to_string(), &cached);
-                    }
-                    self.persist_comparison(arc_out);
-                    return Ok(cached);
-                }
-            }
+        if persist_state
+            && let Some(cached) =
+                self.try_cached_comparison(item_text, loaded_mtime, t0, compute_potential)
+        {
+            return Ok(cached);
         }
 
         let prev_loaded_path = self.loaded_path.clone();
         let prev_loaded_mtime = self.loaded_mtime;
         let pre_char_level = (self.character.level > 0).then_some(self.character.level as u32);
         let inline_potential = if compute_potential {
-            normalize_item_potential_with_runes_detailed(item_text, pre_char_level, None).filter(
-                |(norm_text, _, _)| {
-                    // If Q20 potential is already in compare_cache (e.g. from Trade Page Ranker),
-                    // skip asking Lua to recompute it inline.
-                    let already_cached =
-                        if let (Some(lp), Some(mt)) = (self.loaded_path.as_deref(), loaded_mtime) {
-                            self.cache_stamp_matches(lp, mt)
-                                && self.compare_cache.contains_key(norm_text.as_str())
-                        } else {
-                            false
-                        };
-                    !already_cached
-                },
-            )
+            self.prepare_inline_potential(item_text, loaded_mtime, pre_char_level)
         } else {
             None
         };
@@ -287,30 +353,13 @@ impl PobEngine {
         )?;
 
         if compute_potential {
-            let post_char_level = (self.character.level > 0).then_some(self.character.level as u32);
-            let actual_runes = result.item_meta.props.rune_count;
-            let applied_inline =
-                if let (Some((norm_text, label, expected_used_runes)), Some(pot_raw)) =
-                    (inline_potential.as_ref(), raw.get("potentialResult"))
-                    && actual_runes == *expected_used_runes
-                    && post_char_level == pre_char_level
-                    && let Ok((pot_slots, armour_new, phys_dps_new)) =
-                        self.evaluate_potential_from_raw(pot_raw, norm_text)
-                {
-                    apply_potential_from_slots(
-                        &pot_slots,
-                        armour_new,
-                        phys_dps_new,
-                        label,
-                        &mut result.slots,
-                    );
-                    true
-                } else {
-                    false
-                };
-            if !applied_inline {
-                self.attach_item_potentials(item_text, Some(actual_runes), &mut result.slots);
-            }
+            self.attach_post_rpc_potential(
+                item_text,
+                &raw,
+                inline_potential.as_ref(),
+                pre_char_level,
+                &mut result,
+            );
             result.elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
         }
 
@@ -358,6 +407,261 @@ impl PobEngine {
         )
     }
 
+    fn resolve_slot_unequips_offhand(
+        &self,
+        comp: &Value,
+        slot_name: &str,
+        item_type: &str,
+    ) -> Option<String> {
+        // Respect Lua's explicit `"unequipsOffhand": ""` (key present, empty string) so
+        // keystones like Giant's Blood / Instruments of Power aren't overridden by Rust's fallback.
+        match comp.get("unequipsOffhand") {
+            Some(v) if v.is_string() => {
+                let s = v.as_str().unwrap_or("");
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s.to_string())
+                }
+            }
+            Some(v) if v.is_null() => None,
+            _ => {
+                let offhand_slot = match slot_name {
+                    "Weapon 1" => Some("Weapon 2"),
+                    "Weapon 1 Swap" => Some("Weapon 2 Swap"),
+                    "Weapon 1 Set 3" => Some("Weapon 2 Set 3"),
+                    _ => None,
+                };
+                if let Some(oh_slot) = offhand_slot
+                    && is_two_hand_type(item_type)
+                    && let Some((oh_name, oh_type)) = self.equipped_items.get(oh_slot)
+                {
+                    let bow_quiver = contains_ascii_ci(item_type, "bow")
+                        && !contains_ascii_ci(item_type, "crossbow")
+                        && oh_type.eq_ignore_ascii_case("quiver");
+                    if !oh_name.is_empty() && !bow_quiver {
+                        return Some(oh_name.clone());
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn resolve_slot_guide_and_affixes(
+        &self,
+        slot_name: &str,
+        slot_base_stats: &HashMap<String, f64>,
+        has_custom_base_stats: bool,
+        ctx: &RawSlotEvalCtx<'_>,
+        item_meta: &mut ItemMeta,
+        caches: &mut SlotEvalCaches,
+    ) -> (Option<GuideItemMatch>, Vec<RankedAffix>) {
+        let norm_slot = normalize_pob_slot(slot_name);
+        let guide_match = caches
+            .guide_matches
+            .entry(norm_slot.clone())
+            .or_insert_with(|| {
+                self.evaluate_slot_guide_or_auto_match(slot_name, item_meta, ctx.guide_stage_idx)
+            })
+            .clone();
+
+        let ranked_affixes = if has_custom_base_stats {
+            rank_item_affixes(
+                slot_name,
+                item_meta,
+                slot_base_stats,
+                &ctx.profile.pinned_stats,
+                guide_match.as_ref(),
+                ctx.item_text,
+            )
+        } else {
+            caches
+                .affixes
+                .entry(norm_slot)
+                .or_insert_with(|| {
+                    rank_item_affixes(
+                        slot_name,
+                        item_meta,
+                        slot_base_stats,
+                        &ctx.profile.pinned_stats,
+                        guide_match.as_ref(),
+                        ctx.item_text,
+                    )
+                })
+                .clone()
+        };
+
+        // Fill open_prefixes / open_suffixes from classified affixes if Lua didn't provide them
+        if item_meta.props.open_prefixes.is_none() && item_meta.props.open_suffixes.is_none() {
+            let (op, os) = count_open_affixes(
+                item_meta.rarity.as_str(),
+                &item_meta.item_type,
+                &ranked_affixes,
+                ctx.item_text,
+            );
+            item_meta.props.open_prefixes = op;
+            item_meta.props.open_suffixes = os;
+        }
+        (guide_match, ranked_affixes)
+    }
+
+    fn evaluate_raw_slot_comparison(
+        &self,
+        comp: &Value,
+        ctx: &RawSlotEvalCtx<'_>,
+        item_meta: &mut ItemMeta,
+        caches: &mut SlotEvalCaches,
+    ) -> SlotEvaluation {
+        let simulated_socket = comp
+            .get("simulatedSocket")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let slot_name = if simulated_socket {
+            "Jewel Socket (Preview)".to_string()
+        } else {
+            comp.get("slot")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Slot")
+                .to_string()
+        };
+        let equipped_name = comp
+            .get("equippedItemName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("(empty)")
+            .to_string();
+        let new_stats = f64_map(comp.get("newStats").unwrap_or(&Value::Null));
+        let unequips_offhand =
+            self.resolve_slot_unequips_offhand(comp, &slot_name, &item_meta.item_type);
+
+        let comp_base_stats_owned = comp
+            .get("baseStats")
+            .filter(|v| v.is_object())
+            .map(f64_map)
+            .filter(|m| !m.is_empty());
+        let slot_shared_base_skills = if comp.get("baseStats").is_some_and(Value::is_object) {
+            None
+        } else {
+            ctx.shared_base_skills
+        };
+        let skills = parse_comp_skills_with_base(comp, slot_shared_base_skills);
+        let slot_base_stats: &HashMap<String, f64> =
+            comp_base_stats_owned.as_ref().unwrap_or(ctx.base_stats_ref);
+
+        let (guide_match, ranked_affixes) = self.resolve_slot_guide_and_affixes(
+            &slot_name,
+            slot_base_stats,
+            comp_base_stats_owned.is_some(),
+            ctx,
+            item_meta,
+            caches,
+        );
+
+        let slot_meta_override = resolve_slot_meta_override(
+            comp,
+            item_meta,
+            ctx.req_hints,
+            slot_base_stats,
+            &new_stats,
+            ctx.clip,
+        );
+        let slot_meta = slot_meta_override.as_ref().unwrap_or(item_meta);
+
+        let copied_anoint = comp
+            .get("copiedAnoint")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let mut eval = evaluate_slot_with_rotation(
+            &self.character,
+            slot_meta,
+            ctx.weights,
+            guide_match,
+            ranked_affixes,
+            slot_name,
+            equipped_name,
+            unequips_offhand,
+            slot_base_stats,
+            new_stats,
+            skills,
+            Some(&ctx.rot_ctx),
+        );
+        eval.simulated_socket = simulated_socket;
+        eval.copied_anoint = copied_anoint;
+        if simulated_socket {
+            eval.blockers.insert(
+                0,
+                "No Jewel socket allocated on your tree yet: simulated in 1 open socket"
+                    .to_string(),
+            );
+        }
+        eval.tier_report = Some(tiering::evaluate_upgrade_tier_with_stats(
+            &self.character,
+            slot_meta,
+            &eval.slot,
+            &eval.deltas,
+            &eval.skills,
+            &eval.blockers,
+            eval.potential.as_ref(),
+            &ctx.profile.preset,
+            Some(&self.encounter_bench),
+            &self.slot_leverage,
+            Some(slot_base_stats),
+            Some(&eval.new_stats),
+        ));
+        eval.breakage = breakage::analyze_slot_breakage_with_meta(
+            &eval,
+            slot_meta,
+            slot_base_stats,
+            ctx.breakage_econ,
+        );
+        if let Some(sb) = comp_base_stats_owned {
+            eval.slot_base_stats = sb;
+        }
+        eval.upgrade_focus = if let (Some(rep), Some(pd)) = (
+            self.cached_archetype_report.as_ref(),
+            ctx.parsed_demand.as_ref(),
+        ) {
+            Some(classify_slot_upgrade_focus(ctx.atlas, rep, pd, &eval))
+        } else {
+            None
+        };
+        if ctx.batch_slim {
+            trim_cached_slot_new_stats(&mut eval.new_stats);
+        }
+        eval
+    }
+
+    fn resolve_raw_base_stats(
+        &mut self,
+        raw: &Value,
+        shared_base_stats: Option<&HashMap<String, f64>>,
+        update_base_stats: bool,
+        batch_slim: bool,
+    ) -> Option<HashMap<String, f64>> {
+        let parsed_raw_base_stats = raw
+            .get("baseStats")
+            .filter(|v| v.is_object())
+            .map(f64_map)
+            .filter(|m| !m.is_empty());
+        if let Some(ref parsed) = parsed_raw_base_stats
+            && update_base_stats
+        {
+            self.last_base_stats = parsed.clone();
+        }
+        if batch_slim {
+            parsed_raw_base_stats
+        } else if let Some(parsed) = parsed_raw_base_stats {
+            Some(parsed)
+        } else if let Some(sb) = shared_base_stats {
+            Some(sb.clone())
+        } else {
+            Some(self.last_base_stats.clone())
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_comparison_from_raw_inner(
         &mut self,
@@ -377,215 +681,25 @@ impl PobEngine {
     ) -> Result<ComparisonResult, PobError> {
         let breakage_econ = self.breakage_economy_snapshot();
         let header = parse_item_header(item_text);
-        let parsed_raw_base_stats = raw
-            .get("baseStats")
-            .filter(|v| v.is_object())
-            .map(f64_map)
-            .filter(|m| !m.is_empty());
-        if let Some(ref parsed) = parsed_raw_base_stats
-            && update_base_stats
-        {
-            self.last_base_stats = parsed.clone();
-        }
-        let owned_base_stats: Option<HashMap<String, f64>> = if batch_slim {
-            parsed_raw_base_stats
-        } else if let Some(parsed) = parsed_raw_base_stats {
-            Some(parsed)
-        } else if let Some(sb) = shared_base_stats {
-            Some(sb.clone())
-        } else {
-            Some(self.last_base_stats.clone())
-        };
+        let owned_base_stats =
+            self.resolve_raw_base_stats(raw, shared_base_stats, update_base_stats, batch_slim);
         let base_stats_ref: &HashMap<String, f64> = owned_base_stats
             .as_ref()
             .or(shared_base_stats)
             .unwrap_or(&self.last_base_stats);
 
-        let ip = raw.get("itemProps").unwrap_or(&Value::Null);
-        let mods_len = ip
-            .get("mods")
-            .and_then(|v| v.as_array())
-            .map_or(0, Vec::len);
-        let mut raw_mods = Vec::with_capacity(mods_len);
-        let mut flat_mods = Vec::with_capacity(mods_len);
-        let mut rune_mod_count = 0i64;
-        if let Some(arr) = ip.get("mods").and_then(|v| v.as_array()) {
-            for x in arr {
-                if let Some(s) = x.as_str() {
-                    if is_property_line(s) {
-                        continue;
-                    }
-                    flat_mods.push(s.to_string());
-                    raw_mods.push(RawMod {
-                        line: s.to_string(),
-                        kind: ModKind::Explicit,
-                    });
-                } else if let Some(obj) = x.as_object() {
-                    let line = obj
-                        .get("line")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let kind = ModKind::from_wire_str(
-                        obj.get("kind")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("explicit"),
-                    );
-                    if kind == ModKind::Rune {
-                        rune_mod_count += 1;
-                    }
-                    if !line.is_empty() && !is_property_line(&line) {
-                        flat_mods.push(line.clone());
-                        raw_mods.push(RawMod { line, kind });
-                    }
-                }
-            }
-        }
-
         let clip = parse_clipboard_item_extras(item_text);
-        let lua_sockets = ip.get("sockets").and_then(|v| v.as_i64()).unwrap_or(0);
-        let total_sockets = lua_sockets.max(clip.sockets);
-        let lua_corrupted = ip
-            .get("corrupted")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-            || ip
-                .get("mirrored")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            || ip
-                .get("sanctified")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-        let corrupted = lua_corrupted || clip.corrupted;
-        let item_level = ip
-            .get("itemLevel")
-            .and_then(|v| v.as_i64())
-            .filter(|&v| v > 0)
-            .unwrap_or(clip.item_level);
-        let lua_rune_count = ip.get("runeCount").and_then(|v| v.as_i64());
-        let raw_runes = lua_rune_count.unwrap_or_else(|| rune_mod_count.max(clip.est_runes));
-        let rune_count = if total_sockets > 0 {
-            raw_runes.min(total_sockets)
-        } else {
-            raw_runes
-        };
-        let empty_sockets = ip
-            .get("emptySockets")
-            .and_then(|v| v.as_i64())
-            .map(|e| e.min((total_sockets - rune_count).max(0)))
-            .unwrap_or_else(|| (total_sockets - rune_count).max(0));
-
-        let item_props = ItemProps {
-            quality: ip.get("quality").and_then(|v| v.as_i64()).unwrap_or(0),
-            armour: ip.get("armour").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            evasion: ip.get("evasion").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            energy_shield: ip
-                .get("energyShield")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0),
-            block_chance: ip
-                .get("blockChance")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0),
-            phys_dps: ip.get("pDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            ele_dps: ip.get("eDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            chaos_dps: ip.get("cDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            total_dps: ip.get("totalDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            sockets: total_sockets,
-            mods: flat_mods,
-            raw_mods,
-            corrupted,
-            item_level,
-            rune_count,
-            open_prefixes: ip
-                .get("openPrefixes")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u8),
-            open_suffixes: ip
-                .get("openSuffixes")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u8),
-            empty_sockets,
-        };
-
+        let item_props = parse_raw_item_props(raw, &clip);
         let comps = raw
             .get("comparisons")
             .and_then(|v| v.as_array())
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-
-        let raw_has_computed = raw
-            .get("hasComputedReqs")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let first_comp_has_computed = comps
-            .first()
-            .and_then(|c| c.get("hasComputedReqs"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(raw_has_computed);
-        let first_comp_ignores = comps
-            .first()
-            .and_then(|c| c.get("ignoreAttrReqs"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let first_comp_str_satisfies = comps
-            .first()
-            .and_then(|c| c.get("strSatisfiesReqs"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let raw_req_lvl = raw.get("reqLevel").and_then(|v| v.as_i64()).unwrap_or(0);
-        let raw_req_str = raw.get("reqStr").and_then(|v| v.as_i64());
-        let raw_req_dex = raw.get("reqDex").and_then(|v| v.as_i64());
-        let raw_req_int = raw.get("reqInt").and_then(|v| v.as_i64());
-        let base_ignores_attr = first_comp_ignores
-            || (comps.is_empty()
-                && base_stats_ref
-                    .get("IgnoreAttributeRequirements")
-                    .copied()
-                    .is_some_and(|v| v > 0.5));
-        let (top_req_str, top_req_dex, top_req_int) = resolve_lua_attr_reqs(
-            raw_req_str,
-            raw_req_dex,
-            raw_req_int,
-            first_comp_has_computed,
-            base_ignores_attr,
-            first_comp_str_satisfies,
-            &clip,
-        );
-        let mut item_meta = ItemMeta {
-            item_name: raw
-                .get("itemName")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            base_name: raw
-                .get("baseName")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            item_type: raw
-                .get("itemType")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            rarity: ItemRarity::from_str_lossy(
-                raw.get("rarity").and_then(|v| v.as_str()).unwrap_or(""),
-            ),
-            req_level: if raw_req_lvl > 0 {
-                raw_req_lvl
-            } else {
-                clip.req_level
-            },
-            req_str: top_req_str,
-            req_dex: top_req_dex,
-            req_int: top_req_int,
-            props: item_props,
-        };
+        let (mut item_meta, req_hints) =
+            parse_raw_item_meta(raw, comps, base_stats_ref, &clip, item_props);
 
         // Deduplicate guide_match and ranked_affixes across symmetric slots (e.g. Ring 1 & Ring 2)
-        let mut guide_match_cache: HashMap<String, Option<GuideItemMatch>> = HashMap::new();
-        let mut affix_cache: HashMap<String, Vec<RankedAffix>> = HashMap::new();
+        let mut caches = SlotEvalCaches::default();
 
         // Pure-Rust cross-build meta demand & per-slot archetype focus (< 0.1 ms, zero Lua calls).
         // Skipped in `batch_slim` mode since Trade Page Ranker doesn't consume item_demand or upgrade_focus.
@@ -597,244 +711,31 @@ impl PobEngine {
             let demand = atlas.match_item_to_archetypes(&parsed);
             (Some(parsed), Some(demand))
         };
-        let rot_ctx = self.build_rotation_context();
+
+        let slot_ctx = RawSlotEvalCtx {
+            item_text,
+            base_stats_ref,
+            shared_base_skills,
+            profile,
+            weights,
+            guide_stage_idx,
+            clip: &clip,
+            req_hints,
+            rot_ctx: self.build_rotation_context(),
+            breakage_econ: breakage_econ.as_deref(),
+            atlas,
+            parsed_demand,
+            batch_slim,
+        };
 
         let mut slots = Vec::with_capacity(comps.len());
         for comp in comps {
-            let simulated_socket = comp
-                .get("simulatedSocket")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let slot_name = if simulated_socket {
-                "Jewel Socket (Preview)".to_string()
-            } else {
-                comp.get("slot")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Slot")
-                    .to_string()
-            };
-            let equipped_name = comp
-                .get("equippedItemName")
-                .and_then(|v| v.as_str())
-                .unwrap_or("(empty)")
-                .to_string();
-            let new_stats = f64_map(comp.get("newStats").unwrap_or(&Value::Null));
-
-            // Respect Lua's explicit `"unequipsOffhand": ""` (key present, empty string) so
-            // keystones like Giant's Blood / Instruments of Power aren't overridden by Rust's fallback.
-            let unequips_offhand = match comp.get("unequipsOffhand") {
-                Some(v) if v.is_string() => {
-                    let s = v.as_str().unwrap_or("");
-                    if s.is_empty() {
-                        None
-                    } else {
-                        Some(s.to_string())
-                    }
-                }
-                Some(v) if v.is_null() => None,
-                _ => {
-                    let offhand_slot = match slot_name.as_str() {
-                        "Weapon 1" => Some("Weapon 2"),
-                        "Weapon 1 Swap" => Some("Weapon 2 Swap"),
-                        "Weapon 1 Set 3" => Some("Weapon 2 Set 3"),
-                        _ => None,
-                    };
-                    if let Some(oh_slot) = offhand_slot
-                        && is_two_hand_type(&item_meta.item_type)
-                    {
-                        if let Some((oh_name, oh_type)) = self.equipped_items.get(oh_slot) {
-                            let bow_quiver = contains_ascii_ci(&item_meta.item_type, "bow")
-                                && !contains_ascii_ci(&item_meta.item_type, "crossbow")
-                                && oh_type.eq_ignore_ascii_case("quiver");
-                            if !oh_name.is_empty() && !bow_quiver {
-                                Some(oh_name.clone())
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                }
-            };
-
-            let comp_base_stats_owned = comp
-                .get("baseStats")
-                .filter(|v| v.is_object())
-                .map(f64_map)
-                .filter(|m| !m.is_empty());
-            let slot_shared_base_skills = if comp.get("baseStats").is_some_and(Value::is_object) {
-                None
-            } else {
-                shared_base_skills
-            };
-            let skills = parse_comp_skills_with_base(comp, slot_shared_base_skills);
-            let slot_base_stats: &HashMap<String, f64> =
-                comp_base_stats_owned.as_ref().unwrap_or(base_stats_ref);
-
-            let norm_slot = normalize_pob_slot(&slot_name);
-            let guide_match = guide_match_cache
-                .entry(norm_slot.clone())
-                .or_insert_with(|| {
-                    self.evaluate_slot_guide_or_auto_match(&slot_name, &item_meta, guide_stage_idx)
-                })
-                .clone();
-
-            let ranked_affixes = if comp_base_stats_owned.is_some() {
-                rank_item_affixes(
-                    &slot_name,
-                    &item_meta,
-                    slot_base_stats,
-                    &profile.pinned_stats,
-                    guide_match.as_ref(),
-                    item_text,
-                )
-            } else {
-                affix_cache
-                    .entry(norm_slot)
-                    .or_insert_with(|| {
-                        rank_item_affixes(
-                            &slot_name,
-                            &item_meta,
-                            slot_base_stats,
-                            &profile.pinned_stats,
-                            guide_match.as_ref(),
-                            item_text,
-                        )
-                    })
-                    .clone()
-            };
-
-            // Fill open_prefixes / open_suffixes from classified affixes if Lua didn't provide them
-            if item_meta.props.open_prefixes.is_none() && item_meta.props.open_suffixes.is_none() {
-                let (op, os) = count_open_affixes(
-                    item_meta.rarity.as_str(),
-                    &item_meta.item_type,
-                    &ranked_affixes,
-                    item_text,
-                );
-                item_meta.props.open_prefixes = op;
-                item_meta.props.open_suffixes = os;
-            }
-
-            let comp_ignores_attr = comp
-                .get("ignoreAttrReqs")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-                || if !new_stats.is_empty() {
-                    new_stats
-                        .get("IgnoreAttributeRequirements")
-                        .copied()
-                        .is_some_and(|v| v > 0.5)
-                } else {
-                    slot_base_stats
-                        .get("IgnoreAttributeRequirements")
-                        .copied()
-                        .is_some_and(|v| v > 0.5)
-                };
-            let comp_str_satisfies = comp
-                .get("strSatisfiesReqs")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let comp_has_computed = comp
-                .get("hasComputedReqs")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(raw_has_computed);
-            let lua_slot_str = comp.get("reqStr").and_then(|v| v.as_i64()).or(raw_req_str);
-            let lua_slot_dex = comp.get("reqDex").and_then(|v| v.as_i64()).or(raw_req_dex);
-            let lua_slot_int = comp.get("reqInt").and_then(|v| v.as_i64()).or(raw_req_int);
-            let (slot_req_str, slot_req_dex, slot_req_int) = resolve_lua_attr_reqs(
-                lua_slot_str,
-                lua_slot_dex,
-                lua_slot_int,
-                comp_has_computed,
-                comp_ignores_attr,
-                comp_str_satisfies,
-                &clip,
-            );
-            let slot_meta_owned;
-            let slot_meta = if slot_req_str != item_meta.req_str
-                || slot_req_dex != item_meta.req_dex
-                || slot_req_int != item_meta.req_int
-            {
-                slot_meta_owned = ItemMeta {
-                    req_str: slot_req_str,
-                    req_dex: slot_req_dex,
-                    req_int: slot_req_int,
-                    ..item_meta.clone()
-                };
-                &slot_meta_owned
-            } else {
-                &item_meta
-            };
-
-            let copied_anoint = comp
-                .get("copiedAnoint")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-
-            let mut eval = evaluate_slot_with_rotation(
-                &self.character,
-                slot_meta,
-                weights,
-                guide_match,
-                ranked_affixes,
-                slot_name,
-                equipped_name,
-                unequips_offhand,
-                slot_base_stats,
-                new_stats,
-                skills,
-                Some(&rot_ctx),
-            );
-            eval.simulated_socket = simulated_socket;
-            eval.copied_anoint = copied_anoint;
-            if simulated_socket {
-                eval.blockers.insert(
-                    0,
-                    "No Jewel socket allocated on your tree yet: simulated in 1 open socket"
-                        .to_string(),
-                );
-            }
-            eval.tier_report = Some(tiering::evaluate_upgrade_tier_with_stats(
-                &self.character,
-                slot_meta,
-                &eval.slot,
-                &eval.deltas,
-                &eval.skills,
-                &eval.blockers,
-                eval.potential.as_ref(),
-                &profile.preset,
-                Some(&self.encounter_bench),
-                &self.slot_leverage,
-                Some(slot_base_stats),
-                Some(&eval.new_stats),
+            slots.push(self.evaluate_raw_slot_comparison(
+                comp,
+                &slot_ctx,
+                &mut item_meta,
+                &mut caches,
             ));
-            eval.breakage = breakage::analyze_slot_breakage_with_meta(
-                &eval,
-                slot_meta,
-                slot_base_stats,
-                breakage_econ.as_deref(),
-            );
-            if let Some(sb) = comp_base_stats_owned {
-                eval.slot_base_stats = sb;
-            }
-            eval.upgrade_focus = if let (Some(rep), Some(pd)) = (
-                self.cached_archetype_report.as_ref(),
-                parsed_demand.as_ref(),
-            ) {
-                Some(classify_slot_upgrade_focus(atlas, rep, pd, &eval))
-            } else {
-                None
-            };
-            if batch_slim {
-                trim_cached_slot_new_stats(&mut eval.new_stats);
-            }
-            slots.push(eval);
         }
 
         if slots.is_empty() {
@@ -843,46 +744,7 @@ impl PobEngine {
             ));
         }
 
-        // Prefer usable slots over unusable slots, ranking by tier_report.net_score when present
-        // (falling back to legacy score) and guarding against NaN/Inf.
-        let best_slot_index = slots
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| {
-                let a_usable = a.decision != SlotDecision::Unusable
-                    && a.tier_report
-                        .as_ref()
-                        .is_none_or(|tr| tr.tier_code != UpgradeTierCode::Blocked);
-                let b_usable = b.decision != SlotDecision::Unusable
-                    && b.tier_report
-                        .as_ref()
-                        .is_none_or(|tr| tr.tier_code != UpgradeTierCode::Blocked);
-                a_usable.cmp(&b_usable).then_with(|| {
-                    let raw_a = a
-                        .tier_report
-                        .as_ref()
-                        .map(|tr| tr.net_score)
-                        .unwrap_or(a.score);
-                    let raw_b = b
-                        .tier_report
-                        .as_ref()
-                        .map(|tr| tr.net_score)
-                        .unwrap_or(b.score);
-                    let sa = if raw_a.is_finite() {
-                        raw_a
-                    } else {
-                        f64::NEG_INFINITY
-                    };
-                    let sb = if raw_b.is_finite() {
-                        raw_b
-                    } else {
-                        f64::NEG_INFINITY
-                    };
-                    sa.total_cmp(&sb)
-                })
-            })
-            .map(|(i, _)| i)
-            .unwrap_or(0);
+        let best_slot_index = select_best_slot_index(&slots);
 
         Ok(ComparisonResult {
             ok: true,
@@ -927,6 +789,335 @@ impl PobEngine {
             base_craft_hint: None,
         })
     }
+}
+
+#[derive(Default)]
+struct SlotEvalCaches {
+    guide_matches: HashMap<String, Option<GuideItemMatch>>,
+    affixes: HashMap<String, Vec<RankedAffix>>,
+}
+
+#[derive(Clone, Copy)]
+struct RawAttrReqHints {
+    has_computed: bool,
+    req_str: Option<i64>,
+    req_dex: Option<i64>,
+    req_int: Option<i64>,
+}
+
+struct RawSlotEvalCtx<'a> {
+    item_text: &'a str,
+    base_stats_ref: &'a HashMap<String, f64>,
+    shared_base_skills: Option<&'a [SharedBaseSkill]>,
+    profile: &'a BuildProfile,
+    weights: &'a ScoringWeights,
+    guide_stage_idx: Option<usize>,
+    clip: &'a item_parse::ClipboardItemExtras,
+    req_hints: RawAttrReqHints,
+    rot_ctx: crate::scoring::RotationContext<'a>,
+    breakage_econ: Option<&'a poe2_price::economy::EconomySnapshot>,
+    atlas: &'a archetypes::BuildArchetypeAtlas,
+    parsed_demand: Option<archetypes::ParsedDemandItem>,
+    batch_slim: bool,
+}
+
+fn parse_raw_item_props(raw: &Value, clip: &item_parse::ClipboardItemExtras) -> ItemProps {
+    let ip = raw.get("itemProps").unwrap_or(&Value::Null);
+    let mods_len = ip
+        .get("mods")
+        .and_then(|v| v.as_array())
+        .map_or(0, Vec::len);
+    let mut raw_mods = Vec::with_capacity(mods_len);
+    let mut flat_mods = Vec::with_capacity(mods_len);
+    let mut rune_mod_count = 0i64;
+    if let Some(arr) = ip.get("mods").and_then(|v| v.as_array()) {
+        for x in arr {
+            if let Some(s) = x.as_str() {
+                if is_property_line(s) {
+                    continue;
+                }
+                flat_mods.push(s.to_string());
+                raw_mods.push(RawMod {
+                    line: s.to_string(),
+                    kind: ModKind::Explicit,
+                });
+            } else if let Some(obj) = x.as_object() {
+                let line = obj
+                    .get("line")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let kind = ModKind::from_wire_str(
+                    obj.get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("explicit"),
+                );
+                if kind == ModKind::Rune {
+                    rune_mod_count += 1;
+                }
+                if !line.is_empty() && !is_property_line(&line) {
+                    flat_mods.push(line.clone());
+                    raw_mods.push(RawMod { line, kind });
+                }
+            }
+        }
+    }
+
+    let lua_sockets = ip.get("sockets").and_then(|v| v.as_i64()).unwrap_or(0);
+    let total_sockets = lua_sockets.max(clip.sockets);
+    let lua_corrupted = ip
+        .get("corrupted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || ip
+            .get("mirrored")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        || ip
+            .get("sanctified")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+    let corrupted = lua_corrupted || clip.corrupted;
+    let item_level = ip
+        .get("itemLevel")
+        .and_then(|v| v.as_i64())
+        .filter(|&v| v > 0)
+        .unwrap_or(clip.item_level);
+    let lua_rune_count = ip.get("runeCount").and_then(|v| v.as_i64());
+    let raw_runes = lua_rune_count.unwrap_or_else(|| rune_mod_count.max(clip.est_runes));
+    let rune_count = if total_sockets > 0 {
+        raw_runes.min(total_sockets)
+    } else {
+        raw_runes
+    };
+    let empty_sockets = ip
+        .get("emptySockets")
+        .and_then(|v| v.as_i64())
+        .map(|e| e.min((total_sockets - rune_count).max(0)))
+        .unwrap_or_else(|| (total_sockets - rune_count).max(0));
+
+    ItemProps {
+        quality: ip.get("quality").and_then(|v| v.as_i64()).unwrap_or(0),
+        armour: ip.get("armour").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        evasion: ip.get("evasion").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        energy_shield: ip
+            .get("energyShield")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0),
+        block_chance: ip
+            .get("blockChance")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0),
+        phys_dps: ip.get("pDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        ele_dps: ip.get("eDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        chaos_dps: ip.get("cDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        total_dps: ip.get("totalDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        sockets: total_sockets,
+        mods: flat_mods,
+        raw_mods,
+        corrupted,
+        item_level,
+        rune_count,
+        open_prefixes: ip
+            .get("openPrefixes")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u8),
+        open_suffixes: ip
+            .get("openSuffixes")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u8),
+        empty_sockets,
+    }
+}
+
+fn parse_raw_item_meta(
+    raw: &Value,
+    comps: &[Value],
+    base_stats_ref: &HashMap<String, f64>,
+    clip: &item_parse::ClipboardItemExtras,
+    item_props: ItemProps,
+) -> (ItemMeta, RawAttrReqHints) {
+    let raw_has_computed = raw
+        .get("hasComputedReqs")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let first_comp_has_computed = comps
+        .first()
+        .and_then(|c| c.get("hasComputedReqs"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(raw_has_computed);
+    let first_comp_ignores = comps
+        .first()
+        .and_then(|c| c.get("ignoreAttrReqs"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let first_comp_str_satisfies = comps
+        .first()
+        .and_then(|c| c.get("strSatisfiesReqs"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let raw_req_lvl = raw.get("reqLevel").and_then(|v| v.as_i64()).unwrap_or(0);
+    let req_hints = RawAttrReqHints {
+        has_computed: raw_has_computed,
+        req_str: raw.get("reqStr").and_then(|v| v.as_i64()),
+        req_dex: raw.get("reqDex").and_then(|v| v.as_i64()),
+        req_int: raw.get("reqInt").and_then(|v| v.as_i64()),
+    };
+    let base_ignores_attr = first_comp_ignores
+        || (comps.is_empty()
+            && base_stats_ref
+                .get("IgnoreAttributeRequirements")
+                .copied()
+                .is_some_and(|v| v > 0.5));
+    let (top_req_str, top_req_dex, top_req_int) = resolve_lua_attr_reqs(
+        req_hints.req_str,
+        req_hints.req_dex,
+        req_hints.req_int,
+        first_comp_has_computed,
+        base_ignores_attr,
+        first_comp_str_satisfies,
+        clip,
+    );
+    let item_meta = ItemMeta {
+        item_name: raw
+            .get("itemName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        base_name: raw
+            .get("baseName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        item_type: raw
+            .get("itemType")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        rarity: ItemRarity::from_str_lossy(
+            raw.get("rarity").and_then(|v| v.as_str()).unwrap_or(""),
+        ),
+        req_level: if raw_req_lvl > 0 {
+            raw_req_lvl
+        } else {
+            clip.req_level
+        },
+        req_str: top_req_str,
+        req_dex: top_req_dex,
+        req_int: top_req_int,
+        props: item_props,
+    };
+    (item_meta, req_hints)
+}
+
+fn resolve_slot_meta_override(
+    comp: &Value,
+    item_meta: &ItemMeta,
+    req_hints: RawAttrReqHints,
+    slot_base_stats: &HashMap<String, f64>,
+    new_stats: &HashMap<String, f64>,
+    clip: &item_parse::ClipboardItemExtras,
+) -> Option<ItemMeta> {
+    let comp_ignores_attr = comp
+        .get("ignoreAttrReqs")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || if !new_stats.is_empty() {
+            new_stats
+                .get("IgnoreAttributeRequirements")
+                .copied()
+                .is_some_and(|v| v > 0.5)
+        } else {
+            slot_base_stats
+                .get("IgnoreAttributeRequirements")
+                .copied()
+                .is_some_and(|v| v > 0.5)
+        };
+    let comp_str_satisfies = comp
+        .get("strSatisfiesReqs")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let comp_has_computed = comp
+        .get("hasComputedReqs")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(req_hints.has_computed);
+    let lua_slot_str = comp
+        .get("reqStr")
+        .and_then(|v| v.as_i64())
+        .or(req_hints.req_str);
+    let lua_slot_dex = comp
+        .get("reqDex")
+        .and_then(|v| v.as_i64())
+        .or(req_hints.req_dex);
+    let lua_slot_int = comp
+        .get("reqInt")
+        .and_then(|v| v.as_i64())
+        .or(req_hints.req_int);
+    let (slot_req_str, slot_req_dex, slot_req_int) = resolve_lua_attr_reqs(
+        lua_slot_str,
+        lua_slot_dex,
+        lua_slot_int,
+        comp_has_computed,
+        comp_ignores_attr,
+        comp_str_satisfies,
+        clip,
+    );
+    if slot_req_str != item_meta.req_str
+        || slot_req_dex != item_meta.req_dex
+        || slot_req_int != item_meta.req_int
+    {
+        Some(ItemMeta {
+            req_str: slot_req_str,
+            req_dex: slot_req_dex,
+            req_int: slot_req_int,
+            ..item_meta.clone()
+        })
+    } else {
+        None
+    }
+}
+
+fn select_best_slot_index(slots: &[SlotEvaluation]) -> usize {
+    // Prefer usable slots over unusable slots, ranking by tier_report.net_score when present
+    // (falling back to legacy score) and guarding against NaN/Inf.
+    slots
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| {
+            let a_usable = a.decision != SlotDecision::Unusable
+                && a.tier_report
+                    .as_ref()
+                    .is_none_or(|tr| tr.tier_code != UpgradeTierCode::Blocked);
+            let b_usable = b.decision != SlotDecision::Unusable
+                && b.tier_report
+                    .as_ref()
+                    .is_none_or(|tr| tr.tier_code != UpgradeTierCode::Blocked);
+            a_usable.cmp(&b_usable).then_with(|| {
+                let raw_a = a
+                    .tier_report
+                    .as_ref()
+                    .map(|tr| tr.net_score)
+                    .unwrap_or(a.score);
+                let raw_b = b
+                    .tier_report
+                    .as_ref()
+                    .map(|tr| tr.net_score)
+                    .unwrap_or(b.score);
+                let sa = if raw_a.is_finite() {
+                    raw_a
+                } else {
+                    f64::NEG_INFINITY
+                };
+                let sb = if raw_b.is_finite() {
+                    raw_b
+                } else {
+                    f64::NEG_INFINITY
+                };
+                sa.total_cmp(&sb)
+            })
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0)
 }
 
 pub(super) struct SharedBaseSkill {

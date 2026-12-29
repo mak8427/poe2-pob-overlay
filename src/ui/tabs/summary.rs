@@ -399,84 +399,102 @@ pub(crate) fn build_tablet_relic_body(
     build_tablet_relic_scanner_card(body, tr, div_rate, tips);
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_summary_body(
+struct SellCalloutContext<'a> {
+    price: &'a PriceEstimate,
+    sell_decision: Option<SlotDecision>,
+    sell_threshold_ex: f64,
+    sell_hint: Option<&'a str>,
+    scale: f64,
+    cdn_warm: &'a CdnWarmState,
+}
+
+fn append_summary_takeaway(
     body: &GtkBox,
     eval: &SlotEvaluation,
-    char_level: i64,
     raw_decision: &str,
-    item_demand: Option<&ItemDemandReport>,
-    base_craft_hint: Option<&BaseCraftHint>,
-    summary_profit: Option<&SummaryProfitSignal>,
-    cached_craft_worth: Option<BuildCraftWorth>,
-    tablet_relic: Option<&TabletRelicReport>,
-    sell_decision: Option<SlotDecision>,
-    price: Option<&PriceEstimate>,
-    sell_threshold_ex: f64,
-    sell_hint: Option<&str>,
-    compact: bool,
-    ui: OverlayUi,
     tips: &TooltipManager,
-    scale: f64,
-    cdn_warm: &CdnWarmState,
 ) {
-    // 0. Tablet / Relic Scanner summary card if attached
-    if let Some(tr) = tablet_relic {
-        let div_rate = price
-            .map(|p| p.divine_ex_rate)
-            .filter(|r| r.is_finite() && *r > 1.0)
-            .unwrap_or(100.0);
-        build_tablet_relic_scanner_card(body, tr, div_rate, tips);
-    }
-    // 1. One-line takeaway (the headline advice)
-    if let Some(first) = eval.advice.first() {
-        let tone = if eval.tier_report.is_some() {
-            raw_decision
-        } else {
-            eval.decision.as_str()
-        };
-        let why_txt = if first.starts_with(['✓', '⚠', '✕', '⚔', '🛡', '✦', '⚒', '★', '◈', '•'])
-        {
-            first.to_string()
-        } else if matches!(tone, "bad" | "unusable") {
-            format!("✕ {first}")
-        } else if tone == "analyze" {
-            format!("✦ {first}")
-        } else {
-            format!("★ {first}")
-        };
-        let l = Label::new(Some(&format!("›  {first}")));
-        l.set_xalign(0.0);
-        l.set_wrap(true);
-        l.set_max_width_chars(54);
-        l.add_css_class("takeaway");
-        tips.attach(
-            &l,
-            RichTooltip::new(
-                "PoB 2 Takeaway",
-                "build",
-                "Simulated swap verdict on your active character.",
-            )
-            .section("Why", why_txt)
-            .keywords(&["verdict_tiers", "combo_dps", "ehp", "max_hit"]),
-        );
-        body.append(&l);
-    }
-
-    // 1a. Pre-Equip Breakage Auto-Fix Strip (attributes, Spirit, resistances, disabled skills)
-    if let Some(brk) = eval
-        .breakage
-        .as_ref()
-        .filter(|b| !b.summary.trim().is_empty() || !b.issues.is_empty())
+    let Some(first) = eval.advice.first() else {
+        return;
+    };
+    let tone = if eval.tier_report.is_some() {
+        raw_decision
+    } else {
+        eval.decision.as_str()
+    };
+    let why_txt = if first.starts_with(['✓', '⚠', '✕', '⚔', '🛡', '✦', '⚒', '★', '◈', '•'])
     {
-        let div_rate = price
-            .map(|p| p.divine_ex_rate)
-            .filter(|r| r.is_finite() && *r > 1.0)
-            .unwrap_or(100.0);
-        build_breakage_strip(body, brk, div_rate, tips);
-    }
+        first.to_string()
+    } else if matches!(tone, "bad" | "unusable") {
+        format!("✕ {first}")
+    } else if tone == "analyze" {
+        format!("✦ {first}")
+    } else {
+        format!("★ {first}")
+    };
+    let l = Label::new(Some(&format!("›  {first}")));
+    l.set_xalign(0.0);
+    l.set_wrap(true);
+    l.set_max_width_chars(54);
+    l.add_css_class("takeaway");
+    tips.attach(
+        &l,
+        RichTooltip::new(
+            "PoB 2 Takeaway",
+            "build",
+            "Simulated swap verdict on your active character.",
+        )
+        .section("Why", why_txt)
+        .keywords(&["verdict_tiers", "combo_dps", "ehp", "max_hit"]),
+    );
+    body.append(&l);
+}
 
-    // 1b. PoB-Mechanics Multi-Axis Strip (Mapping · Bossing · Tankiness + Weakest Vector)
+fn build_defense_profile_tooltip(arch: &str, wv: &str, slot_leverage_pct: f64) -> RichTooltip {
+    let wv_full = wv
+        .replace("Light Max Hit", "Lightning Max Hit")
+        .replace("Phys Max Hit", "Physical Max Hit")
+        .replace("Light Cap Broken", "Lightning Resist Cap Broken")
+        .replace("Phys ", "Physical ");
+    let summary_txt = if !arch.is_empty() {
+        format!(
+            "Detected defense style: **{arch}** (from your PoB build). This gear slot accounts for **{slot_leverage_pct:.0}%** of your overall upgrade score."
+        )
+    } else {
+        format!(
+            "This gear slot accounts for **{slot_leverage_pct:.0}%** of your overall build upgrade score."
+        )
+    };
+    let mut prof_tip = RichTooltip::new(
+        if wv.is_empty() {
+            "Build Defense Profile"
+        } else {
+            "Build Profile & Weakest Defense"
+        },
+        "defense",
+        summary_txt,
+    )
+    .keywords(&["weakest_vector", "max_hit", "verdict_tiers"]);
+    if !wv.is_empty() {
+        let wv_body = if wv.contains("Cap Broken") {
+            format!(
+                "🛡 **Biggest Survival Gap:** **{wv_full}**.\n• Your resistance is below the 75% cap, so incoming hits of this type deal heavy extra damage.\n✓ Capping this resistance first protects you more than stacking other defenses."
+            )
+        } else if wv.contains("Spirit") {
+            format!(
+                "🛡 **Active Bottleneck:** **{wv_full}**.\n• Your [[spirit]] reservation is tight.\n✓ Adding or freeing Spirit keeps persistent buffs and auras active."
+            )
+        } else {
+            format!(
+                "🛡 **Lowest One-Shot Limit:** **{wv_full}**.\n• This is the largest single hit of that damage type you can survive without dying, and it is currently your lowest of all damage types.\n✓ Raising this resist or your Life / Energy Shield pool improves survivability most."
+            )
+        };
+        prof_tip = prof_tip.section("What This Means", wv_body);
+    }
+    prof_tip
+}
+
+fn append_axis_profile_strip(body: &GtkBox, eval: &SlotEvaluation, tips: &TooltipManager) {
     if let Some(tr) = &eval.tier_report {
         let astrip = GtkBox::new(Orientation::Vertical, 1);
         astrip.add_css_class("axis-strip");
@@ -524,49 +542,10 @@ pub(crate) fn build_summary_body(
             ml.add_css_class("axis-meta");
             ml.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             ml.set_max_width_chars(30);
-            let wv_full = wv
-                .replace("Light Max Hit", "Lightning Max Hit")
-                .replace("Phys Max Hit", "Physical Max Hit")
-                .replace("Light Cap Broken", "Lightning Resist Cap Broken")
-                .replace("Phys ", "Physical ");
-            let summary_txt = if !arch.is_empty() {
-                format!(
-                    "Detected defense style: **{arch}** (from your PoB build). This gear slot accounts for **{:.0}%** of your overall upgrade score.",
-                    tr.slot_leverage_pct
-                )
-            } else {
-                format!(
-                    "This gear slot accounts for **{:.0}%** of your overall build upgrade score.",
-                    tr.slot_leverage_pct
-                )
-            };
-            let mut prof_tip = RichTooltip::new(
-                if wv.is_empty() {
-                    "Build Defense Profile"
-                } else {
-                    "Build Profile & Weakest Defense"
-                },
-                "defense",
-                summary_txt,
-            )
-            .keywords(&["weakest_vector", "max_hit", "verdict_tiers"]);
-            if !wv.is_empty() {
-                let wv_body = if wv.contains("Cap Broken") {
-                    format!(
-                        "🛡 **Biggest Survival Gap:** **{wv_full}**.\n• Your resistance is below the 75% cap, so incoming hits of this type deal heavy extra damage.\n✓ Capping this resistance first protects you more than stacking other defenses."
-                    )
-                } else if wv.contains("Spirit") {
-                    format!(
-                        "🛡 **Active Bottleneck:** **{wv_full}**.\n• Your [[spirit]] reservation is tight.\n✓ Adding or freeing Spirit keeps persistent buffs and auras active."
-                    )
-                } else {
-                    format!(
-                        "🛡 **Lowest One-Shot Limit:** **{wv_full}**.\n• This is the largest single hit of that damage type you can survive without dying, and it is currently your lowest of all damage types.\n✓ Raising this resist or your Life / Energy Shield pool improves survivability most."
-                    )
-                };
-                prof_tip = prof_tip.section("What This Means", wv_body);
-            }
-            tips.attach(&ml, prof_tip);
+            tips.attach(
+                &ml,
+                build_defense_profile_tooltip(arch, wv, tr.slot_leverage_pct),
+            );
             arow.append(&ml);
         }
         astrip.append(&arow);
@@ -623,158 +602,311 @@ pub(crate) fn build_summary_body(
         );
         body.append(&fl);
     }
+}
 
-    // 2. Q20 + Iron Rune Potential Callout (antique-gold banner)
-    if let Some(pot) = &eval.potential {
-        let mut parts = vec![
-            format!("DPS {}", fmt_pct(pot.dps_pct)),
-            format!("EHP {}", fmt_pct(pot.ehp_pct)),
-        ];
-        if pot.phys_dps_new > 0.0 {
-            parts.push(format!("pDPS {}", fmt_num(pot.phys_dps_new)));
-        }
-        if pot.armour_new > 0.0 {
-            parts.push(format!("Armour {}", fmt_num(pot.armour_new)));
-        }
-        let tier_bump = eval
-            .tier_report
-            .as_ref()
-            .and_then(|tr| tr.potential_tier_label.as_deref())
-            .map(|s| format!("  ({s})"))
-            .unwrap_or_default();
-        let pbox = GtkBox::new(Orientation::Horizontal, 4);
-        pbox.add_css_class("potential-box");
-        let pl = Label::new(Some(&format!(
-            "✦ Potential ({}): {}{tier_bump}",
-            pot.label,
-            parts.join(" · ")
-        )));
-        pl.set_xalign(0.0);
-        pl.set_wrap(true);
-        pl.set_max_width_chars(62);
-        pl.add_css_class("potential-text");
-        pbox.append(&pl);
-        tips.attach(
-            &pbox,
-            RichTooltip::new(
-                format!("Crafted Potential ({})", pot.label),
-                "mechanic",
-                "Projected [[item_potential|power]] after adding [[quality|20% Quality]] and [[sockets_runes|Iron Runes]] to empty sockets.",
-            )
-            .badge(parts.join(" · "))
-            .section(
-                "Why It Matters",
-                "✦ Compares a raw Q0 drop on equal footing against your upgraded equipped gear.\n✓ Prevents vendoring a drop that wins once socketed and qualitied.",
-            )
-            .keywords(&["item_potential", "quality", "sockets_runes"]),
-        );
-        body.append(&pbox);
+fn append_potential_banner(body: &GtkBox, eval: &SlotEvaluation, tips: &TooltipManager) {
+    let Some(pot) = &eval.potential else {
+        return;
+    };
+    let mut parts = vec![
+        format!("DPS {}", fmt_pct(pot.dps_pct)),
+        format!("EHP {}", fmt_pct(pot.ehp_pct)),
+    ];
+    if pot.phys_dps_new > 0.0 {
+        parts.push(format!("pDPS {}", fmt_num(pot.phys_dps_new)));
     }
+    if pot.armour_new > 0.0 {
+        parts.push(format!("Armour {}", fmt_num(pot.armour_new)));
+    }
+    let tier_bump = eval
+        .tier_report
+        .as_ref()
+        .and_then(|tr| tr.potential_tier_label.as_deref())
+        .map(|s| format!("  ({s})"))
+        .unwrap_or_default();
+    let pbox = GtkBox::new(Orientation::Horizontal, 4);
+    pbox.add_css_class("potential-box");
+    let pl = Label::new(Some(&format!(
+        "✦ Potential ({}): {}{tier_bump}",
+        pot.label,
+        parts.join(" · ")
+    )));
+    pl.set_xalign(0.0);
+    pl.set_wrap(true);
+    pl.set_max_width_chars(62);
+    pl.add_css_class("potential-text");
+    pbox.append(&pl);
+    tips.attach(
+        &pbox,
+        RichTooltip::new(
+            format!("Crafted Potential ({})", pot.label),
+            "mechanic",
+            "Projected [[item_potential|power]] after adding [[quality|20% Quality]] and [[sockets_runes|Iron Runes]] to empty sockets.",
+        )
+        .badge(parts.join(" · "))
+        .section(
+            "Why It Matters",
+            "✦ Compares a raw Q0 drop on equal footing against your upgraded equipped gear.\n✓ Prevents vendoring a drop that wins once socketed and qualitied.",
+        )
+        .keywords(&["item_potential", "quality", "sockets_runes"]),
+    );
+    body.append(&pbox);
+}
 
-    // 2b. Smart Economic Callout: wealth-calibrated valuable item that doesn't fit this build
+fn append_sell_callout(
+    body: &GtkBox,
+    eval: &SlotEvaluation,
+    ctx: &SellCalloutContext<'_>,
+    ui: &OverlayUi,
+    tips: &TooltipManager,
+) -> bool {
     // Never flag locked future upgrades (🔒) as SELL!.
     let not_locked = eval
         .tier_report
         .as_ref()
         .is_none_or(|t| !t.label.starts_with('🔒'));
-    let mut sell_callout_shown = false;
-    if not_locked
-        && let Some(p) = price
-        && is_sell_callout_threshold(false, sell_decision, p, sell_threshold_ex)
+    let p = ctx.price;
+    if !not_locked || !is_sell_callout_threshold(false, ctx.sell_decision, p, ctx.sell_threshold_ex)
     {
-        sell_callout_shown = true;
-        let stalled_clear = p
-            .sellability
-            .as_ref()
-            .filter(|s| {
-                s.sell_prob_24h < 0.25 && s.clear_price_ex.is_finite() && s.clear_price_ex > 0.0
-            })
-            .map(|s| s.clear_price_ex.min(p.fair_ex));
-        let display_ex = stalled_clear.unwrap_or(p.fair_ex);
-        let fair = format_price_ex(display_ex, p.divine_ex_rate);
-        let alt = format_price_alt(display_ex, p.divine_ex_rate);
-        let val_str = if alt.is_empty() {
-            format!("~{fair}")
-        } else {
-            format!("~{fair} ({alt})")
-        };
-        let has_warn = p
-            .fixer_warning
-            .as_deref()
-            .is_some_and(|w| !w.trim().is_empty());
-
-        let sbox = GtkBox::new(Orientation::Horizontal, 6);
-        sbox.add_css_class("price-sell-box");
-        sbox.add_css_class("price-plate");
-        let mut sell_tip = RichTooltip::new(
-            format!("SELL! Callout ({val_str})"),
-            "pricing",
-            "Not an upgrade for you, but its [[fair_value]] clears your [[sell_callout|SELL! threshold]]. List on Trade instead of vendoring.",
-        )
-        .keywords(&["sell_callout", "sell_strictness", "fair_value", "meta_demand"]);
-        if let Some(h) = sell_hint.filter(|s| !s.is_empty()) {
-            sell_tip = sell_tip.section("Your Sell Floor", format!("◈ {h}"));
-        }
-        if has_warn {
-            sell_tip = sell_tip
-                .note("⚠ Suspected [[price_fixer]] listings were excluded from this floor.");
-        }
-
-        // Attach SELL! tooltip to left orb+label box (sibling of inspect_btn) so moving off
-        // inspect_btn onto the banner re-triggers cleanly instead of dropping hover.
-        let sell_left = GtkBox::new(Orientation::Horizontal, 6);
-        sell_left.set_hexpand(true);
-        tips.attach(&sell_left, sell_tip);
-
-        let orb = currency_orb_widget(
-            display_ex,
-            p.divine_ex_rate,
-            scale_px(20, scale, 14),
-            cdn_warm,
-        );
-        orb.set_valign(Align::Center);
-        sell_left.append(&orb);
-        if has_warn {
-            let w = icon_widget(ICON_FIXER_WARN, scale_px(13, scale, 10));
-            w.set_valign(Align::Center);
-            sell_left.append(&w);
-        }
-
-        let sl_txt = if is_offline_estimate(p) {
-            format!("SELL! Est. {val_str} (offline est · check Trade)")
-        } else if stalled_clear.is_some() {
-            format!("SELL! Fast-Clear {val_str} · list on Trade")
-        } else {
-            format!("SELL! Worth {val_str} · list on Trade")
-        };
-        let sl = Label::new(Some(&sl_txt));
-        sl.set_xalign(0.0);
-        sl.set_hexpand(true);
-        sl.set_wrap(true);
-        sl.set_max_width_chars(48);
-        sl.add_css_class("price-sell-text");
-        sell_left.append(&sl);
-        sbox.append(&sell_left);
-
-        let inspect_btn = icon_button(ICON_PRICE, scale_px(12, scale, 10), "Price");
-        inspect_btn.add_css_class("hdr-btn");
-        inspect_btn.add_css_class("price-sell-btn");
-        inspect_btn.set_valign(Align::Center);
-        tips.attach(
-            &inspect_btn,
-            RichTooltip::new(
-                "Inspect Market Comps",
-                "control",
-                "Opens the Price tab ([[hud_pin|pinned]]) to check the [[histogram]], active filters, and live listings.",
-            )
-            .keywords(&["hud_pin", "fair_value", "histogram"]),
-        );
-        let ui_price = ui.clone();
-        inspect_btn.connect_clicked(move |_| ui_price.open_price_tab_pinned());
-        sbox.append(&inspect_btn);
-
-        body.append(&sbox);
+        return false;
     }
+
+    let stalled_clear = p
+        .sellability
+        .as_ref()
+        .filter(|s| {
+            s.sell_prob_24h < 0.25 && s.clear_price_ex.is_finite() && s.clear_price_ex > 0.0
+        })
+        .map(|s| s.clear_price_ex.min(p.fair_ex));
+    let display_ex = stalled_clear.unwrap_or(p.fair_ex);
+    let fair = format_price_ex(display_ex, p.divine_ex_rate);
+    let alt = format_price_alt(display_ex, p.divine_ex_rate);
+    let val_str = if alt.is_empty() {
+        format!("~{fair}")
+    } else {
+        format!("~{fair} ({alt})")
+    };
+    let has_warn = p
+        .fixer_warning
+        .as_deref()
+        .is_some_and(|w| !w.trim().is_empty());
+
+    let sbox = GtkBox::new(Orientation::Horizontal, 6);
+    sbox.add_css_class("price-sell-box");
+    sbox.add_css_class("price-plate");
+    let mut sell_tip = RichTooltip::new(
+        format!("SELL! Callout ({val_str})"),
+        "pricing",
+        "Not an upgrade for you, but its [[fair_value]] clears your [[sell_callout|SELL! threshold]]. List on Trade instead of vendoring.",
+    )
+    .keywords(&["sell_callout", "sell_strictness", "fair_value", "meta_demand"]);
+    if let Some(h) = ctx.sell_hint.filter(|s| !s.is_empty()) {
+        sell_tip = sell_tip.section("Your Sell Floor", format!("◈ {h}"));
+    }
+    if has_warn {
+        sell_tip =
+            sell_tip.note("⚠ Suspected [[price_fixer]] listings were excluded from this floor.");
+    }
+
+    // Attach SELL! tooltip to left orb+label box (sibling of inspect_btn) so moving off
+    // inspect_btn onto the banner re-triggers cleanly instead of dropping hover.
+    let sell_left = GtkBox::new(Orientation::Horizontal, 6);
+    sell_left.set_hexpand(true);
+    tips.attach(&sell_left, sell_tip);
+
+    let orb = currency_orb_widget(
+        display_ex,
+        p.divine_ex_rate,
+        scale_px(20, ctx.scale, 14),
+        ctx.cdn_warm,
+    );
+    orb.set_valign(Align::Center);
+    sell_left.append(&orb);
+    if has_warn {
+        let w = icon_widget(ICON_FIXER_WARN, scale_px(13, ctx.scale, 10));
+        w.set_valign(Align::Center);
+        sell_left.append(&w);
+    }
+
+    let sl_txt = if is_offline_estimate(p) {
+        format!("SELL! Est. {val_str} (offline est · check Trade)")
+    } else if stalled_clear.is_some() {
+        format!("SELL! Fast-Clear {val_str} · list on Trade")
+    } else {
+        format!("SELL! Worth {val_str} · list on Trade")
+    };
+    let sl = Label::new(Some(&sl_txt));
+    sl.set_xalign(0.0);
+    sl.set_hexpand(true);
+    sl.set_wrap(true);
+    sl.set_max_width_chars(48);
+    sl.add_css_class("price-sell-text");
+    sell_left.append(&sl);
+    sbox.append(&sell_left);
+
+    let inspect_btn = icon_button(ICON_PRICE, scale_px(12, ctx.scale, 10), "Price");
+    inspect_btn.add_css_class("hdr-btn");
+    inspect_btn.add_css_class("price-sell-btn");
+    inspect_btn.set_valign(Align::Center);
+    tips.attach(
+        &inspect_btn,
+        RichTooltip::new(
+            "Inspect Market Comps",
+            "control",
+            "Opens the Price tab ([[hud_pin|pinned]]) to check the [[histogram]], active filters, and live listings.",
+        )
+        .keywords(&["hud_pin", "fair_value", "histogram"]),
+    );
+    let ui_price = ui.clone();
+    inspect_btn.connect_clicked(move |_| ui_price.open_price_tab_pinned());
+    sbox.append(&inspect_btn);
+
+    body.append(&sbox);
+    true
+}
+
+fn append_key_changes_grid(body: &GtkBox, eval: &SlotEvaluation, tips: &TooltipManager) {
+    let changes = key_changes(&eval.deltas);
+    if changes.is_empty() {
+        return;
+    }
+    body.append(&section_header_with_tip("KEY CHANGES", tips));
+    let g = Grid::new();
+    g.set_column_homogeneous(true);
+    g.set_column_spacing(18);
+    g.set_row_spacing(1);
+    for (i, (name, val, tone)) in changes.into_iter().take(6).enumerate() {
+        let pair = GtkBox::new(Orientation::Horizontal, 6);
+        let n = Label::new(Some(&name));
+        n.set_xalign(0.0);
+        n.set_hexpand(true);
+        n.add_css_class("chg-name");
+        let v = Label::new(Some(&val));
+        v.set_xalign(1.0);
+        v.add_css_class("chg-val");
+        v.add_css_class(tone);
+        pair.append(&n);
+        pair.append(&v);
+        tips.attach_dynamic(&pair, move || {
+            Some(explain_stat_metric(&name, None, Some(&val)))
+        });
+        g.attach(&pair, (i % 2) as i32, (i / 2) as i32, 1, 1);
+    }
+    body.append(&g);
+}
+
+fn append_ranked_affixes_section(body: &GtkBox, eval: &SlotEvaluation, tips: &TooltipManager) {
+    if eval.ranked_affixes.is_empty() {
+        return;
+    }
+    body.append(&section_header_with_tip("AFFIXES  ·  BY IMPORTANCE", tips));
+    let abox = GtkBox::new(Orientation::Vertical, 1);
+    append_affix_rows(&abox, &eval.ranked_affixes, Some(9), Some(&eval.slot), tips);
+    if eval.ranked_affixes.len() > 9 {
+        let more = eval.ranked_affixes.len() - 9;
+        let ml = Label::new(Some(&format!("+{more} more in Breakdown")));
+        ml.set_xalign(0.0);
+        ml.add_css_class("affix-more");
+        tips.attach(
+            &ml,
+            RichTooltip::new(
+                "More Item Mods",
+                "modifier",
+                "Extra lower-priority [[prefix|prefixes]] and [[suffix|suffixes]] are hidden here to keep Summary fast.",
+            )
+            .note("Open the Breakdown tab to view every modifier and [[mod_tier|tier]] on this item.")
+            .keywords(&["prefix", "suffix", "mod_tier"]),
+        );
+        abox.append(&ml);
+    }
+    body.append(&abox);
+}
+
+fn append_guide_fit_row(body: &GtkBox, eval: &SlotEvaluation, tips: &TooltipManager) {
+    let Some(gm) = &eval.guide_match else {
+        return;
+    };
+    let gbox = GtkBox::new(Orientation::Horizontal, 8);
+    gbox.set_margin_top(5);
+    let badge = Label::new(Some(&format!("GUIDE {}%", gm.match_pct)));
+    badge.add_css_class("guide-pct");
+    badge.set_valign(Align::Start);
+    if gm.match_pct < 40 {
+        badge.add_css_class("miss");
+    }
+    let txt = Label::new(Some(&gm.summary));
+    txt.set_xalign(0.0);
+    txt.set_wrap(true);
+    txt.set_hexpand(true);
+    txt.set_max_width_chars(54);
+    txt.add_css_class("advice-text");
+    gbox.append(&badge);
+    gbox.append(&txt);
+    tips.attach(&gbox, explain_guide_match(gm, &eval.slot));
+    body.append(&gbox);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_summary_body(
+    body: &GtkBox,
+    eval: &SlotEvaluation,
+    char_level: i64,
+    raw_decision: &str,
+    item_demand: Option<&ItemDemandReport>,
+    base_craft_hint: Option<&BaseCraftHint>,
+    summary_profit: Option<&SummaryProfitSignal>,
+    cached_craft_worth: Option<BuildCraftWorth>,
+    tablet_relic: Option<&TabletRelicReport>,
+    sell_decision: Option<SlotDecision>,
+    price: Option<&PriceEstimate>,
+    sell_threshold_ex: f64,
+    sell_hint: Option<&str>,
+    compact: bool,
+    ui: OverlayUi,
+    tips: &TooltipManager,
+    scale: f64,
+    cdn_warm: &CdnWarmState,
+) {
+    let div_rate = price
+        .map(|p| p.divine_ex_rate)
+        .filter(|r| r.is_finite() && *r > 1.0)
+        .unwrap_or(100.0);
+
+    // 0. Tablet / Relic Scanner summary card if attached
+    if let Some(tr) = tablet_relic {
+        build_tablet_relic_scanner_card(body, tr, div_rate, tips);
+    }
+
+    // 1. One-line takeaway (the headline advice)
+    append_summary_takeaway(body, eval, raw_decision, tips);
+
+    // 1a. Pre-Equip Breakage Auto-Fix Strip (attributes, Spirit, resistances, disabled skills)
+    if let Some(brk) = eval
+        .breakage
+        .as_ref()
+        .filter(|b| !b.summary.trim().is_empty() || !b.issues.is_empty())
+    {
+        build_breakage_strip(body, brk, div_rate, tips);
+    }
+
+    // 1b. PoB-Mechanics Multi-Axis Strip (Mapping · Bossing · Tankiness + Weakest Vector)
+    append_axis_profile_strip(body, eval, tips);
+
+    // 2. Q20 + Iron Rune Potential Callout (antique-gold banner)
+    append_potential_banner(body, eval, tips);
+
+    // 2b. Smart Economic Callout: wealth-calibrated valuable item that doesn't fit this build
+    let sell_callout_shown = price.is_some_and(|p| {
+        let ctx = SellCalloutContext {
+            price: p,
+            sell_decision,
+            sell_threshold_ex,
+            sell_hint,
+            scale,
+            cdn_warm,
+        };
+        append_sell_callout(body, eval, &ctx, &ui, tips)
+    });
 
     // 2c. Carried-over Amulet Anoint fairness note
     if let Some(notable) = eval
@@ -813,57 +945,10 @@ pub(crate) fn build_summary_body(
     }
 
     // 3. Key changes: 2-column, max 6, colored by direction only
-    let changes = key_changes(&eval.deltas);
-    if !changes.is_empty() {
-        body.append(&section_header_with_tip("KEY CHANGES", tips));
-        let g = Grid::new();
-        g.set_column_homogeneous(true);
-        g.set_column_spacing(18);
-        g.set_row_spacing(1);
-        for (i, (name, val, tone)) in changes.into_iter().take(6).enumerate() {
-            let pair = GtkBox::new(Orientation::Horizontal, 6);
-            let n = Label::new(Some(&name));
-            n.set_xalign(0.0);
-            n.set_hexpand(true);
-            n.add_css_class("chg-name");
-            let v = Label::new(Some(&val));
-            v.set_xalign(1.0);
-            v.add_css_class("chg-val");
-            v.add_css_class(tone);
-            pair.append(&n);
-            pair.append(&v);
-            tips.attach_dynamic(&pair, move || {
-                Some(explain_stat_metric(&name, None, Some(&val)))
-            });
-            g.attach(&pair, (i % 2) as i32, (i / 2) as i32, 1, 1);
-        }
-        body.append(&g);
-    }
+    append_key_changes_grid(body, eval, tips);
 
     // 4. Affixes ranked by importance (PoE rarity language)
-    if !eval.ranked_affixes.is_empty() {
-        body.append(&section_header_with_tip("AFFIXES  ·  BY IMPORTANCE", tips));
-        let abox = GtkBox::new(Orientation::Vertical, 1);
-        append_affix_rows(&abox, &eval.ranked_affixes, Some(9), Some(&eval.slot), tips);
-        if eval.ranked_affixes.len() > 9 {
-            let more = eval.ranked_affixes.len() - 9;
-            let ml = Label::new(Some(&format!("+{more} more in Breakdown")));
-            ml.set_xalign(0.0);
-            ml.add_css_class("affix-more");
-            tips.attach(
-                &ml,
-                RichTooltip::new(
-                    "More Item Mods",
-                    "modifier",
-                    "Extra lower-priority [[prefix|prefixes]] and [[suffix|suffixes]] are hidden here to keep Summary fast.",
-                )
-                .note("Open the Breakdown tab to view every modifier and [[mod_tier|tier]] on this item.")
-                .keywords(&["prefix", "suffix", "mod_tier"]),
-            );
-            abox.append(&ml);
-        }
-        body.append(&abox);
-    }
+    append_ranked_affixes_section(body, eval, tips);
 
     // 4b. Cross-Build Meta Demand Strip (highlights combo-enablers & multi-build buyers)
     if let Some(demand) = item_demand.filter(|d| should_show_meta_demand(d)) {
@@ -876,26 +961,7 @@ pub(crate) fn build_summary_body(
     }
 
     // 5. Guide fit (single line)
-    if let Some(gm) = &eval.guide_match {
-        let gbox = GtkBox::new(Orientation::Horizontal, 8);
-        gbox.set_margin_top(5);
-        let badge = Label::new(Some(&format!("GUIDE {}%", gm.match_pct)));
-        badge.add_css_class("guide-pct");
-        badge.set_valign(Align::Start);
-        if gm.match_pct < 40 {
-            badge.add_css_class("miss");
-        }
-        let txt = Label::new(Some(&gm.summary));
-        txt.set_xalign(0.0);
-        txt.set_wrap(true);
-        txt.set_hexpand(true);
-        txt.set_max_width_chars(54);
-        txt.add_css_class("advice-text");
-        gbox.append(&badge);
-        gbox.append(&txt);
-        tips.attach(&gbox, explain_guide_match(gm, &eval.slot));
-        body.append(&gbox);
-    }
+    append_guide_fit_row(body, eval, tips);
 }
 
 pub(crate) fn build_waystone_body(

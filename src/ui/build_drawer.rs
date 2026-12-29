@@ -383,17 +383,7 @@ fn build_slot_shop_buttons(
     container.append(&flow);
 }
 
-/// Renders the expanded 2-column in-HUD Build Doctor & Upgrade ROI drawer inside `Guide`.
-/// Always has ZERO editable text entries (`KeyboardMode::None` on Wayland).
-pub(crate) fn build_doctor_drawer(
-    body: &GtkBox,
-    report: Option<Rc<BuildDoctorReport>>,
-    loading: bool,
-    ui: OverlayUi,
-    tips: &TooltipManager,
-    scroll_max_h: i32,
-) {
-    // Top bar: Title + Collapse button (unified .drawer-* chrome)
+fn build_doctor_topbar(loading: bool, ui: &OverlayUi, tips: &TooltipManager) -> GtkBox {
     let top_bar = GtkBox::new(Orientation::Horizontal, 6);
     top_bar.add_css_class("drawer-topbar");
 
@@ -433,79 +423,73 @@ pub(crate) fn build_doctor_drawer(
         collapse_btn.connect_clicked(move |_| ui_c.toggle_build_doctor_expand());
     }
     top_bar.append(&collapse_btn);
-    body.append(&top_bar);
-    body.append(&rule());
+    top_bar
+}
 
-    let Some(rep) = report else {
-        let strip = GtkBox::new(Orientation::Horizontal, 6);
-        strip.add_css_class("drawer-card");
-        strip.add_css_class("gold");
-        let msg = if loading {
-            "⏳ Auditing T15 survival, Upgrade ROI, anoint prices & Trade2 weights…"
-        } else {
-            "Click Sync or compare an item to run Build Doctor."
-        };
-        let lbl = Label::new(Some(msg));
-        lbl.set_xalign(0.0);
-        lbl.set_hexpand(true);
-        lbl.set_wrap(true);
-        lbl.set_max_width_chars(86);
-        lbl.add_css_class("advice-text");
-        strip.append(&lbl);
-        if !loading {
-            let retry_btn = Button::with_label("Retry Audit");
-            retry_btn.add_css_class("drawer-act-btn");
-            retry_btn.set_valign(Align::Center);
-            tips.attach(
-                &retry_btn,
-                RichTooltip::new(
-                    "Retry Build Doctor",
-                    "control",
-                    "Re-runs the T15 survival and upgrade ROI audit on your active PoB 2 character.",
-                )
-                .keywords(&["max_hit", "weighted_sum_trade"]),
-            );
-            let ui_c = ui.clone();
-            retry_btn.connect_clicked(move |_| ui_c.request_refresh_build_doctor());
-            strip.append(&retry_btn);
-        }
-        tips.attach(
-            &lbl,
-            RichTooltip::new(
-                if loading {
-                    "Running Build Doctor"
-                } else {
-                    "Build Doctor Standby"
-                },
-                "build",
-                "Audits your active character for T15 survival gaps, high-ROI upgrades, [[amulet_anoint|anoints]], and [[weighted_sum_trade|Trade2 searches]].",
-            )
-            .section(
-                "What It Checks",
-                "🛡 [[max_hit|Max Hits]], resists, [[ci_stun_freeze|CI Stun/Freeze]], and campaign bonuses.\n◈ Best DPS/EHP gain per Divine spent.",
-            )
-            .keywords(&[
-                "max_hit",
-                "ci_stun_freeze",
-                "weighted_sum_trade",
-                "amulet_anoint",
-            ]),
-        );
-        body.append(&strip);
-        return;
-    };
-
-    let div_rate = if rep.divine_ex_rate.is_finite() && rep.divine_ex_rate > 1.0 {
-        rep.divine_ex_rate
+fn build_doctor_placeholder_strip(loading: bool, ui: &OverlayUi, tips: &TooltipManager) -> GtkBox {
+    let strip = GtkBox::new(Orientation::Horizontal, 6);
+    strip.add_css_class("drawer-card");
+    strip.add_css_class("gold");
+    let msg = if loading {
+        "⏳ Auditing T15 survival, Upgrade ROI, anoint prices & Trade2 weights…"
     } else {
-        100.0
+        "Click Sync or compare an item to run Build Doctor."
     };
+    let lbl = Label::new(Some(msg));
+    lbl.set_xalign(0.0);
+    lbl.set_hexpand(true);
+    lbl.set_wrap(true);
+    lbl.set_max_width_chars(86);
+    lbl.add_css_class("advice-text");
+    strip.append(&lbl);
+    if !loading {
+        let retry_btn = Button::with_label("Retry Audit");
+        retry_btn.add_css_class("drawer-act-btn");
+        retry_btn.set_valign(Align::Center);
+        tips.attach(
+            &retry_btn,
+            RichTooltip::new(
+                "Retry Build Doctor",
+                "control",
+                "Re-runs the T15 survival and upgrade ROI audit on your active PoB 2 character.",
+            )
+            .keywords(&["max_hit", "weighted_sum_trade"]),
+        );
+        let ui_c = ui.clone();
+        retry_btn.connect_clicked(move |_| ui_c.request_refresh_build_doctor());
+        strip.append(&retry_btn);
+    }
+    tips.attach(
+        &lbl,
+        RichTooltip::new(
+            if loading {
+                "Running Build Doctor"
+            } else {
+                "Build Doctor Standby"
+            },
+            "build",
+            "Audits your active character for T15 survival gaps, high-ROI upgrades, [[amulet_anoint|anoints]], and [[weighted_sum_trade|Trade2 searches]].",
+        )
+        .section(
+            "What It Checks",
+            "🛡 [[max_hit|Max Hits]], resists, [[ci_stun_freeze|CI Stun/Freeze]], and campaign bonuses.\n◈ Best DPS/EHP gain per Divine spent.",
+        )
+        .keywords(&[
+            "max_hit",
+            "ci_stun_freeze",
+            "weighted_sum_trade",
+            "amulet_anoint",
+        ]),
+    );
+    strip
+}
 
-    let cols = GtkBox::new(Orientation::Horizontal, 12);
-    cols.add_css_class("drawer-cols");
-    cols.set_homogeneous(true);
-
-    // ── Left Column: Character Summary + T15 Survivability & Campaign Audit ──
+fn build_doctor_left_column(
+    rep: &BuildDoctorReport,
+    div_rate: f64,
+    ui: &OverlayUi,
+    tips: &TooltipManager,
+) -> GtkBox {
     let left = GtkBox::new(Orientation::Vertical, 4);
 
     let char_strip = GtkBox::new(Orientation::Vertical, 1);
@@ -518,15 +502,12 @@ pub(crate) fn build_doctor_drawer(
     char_l.add_css_class("tbl-new");
     char_strip.append(&char_l);
 
-    let meta_sub = format!(
-        "{} · 1 Div ≈ {:.0} Ex",
-        if rep.league.is_empty() {
-            "Standard"
-        } else {
-            rep.league.as_str()
-        },
-        div_rate.round(),
-    );
+    let league = if rep.league.is_empty() {
+        "Standard"
+    } else {
+        rep.league.as_str()
+    };
+    let meta_sub = format!("{league} · 1 Div ≈ {:.0} Ex", div_rate.round());
     let sub_l = Label::new(Some(&meta_sub));
     sub_l.set_xalign(0.0);
     sub_l.set_ellipsize(EllipsizeMode::End);
@@ -538,13 +519,8 @@ pub(crate) fn build_doctor_drawer(
             "Character Audit Snapshot",
             "build",
             format!(
-                "Live audit for **{}** using **{}** market rates.",
+                "Live audit for **{}** using **{league}** market rates.",
                 rep.character_summary,
-                if rep.league.is_empty() {
-                    "Standard"
-                } else {
-                    rep.league.as_str()
-                },
             ),
         )
         .section(
@@ -571,12 +547,7 @@ pub(crate) fn build_doctor_drawer(
             "Checks Covered",
             "🛡 [[resistance_cap|Elemental & Chaos Res]], [[max_hit|Max Hits]], and [[ci_stun_freeze|CI Stun/Freeze]].\n⚔ [[hit_chance|Hit Chance]], [[spirit|Spirit]] headroom, and [[mana_loop|Mana]] sustain.",
         )
-        .keywords(&[
-            "max_hit",
-            "resistance_cap",
-            "ci_stun_freeze",
-            "spirit",
-        ]),
+        .keywords(&["max_hit", "resistance_cap", "ci_stun_freeze", "spirit"]),
         tips,
     ));
 
@@ -609,10 +580,18 @@ pub(crate) fn build_doctor_drawer(
             .keywords(&["weighted_sum_trade", "instant_buyout", "build_breakage"]),
             tips,
         ));
-        build_slot_shop_buttons(&left, &rep.weighted_trade_links, &ui, tips);
+        build_slot_shop_buttons(&left, &rep.weighted_trade_links, ui, tips);
     }
 
-    // ── Right Column: Upgrade ROI + Live Liquid Emotion Anoints ──
+    left
+}
+
+fn build_doctor_right_column(
+    rep: &BuildDoctorReport,
+    div_rate: f64,
+    ui: &OverlayUi,
+    tips: &TooltipManager,
+) -> GtkBox {
     let right = GtkBox::new(Orientation::Vertical, 4);
     right.add_css_class("drawer-col-right");
 
@@ -640,7 +619,7 @@ pub(crate) fn build_doctor_drawer(
     } else {
         let rlist = GtkBox::new(Orientation::Vertical, 3);
         for item in rep.upgrade_roi.iter().take(6) {
-            rlist.append(&build_roi_row(item, div_rate, &ui, tips));
+            rlist.append(&build_roi_row(item, div_rate, ui, tips));
         }
         right.append(&rlist);
     }
@@ -676,8 +655,38 @@ pub(crate) fn build_doctor_drawer(
         right.append(&alist);
     }
 
-    cols.append(&left);
-    cols.append(&right);
+    right
+}
+
+/// Renders the expanded 2-column in-HUD Build Doctor & Upgrade ROI drawer inside `Guide`.
+/// Always has ZERO editable text entries (`KeyboardMode::None` on Wayland).
+pub(crate) fn build_doctor_drawer(
+    body: &GtkBox,
+    report: Option<Rc<BuildDoctorReport>>,
+    loading: bool,
+    ui: OverlayUi,
+    tips: &TooltipManager,
+    scroll_max_h: i32,
+) {
+    body.append(&build_doctor_topbar(loading, &ui, tips));
+    body.append(&rule());
+
+    let Some(rep) = report else {
+        body.append(&build_doctor_placeholder_strip(loading, &ui, tips));
+        return;
+    };
+
+    let div_rate = if rep.divine_ex_rate.is_finite() && rep.divine_ex_rate > 1.0 {
+        rep.divine_ex_rate
+    } else {
+        100.0
+    };
+
+    let cols = GtkBox::new(Orientation::Horizontal, 12);
+    cols.add_css_class("drawer-cols");
+    cols.set_homogeneous(true);
+    cols.append(&build_doctor_left_column(&rep, div_rate, &ui, tips));
+    cols.append(&build_doctor_right_column(&rep, div_rate, &ui, tips));
     wrap_scroll_scaled(body, &cols, (scroll_max_h - 48).clamp(200, 520));
 }
 

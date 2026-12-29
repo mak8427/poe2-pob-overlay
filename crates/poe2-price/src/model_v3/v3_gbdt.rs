@@ -2,6 +2,7 @@
 //! `lookup_token`, `lookup_te`), legacy `POE2M3` GBDT/ResMLP booster evaluation, and top-level
 //! `Poe2M3Model::predict` orchestration.
 
+use super::features_pass1::{canonical_cat_id, cat_to_slot_group};
 use super::format::{
     BaseInfo, BoosterKind, ModelBackend, fnv1a_32_parts, fnv1a_32_salted, read_f32, read_i32,
     read_u16, read_u32,
@@ -11,6 +12,48 @@ use super::{
     N_CATS, N_GBDT_V3, N_LIN_V3, N_ROLL_V3, N_STATIC_V3, N_TE_V3, Poe2M3Model, TK_BASE, TK_CAT_MOD,
     TK_MOD_MAG, TK_MOD_PRES, TK_MOD_TIER, TK_PAIR, TK_SPEC, TK_STATE, V3EvalMode, V3Prediction,
 };
+
+/// Data-driven per-modifier signal queried directly from the embedded `price_model_v4.bin`
+/// roll quantile tables, PoB 2 slot max-roll metadata, and learned sparse linear weights.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ModFilterSignal {
+    pub(crate) roll_pct: Option<f64>,
+    pub(crate) roll_pct_is_cat: bool,
+    pub(crate) pob_ratio: Option<f64>,
+    pub(crate) market_weight: f64,
+}
+
+#[inline]
+fn interp_roll_q(q: [f32; 6], val: f64) -> f64 {
+    let mut xs = [
+        0.0f64,
+        q[0] as f64,
+        q[1] as f64,
+        q[2] as f64,
+        q[3] as f64,
+        q[4] as f64,
+        q[5] as f64,
+        ((q[5] as f64) * 1.25).max((q[5] as f64) + 1.0),
+    ];
+    let ys = [0.0f64, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 1.0];
+    for j in 1..8 {
+        if xs[j] <= xs[j - 1] {
+            xs[j] = xs[j - 1] + 1e-5;
+        }
+    }
+    if val <= xs[0] {
+        ys[0]
+    } else if val >= xs[7] {
+        ys[7]
+    } else {
+        for j in 1..8 {
+            if val <= xs[j] {
+                return ys[j - 1] + ((val - xs[j - 1]) / (xs[j] - xs[j - 1])) * (ys[j] - ys[j - 1]);
+            }
+        }
+        0.5
+    }
+}
 
 impl Poe2M3Model {
     #[inline]
@@ -118,27 +161,38 @@ impl Poe2M3Model {
     }
 
     #[inline]
-    fn lookup_roll_q(&self, cat: &str, skel: &str) -> Option<[f32; 6]> {
+    fn lookup_roll_q_scoped(&self, cat: &str, skel: &str) -> Option<([f32; 6], bool)> {
         let h_cm = fnv1a_32_parts(
             &[b"cm::", cat.as_bytes(), b"::", skel.as_bytes()],
             self.hash_seed,
         );
-        let off = if let Some(o) = self.bsearch_entry(self.roll_q_off, self.roll_q_count, 28, h_cm)
-        {
-            o
-        } else {
-            let h_gm = fnv1a_32_parts(&[b"gm::", skel.as_bytes()], self.hash_seed);
-            self.bsearch_entry(self.roll_q_off, self.roll_q_count, 28, h_gm)?
-        };
+        let (off, is_cat) =
+            if let Some(o) = self.bsearch_entry(self.roll_q_off, self.roll_q_count, 28, h_cm) {
+                (o, true)
+            } else {
+                let h_gm = fnv1a_32_parts(&[b"gm::", skel.as_bytes()], self.hash_seed);
+                (
+                    self.bsearch_entry(self.roll_q_off, self.roll_q_count, 28, h_gm)?,
+                    false,
+                )
+            };
         let b = self.blob;
-        Some([
-            read_f32(b, off + 4),
-            read_f32(b, off + 8),
-            read_f32(b, off + 12),
-            read_f32(b, off + 16),
-            read_f32(b, off + 20),
-            read_f32(b, off + 24),
-        ])
+        Some((
+            [
+                read_f32(b, off + 4),
+                read_f32(b, off + 8),
+                read_f32(b, off + 12),
+                read_f32(b, off + 16),
+                read_f32(b, off + 20),
+                read_f32(b, off + 24),
+            ],
+            is_cat,
+        ))
+    }
+
+    #[inline]
+    fn lookup_roll_q(&self, cat: &str, skel: &str) -> Option<[f32; 6]> {
+        self.lookup_roll_q_scoped(cat, skel).map(|(q, _)| q)
     }
 
     #[inline]
@@ -218,6 +272,106 @@ impl Poe2M3Model {
             read_f32(b, off + 8),
             read_f32(b, off + 12),
         ))
+    }
+
+    /// Returns the empirical `[0.0, 1.0]` roll percentile from `price_model_v4.bin` ONLY when
+    /// `cat` is a canonical model category and `lookup_roll_q(cat, skel)` contains this skeleton.
+    pub(crate) fn stat_roll_pct(&self, cat: &str, skel: &str, val: f64) -> Option<f64> {
+        if !val.is_finite() || val <= 0.0 || skel.is_empty() {
+            return None;
+        }
+        let (cat_id, canon_cat) = canonical_cat_id(cat);
+        if cat_id < 0 {
+            return None;
+        }
+        let q = self.lookup_roll_q(canon_cat, skel)?;
+        Some(interp_roll_q(q, val))
+    }
+
+    /// Zero-allocation query returning empirical roll percentile, PoB 2 slot max-roll ratio,
+    /// and learned sparse linear `w_all` weight sum for a normalized mod skeleton on `cat`.
+    pub(crate) fn mod_filter_signal(
+        &self,
+        cat: &str,
+        skel: &str,
+        val: Option<f64>,
+    ) -> Option<ModFilterSignal> {
+        if skel.is_empty() {
+            return None;
+        }
+        let (cat_id, canon_cat) = canonical_cat_id(cat);
+        if cat_id < 0 {
+            return None;
+        }
+        let slot_g = cat_to_slot_group(canon_cat);
+        let clean_val = val.filter(|v| v.is_finite() && *v > 0.0);
+
+        let (roll_pct, roll_pct_is_cat) = match clean_val.and_then(|v| {
+            self.lookup_roll_q_scoped(canon_cat, skel)
+                .map(|(q, is_cat)| (interp_roll_q(q, v), is_cat))
+        }) {
+            Some((pct, is_cat)) => (Some(pct), is_cat),
+            None => (None, false),
+        };
+        let pob_ratio = clean_val.and_then(|v| {
+            let (_, _, pob_max) = self.lookup_mod_meta(slot_g, skel)?;
+            (pob_max > 0.0).then_some((v / (pob_max as f64)).min(2.0))
+        });
+
+        let pct = roll_pct.unwrap_or(0.5);
+        let tbin: usize = if pct >= 0.88 {
+            3
+        } else if pct >= 0.65 {
+            2
+        } else if pct >= 0.35 {
+            1
+        } else {
+            0
+        };
+        const TBIN_TAGS: [&[u8]; 4] = [b"::b0", b"::b1", b"::b2", b"::b3"];
+        let seed = self.hash_seed;
+        let cat_b = canon_cat.as_bytes();
+        let skel_b = skel.as_bytes();
+
+        let mut market_weight = 0.0f64;
+        let mut matched_any_tok = false;
+        let mut add_tok = |h: u32, mult: f64| {
+            if let Some((_, wh, _, _, _)) = self.lookup_token(h) {
+                market_weight += (wh as f64) * mult;
+                matched_any_tok = true;
+            }
+        };
+
+        add_tok(fnv1a_32_parts(&[b"mp::", skel_b], seed), 1.0);
+        add_tok(
+            fnv1a_32_parts(&[b"mt::", skel_b, TBIN_TAGS[tbin]], seed),
+            1.0,
+        );
+        if clean_val.is_some() {
+            add_tok(fnv1a_32_parts(&[b"mv::", skel_b], seed), pct);
+        }
+        add_tok(fnv1a_32_parts(&[b"cm::", cat_b, b"::", skel_b], seed), 1.0);
+        if tbin == 3 {
+            add_tok(
+                fnv1a_32_parts(&[b"ct::", cat_b, b"::t1::", skel_b], seed),
+                1.0,
+            );
+        } else if tbin == 0 {
+            add_tok(
+                fnv1a_32_parts(&[b"ct::", cat_b, b"::lo::", skel_b], seed),
+                1.0,
+            );
+        }
+
+        if roll_pct.is_none() && pob_ratio.is_none() && !matched_any_tok {
+            return None;
+        }
+        Some(ModFilterSignal {
+            roll_pct,
+            roll_pct_is_cat,
+            pob_ratio,
+            market_weight,
+        })
     }
 
     fn eval_booster(&self, booster: BoosterKind, x: &[f32; N_GBDT_V3]) -> f64 {

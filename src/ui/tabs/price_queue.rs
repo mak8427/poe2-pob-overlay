@@ -641,24 +641,64 @@ pub(super) fn build_ange_safety_strip(
     container.append(&strip);
 }
 
-/// Renders the expanded In-Place Batch Dump-Tab Triage Queue inside `Price` (`~840px`, `KeyboardMode::None`).
-pub(super) fn build_price_queue_view(
-    body: &GtkBox,
-    queue_state: Rc<RefCell<PriceQueueUiState>>,
-    ui: OverlayUi,
-    tips: &TooltipManager,
-    scroll_max_h: i32,
-) {
-    let (sort_mode, count, sorted_rows): (DumpQueueSort, usize, Vec<DumpQueueEntry>) = {
-        let qs = queue_state.borrow();
-        (
-            qs.sort,
-            qs.len(),
-            qs.sorted_entries().into_iter().cloned().collect(),
-        )
-    };
+struct QueueColumnGroups {
+    sig: SizeGroup,
+    price: SizeGroup,
+    copy: SizeGroup,
+}
 
-    // Top control bar: Title + Sort pills + Clear Queue + Collapse button (unified .drawer-* chrome)
+impl QueueColumnGroups {
+    fn new() -> Self {
+        Self {
+            sig: SizeGroup::new(SizeGroupMode::Horizontal),
+            price: SizeGroup::new(SizeGroupMode::Horizontal),
+            copy: SizeGroup::new(SizeGroupMode::Horizontal),
+        }
+    }
+}
+
+fn queue_sort_tooltip(mode: DumpQueueSort) -> RichTooltip {
+    match mode {
+        DumpQueueSort::SafePrice => RichTooltip::new(
+            "Sort by Safe Floor Price",
+            "control",
+            "Sort queued items highest-first by [[ange_safe_floor|Safe Floor]] price (Ange Merchant Tab).",
+        )
+        .section(
+            "Best For",
+            "◈ Surfaces multi-Divine rares and [[meta_sleeper|Meta Sleepers]] at the top of your dump tab.\n★ Ties keep flagged sleepers above standard rares.",
+        )
+        .keywords(&["ange_safe_floor", "meta_sleeper"]),
+        DumpQueueSort::Upgrade => RichTooltip::new(
+            "Sort by PoB 2 Upgrade Score",
+            "control",
+            "Sort queued items by your Path of Building 2 [[verdict_tiers|upgrade score]].",
+        )
+        .section(
+            "Best For",
+            "⚔ Pulls equippable character upgrades to the top before you price the rest.\n• Unscored market items sort to the bottom.",
+        )
+        .keywords(&["verdict_tiers"]),
+        DumpQueueSort::CraftBase => RichTooltip::new(
+            "Sort by Craftable Base Value",
+            "control",
+            "Sort high-[[ilvl_breakpoints|iLvl]] crafting bases and [[meta_sleeper|Meta Sleepers]] to the top.",
+        )
+        .section(
+            "Best For",
+            "⚒ Protects iLv 81–82+ bases from accidental vendoring during fast dump-tab clears.\n★ Keeps flagged Meta Sleepers right behind craftable bases.",
+        )
+        .keywords(&["ilvl_breakpoints", "craft_base_caps", "meta_sleeper"]),
+    }
+}
+
+fn append_queue_topbar(
+    body: &GtkBox,
+    sort_mode: DumpQueueSort,
+    count: usize,
+    ui: &OverlayUi,
+    tips: &TooltipManager,
+) {
     let top_bar = GtkBox::new(Orientation::Horizontal, 5);
     top_bar.add_css_class("drawer-topbar");
 
@@ -679,39 +719,7 @@ pub(super) fn build_price_queue_view(
             btn.add_css_class("active");
         }
         btn.set_valign(Align::Center);
-        let sort_tip = match mode {
-            DumpQueueSort::SafePrice => RichTooltip::new(
-                "Sort by Safe Floor Price",
-                "control",
-                "Sort queued items highest-first by [[ange_safe_floor|Safe Floor]] price (Ange Merchant Tab).",
-            )
-            .section(
-                "Best For",
-                "◈ Surfaces multi-Divine rares and [[meta_sleeper|Meta Sleepers]] at the top of your dump tab.\n★ Ties keep flagged sleepers above standard rares.",
-            )
-            .keywords(&["ange_safe_floor", "meta_sleeper"]),
-            DumpQueueSort::Upgrade => RichTooltip::new(
-                "Sort by PoB 2 Upgrade Score",
-                "control",
-                "Sort queued items by your Path of Building 2 [[verdict_tiers|upgrade score]].",
-            )
-            .section(
-                "Best For",
-                "⚔ Pulls equippable character upgrades to the top before you price the rest.\n• Unscored market items sort to the bottom.",
-            )
-            .keywords(&["verdict_tiers"]),
-            DumpQueueSort::CraftBase => RichTooltip::new(
-                "Sort by Craftable Base Value",
-                "control",
-                "Sort high-[[ilvl_breakpoints|iLvl]] crafting bases and [[meta_sleeper|Meta Sleepers]] to the top.",
-            )
-            .section(
-                "Best For",
-                "⚒ Protects iLv 81–82+ bases from accidental vendoring during fast dump-tab clears.\n★ Keeps flagged Meta Sleepers right behind craftable bases.",
-            )
-            .keywords(&["ilvl_breakpoints", "craft_base_caps", "meta_sleeper"]),
-        };
-        tips.attach(&btn, sort_tip);
+        tips.attach(&btn, queue_sort_tooltip(mode));
         let ui_c = ui.clone();
         btn.connect_clicked(move |_| ui_c.set_price_queue_sort(mode));
         top_bar.append(&btn);
@@ -766,6 +774,343 @@ pub(super) fn build_price_queue_view(
     }
     top_bar.append(&collapse_btn);
     body.append(&top_bar);
+}
+
+fn append_queue_table_header(body: &GtkBox, groups: &QueueColumnGroups) {
+    let hdr = GtkBox::new(Orientation::Horizontal, 8);
+    hdr.set_margin_start(9);
+    hdr.set_margin_end(5);
+
+    let h_item = Label::new(Some("ITEM / BASE"));
+    h_item.add_css_class("tbl-hdr");
+    h_item.set_hexpand(true);
+    h_item.set_xalign(0.0);
+    hdr.append(&h_item);
+
+    let h_sig = Label::new(Some("VERDICT / SIGNALS"));
+    h_sig.add_css_class("tbl-hdr");
+    h_sig.set_xalign(0.0);
+    groups.sig.add_widget(&h_sig);
+    hdr.append(&h_sig);
+
+    let h_price = Label::new(Some("SAFE FLOOR"));
+    h_price.add_css_class("tbl-hdr");
+    h_price.set_xalign(1.0);
+    h_price.set_width_chars(9);
+    groups.price.add_widget(&h_price);
+    hdr.append(&h_price);
+
+    let h_copy = Label::new(Some("COPY"));
+    h_copy.add_css_class("tbl-hdr");
+    h_copy.set_xalign(0.5);
+    groups.copy.add_widget(&h_copy);
+    hdr.append(&h_copy);
+
+    body.append(&hdr);
+}
+
+fn build_queue_identity_cell(entry: &DumpQueueEntry, tips: &TooltipManager) -> GtkBox {
+    let id_col = GtkBox::new(Orientation::Vertical, 0);
+    id_col.set_hexpand(true);
+
+    let name_l = Label::new(Some(&entry.item_name));
+    name_l.set_xalign(0.0);
+    name_l.set_ellipsize(EllipsizeMode::End);
+    name_l.set_max_width_chars(30);
+    name_l.add_css_class("tbl-new");
+    id_col.append(&name_l);
+
+    let base = if entry
+        .base_name
+        .trim()
+        .eq_ignore_ascii_case(entry.item_name.trim())
+    {
+        ""
+    } else {
+        entry.base_name.trim()
+    };
+    let sub_txt = match (base, entry.slot.trim()) {
+        ("", "") => String::new(),
+        (b, "") => b.to_string(),
+        ("", s) => s.to_string(),
+        (b, s) if b.eq_ignore_ascii_case(s) => b.to_string(),
+        (b, s) => format!("{b} · {s}"),
+    };
+    if !sub_txt.is_empty() {
+        let sub_l = Label::new(Some(&sub_txt));
+        sub_l.set_xalign(0.0);
+        sub_l.set_ellipsize(EllipsizeMode::End);
+        sub_l.set_max_width_chars(34);
+        sub_l.add_css_class("subtitle");
+        id_col.append(&sub_l);
+    }
+
+    let nm = entry.item_name.clone();
+    let vb_c = entry.verdict_badge.clone();
+    tips.attach_dynamic(&id_col, move || {
+        let summary = if sub_txt.is_empty() {
+            "Logged from your clipboard this session for Merchant Tab triage.".to_string()
+        } else {
+            format!("{sub_txt} logged this session for Merchant Tab triage.")
+        };
+        let mut tip = RichTooltip::new(nm.clone(), "pricing", summary);
+        if !vb_c.is_empty() {
+            tip = tip.section(
+                "Triage Status",
+                format!(
+                    "✦ Build verdict: **{vb_c}**\n◈ Copy its [[ange_safe_floor|Safe Ange Floor]] on the right before listing."
+                ),
+            );
+        } else {
+            tip = tip.section(
+                "Triage Status",
+                "◈ Copy its [[ange_safe_floor|Safe Ange Floor]] on the right before listing.",
+            );
+        }
+        Some(tip.keywords(&["ange_safe_floor", "meta_sleeper"]))
+    });
+    id_col
+}
+
+fn build_queue_signals_cell(entry: &DumpQueueEntry, tips: &TooltipManager) -> GtkBox {
+    let sig_box = GtkBox::new(Orientation::Horizontal, 4);
+    sig_box.set_halign(Align::Start);
+    sig_box.set_valign(Align::Center);
+    let has_signal_badge = entry.is_sleeper || entry.craft_base_badge.is_some();
+
+    if !entry.verdict_badge.is_empty() {
+        let vb = Label::new(Some(&entry.verdict_badge));
+        vb.add_css_class(if has_signal_badge {
+            "queue-verdict-txt"
+        } else {
+            "craft-risk-tag"
+        });
+        if let Some(cls) = dump_queue_verdict_class(&entry.verdict_badge, has_signal_badge) {
+            vb.add_css_class(cls);
+        }
+        vb.set_ellipsize(EllipsizeMode::End);
+        vb.set_max_width_chars(18);
+        sig_box.append(&vb);
+    }
+
+    if entry.is_sleeper {
+        let sb = Label::new(Some("★ SLEEPER"));
+        sb.add_css_class("ange-badge");
+        sb.add_css_class("sleeper");
+        let sleeper_tag = entry.sleeper_tag.clone();
+        tips.attach_dynamic(&sb, move || {
+            let hit_line = sleeper_tag
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("★ Flagged roll: **{s}**"))
+                .unwrap_or_else(|| {
+                    "★ Flagged roll: Cross-build high-demand modifier combination.".to_string()
+                });
+            Some(
+                RichTooltip::new(
+                    "Meta Sleeper Signal",
+                    "pricing",
+                    "Valuable to other PoE 2 builds even if your character cannot use it.",
+                )
+                .badge("★ Sleeper")
+                .section(
+                    "Why It Matters",
+                    format!(
+                        "{hit_line}\n⚠ Check live comps before listing in an [[instant_buyout|Instant Buyout]] tab so snipers cannot scoop it cheap."
+                    ),
+                )
+                .keywords(&["meta_sleeper", "ange_safe_floor", "instant_buyout"]),
+            )
+        });
+        sig_box.append(&sb);
+    }
+
+    if let Some(ref cb) = entry.craft_base_badge {
+        let cl = Label::new(Some(cb));
+        cl.add_css_class("base-hint-badge");
+        cl.add_css_class("good");
+        let cb_owned = cb.clone();
+        tips.attach_dynamic(&cl, move || {
+            Some(
+                RichTooltip::new(
+                    format!("Craft Base: {cb_owned}"),
+                    "mechanic",
+                    "Base clears key PoE 2 [[ilvl_breakpoints|iLvl breakpoints]] for top-tier crafting rolls.",
+                )
+                .section(
+                    "Why Keep It",
+                    "⚒ High-iLvl bases unlock top [[mod_tier|T1 mod tiers]] and sell well to crafters.\n⚠ Inspect [[craft_base_caps|base slot caps]] before vendoring.",
+                )
+                .keywords(&["ilvl_breakpoints", "mod_tier", "craft_base_caps"]),
+            )
+        });
+        sig_box.append(&cl);
+    }
+
+    sig_box
+}
+
+fn build_queue_price_cell(
+    entry: &DumpQueueEntry,
+    safe_ex: f64,
+    highlight_gold: bool,
+    tips: &TooltipManager,
+) -> Label {
+    let price_txt = if safe_ex > 0.0 {
+        format_price_ex(safe_ex, entry.divine_ex_rate)
+    } else {
+        "—".to_string()
+    };
+    let price_l = Label::new(Some(&price_txt));
+    price_l.set_xalign(1.0);
+    price_l.set_width_chars(9);
+    price_l.set_valign(Align::Center);
+    price_l.add_css_class(if highlight_gold {
+        "diff-pos"
+    } else {
+        "tbl-new"
+    });
+
+    let fair_ex = entry.fair_ex;
+    let div_r = entry.divine_ex_rate;
+    tips.attach_dynamic(&price_l, move || {
+        Some(if safe_ex > 0.0 {
+            let fair_str = if fair_ex.is_finite() && fair_ex > 0.0 {
+                format_price_ex(fair_ex, div_r)
+            } else {
+                price_txt.clone()
+            };
+            RichTooltip::new(
+                format!("Safe Floor: {price_txt}"),
+                "pricing",
+                "Do-not-undercut [[ange_safe_floor|Safe Floor]] for Ange Merchant Tab instant buyouts.",
+            )
+            .section(
+                "Pricing Guide",
+                format!(
+                    "◈ Safe Floor: **{price_txt}**\n◈ [[fair_value|Fair Value]]: **{fair_str}**\n⚠ Instant buyouts sell with zero whisper check, so start above this floor."
+                ),
+            )
+            .keywords(&["ange_safe_floor", "fair_value", "instant_buyout"])
+        } else {
+            RichTooltip::new(
+                "Waiting on Market Price",
+                "pricing",
+                "No confirmed Exalt or Divine price has loaded for this item yet.",
+            )
+            .section(
+                "Next Step",
+                "⏳ Switch back to Compact Price and click Retry once Trade finishes.",
+            )
+            .keywords(&["fair_value"])
+        })
+    });
+    price_l
+}
+
+fn build_queue_copy_button(
+    entry: &DumpQueueEntry,
+    safe_ex: f64,
+    ui: &OverlayUi,
+    tips: &TooltipManager,
+) -> Button {
+    let copy_btn = Button::with_label("Copy");
+    copy_btn.add_css_class("copy-price-btn");
+    copy_btn.set_valign(Align::Center);
+    if safe_ex > 0.0 {
+        let (copy_num, disp_lbl) = format_ange_copy_price(safe_ex, entry.divine_ex_rate);
+        let cn_tip = copy_num.clone();
+        let dl_tip = disp_lbl.clone();
+        tips.attach_dynamic(&copy_btn, move || {
+            Some(
+                RichTooltip::new(
+                    format!("Copy {dl_tip}"),
+                    "control",
+                    format!("Copies **{cn_tip}** to your clipboard for fast Merchant Tab pricing."),
+                )
+                .section(
+                    "Anti-Snipe Rounding",
+                    "✓ Rounds **up** so pasted prices never undercut your [[ange_safe_floor|Safe Ange Floor]].\n◈ Paste directly into an [[instant_buyout|Ange buyout]] box.",
+                )
+                .keywords(&["ange_safe_floor", "instant_buyout"]),
+            )
+        });
+        let ui_c = ui.clone();
+        copy_btn.connect_clicked(move |_| {
+            ui_c.copy_price_text(copy_num.clone(), disp_lbl.clone());
+        });
+    } else {
+        copy_btn.set_sensitive(false);
+        tips.attach_dynamic(&copy_btn, || {
+            Some(
+                RichTooltip::new(
+                    "Copy Unavailable",
+                    "control",
+                    "Needs a confirmed [[ange_safe_floor|Safe Ange]] price before copying to your clipboard.",
+                )
+                .section(
+                    "Next Step",
+                    "⏳ Wait for live Trade pricing or re-check the item on the compact Price tab.",
+                )
+                .keywords(&["ange_safe_floor"]),
+            )
+        });
+    }
+    copy_btn
+}
+
+fn build_queue_row(
+    entry: &DumpQueueEntry,
+    groups: &QueueColumnGroups,
+    ui: &OverlayUi,
+    tips: &TooltipManager,
+) -> GtkBox {
+    let safe_ex = entry.effective_safe_ex();
+    let highlight_gold = entry.is_sleeper || entry.is_divine_plus();
+
+    let row = GtkBox::new(Orientation::Horizontal, 8);
+    row.add_css_class("drawer-row");
+    row.add_css_class("queue-row");
+    if highlight_gold {
+        row.add_css_class("sleeper");
+    }
+
+    row.append(&build_queue_identity_cell(entry, tips));
+
+    let sig_box = build_queue_signals_cell(entry, tips);
+    groups.sig.add_widget(&sig_box);
+    row.append(&sig_box);
+
+    let price_l = build_queue_price_cell(entry, safe_ex, highlight_gold, tips);
+    groups.price.add_widget(&price_l);
+    row.append(&price_l);
+
+    let copy_btn = build_queue_copy_button(entry, safe_ex, ui, tips);
+    groups.copy.add_widget(&copy_btn);
+    row.append(&copy_btn);
+
+    row
+}
+
+/// Renders the expanded In-Place Batch Dump-Tab Triage Queue inside `Price` (`~840px`, `KeyboardMode::None`).
+pub(super) fn build_price_queue_view(
+    body: &GtkBox,
+    queue_state: Rc<RefCell<PriceQueueUiState>>,
+    ui: OverlayUi,
+    tips: &TooltipManager,
+    scroll_max_h: i32,
+) {
+    let (sort_mode, count, sorted_rows): (DumpQueueSort, usize, Vec<DumpQueueEntry>) = {
+        let qs = queue_state.borrow();
+        (
+            qs.sort,
+            qs.len(),
+            qs.sorted_entries().into_iter().cloned().collect(),
+        )
+    };
+
+    append_queue_topbar(body, sort_mode, count, &ui, tips);
     body.append(&rule());
 
     if sorted_rows.is_empty() {
@@ -784,296 +1129,12 @@ pub(super) fn build_price_queue_view(
     }
 
     // Column headers aligned with row cells via shared horizontal SizeGroups
-    let sg_sig = SizeGroup::new(SizeGroupMode::Horizontal);
-    let sg_price = SizeGroup::new(SizeGroupMode::Horizontal);
-    let sg_copy = SizeGroup::new(SizeGroupMode::Horizontal);
-
-    let hdr = GtkBox::new(Orientation::Horizontal, 8);
-    hdr.set_margin_start(9);
-    hdr.set_margin_end(5);
-
-    let h_item = Label::new(Some("ITEM / BASE"));
-    h_item.add_css_class("tbl-hdr");
-    h_item.set_hexpand(true);
-    h_item.set_xalign(0.0);
-    hdr.append(&h_item);
-
-    let h_sig = Label::new(Some("VERDICT / SIGNALS"));
-    h_sig.add_css_class("tbl-hdr");
-    h_sig.set_xalign(0.0);
-    sg_sig.add_widget(&h_sig);
-    hdr.append(&h_sig);
-
-    let h_price = Label::new(Some("SAFE FLOOR"));
-    h_price.add_css_class("tbl-hdr");
-    h_price.set_xalign(1.0);
-    h_price.set_width_chars(9);
-    sg_price.add_widget(&h_price);
-    hdr.append(&h_price);
-
-    let h_copy = Label::new(Some("COPY"));
-    h_copy.add_css_class("tbl-hdr");
-    h_copy.set_xalign(0.5);
-    sg_copy.add_widget(&h_copy);
-    hdr.append(&h_copy);
-
-    body.append(&hdr);
+    let groups = QueueColumnGroups::new();
+    append_queue_table_header(body, &groups);
 
     let rows_box = GtkBox::new(Orientation::Vertical, 3);
-    for entry in sorted_rows {
-        let safe_ex = entry.effective_safe_ex();
-        let highlight_gold = entry.is_sleeper || entry.is_divine_plus();
-
-        let row = GtkBox::new(Orientation::Horizontal, 8);
-        row.add_css_class("drawer-row");
-        row.add_css_class("queue-row");
-        if highlight_gold {
-            row.add_css_class("sleeper");
-        }
-
-        // 1. Item Name + Base / Slot (dedupe identical base vs item name, e.g. Dusk Ring)
-        let id_col = GtkBox::new(Orientation::Vertical, 0);
-        id_col.set_hexpand(true);
-
-        let name_l = Label::new(Some(&entry.item_name));
-        name_l.set_xalign(0.0);
-        name_l.set_ellipsize(EllipsizeMode::End);
-        name_l.set_max_width_chars(30);
-        name_l.add_css_class("tbl-new");
-        id_col.append(&name_l);
-
-        let base = if entry
-            .base_name
-            .trim()
-            .eq_ignore_ascii_case(entry.item_name.trim())
-        {
-            ""
-        } else {
-            entry.base_name.trim()
-        };
-        let sub_txt = match (base, entry.slot.trim()) {
-            ("", "") => String::new(),
-            (b, "") => b.to_string(),
-            ("", s) => s.to_string(),
-            (b, s) if b.eq_ignore_ascii_case(s) => b.to_string(),
-            (b, s) => format!("{b} · {s}"),
-        };
-        if !sub_txt.is_empty() {
-            let sub_l = Label::new(Some(&sub_txt));
-            sub_l.set_xalign(0.0);
-            sub_l.set_ellipsize(EllipsizeMode::End);
-            sub_l.set_max_width_chars(34);
-            sub_l.add_css_class("subtitle");
-            id_col.append(&sub_l);
-        }
-        {
-            let nm = entry.item_name.clone();
-            let sub_c = sub_txt;
-            let vb_c = entry.verdict_badge.clone();
-            tips.attach_dynamic(&id_col, move || {
-                let summary = if sub_c.is_empty() {
-                    "Logged from your clipboard this session for Merchant Tab triage.".to_string()
-                } else {
-                    format!("{sub_c} logged this session for Merchant Tab triage.")
-                };
-                let mut tip = RichTooltip::new(nm.clone(), "pricing", summary);
-                if !vb_c.is_empty() {
-                    tip = tip.section(
-                        "Triage Status",
-                        format!(
-                            "✦ Build verdict: **{vb_c}**\n◈ Copy its [[ange_safe_floor|Safe Ange Floor]] on the right before listing."
-                        ),
-                    );
-                } else {
-                    tip = tip.section(
-                        "Triage Status",
-                        "◈ Copy its [[ange_safe_floor|Safe Ange Floor]] on the right before listing.",
-                    );
-                }
-                Some(tip.keywords(&["ange_safe_floor", "meta_sleeper"]))
-            });
-        }
-        row.append(&id_col);
-
-        // 2. Verdict / Sleeper / Craft-Base signals (strictly capped at max 2 bordered badges)
-        let sig_box = GtkBox::new(Orientation::Horizontal, 4);
-        sig_box.set_halign(Align::Start);
-        sig_box.set_valign(Align::Center);
-        let has_signal_badge = entry.is_sleeper || entry.craft_base_badge.is_some();
-        if !entry.verdict_badge.is_empty() {
-            let vb = Label::new(Some(&entry.verdict_badge));
-            vb.add_css_class(if has_signal_badge {
-                "queue-verdict-txt"
-            } else {
-                "craft-risk-tag"
-            });
-            if let Some(cls) = dump_queue_verdict_class(&entry.verdict_badge, has_signal_badge) {
-                vb.add_css_class(cls);
-            }
-            vb.set_ellipsize(EllipsizeMode::End);
-            vb.set_max_width_chars(18);
-            sig_box.append(&vb);
-        }
-        if entry.is_sleeper {
-            let sb = Label::new(Some("★ SLEEPER"));
-            sb.add_css_class("ange-badge");
-            sb.add_css_class("sleeper");
-            let sleeper_tag = entry.sleeper_tag.clone();
-            tips.attach_dynamic(&sb, move || {
-                let hit_line = sleeper_tag
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| format!("★ Flagged roll: **{s}**"))
-                    .unwrap_or_else(|| {
-                        "★ Flagged roll: Cross-build high-demand modifier combination.".to_string()
-                    });
-                Some(
-                    RichTooltip::new(
-                        "Meta Sleeper Signal",
-                        "pricing",
-                        "Valuable to other PoE 2 builds even if your character cannot use it.",
-                    )
-                    .badge("★ Sleeper")
-                    .section(
-                        "Why It Matters",
-                        format!(
-                            "{hit_line}\n⚠ Check live comps before listing in an [[instant_buyout|Instant Buyout]] tab so snipers cannot scoop it cheap."
-                        ),
-                    )
-                    .keywords(&["meta_sleeper", "ange_safe_floor", "instant_buyout"]),
-                )
-            });
-            sig_box.append(&sb);
-        }
-        if let Some(ref cb) = entry.craft_base_badge {
-            let cl = Label::new(Some(cb));
-            cl.add_css_class("base-hint-badge");
-            cl.add_css_class("good");
-            let cb_owned = cb.clone();
-            tips.attach_dynamic(&cl, move || {
-                Some(
-                    RichTooltip::new(
-                        format!("Craft Base: {cb_owned}"),
-                        "mechanic",
-                        "Base clears key PoE 2 [[ilvl_breakpoints|iLvl breakpoints]] for top-tier crafting rolls.",
-                    )
-                    .section(
-                        "Why Keep It",
-                        "⚒ High-iLvl bases unlock top [[mod_tier|T1 mod tiers]] and sell well to crafters.\n⚠ Inspect [[craft_base_caps|base slot caps]] before vendoring.",
-                    )
-                    .keywords(&["ilvl_breakpoints", "mod_tier", "craft_base_caps"]),
-                )
-            });
-            sig_box.append(&cl);
-        }
-        sg_sig.add_widget(&sig_box);
-        row.append(&sig_box);
-
-        // 3. Safe Ange Price
-        let price_txt = if safe_ex > 0.0 {
-            format_price_ex(safe_ex, entry.divine_ex_rate)
-        } else {
-            "—".to_string()
-        };
-        let price_l = Label::new(Some(&price_txt));
-        price_l.set_xalign(1.0);
-        price_l.set_width_chars(9);
-        price_l.set_valign(Align::Center);
-        price_l.add_css_class(if highlight_gold {
-            "diff-pos"
-        } else {
-            "tbl-new"
-        });
-        {
-            let fair_ex = entry.fair_ex;
-            let div_r = entry.divine_ex_rate;
-            let p_txt = price_txt;
-            tips.attach_dynamic(&price_l, move || {
-                Some(if safe_ex > 0.0 {
-                    let fair_str = if fair_ex.is_finite() && fair_ex > 0.0 {
-                        format_price_ex(fair_ex, div_r)
-                    } else {
-                        p_txt.clone()
-                    };
-                    RichTooltip::new(
-                        format!("Safe Floor: {p_txt}"),
-                        "pricing",
-                        "Do-not-undercut [[ange_safe_floor|Safe Floor]] for Ange Merchant Tab instant buyouts.",
-                    )
-                    .section(
-                        "Pricing Guide",
-                        format!(
-                            "◈ Safe Floor: **{p_txt}**\n◈ [[fair_value|Fair Value]]: **{fair_str}**\n⚠ Instant buyouts sell with zero whisper check, so start above this floor."
-                        ),
-                    )
-                    .keywords(&["ange_safe_floor", "fair_value", "instant_buyout"])
-                } else {
-                    RichTooltip::new(
-                        "Waiting on Market Price",
-                        "pricing",
-                        "No confirmed Exalt or Divine price has loaded for this item yet.",
-                    )
-                    .section(
-                        "Next Step",
-                        "⏳ Switch back to Compact Price and click Retry once Trade finishes.",
-                    )
-                    .keywords(&["fair_value"])
-                })
-            });
-        }
-        sg_price.add_widget(&price_l);
-        row.append(&price_l);
-
-        // 4. 1-click Copy button
-        let copy_btn = Button::with_label("Copy");
-        copy_btn.add_css_class("copy-price-btn");
-        copy_btn.set_valign(Align::Center);
-        if safe_ex > 0.0 {
-            let (copy_num, disp_lbl) = format_ange_copy_price(safe_ex, entry.divine_ex_rate);
-            let cn_tip = copy_num.clone();
-            let dl_tip = disp_lbl.clone();
-            tips.attach_dynamic(&copy_btn, move || {
-                Some(
-                    RichTooltip::new(
-                        format!("Copy {dl_tip}"),
-                        "control",
-                        format!(
-                            "Copies **{cn_tip}** to your clipboard for fast Merchant Tab pricing."
-                        ),
-                    )
-                    .section(
-                        "Anti-Snipe Rounding",
-                        "✓ Rounds **up** so pasted prices never undercut your [[ange_safe_floor|Safe Ange Floor]].\n◈ Paste directly into an [[instant_buyout|Ange buyout]] box.",
-                    )
-                    .keywords(&["ange_safe_floor", "instant_buyout"]),
-                )
-            });
-            let ui_c = ui.clone();
-            copy_btn.connect_clicked(move |_| {
-                ui_c.copy_price_text(copy_num.clone(), disp_lbl.clone());
-            });
-        } else {
-            copy_btn.set_sensitive(false);
-            tips.attach_dynamic(&copy_btn, || {
-                Some(
-                    RichTooltip::new(
-                        "Copy Unavailable",
-                        "control",
-                        "Needs a confirmed [[ange_safe_floor|Safe Ange]] price before copying to your clipboard.",
-                    )
-                    .section(
-                        "Next Step",
-                        "⏳ Wait for live Trade pricing or re-check the item on the compact Price tab.",
-                    )
-                    .keywords(&["ange_safe_floor"]),
-                )
-            });
-        }
-        sg_copy.add_widget(&copy_btn);
-        row.append(&copy_btn);
-
-        rows_box.append(&row);
+    for entry in &sorted_rows {
+        rows_box.append(&build_queue_row(entry, &groups, &ui, tips));
     }
 
     wrap_scroll_scaled(body, &rows_box, (scroll_max_h - 68).max(200));

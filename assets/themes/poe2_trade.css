@@ -1,0 +1,332 @@
+/* ── PoE 2 Trade skin ── */
+.card {
+    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.92), inset 0 0 0 2px rgba(110, 91, 52, 0.22), 0 2px 10px rgba(0, 0, 0, 0.55);
+}
+.item-title {
+    font-family: "Fontin SmallCaps", "Fontin", "Cinzel", "Noto Serif", "Liberation Serif", serif;
+    font-variant-caps: small-caps;
+    font-weight: 600;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.95);
+}
+.item-title.rare { color: #ffff77; }
+.item-title.item-base.rare { color: #f5e29e; }
+.item-title.unique, .item-title.item-base.unique { color: #d47a38; }
+.item-title.magic, .item-title.item-base.magic { color: #8888ff; }
+.item-title.currency, .item-title.item-base.currency { color: #aa9e82; }
+.item-title.gem, .item-title.item-base.gem { color: #1ba29b; }
+.header-plate .item-base {
+    font-size: 15px;
+    opacity: 1.0;
+}
+.header-plate {
+    border-radius: 1px;
+    padding: 2px 0;
+    background-size: 100% 100%;
+    background-position: center;
+}
+.header-plate.plate-two-line {
+    padding: 3px 0;
+}
+.plate-endcap { opacity: 1.0; margin: 0 -2px; }
+.tab-btn, .equip-btn, .hdr-btn, .section-header, .kpi-label, .price-opt-lbl, .slot-name {
+    font-family: "Fontin SmallCaps", "Fontin", "Cinzel", "Noto Serif", "Liberation Serif", serif;
+    font-variant-caps: small-caps;
+}
+.section-header { color: #a38d6d; letter-spacing: 1.2px; }
+.kpi-label { color: #a38d6d; }
+.kpi-sub, .tbl-hdr, .item-props, .subtitle, .hist-count { color: #7f7f7f; }
+.item-props { color: #a38d6d; }
+.tab-btn.active { color: #f3e2b8; border-bottom-color: #c8a86b; }
+
+/* Importance-graded PoE 2 affix palette: build-defining amber > core rare gold > useful magic blue > low-impact grey.
+   Prefix (red) / Suffix (blue) tags stay clearly distinct on the side column. */
+.affix-row.tier-unique { border-left-color: #d97832; background-color: rgba(217, 120, 50, 0.08); }
+.affix-row.tier-rare { border-left-color: #c8a86b; background-color: rgba(200, 168, 107, 0.045); }
+.affix-row.tier-magic { border-left-color: #6b7ee0; }
+.affix-row.tier-normal { border-left-color: rgba(155, 160, 175, 0.24); }
+.affix-text.tier-unique { color: #f29d4b; font-weight: 700; }
+.affix-text.tier-rare { color: #efd483; font-weight: 600; }
+.affix-text.tier-magic { color: #8da2ff; font-weight: 500; }
+.affix-text.tier-normal { color: #7e8390; }
+.affix-tag.tier-unique { color: #e28d42; font-weight: 700; }
+.affix-tag.tier-rare { color: #ccb26a; }
+.affix-tag.tier-magic { color: #7a8ee0; }
+.affix-tag.tier-normal { color: #676b76; }
+
+/* Smoky dark-slate price plate (Fair Value hero, SELL banner, header pill) */
+.price-plate, .price-kpi-fair, .price-sell-box {
+    background-color: rgba(28, 28, 32, 0.88);
+    background-image: radial-gradient(ellipse at 22% 0%, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.0) 68%), linear-gradient(to bottom, rgba(255, 255, 255, 0.02), rgba(0, 0, 0, 0.18));
+    border: 1px solid #47443d;
+    border-radius: 1px;
+}
+.price-kpi-fair {
+    padding: 2px 8px 3px 8px;
+    border-top: 1px solid rgba(110, 91, 52, 0.42);
+    border-bottom: 1px solid rgba(110, 91, 52, 0.42);
+    border-left: 1px solid rgba(110, 91, 52, 0.26);
+    border-right: 1px solid rgba(110, 91, 52, 0.26);
+}
+.price-sell-box {
+    border-left: 2px solid #2a8f3e;
+    padding: 4px 6px 4px 8px;
+}
+.price-sell-text { color: #e2d3ae; }
+.kpi-val.price-fair-val { color: #f0e6d2; }
+.price-hero-row { margin-top: 1px; }
+.price-pill {
+    background-color: rgba(28, 28, 32, 0.88);
+    background-image: radial-gradient(ellipse at 22% 0%, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.0) 68%);
+    border: 1px solid #47443d;
+    border-radius: 1px;
+    color: #f0e6d2;
+}
+.price-pill:hover { border-color: #8c682b; color: #ffffff; }
+.price-pill.price-sell {
+    border-color: #2a8f3e;
+    background-image: linear-gradient(to right, rgba(42, 143, 62, 0.30), rgba(28, 28, 32, 0.0));
+    color: #d8f5dc;
+}
+
+/* Trade navy market buttons */
+.trade-btn, .price-action-btn, .price-trade-btn {
+    background-color: #162d47;
+    background-image: none;
+    border: 1px solid #2c5076;
+    border-radius: 1px;
+    color: #d7e1ee;
+    font-weight: 600;
+    letter-spacing: 0.5px;
+}
+.trade-btn:hover, .price-action-btn:hover, .price-trade-btn:hover {
+    background-color: #1e3d61;
+    border-color: #3d6a99;
+    color: #ffffff;
+}
+
+/* Burnished gold live / pinned / active accents */
+.hdr-btn.active, .hdr-btn.vs-active, .slot-tab.active, .filter-pill-on, .equip-btn.done {
+    background-color: #5e4419;
+    border-color: #8c682b;
+    color: #f3e2b8;
+}
+.filter-pill-on:hover { background-color: #6e5020; border-color: #b08540; color: #ffffff; }
+
+/* Interactive modifier filter editor (PoE 2 obsidian & burnished gold) */
+.filter-scroll {
+    background-color: rgba(14, 14, 18, 0.72);
+    border-color: #3a352c;
+}
+.filter-row.filter-row-on {
+    border-left-color: #c8a86b;
+    background-color: rgba(94, 68, 25, 0.24);
+}
+.filter-toggle.filter-toggle-on {
+    background-color: #5e4419;
+    border-color: #8c682b;
+    color: #f3e2b8;
+}
+.filter-toggle.filter-toggle-on:hover {
+    background-color: #6e5020;
+    border-color: #b08540;
+    color: #ffffff;
+}
+.filter-mod-lbl {
+    color: #e6dfd0;
+}
+.filter-row-off .filter-mod-lbl {
+    color: #9e9689;
+}
+.filter-min-entry {
+    background-color: rgba(12, 12, 16, 0.92);
+    border-color: #47443d;
+    color: #f0e6d2;
+}
+.filter-min-entry:focus {
+    border-color: #c8a86b;
+    color: #ffffff;
+}
+.filter-min-entry.filter-entry-invalid:focus {
+    border-color: #e8736a;
+    color: #ff9c94;
+}
+
+/* Craft inspector & unified drawer obsidian & burnished gold skin */
+.craft-expand-btn, .craft-subtab {
+    font-family: "Fontin SmallCaps", "Fontin", "Cinzel", "Noto Serif", "Liberation Serif", serif;
+    font-variant-caps: small-caps;
+}
+.craft-expand-btn {
+    border-radius: 1px;
+}
+.drawer-title, .drawer-subtab, .drawer-act-btn, .drawer-collapse-btn, .maps-copy-btn, .sell-strict-btn {
+    font-family: "Fontin SmallCaps", "Fontin", "Cinzel", "Noto Serif", "Liberation Serif", serif;
+    font-variant-caps: small-caps;
+    border-radius: 1px;
+}
+.drawer-collapse-btn {
+    background-color: rgba(28, 28, 32, 0.88);
+    border-color: #6b5530;
+    color: #f0e6d2;
+}
+.drawer-collapse-btn:hover {
+    background-color: #5e4419;
+    border-color: #c8a86b;
+    color: #ffffff;
+}
+.drawer-subtab.active {
+    background-color: #5e4419;
+    border-color: #8c682b;
+    color: #f3e2b8;
+}
+.drawer-subtab.active:hover {
+    background-color: #6e5020;
+    border-color: #b08540;
+    color: #ffffff;
+}
+.drawer-act-btn:hover {
+    background-color: #5e4419;
+    border-color: #c8a86b;
+    color: #ffffff;
+}
+.maps-copy-btn {
+    background-color: #162d47;
+    background-image: none;
+    border: 1px solid #2c5076;
+    color: #d7e1ee;
+}
+.maps-copy-btn:hover {
+    background-color: #1e3d61;
+    border-color: #3d6a99;
+    color: #ffffff;
+}
+.maps-copy-btn.copied {
+    background-color: #227a34;
+    border-color: #3fb456;
+    color: #ffffff;
+}
+.maps-chip {
+    border-color: rgba(110, 91, 52, 0.20);
+    background-color: rgba(255, 255, 255, 0.012);
+    color: #827b6f;
+}
+.roi-rank {
+    color: #e6cc80;
+}
+.maps-regex-box {
+    background-color: rgba(12, 12, 16, 0.88);
+    border-color: rgba(110, 91, 52, 0.34);
+    border-radius: 1px;
+}
+.craft-expand-btn {
+    background-color: rgba(28, 28, 32, 0.88);
+    border-color: #6b5530;
+    color: #f0e6d2;
+}
+.craft-expand-btn:hover {
+    background-color: #5e4419;
+    border-color: #c8a86b;
+    color: #ffffff;
+}
+.craft-subtab.active {
+    color: #f3e2b8;
+    border-bottom-color: #c8a86b;
+}
+.craft-filter-pill.active, .craft-omen-toggle.active, .craft-target-chip.active {
+    background-color: #5e4419;
+    border-color: #8c682b;
+    color: #f3e2b8;
+}
+.craft-filter-pill.active:hover, .craft-omen-toggle.active:hover, .craft-target-chip.active:hover {
+    background-color: #6e5020;
+    border-color: #b08540;
+    color: #ffffff;
+}
+.craft-mini-btn.active {
+    border-color: #8c682b;
+    color: #e6cc80;
+}
+.craft-bench-orb {
+    font-family: "Fontin SmallCaps", "Fontin", "Cinzel", "Noto Serif", "Liberation Serif", serif;
+    font-variant-caps: small-caps;
+    border-radius: 1px;
+}
+.craft-bench-orb.orb-premium {
+    border-left: 2px solid rgba(200, 168, 107, 0.72);
+}
+.drawer-card, .reforge-ev-strip, .breakage-strip, .ange-strip, .doctor-finding {
+    background-color: rgba(255, 255, 255, 0.022);
+    border-color: rgba(110, 91, 52, 0.26);
+    border-radius: 1px;
+}
+.reforge-ev-strip {
+    border-left-color: #7ad36b;
+}
+.drawer-card.gold {
+    border-color: rgba(110, 91, 52, 0.36);
+    border-left-color: #c8a86b;
+    background-color: rgba(200, 168, 107, 0.055);
+}
+.craft-strip.gold {
+    border-left-color: #c8a86b;
+    background-color: rgba(200, 168, 107, 0.055);
+}
+.drawer-card.scanner {
+    border-color: rgba(110, 91, 52, 0.36);
+    border-left-color: #c8a86b;
+    background-color: rgba(200, 168, 107, 0.045);
+}
+.ange-strip.sleeper {
+    border-color: rgba(110, 91, 52, 0.42);
+    border-left-color: #f0b43c;
+    background-color: rgba(240, 180, 60, 0.07);
+}
+.trade-shop-btn {
+    font-family: "Fontin SmallCaps", "Fontin", "Cinzel", "Noto Serif", "Liberation Serif", serif;
+    font-variant-caps: small-caps;
+    background-color: #162d47;
+    background-image: none;
+    border: 1px solid #2c5076;
+    border-radius: 1px;
+    color: #d7e1ee;
+}
+.trade-shop-btn:hover {
+    background-color: #1e3d61;
+    border-color: #3d6a99;
+    color: #ffffff;
+}
+.wallet-pill, .copy-price-btn {
+    font-family: "Fontin SmallCaps", "Fontin", "Cinzel", "Noto Serif", "Liberation Serif", serif;
+    font-variant-caps: small-caps;
+    border-radius: 1px;
+}
+.wallet-pill.active {
+    background-color: #5e4419;
+    border-color: #8c682b;
+    color: #f3e2b8;
+}
+.wallet-pill.active:hover {
+    background-color: #6e5020;
+    border-color: #b08540;
+    color: #ffffff;
+}
+.copy-price-btn:hover {
+    background-color: #5e4419;
+    border-color: #c8a86b;
+    color: #ffffff;
+}
+
+/* Instant Buyout / Online badges & primary equip */
+.equip-btn.primary {
+    background-color: #227a34;
+    border-color: #3fb456;
+    color: #ffffff;
+}
+.equip-btn.primary:hover { background-color: #26873a; color: #ffffff; }
+.comp-badge.comp-instant, .comp-badge.comp-online {
+    background-color: #227a34;
+    color: #ffffff;
+    border-radius: 1px;
+    padding: 0 5px;
+}
+.comp-row.comp-instant { border-left-color: #2a8f3e; }

@@ -102,6 +102,8 @@ pub(super) struct FilteredMarket {
     pub(super) ts_shrink_model: f64,
     pub(super) filtered_outliers: usize,
     pub(super) fixer_warning: Option<String>,
+    pub(super) dual_tier_ip_floor: bool,
+    pub(super) ip_floor_q75_ln: f64,
 }
 
 pub(super) fn clean_age_hours(age_hours: f64, cap: f64) -> f64 {
@@ -130,11 +132,20 @@ pub(super) fn filter_market_listings(
         deduplicate_sellers(listings, &mut scratch.entries)?;
     let pre = precompute_hedonic(target, listings, rates, params, scratch);
 
-    let filtered_fixers = run_stage2_fixer_killer(listings, &pre, params, scratch);
+    let (filtered_fixers, dual_tier_ip_floor, ip_floor_q75_ln) =
+        run_stage2_fixer_killer(listings, &pre, params, scratch);
     let use_domain_q = check_regime_elasticity(&pre, scratch);
     let ts_shrink_model = pre.model_opt.map_or(0.30, |m| m.ts_shrink);
-    let (filtered_low_outliers, filtered_high_outliers) =
-        run_stage3_asymmetric_mad(&pre, params, use_domain_q, ts_shrink_model, scratch);
+    let (filtered_low_outliers, filtered_high_outliers) = run_stage3_asymmetric_mad(
+        listings,
+        &pre,
+        params,
+        use_domain_q,
+        ts_shrink_model,
+        dual_tier_ip_floor,
+        ip_floor_q75_ln,
+        scratch,
+    );
 
     let filtered_outliers = filtered_fixers + filtered_low_outliers + filtered_high_outliers;
     let fixer_warning = if filtered_fixers > 0 && filtered_low_outliers > 0 {
@@ -163,6 +174,8 @@ pub(super) fn filter_market_listings(
         ts_shrink_model,
         filtered_outliers,
         fixer_warning,
+        dual_tier_ip_floor,
+        ip_floor_q75_ln,
     })
 }
 
@@ -417,16 +430,22 @@ fn precompute_hedonic(
 }
 
 /// Stage 2: Hedonic-Residualized Binding Anchor & Asymmetric Stale/AFK Fixer Killer.
+///
+/// Detects dual-tier markets where Instant Buyouts sit segregated in an upper dump-tab tier
+/// while `>= 5` distinct single-listing In-Person sellers (`>= 4` active online non-AFK,
+/// `>= 35%` of unique sellers, `>= 75%` of single-listing IP sellers) form a genuine lower-tier
+/// market floor below `0.5x` of Instant Q25. In that regime, anchors Stage 2 on the active IP
+/// floor instead of massacring real floor sellers as price-fixers.
 fn run_stage2_fixer_killer(
     listings: &[MarketListing],
     pre: &HedonicPrecompute,
     params: &EstimatorParams,
     scratch: &mut EstScratch,
-) -> usize {
+) -> (usize, bool, f64) {
     let n_entries = scratch.entries.len();
     let mut filtered_fixers = 0usize;
     if n_entries < 3 {
-        return 0;
+        return (0, false, 0.0);
     }
 
     scratch.idx_a.clear();
@@ -442,12 +461,69 @@ fn run_stage2_fixer_killer(
     }
 
     let use_inst_bind = scratch.idx_a.len() >= 3;
+    let (dual_tier_ip_floor, ip_floor_q75_ln, inst_q25_ln) = if use_inst_bind {
+        scratch.sort_buf.clear();
+        for &i in &scratch.idx_a {
+            scratch.sort_buf.push(scratch.all_logs[i]);
+        }
+        scratch.sort_buf.sort_unstable_by(f64::total_cmp);
+        let q25_inst = quantile_sorted(&scratch.sort_buf, 0.25);
+
+        let mut n_single_ip_total = 0usize;
+        let mut n_single_ip_below = 0usize;
+        let mut n_active_ip_below = 0usize;
+        scratch.sort_buf.clear();
+        for (i, e) in scratch.entries.iter().enumerate() {
+            let l = &listings[e.listing_idx];
+            if !l.is_instant && e.seller_count == 1 {
+                n_single_ip_total += 1;
+                if scratch.all_logs[i] < q25_inst - std::f64::consts::LN_2 {
+                    n_single_ip_below += 1;
+                    scratch.sort_buf.push(scratch.all_logs[i]);
+                    if l.is_online && !l.is_afk {
+                        n_active_ip_below += 1;
+                    }
+                }
+            }
+        }
+        let is_dual = n_active_ip_below >= 4
+            && n_single_ip_below >= 5
+            && (n_single_ip_below as f64) >= 0.35 * (n_entries as f64)
+            && (n_single_ip_below as f64) >= 0.75 * (n_single_ip_total as f64);
+        if is_dual {
+            scratch.sort_buf.sort_unstable_by(f64::total_cmp);
+            (true, quantile_sorted(&scratch.sort_buf, 0.75), q25_inst)
+        } else {
+            (false, 0.0, q25_inst)
+        }
+    } else {
+        (false, 0.0, 0.0)
+    };
+
+    if dual_tier_ip_floor {
+        scratch.idx_b.clear();
+        for (i, e) in scratch.entries.iter().enumerate() {
+            let l = &listings[e.listing_idx];
+            if !l.is_instant
+                && e.seller_count == 1
+                && l.is_online
+                && !l.is_afk
+                && scratch.all_logs[i] < inst_q25_ln - std::f64::consts::LN_2
+            {
+                scratch.idx_b.push(i);
+            }
+        }
+    }
+
+    let use_inst_anchor = use_inst_bind && !dual_tier_ip_floor;
+    let use_ip_floor_anchor = dual_tier_ip_floor;
     let use_fresh_bind = !use_inst_bind && scratch.idx_b.len() >= 3;
 
-    // Pick tighter residualizer on the fixer-immune binding subset (Instant Buyouts / fresh online)
+    // Pick tighter residualizer on the fixer-immune binding subset (Instant Buyouts / active IP
+    // floor in dual-tier markets / fresh online)
     scratch.res.clear();
-    let anchor_r = if use_inst_bind || use_fresh_bind {
-        let b_idxs: &[usize] = if use_inst_bind {
+    let anchor_r = if use_inst_anchor || use_ip_floor_anchor || use_fresh_bind {
+        let b_idxs: &[usize] = if use_inst_anchor {
             &scratch.idx_a
         } else {
             &scratch.idx_b
@@ -510,7 +586,7 @@ fn run_stage2_fixer_killer(
             }
         }
 
-        if use_inst_bind {
+        if use_inst_anchor {
             let decay = params.instant_age_decay.clamp(0.04, 0.18);
             scratch.pairs.clear();
             for &i in &scratch.idx_a {
@@ -546,10 +622,10 @@ fn run_stage2_fixer_killer(
     };
 
     // Raw (unadjusted) market price anchor computed on the EXACT same subset/quantile as
-    // `anchor_r` (`idx_a` if `use_inst_bind`, `idx_b` if `use_fresh_bind`, else Q60 of
-    // `all_logs`), so >50% stale/AFK cartels can NEVER capture `raw_anchor_ln` to bypass
-    // Stage 2, while tight/flat 1-Ex commodity pools stay immune to false fixer stripping.
-    let (raw_anchor_ln, is_flat_s2) = if use_inst_bind {
+    // `anchor_r` (`idx_a` if `use_inst_anchor`, `idx_b` if `use_ip_floor_anchor || use_fresh_bind`,
+    // else Q60 of `all_logs`), so >50% stale/AFK cartels can NEVER capture `raw_anchor_ln` to
+    // bypass Stage 2, while tight/flat 1-Ex commodity pools stay immune to false fixer stripping.
+    let (raw_anchor_ln, is_flat_s2) = if use_inst_anchor {
         scratch.sort_buf.clear();
         for &i in &scratch.idx_a {
             scratch.sort_buf.push(scratch.all_logs[i]);
@@ -560,7 +636,7 @@ fn run_stage2_fixer_killer(
             - quantile_sorted(&scratch.sort_buf, 0.25))
         .max(0.0);
         (anchor, iqr <= 0.35)
-    } else if use_fresh_bind {
+    } else if use_ip_floor_anchor || use_fresh_bind {
         scratch.sort_buf.clear();
         for &i in &scratch.idx_b {
             scratch.sort_buf.push(scratch.all_logs[i]);
@@ -620,7 +696,7 @@ fn run_stage2_fixer_killer(
         }
     }
 
-    filtered_fixers
+    (filtered_fixers, dual_tier_ip_floor, ip_floor_q75_ln)
 }
 
 /// Post-Stage-2 Dimensionless Regime Elasticity Check (Attack-D Immune!).
@@ -680,11 +756,15 @@ fn check_regime_elasticity(pre: &HedonicPrecompute, scratch: &mut EstScratch) ->
 }
 
 /// Stage 3: Skew-Guarded 2-Pass Asymmetric Log-MAD with Unbloated Half-MAD.
+#[allow(clippy::too_many_arguments)]
 fn run_stage3_asymmetric_mad(
+    listings: &[MarketListing],
     pre: &HedonicPrecompute,
     params: &EstimatorParams,
     use_domain_q: bool,
     ts_shrink_model: f64,
+    dual_tier_ip_floor: bool,
+    ip_floor_q75_ln: f64,
     scratch: &mut EstScratch,
 ) -> (usize, usize) {
     let mut filtered_low_outliers = 0usize;
@@ -775,6 +855,25 @@ fn run_stage3_asymmetric_mad(
         let upper_attack_skew = pass_no == 0 && sig_right > 1.65 * sig_left;
         let lower_attack_skew = pass_no == 0 && sig_left > 1.65 * sig_right;
 
+        // In dual-tier markets, the combined bimodal median is pulled upward by segregated
+        // upper-tier Instant dump tabs; evaluate lowball rejection against the lower-tier floor
+        // median so genuine In-Person floor sellers are never massacred as lowball tails.
+        let low_ref_r = if dual_tier_ip_floor {
+            scratch.sort_buf.clear();
+            for (&idx, &r) in scratch.idx_a.iter().zip(scratch.res.iter()) {
+                if scratch.all_logs[idx] <= ip_floor_q75_ln + std::f64::consts::LN_2 {
+                    scratch.sort_buf.push(r);
+                }
+            }
+            if !scratch.sort_buf.is_empty() {
+                median_f64_in_place(&mut scratch.sort_buf).min(med_r)
+            } else {
+                med_r
+            }
+        } else {
+            med_r
+        };
+
         // Raw price median & IQR across currently surviving comps: in tight/flat commodity pools
         // (e.g. all comps at 0.92-1.0 Ex), guard BOTH tails symmetrically so stronger-roll 1-Ex
         // comps are never stripped as lowballs and weaker-roll 1-Ex comps are never stripped as
@@ -792,10 +891,17 @@ fn run_stage3_asymmetric_mad(
 
         let mut remaining = 0usize;
         for (&idx, &r) in scratch.idx_a.iter().zip(scratch.res.iter()) {
+            let l = &listings[scratch.entries[idx].listing_idx];
+            // A mature unbought binding Instant Buyout (>= 30m) is real executable supply and
+            // cannot be a fake lowball or accidental snipe (Attack C is 3m < 30m).
+            let mature_instant_floor = l.is_instant && clean_age_hours(l.age_hours, 720.0) >= 0.5;
             let low_raw_ok = !is_flat_s3 || scratch.all_logs[idx] < raw_med_s3 - 0.25;
             let high_raw_ok = !is_flat_s3 || scratch.all_logs[idx] > raw_med_s3 + 0.25;
-            let is_low =
-                r < med_r && low_raw_ok && !upper_attack_skew && (r - med_r) / sig_lo < -z_low;
+            let is_low = r < low_ref_r
+                && low_raw_ok
+                && !mature_instant_floor
+                && !upper_attack_skew
+                && (r - low_ref_r) / sig_lo < -z_low;
             let is_high =
                 r >= med_r && high_raw_ok && !lower_attack_skew && (r - med_r) / sig_hi > z_high;
             if !is_low && !is_high {
@@ -806,14 +912,21 @@ fn run_stage3_asymmetric_mad(
         let mut dropped = 0usize;
         if remaining >= 1 {
             for (&idx, &r) in scratch.idx_a.iter().zip(scratch.res.iter()) {
-                if r < med_r {
+                if r < low_ref_r {
+                    let l = &listings[scratch.entries[idx].listing_idx];
+                    let mature_instant_floor =
+                        l.is_instant && clean_age_hours(l.age_hours, 720.0) >= 0.5;
                     let low_raw_ok = !is_flat_s3 || scratch.all_logs[idx] < raw_med_s3 - 0.25;
-                    if low_raw_ok && !upper_attack_skew && (r - med_r) / sig_lo < -z_low {
+                    if low_raw_ok
+                        && !mature_instant_floor
+                        && !upper_attack_skew
+                        && (r - low_ref_r) / sig_lo < -z_low
+                    {
                         scratch.entries[idx].rejected_reason = Some("Outlier (lowball tail)");
                         dropped += 1;
                         filtered_low_outliers += 1;
                     }
-                } else {
+                } else if r >= med_r {
                     let high_raw_ok = !is_flat_s3 || scratch.all_logs[idx] > raw_med_s3 + 0.25;
                     if high_raw_ok && !lower_attack_skew && (r - med_r) / sig_hi > z_high {
                         scratch.entries[idx].rejected_reason =

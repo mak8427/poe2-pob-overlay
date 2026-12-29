@@ -834,31 +834,475 @@ pub fn evaluate_upgrade_tier(
     )
 }
 
-/// Same as [`evaluate_upgrade_tier`], additionally consulting raw PoB `old_stats`/`new_stats`
-/// when available (e.g. `ManaPerSecondCost` and `ManaOnHitRate` for accurate mana-loop checks).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn evaluate_upgrade_tier_with_stats(
-    character: &CharacterInfo,
-    item_meta: &ItemMeta,
-    slot: &str,
-    deltas: &StatDeltas,
-    skills: &[SkillDelta],
-    blockers: &[String],
-    potential: Option<&PotentialSummary>,
-    preset: &str,
-    bench: Option<&EncounterBench>,
-    slot_leverage_map: &HashMap<String, SlotLeverage>,
-    old_stats: Option<&HashMap<String, f64>>,
-    new_stats: Option<&HashMap<String, f64>>,
-) -> UpgradeTierReport {
-    let bench = resolve_bench(bench, character.level);
-    let d = deltas;
+struct TierAxisContext<'a> {
+    bench: &'a EncounterBench,
+    d: &'a StatDeltas,
+    dps_log: f64,
+    ehp_log: f64,
+    mana_diag: &'a ManaLoopDiag,
+    res_check: &'a ResistCheck,
+    old_worst: f64,
+    old_second: f64,
+    new_worst: f64,
+    new_second: f64,
+    new_worst_tagged: Option<(&'static str, f64)>,
+    r_old: f64,
+    r_new: f64,
+    surv_sigmoid_delta: f64,
+    map_ehp_weight: f64,
+    tank_ehp_weight: f64,
+    stun_cc_delta: f64,
+    ailment_cc_delta: f64,
+}
 
+fn format_mapping_summary(
+    ctx: &TierAxisContext<'_>,
+    crossed_one_shot: bool,
+    aoe_pts: f64,
+) -> String {
+    let d = ctx.d;
+    let mut map_notes: [Cow<'static, str>; 2] = [Cow::Borrowed(""), Cow::Borrowed("")];
+    let mut map_n = 0usize;
+    if ctx.mana_diag.warning {
+        push_note(
+            &mut map_notes,
+            &mut map_n,
+            Cow::Owned(format!("⚠ Mana deficit ({:+.0}/s)", ctx.mana_diag.new_net)),
+        );
+    } else if ctx.mana_diag.fixed_loop {
+        push_note(
+            &mut map_notes,
+            &mut map_n,
+            Cow::Borrowed("✓ Fixes mana sustain"),
+        );
+    }
+    if crossed_one_shot {
+        push_note(
+            &mut map_notes,
+            &mut map_n,
+            Cow::Borrowed("✦ 1-shot breakpoint"),
+        );
+    }
+    if d.move_speed_pct.abs() >= 4.0 {
+        push_note(
+            &mut map_notes,
+            &mut map_n,
+            Cow::Owned(format!("{:+.0}% MS", d.move_speed_pct)),
+        );
+    }
+    if aoe_pts.abs() >= 1.5 {
+        push_note(
+            &mut map_notes,
+            &mut map_n,
+            Cow::Owned(format!("{:+.0}% AoE", d.new_aoe_mod - d.old_aoe_mod)),
+        );
+    }
+    if map_n < 2 && ctx.dps_log.abs() >= 3.0 {
+        push_note(
+            &mut map_notes,
+            &mut map_n,
+            Cow::Owned(format!("{:+.1}% Clear DPS", d.dps_pct)),
+        );
+    }
+    if map_n < 2 && ctx.ehp_log.abs() >= 4.0 {
+        if d.new_ehp_inf && !d.old_ehp_inf {
+            push_note(&mut map_notes, &mut map_n, Cow::Borrowed("EHP → ∞"));
+        } else if d.old_ehp_inf && !d.new_ehp_inf {
+            push_note(&mut map_notes, &mut map_n, Cow::Borrowed("EHP ∞ → finite"));
+        } else {
+            push_note(
+                &mut map_notes,
+                &mut map_n,
+                Cow::Owned(format!("{:+.1}% EHP", d.ehp_pct)),
+            );
+        }
+    }
+    match map_n {
+        0 => "Minimal clear change".to_string(),
+        1 => map_notes[0].clone().into_owned(),
+        _ => format!("{}, {}", map_notes[0], map_notes[1]),
+    }
+}
+
+fn score_mapping_axis(ctx: &TierAxisContext<'_>) -> AxisGrade {
+    let d = ctx.d;
+    let white_hp = ctx.bench.map_mob_hp.max(15.0);
+    let magic_hp = white_hp * 2.5;
+    let hit_old = effective_hit_damage(d.old_avg_hit, d.old_dps, d.old_speed);
+    let hit_new = effective_hit_damage(d.new_avg_hit, d.new_dps, d.new_speed);
+
+    let (htk_delta, crossed_one_shot) = if hit_old > 0.0 && hit_new > 0.0 {
+        let hw_old = white_hp / hit_old;
+        let hw_new = white_hp / hit_new;
+        let hm_old = magic_hp / hit_old;
+        let hm_new = magic_hp / hit_new;
+        let delta = 0.60 * (htk_utility(hw_new) - htk_utility(hw_old))
+            + 0.40 * (htk_utility(hm_new) - htk_utility(hm_old));
+        let crossed = hw_old > 1.05 && hw_new <= 1.0;
+        (delta, crossed)
+    } else {
+        (0.0, false)
+    };
+
+    // Dampen raw DPS weight in mapping once build is deep in overkill territory so MS/AoE/EHP shine.
+    let peak_dps = d.old_dps.max(d.new_dps).max(0.0);
+    let overkill_ratio = peak_dps / (white_hp * 4.0);
+    let overkill_damp =
+        (1.0 / (1.0 + (overkill_ratio / 6.0).max(0.0).powf(0.65))).clamp(0.22, 0.85);
+    let map_dps_pts = ctx.dps_log * (0.62 * overkill_damp) + htk_delta;
+
+    // Movement speed (symmetric log-delta on `100 + ms_pct`), AoE, attack/cast speed, action speed.
+    let ms_base_old = (100.0 + d.old_ms_pct).max(20.0);
+    let ms_base_new = (100.0 + d.new_ms_pct).max(20.0);
+    let ms_pts = log_delta_pct(ms_base_old, ms_base_new) * 0.75;
+    let aoe_pts = if d.old_aoe_mod > 0.0 && d.new_aoe_mod > 0.0 {
+        log_delta_pct(d.old_aoe_mod, d.new_aoe_mod) * 0.22
+    } else {
+        0.0
+    };
+    let speed_pts = if d.old_speed > 0.0 && d.new_speed > 0.0 {
+        log_delta_pct(d.old_speed, d.new_speed) * 0.12
+    } else {
+        0.0
+    };
+    let action_pts = if d.old_action_speed > 0.0 && d.new_action_speed > 0.0 {
+        log_delta_pct(d.old_action_speed, d.new_action_speed) * 0.25
+    } else {
+        0.0
+    };
+    let rarity_pts = (d.new_rarity_pct - d.old_rarity_pct).clamp(-100.0, 100.0) * 0.02;
+
+    let map_ehp_pts = ctx.ehp_log * ctx.map_ehp_weight;
+    let map_cc_pts = 0.65 * (ctx.stun_cc_delta + ctx.ailment_cc_delta);
+    let map_score = round1(
+        map_dps_pts
+            + ms_pts
+            + aoe_pts
+            + speed_pts
+            + action_pts
+            + rarity_pts
+            + map_ehp_pts
+            + map_cc_pts
+            + ctx.mana_diag.mapping_pts,
+    );
+
+    let map_summary = format_mapping_summary(ctx, crossed_one_shot, aoe_pts);
+    let (map_sym, map_grade) = axis_symbol_and_grade(map_score);
+    AxisGrade {
+        score: map_score,
+        grade: map_grade.to_string(),
+        symbol: map_sym.to_string(),
+        summary: map_summary,
+    }
+}
+
+fn compute_boss_recovery_pts(d: &StatDeltas) -> f64 {
+    let old_pool = d.old_life.max(0.0) + d.old_es.max(0.0);
+    let new_pool = d.new_life.max(0.0) + d.new_es.max(0.0);
+    if old_pool <= 10.0 || new_pool <= 10.0 {
+        return 0.0;
+    }
+    let old_rec = d.old_life_regen
+        + d.old_life_leech.max(0.0)
+        + d.old_life_on_hit.max(0.0) * 0.5
+        + d.old_es_regen
+        + d.old_es_recharge.max(0.0) * 0.45
+        + (d.old_life_recoup.max(0.0) / 100.0) * (old_pool * 0.15);
+    let new_rec = d.new_life_regen
+        + d.new_life_leech.max(0.0)
+        + d.new_life_on_hit.max(0.0) * 0.5
+        + d.new_es_regen
+        + d.new_es_recharge.max(0.0) * 0.45
+        + (d.new_life_recoup.max(0.0) / 100.0) * (new_pool * 0.15);
+    let rec_util = |rec: f64, pool: f64| {
+        let pct = rec / pool;
+        if pct >= 0.0 {
+            6.0 * (pct / 0.15).tanh()
+        } else {
+            6.0 * (pct / 0.10).tanh()
+        }
+    };
+    rec_util(new_rec, new_pool) - rec_util(old_rec, old_pool)
+}
+
+fn format_bossing_summary(
+    ctx: &TierAxisContext<'_>,
+    skills: &[SkillDelta],
+    poise_pts: f64,
+    recovery_pts: f64,
+) -> String {
+    let d = ctx.d;
+    let mut boss_notes: [Cow<'static, str>; 2] = [Cow::Borrowed(""), Cow::Borrowed("")];
+    let mut boss_n = 0usize;
+    if ctx.surv_sigmoid_delta >= 4.0 && ctx.r_old < 1.0 && ctx.r_new >= 1.0 {
+        push_note(
+            &mut boss_notes,
+            &mut boss_n,
+            Cow::Owned(format!(
+                "Survives slam ({:.2}×→{:.2}×)",
+                ctx.r_old, ctx.r_new
+            )),
+        );
+    } else if ctx.surv_sigmoid_delta <= -4.0 && ctx.r_old >= 1.0 && ctx.r_new < 1.0 {
+        push_note(
+            &mut boss_notes,
+            &mut boss_n,
+            Cow::Owned(format!(
+                "One-shot risk ({:.2}×→{:.2}×)",
+                ctx.r_old, ctx.r_new
+            )),
+        );
+    } else if ctx.surv_sigmoid_delta.abs() >= 3.0 {
+        push_note(
+            &mut boss_notes,
+            &mut boss_n,
+            Cow::Owned(format!("Slam {:.2}×→{:.2}×", ctx.r_old, ctx.r_new)),
+        );
+    }
+    if ctx.dps_log.abs() >= 2.5 {
+        let pct_show =
+            if skills.iter().filter(|s| s.in_rotation).count() > 1 && d.rotation_old_dps > 0.0 {
+                d.rotation_dps_pct
+            } else {
+                d.dps_pct
+            };
+        push_note(
+            &mut boss_notes,
+            &mut boss_n,
+            Cow::Owned(format!("{:+.1}% ST DPS", pct_show)),
+        );
+    }
+    if boss_n < 2 && poise_pts.abs() >= 1.5 {
+        push_note(
+            &mut boss_notes,
+            &mut boss_n,
+            Cow::Borrowed(if poise_pts > 0.0 {
+                "Heavy Stun+"
+            } else {
+                "Heavy Stun-"
+            }),
+        );
+    }
+    if boss_n < 2 && recovery_pts.abs() >= 1.5 {
+        push_note(
+            &mut boss_notes,
+            &mut boss_n,
+            Cow::Borrowed(if recovery_pts > 0.0 {
+                "Recovery+"
+            } else {
+                "Recovery-"
+            }),
+        );
+    }
+    match boss_n {
+        0 => "Minimal boss change".to_string(),
+        1 => boss_notes[0].clone().into_owned(),
+        _ => format!("{}, {}", boss_notes[0], boss_notes[1]),
+    }
+}
+
+fn score_bossing_axis(ctx: &TierAxisContext<'_>, skills: &[SkillDelta]) -> AxisGrade {
+    let d = ctx.d;
+    let boss_dps_pts = ctx.dps_log * 0.95;
+
+    let armour_break_pts = if d.old_armour_break > 0.0 || d.new_armour_break > 0.0 {
+        let denom = ctx.bench.boss_armour.max(100.0);
+        let old_ab = (d.old_armour_break.max(0.0) / denom).clamp(0.0, 4.0);
+        let new_ab = (d.new_armour_break.max(0.0) / denom).clamp(0.0, 4.0);
+        4.5 * ((new_ab * 2.0).tanh() - (old_ab * 2.0).tanh())
+    } else {
+        0.0
+    };
+
+    let poise_pts = if d.old_stun_buildup > 0.0 || d.new_stun_buildup > 0.0 {
+        // PoB 2's `HeavyStunBuildupAvg` is ALREADY `% of enemyPoiseThreshold per hit`.
+        // Bosses have 6× poise threshold, so boss stuns/sec = (buildup_pct / 100) * speed / 6.
+        let old_rate = (d.old_stun_buildup.max(0.0) / 100.0) * d.old_speed.max(0.5) / 6.0;
+        let new_rate = (d.new_stun_buildup.max(0.0) / 100.0) * d.new_speed.max(0.5) / 6.0;
+        let tanh_part = 6.0 * ((new_rate * 4.0).tanh() - (old_rate * 4.0).tanh());
+        let log_part = if d.old_stun_buildup > 0.0 && d.new_stun_buildup > 0.0 {
+            (log_delta_pct(d.old_stun_buildup, d.new_stun_buildup) * 0.03).clamp(-2.5, 2.5)
+        } else {
+            0.0
+        };
+        tanh_part + log_part
+    } else {
+        0.0
+    };
+
+    let recovery_pts = compute_boss_recovery_pts(d);
+    let boss_score = round1(
+        boss_dps_pts
+            + ctx.surv_sigmoid_delta
+            + armour_break_pts
+            + poise_pts
+            + recovery_pts
+            + ctx.mana_diag.bossing_pts,
+    );
+    let boss_summary = format_bossing_summary(ctx, skills, poise_pts, recovery_pts);
+    let (boss_sym, boss_grade) = axis_symbol_and_grade(boss_score);
+    AxisGrade {
+        score: boss_score,
+        grade: boss_grade.to_string(),
+        symbol: boss_sym.to_string(),
+        summary: boss_summary,
+    }
+}
+
+fn score_tankiness_axis(ctx: &TierAxisContext<'_>) -> (AxisGrade, String, String, bool) {
+    let d = ctx.d;
+    let archetype = detect_archetype(d);
+    let worst_log = if ctx.old_worst > 0.0 && ctx.new_worst > 0.0 {
+        log_delta_pct(ctx.old_worst, ctx.new_worst)
+    } else {
+        0.0
+    };
+    let second_log = if ctx.old_second > 0.0 && ctx.new_second > 0.0 {
+        log_delta_pct(ctx.old_second, ctx.new_second)
+    } else {
+        0.0
+    };
+    let spirit_overflow = d.old_spirit_unreserved >= 0.0 && d.new_spirit_unreserved < 0.0;
+    let spirit_pen = if spirit_overflow { 12.0 } else { 0.0 };
+    let deflect_pts = (d.new_deflect_chance - d.old_deflect_chance).clamp(-40.0, 40.0) * 0.12;
+    let ele_armour_pts = if d.old_ele_armour > 50.0 && d.new_ele_armour > 50.0 {
+        (log_delta_pct(d.old_ele_armour, d.new_ele_armour) * 0.04).clamp(-3.0, 3.0)
+    } else {
+        0.0
+    };
+
+    let tank_score = round1(
+        worst_log * 0.38
+            + second_log * 0.18
+            + ctx.surv_sigmoid_delta * 0.45
+            + ctx.ehp_log * ctx.tank_ehp_weight
+            - ctx.res_check.cap_penalty
+            + ctx.res_check.fix_bonus
+            + ctx.res_check.chaos_bonus
+            - spirit_pen
+            + 0.75 * (ctx.stun_cc_delta + ctx.ailment_cc_delta)
+            + deflect_pts
+            + ele_armour_pts,
+    );
+
+    let broken_slice = ctx.res_check.broken_slice();
+    let weakest_vector = if !broken_slice.is_empty() {
+        if broken_slice.len() == 1 {
+            let (n, cur, cap) = broken_slice[0];
+            format!("{n} Cap Broken ({cur:.0}%/{cap:.0}%)")
+        } else {
+            let mut s = String::with_capacity(28);
+            for (i, (n, _, _)) in broken_slice.iter().enumerate() {
+                if i > 0 {
+                    s.push('/');
+                }
+                s.push_str(n);
+            }
+            s.push_str(" Cap Broken");
+            s
+        }
+    } else if spirit_overflow {
+        format!("Spirit Overflow ({:.0})", d.new_spirit_unreserved)
+    } else if let Some((vec_name, val)) = ctx.new_worst_tagged {
+        if vec_name == "Max Hit" {
+            format!("Max Hit ({})", format_compact_num(val))
+        } else {
+            format!("{vec_name} Max Hit ({})", format_compact_num(val))
+        }
+    } else {
+        "Max Hit".to_string()
+    };
+
+    let mut tank_notes: [Cow<'_, str>; 2] = [Cow::Borrowed(""), Cow::Borrowed("")];
+    let mut tank_n = 0usize;
+    if !broken_slice.is_empty() {
+        tank_notes[tank_n] = Cow::Borrowed(weakest_vector.as_str());
+        tank_n += 1;
+    } else if spirit_overflow {
+        tank_notes[tank_n] = Cow::Borrowed("⚠ Spirit overflow");
+        tank_n += 1;
+    }
+    if tank_n < 2 && worst_log.abs() >= 3.0 {
+        let w_pct = if ctx.old_worst > 0.0 {
+            (ctx.new_worst - ctx.old_worst) / ctx.old_worst * 100.0
+        } else {
+            0.0
+        };
+        tank_notes[tank_n] = Cow::Owned(format!("{:+.1}% Max Hit", w_pct));
+        tank_n += 1;
+    }
+    if tank_n < 2 && ctx.ehp_log.abs() >= 3.5 {
+        tank_notes[tank_n] = if d.new_ehp_inf && !d.old_ehp_inf {
+            Cow::Borrowed("EHP → ∞")
+        } else if d.old_ehp_inf && !d.new_ehp_inf {
+            Cow::Borrowed("EHP ∞ → finite")
+        } else {
+            Cow::Owned(format!("{:+.1}% EHP", d.ehp_pct))
+        };
+        tank_n += 1;
+    }
+    let tank_summary = match tank_n {
+        0 => archetype.clone(),
+        1 => tank_notes[0].clone().into_owned(),
+        _ => format!("{}, {}", tank_notes[0], tank_notes[1]),
+    };
+    let (tank_sym, tank_grade) = axis_symbol_and_grade(tank_score);
+    let tankiness = AxisGrade {
+        score: tank_score,
+        grade: tank_grade.to_string(),
+        symbol: tank_sym.to_string(),
+        summary: tank_summary,
+    };
+    (tankiness, archetype, weakest_vector, spirit_overflow)
+}
+
+fn project_potential_deltas(d: &StatDeltas, pot: &PotentialSummary) -> StatDeltas {
+    let mut proj = d.clone();
+    if proj.old_dps > 0.0 && pot.dps_pct.is_finite() {
+        proj.new_dps = (proj.old_dps * (1.0 + pot.dps_pct / 100.0)).max(0.0);
+        proj.dps_delta = proj.new_dps - proj.old_dps;
+        proj.dps_pct = pot.dps_pct;
+        if proj.rotation_old_dps > 0.0 {
+            proj.rotation_new_dps = (proj.rotation_old_dps * (1.0 + pot.dps_pct / 100.0)).max(0.0);
+            proj.rotation_dps_pct = pot.dps_pct;
+        }
+        if proj.old_avg_hit > 0.0 {
+            proj.new_avg_hit = (proj.old_avg_hit * (1.0 + pot.dps_pct / 100.0)).max(0.0);
+        }
+    }
+    if proj.old_ehp > 0.0 && !proj.old_ehp_inf && !d.new_ehp_inf && pot.ehp_pct.is_finite() {
+        let ehp_mult = (1.0 + pot.ehp_pct / 100.0).max(0.01);
+        let old_mult = (1.0 + d.ehp_pct / 100.0).max(0.01);
+        let rel_gain = (ehp_mult / old_mult).clamp(0.5, 2.0);
+        proj.new_ehp = proj.old_ehp * ehp_mult;
+        proj.ehp_pct = pot.ehp_pct;
+        let scale_max_hit = |v: f64| {
+            if v.is_finite() && v > 0.0 && v < INF_SENTINEL {
+                let scaled = v * rel_gain;
+                if scaled < INF_SENTINEL { scaled } else { 0.0 }
+            } else {
+                0.0
+            }
+        };
+        proj.new_phys_max = scale_max_hit(proj.new_phys_max);
+        proj.new_fire_max = scale_max_hit(proj.new_fire_max);
+        proj.new_cold_max = scale_max_hit(proj.new_cold_max);
+        proj.new_light_max = scale_max_hit(proj.new_light_max);
+        proj.new_chaos_max = scale_max_hit(proj.new_chaos_max);
+        proj.new_worst_max_hit = scale_max_hit(proj.new_worst_max_hit);
+    }
+    proj
+}
+
+fn build_tier_axis_context<'a>(
+    bench: &'a EncounterBench,
+    d: &'a StatDeltas,
+    skills: &[SkillDelta],
+    mana_diag: &'a ManaLoopDiag,
+    res_check: &'a ResistCheck,
+) -> TierAxisContext<'a> {
     let dps_log = effective_single_target_log_delta(d, skills);
     let ehp_log = effective_ehp_log(d);
-    let mana_diag = evaluate_mana_loop(d, old_stats, new_stats);
-    let res_check = evaluate_resist_cliffs(d);
-
     let (_, old_worst, old_second) = worst_and_second_max_hit(d, false);
     let (new_worst_tagged, new_worst, new_second) = worst_and_second_max_hit(d, true);
 
@@ -903,386 +1347,58 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
         0.0
     };
 
-    // -------------------------------------------------------------------------
-    // AXIS 1: MAPPING (Clear Speed + HTK Breakpoints + Multi-Hit Survival + Mana Loop)
-    // -------------------------------------------------------------------------
-    let white_hp = bench.map_mob_hp.max(15.0);
-    let magic_hp = white_hp * 2.5;
-    let hit_old = effective_hit_damage(d.old_avg_hit, d.old_dps, d.old_speed);
-    let hit_new = effective_hit_damage(d.new_avg_hit, d.new_dps, d.new_speed);
-
-    let (htk_delta, crossed_one_shot) = if hit_old > 0.0 && hit_new > 0.0 {
-        let hw_old = white_hp / hit_old;
-        let hw_new = white_hp / hit_new;
-        let hm_old = magic_hp / hit_old;
-        let hm_new = magic_hp / hit_new;
-        let delta = 0.60 * (htk_utility(hw_new) - htk_utility(hw_old))
-            + 0.40 * (htk_utility(hm_new) - htk_utility(hm_old));
-        let crossed = hw_old > 1.05 && hw_new <= 1.0;
-        (delta, crossed)
-    } else {
-        (0.0, false)
-    };
-
-    // Dampen raw DPS weight in mapping once build is deep in overkill territory so MS/AoE/EHP shine.
-    let peak_dps = d.old_dps.max(d.new_dps).max(0.0);
-    let overkill_ratio = peak_dps / (white_hp * 4.0);
-    let overkill_damp =
-        (1.0 / (1.0 + (overkill_ratio / 6.0).max(0.0).powf(0.65))).clamp(0.22, 0.85);
-    let map_dps_pts = dps_log * (0.62 * overkill_damp) + htk_delta;
-
-    // Movement speed (symmetric log-delta on `100 + ms_pct`), AoE, attack/cast speed, action speed.
-    let ms_base_old = (100.0 + d.old_ms_pct).max(20.0);
-    let ms_base_new = (100.0 + d.new_ms_pct).max(20.0);
-    let ms_pts = log_delta_pct(ms_base_old, ms_base_new) * 0.75;
-    let aoe_pts = if d.old_aoe_mod > 0.0 && d.new_aoe_mod > 0.0 {
-        log_delta_pct(d.old_aoe_mod, d.new_aoe_mod) * 0.22
-    } else {
-        0.0
-    };
-    let speed_pts = if d.old_speed > 0.0 && d.new_speed > 0.0 {
-        log_delta_pct(d.old_speed, d.new_speed) * 0.12
-    } else {
-        0.0
-    };
-    let action_pts = if d.old_action_speed > 0.0 && d.new_action_speed > 0.0 {
-        log_delta_pct(d.old_action_speed, d.new_action_speed) * 0.25
-    } else {
-        0.0
-    };
-    let rarity_pts = (d.new_rarity_pct - d.old_rarity_pct).clamp(-100.0, 100.0) * 0.02;
-
-    let map_ehp_pts = ehp_log * map_ehp_weight;
-    let map_cc_pts = 0.65 * (stun_cc_delta + ailment_cc_delta);
-    let map_score = round1(
-        map_dps_pts
-            + ms_pts
-            + aoe_pts
-            + speed_pts
-            + action_pts
-            + rarity_pts
-            + map_ehp_pts
-            + map_cc_pts
-            + mana_diag.mapping_pts,
-    );
-
-    let mut map_notes: [Cow<'static, str>; 2] = [Cow::Borrowed(""), Cow::Borrowed("")];
-    let mut map_n = 0usize;
-    if mana_diag.warning {
-        push_note(
-            &mut map_notes,
-            &mut map_n,
-            Cow::Owned(format!("⚠ Mana deficit ({:+.0}/s)", mana_diag.new_net)),
-        );
-    } else if mana_diag.fixed_loop {
-        push_note(
-            &mut map_notes,
-            &mut map_n,
-            Cow::Borrowed("✓ Fixes mana sustain"),
-        );
+    TierAxisContext {
+        bench,
+        d,
+        dps_log,
+        ehp_log,
+        mana_diag,
+        res_check,
+        old_worst,
+        old_second,
+        new_worst,
+        new_second,
+        new_worst_tagged,
+        r_old,
+        r_new,
+        surv_sigmoid_delta,
+        map_ehp_weight,
+        tank_ehp_weight,
+        stun_cc_delta,
+        ailment_cc_delta,
     }
-    if crossed_one_shot {
-        push_note(
-            &mut map_notes,
-            &mut map_n,
-            Cow::Borrowed("✦ 1-shot breakpoint"),
-        );
-    }
-    if d.move_speed_pct.abs() >= 4.0 {
-        push_note(
-            &mut map_notes,
-            &mut map_n,
-            Cow::Owned(format!("{:+.0}% MS", d.move_speed_pct)),
-        );
-    }
-    if aoe_pts.abs() >= 1.5 {
-        push_note(
-            &mut map_notes,
-            &mut map_n,
-            Cow::Owned(format!("{:+.0}% AoE", d.new_aoe_mod - d.old_aoe_mod)),
-        );
-    }
-    if map_n < 2 && dps_log.abs() >= 3.0 {
-        push_note(
-            &mut map_notes,
-            &mut map_n,
-            Cow::Owned(format!("{:+.1}% Clear DPS", d.dps_pct)),
-        );
-    }
-    if map_n < 2 && ehp_log.abs() >= 4.0 {
-        if d.new_ehp_inf && !d.old_ehp_inf {
-            push_note(&mut map_notes, &mut map_n, Cow::Borrowed("EHP → ∞"));
-        } else if d.old_ehp_inf && !d.new_ehp_inf {
-            push_note(&mut map_notes, &mut map_n, Cow::Borrowed("EHP ∞ → finite"));
-        } else {
-            push_note(
-                &mut map_notes,
-                &mut map_n,
-                Cow::Owned(format!("{:+.1}% EHP", d.ehp_pct)),
-            );
-        }
-    }
-    let map_summary = match map_n {
-        0 => "Minimal clear change".to_string(),
-        1 => map_notes[0].clone().into_owned(),
-        _ => format!("{}, {}", map_notes[0], map_notes[1]),
-    };
-    let (map_sym, map_grade) = axis_symbol_and_grade(map_score);
-    let mapping = AxisGrade {
-        score: map_score,
-        grade: map_grade.to_string(),
-        symbol: map_sym.to_string(),
-        summary: map_summary,
-    };
+}
 
-    // -------------------------------------------------------------------------
-    // AXIS 2: BOSSING (Single-Target + Boss Slam Survival Sigmoid + Stun/Armour Break + Recovery)
-    // -------------------------------------------------------------------------
-    let boss_dps_pts = dps_log * 0.95;
+/// Same as [`evaluate_upgrade_tier`], additionally consulting raw PoB `old_stats`/`new_stats`
+/// when available (e.g. `ManaPerSecondCost` and `ManaOnHitRate` for accurate mana-loop checks).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_upgrade_tier_with_stats(
+    character: &CharacterInfo,
+    item_meta: &ItemMeta,
+    slot: &str,
+    deltas: &StatDeltas,
+    skills: &[SkillDelta],
+    blockers: &[String],
+    potential: Option<&PotentialSummary>,
+    preset: &str,
+    bench: Option<&EncounterBench>,
+    slot_leverage_map: &HashMap<String, SlotLeverage>,
+    old_stats: Option<&HashMap<String, f64>>,
+    new_stats: Option<&HashMap<String, f64>>,
+) -> UpgradeTierReport {
+    let bench = resolve_bench(bench, character.level);
+    let d = deltas;
+    let mana_diag = evaluate_mana_loop(d, old_stats, new_stats);
+    let res_check = evaluate_resist_cliffs(d);
+    let axis_ctx = build_tier_axis_context(&bench, d, skills, &mana_diag, &res_check);
 
-    let armour_break_pts = if d.old_armour_break > 0.0 || d.new_armour_break > 0.0 {
-        let denom = bench.boss_armour.max(100.0);
-        let old_ab = (d.old_armour_break.max(0.0) / denom).clamp(0.0, 4.0);
-        let new_ab = (d.new_armour_break.max(0.0) / denom).clamp(0.0, 4.0);
-        4.5 * ((new_ab * 2.0).tanh() - (old_ab * 2.0).tanh())
-    } else {
-        0.0
-    };
+    let mapping = score_mapping_axis(&axis_ctx);
+    let bossing = score_bossing_axis(&axis_ctx, skills);
+    let (tankiness, archetype, weakest_vector, spirit_overflow) = score_tankiness_axis(&axis_ctx);
 
-    let poise_pts = if d.old_stun_buildup > 0.0 || d.new_stun_buildup > 0.0 {
-        // PoB 2's `HeavyStunBuildupAvg` is ALREADY `% of enemyPoiseThreshold per hit`.
-        // Bosses have 6× poise threshold, so boss stuns/sec = (buildup_pct / 100) * speed / 6.
-        let old_rate = (d.old_stun_buildup.max(0.0) / 100.0) * d.old_speed.max(0.5) / 6.0;
-        let new_rate = (d.new_stun_buildup.max(0.0) / 100.0) * d.new_speed.max(0.5) / 6.0;
-        let tanh_part = 6.0 * ((new_rate * 4.0).tanh() - (old_rate * 4.0).tanh());
-        let log_part = if d.old_stun_buildup > 0.0 && d.new_stun_buildup > 0.0 {
-            (log_delta_pct(d.old_stun_buildup, d.new_stun_buildup) * 0.03).clamp(-2.5, 2.5)
-        } else {
-            0.0
-        };
-        tanh_part + log_part
-    } else {
-        0.0
-    };
-
-    // Sustained boss recovery relative to total Life + ES pool.
-    let old_pool = d.old_life.max(0.0) + d.old_es.max(0.0);
-    let new_pool = d.new_life.max(0.0) + d.new_es.max(0.0);
-    let recovery_pts = if old_pool > 10.0 && new_pool > 10.0 {
-        let old_rec = d.old_life_regen
-            + d.old_life_leech.max(0.0)
-            + d.old_life_on_hit.max(0.0) * 0.5
-            + d.old_es_regen
-            + d.old_es_recharge.max(0.0) * 0.45
-            + (d.old_life_recoup.max(0.0) / 100.0) * (old_pool * 0.15);
-        let new_rec = d.new_life_regen
-            + d.new_life_leech.max(0.0)
-            + d.new_life_on_hit.max(0.0) * 0.5
-            + d.new_es_regen
-            + d.new_es_recharge.max(0.0) * 0.45
-            + (d.new_life_recoup.max(0.0) / 100.0) * (new_pool * 0.15);
-        let rec_util = |rec: f64, pool: f64| {
-            let pct = rec / pool;
-            if pct >= 0.0 {
-                6.0 * (pct / 0.15).tanh()
-            } else {
-                6.0 * (pct / 0.10).tanh()
-            }
-        };
-        rec_util(new_rec, new_pool) - rec_util(old_rec, old_pool)
-    } else {
-        0.0
-    };
-
-    let boss_score = round1(
-        boss_dps_pts
-            + surv_sigmoid_delta
-            + armour_break_pts
-            + poise_pts
-            + recovery_pts
-            + mana_diag.bossing_pts,
-    );
-
-    let mut boss_notes: [Cow<'static, str>; 2] = [Cow::Borrowed(""), Cow::Borrowed("")];
-    let mut boss_n = 0usize;
-    if surv_sigmoid_delta >= 4.0 && r_old < 1.0 && r_new >= 1.0 {
-        push_note(
-            &mut boss_notes,
-            &mut boss_n,
-            Cow::Owned(format!("Survives slam ({:.2}×→{:.2}×)", r_old, r_new)),
-        );
-    } else if surv_sigmoid_delta <= -4.0 && r_old >= 1.0 && r_new < 1.0 {
-        push_note(
-            &mut boss_notes,
-            &mut boss_n,
-            Cow::Owned(format!("One-shot risk ({:.2}×→{:.2}×)", r_old, r_new)),
-        );
-    } else if surv_sigmoid_delta.abs() >= 3.0 {
-        push_note(
-            &mut boss_notes,
-            &mut boss_n,
-            Cow::Owned(format!("Slam {:.2}×→{:.2}×", r_old, r_new)),
-        );
-    }
-    if dps_log.abs() >= 2.5 {
-        let pct_show =
-            if skills.iter().filter(|s| s.in_rotation).count() > 1 && d.rotation_old_dps > 0.0 {
-                d.rotation_dps_pct
-            } else {
-                d.dps_pct
-            };
-        push_note(
-            &mut boss_notes,
-            &mut boss_n,
-            Cow::Owned(format!("{:+.1}% ST DPS", pct_show)),
-        );
-    }
-    if boss_n < 2 && poise_pts.abs() >= 1.5 {
-        push_note(
-            &mut boss_notes,
-            &mut boss_n,
-            Cow::Borrowed(if poise_pts > 0.0 {
-                "Heavy Stun+"
-            } else {
-                "Heavy Stun-"
-            }),
-        );
-    }
-    if boss_n < 2 && recovery_pts.abs() >= 1.5 {
-        push_note(
-            &mut boss_notes,
-            &mut boss_n,
-            Cow::Borrowed(if recovery_pts > 0.0 {
-                "Recovery+"
-            } else {
-                "Recovery-"
-            }),
-        );
-    }
-    let boss_summary = match boss_n {
-        0 => "Minimal boss change".to_string(),
-        1 => boss_notes[0].clone().into_owned(),
-        _ => format!("{}, {}", boss_notes[0], boss_notes[1]),
-    };
-    let (boss_sym, boss_grade) = axis_symbol_and_grade(boss_score);
-    let bossing = AxisGrade {
-        score: boss_score,
-        grade: boss_grade.to_string(),
-        symbol: boss_sym.to_string(),
-        summary: boss_summary,
-    };
-
-    // -------------------------------------------------------------------------
-    // AXIS 3: TANKINESS (Weakest-Link Vector, Archetype, Caps, Spirit, CC)
-    // -------------------------------------------------------------------------
-    let archetype = detect_archetype(d);
-    let worst_log = if old_worst > 0.0 && new_worst > 0.0 {
-        log_delta_pct(old_worst, new_worst)
-    } else {
-        0.0
-    };
-    let second_log = if old_second > 0.0 && new_second > 0.0 {
-        log_delta_pct(old_second, new_second)
-    } else {
-        0.0
-    };
-    let spirit_overflow = d.old_spirit_unreserved >= 0.0 && d.new_spirit_unreserved < 0.0;
-    let spirit_pen = if spirit_overflow { 12.0 } else { 0.0 };
-    let deflect_pts = (d.new_deflect_chance - d.old_deflect_chance).clamp(-40.0, 40.0) * 0.12;
-    let ele_armour_pts = if d.old_ele_armour > 50.0 && d.new_ele_armour > 50.0 {
-        (log_delta_pct(d.old_ele_armour, d.new_ele_armour) * 0.04).clamp(-3.0, 3.0)
-    } else {
-        0.0
-    };
-
-    let tank_score = round1(
-        worst_log * 0.38
-            + second_log * 0.18
-            + surv_sigmoid_delta * 0.45
-            + ehp_log * tank_ehp_weight
-            - res_check.cap_penalty
-            + res_check.fix_bonus
-            + res_check.chaos_bonus
-            - spirit_pen
-            + 0.75 * (stun_cc_delta + ailment_cc_delta)
-            + deflect_pts
-            + ele_armour_pts,
-    );
-
-    let broken_slice = res_check.broken_slice();
-    let weakest_vector = if !broken_slice.is_empty() {
-        if broken_slice.len() == 1 {
-            let (n, cur, cap) = broken_slice[0];
-            format!("{n} Cap Broken ({cur:.0}%/{cap:.0}%)")
-        } else {
-            let mut s = String::with_capacity(28);
-            for (i, (n, _, _)) in broken_slice.iter().enumerate() {
-                if i > 0 {
-                    s.push('/');
-                }
-                s.push_str(n);
-            }
-            s.push_str(" Cap Broken");
-            s
-        }
-    } else if spirit_overflow {
-        format!("Spirit Overflow ({:.0})", d.new_spirit_unreserved)
-    } else if let Some((vec_name, val)) = new_worst_tagged {
-        if vec_name == "Max Hit" {
-            format!("Max Hit ({})", format_compact_num(val))
-        } else {
-            format!("{vec_name} Max Hit ({})", format_compact_num(val))
-        }
-    } else {
-        "Max Hit".to_string()
-    };
-
-    let mut tank_notes: [Cow<'_, str>; 2] = [Cow::Borrowed(""), Cow::Borrowed("")];
-    let mut tank_n = 0usize;
-    if !broken_slice.is_empty() {
-        tank_notes[tank_n] = Cow::Borrowed(weakest_vector.as_str());
-        tank_n += 1;
-    } else if spirit_overflow {
-        tank_notes[tank_n] = Cow::Borrowed("⚠ Spirit overflow");
-        tank_n += 1;
-    }
-    if tank_n < 2 && worst_log.abs() >= 3.0 {
-        let w_pct = if old_worst > 0.0 {
-            (new_worst - old_worst) / old_worst * 100.0
-        } else {
-            0.0
-        };
-        tank_notes[tank_n] = Cow::Owned(format!("{:+.1}% Max Hit", w_pct));
-        tank_n += 1;
-    }
-    if tank_n < 2 && ehp_log.abs() >= 3.5 {
-        tank_notes[tank_n] = if d.new_ehp_inf && !d.old_ehp_inf {
-            Cow::Borrowed("EHP → ∞")
-        } else if d.old_ehp_inf && !d.new_ehp_inf {
-            Cow::Borrowed("EHP ∞ → finite")
-        } else {
-            Cow::Owned(format!("{:+.1}% EHP", d.ehp_pct))
-        };
-        tank_n += 1;
-    }
-    let tank_summary = match tank_n {
-        0 => archetype.clone(),
-        1 => tank_notes[0].clone().into_owned(),
-        _ => format!("{}, {}", tank_notes[0], tank_notes[1]),
-    };
-    let (tank_sym, tank_grade) = axis_symbol_and_grade(tank_score);
-    let tankiness = AxisGrade {
-        score: tank_score,
-        grade: tank_grade.to_string(),
-        symbol: tank_sym.to_string(),
-        summary: tank_summary,
-    };
-
-    // -------------------------------------------------------------------------
-    // SLOT LEVERAGE NORMALIZATION + PRESET BLEND + SYMMETRIC 8-TIER LADDER
-    // -------------------------------------------------------------------------
+    // Slot leverage normalization + preset blend + symmetric 8-tier ladder
     let (norm_factor, slot_leverage_pct) = compute_slot_leverage_factor(slot, slot_leverage_map);
-    let (w_map, w_boss, w_tank) = preset_axis_weights(preset, r_old);
+    let (w_map, w_boss, w_tank) = preset_axis_weights(preset, axis_ctx.r_old);
     let raw_net = w_map * mapping.score + w_boss * bossing.score + w_tank * tankiness.score;
     let mut net_score = round1(raw_net * norm_factor);
     let (raw_tier_code, raw_label) = score_to_tier(net_score);
@@ -1310,7 +1426,7 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
         &bossing,
         &tankiness,
         mana_diag.warning,
-        broken_slice,
+        res_check.broken_slice(),
         d.move_speed_pct,
         spirit_overflow,
         if label.starts_with('🔒') {
@@ -1339,41 +1455,7 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
     // re-evaluation without a second full PoB comparison slot). Live `PobEngine::attach_item_potentials`
     // further refines this with the exact PoB-evaluated `pot_slot.tier_report`.
     if let Some(pot) = potential {
-        let mut proj = d.clone();
-        if proj.old_dps > 0.0 && pot.dps_pct.is_finite() {
-            proj.new_dps = (proj.old_dps * (1.0 + pot.dps_pct / 100.0)).max(0.0);
-            proj.dps_delta = proj.new_dps - proj.old_dps;
-            proj.dps_pct = pot.dps_pct;
-            if proj.rotation_old_dps > 0.0 {
-                proj.rotation_new_dps =
-                    (proj.rotation_old_dps * (1.0 + pot.dps_pct / 100.0)).max(0.0);
-                proj.rotation_dps_pct = pot.dps_pct;
-            }
-            if proj.old_avg_hit > 0.0 {
-                proj.new_avg_hit = (proj.old_avg_hit * (1.0 + pot.dps_pct / 100.0)).max(0.0);
-            }
-        }
-        if proj.old_ehp > 0.0 && !proj.old_ehp_inf && !d.new_ehp_inf && pot.ehp_pct.is_finite() {
-            let ehp_mult = (1.0 + pot.ehp_pct / 100.0).max(0.01);
-            let old_mult = (1.0 + d.ehp_pct / 100.0).max(0.01);
-            let rel_gain = (ehp_mult / old_mult).clamp(0.5, 2.0);
-            proj.new_ehp = proj.old_ehp * ehp_mult;
-            proj.ehp_pct = pot.ehp_pct;
-            let scale_max_hit = |v: f64| {
-                if v.is_finite() && v > 0.0 && v < INF_SENTINEL {
-                    let scaled = v * rel_gain;
-                    if scaled < INF_SENTINEL { scaled } else { 0.0 }
-                } else {
-                    0.0
-                }
-            };
-            proj.new_phys_max = scale_max_hit(proj.new_phys_max);
-            proj.new_fire_max = scale_max_hit(proj.new_fire_max);
-            proj.new_cold_max = scale_max_hit(proj.new_cold_max);
-            proj.new_light_max = scale_max_hit(proj.new_light_max);
-            proj.new_chaos_max = scale_max_hit(proj.new_chaos_max);
-            proj.new_worst_max_hit = scale_max_hit(proj.new_worst_max_hit);
-        }
+        let proj = project_potential_deltas(d, pot);
         let pot_report = evaluate_upgrade_tier_with_stats(
             character,
             item_meta,

@@ -251,16 +251,205 @@ thread_local! {
     static UI_RUNTIME: RefCell<Option<(ShutdownSignal, DaemonGenerations)>> = const { RefCell::new(None) };
 }
 
+fn handle_ui_shutdown(reason: String, shutdown: &ShutdownSignal) {
+    eprintln!("Shutting down cleanly: {reason}");
+    shutdown.request();
+    let shell = UI_SHELL.with(|cell| cell.borrow_mut().take());
+    if let Some(mut shell) = shell {
+        shell.ui.hide();
+        drop(shell.hold_guard.take());
+        shell.app.quit();
+    }
+}
+
+fn try_dispatch_craft_and_doctor_ui_event(
+    ui: &OverlayUi,
+    gens: &DaemonGenerations,
+    ev: UiEvent,
+) -> Option<UiEvent> {
+    match ev {
+        UiEvent::CraftReportReady {
+            candidate_raw,
+            slot,
+            generation,
+            report,
+            pool,
+            weights,
+            economy,
+        } => {
+            ui.show_craft_report(
+                candidate_raw,
+                slot,
+                generation,
+                *report,
+                pool,
+                weights,
+                economy,
+            );
+            None
+        }
+        UiEvent::CraftReportError {
+            generation,
+            message,
+        } => {
+            ui.clear_craft_loading(generation);
+            if gens.craft.is_current(generation) {
+                ui.show_status_toast(&message, true);
+            }
+            None
+        }
+        UiEvent::ProfitVerificationUpdate {
+            candidate_raw,
+            slot,
+            generation,
+            profit_report,
+        } => {
+            ui.show_profit_verification_update(candidate_raw, slot, generation, *profit_report);
+            None
+        }
+        UiEvent::SummaryProfitScreened {
+            candidate_raw,
+            generation,
+            signal,
+        } => {
+            ui.show_summary_profit_screened(candidate_raw, generation, signal);
+            None
+        }
+        UiEvent::CraftPlanReady {
+            candidate_raw,
+            generation,
+            plan,
+        } => {
+            ui.show_craft_plan_ready(candidate_raw, generation, *plan);
+            None
+        }
+        UiEvent::CraftPlanError {
+            generation,
+            message,
+        } => {
+            ui.show_craft_plan_error(generation, message.clone());
+            if gens.craft_plan.is_current(generation) {
+                ui.show_status_toast(&message, true);
+            }
+            None
+        }
+        UiEvent::BenchPobDeltaReady {
+            generation,
+            dps_pct,
+            ehp_pct,
+            max_hit_delta,
+            summary,
+        } => {
+            ui.show_bench_pob_delta(generation, dps_pct, ehp_pct, max_hit_delta, summary);
+            None
+        }
+        UiEvent::WalletUpdated {
+            wallet,
+            refresh_craft,
+        } => {
+            ui.update_wallet(*wallet, refresh_craft);
+            None
+        }
+        UiEvent::BuildDoctorReady { generation, report } => {
+            ui.show_build_doctor_report(generation, *report);
+            None
+        }
+        UiEvent::BuildDoctorError {
+            generation,
+            message,
+        } => {
+            ui.clear_doctor_loading(generation);
+            if gens.doctor.is_current(generation) {
+                ui.show_status_toast(&message, true);
+            }
+            None
+        }
+        other => Some(other),
+    }
+}
+
+fn try_dispatch_guide_and_price_ui_event(
+    ui: &OverlayUi,
+    gens: &DaemonGenerations,
+    ev: UiEvent,
+) -> Option<UiEvent> {
+    match ev {
+        UiEvent::GuideUpdate {
+            guide_progress,
+            slot_matches,
+            candidate_raw,
+            stage_manual,
+            refreshed,
+            generation,
+        } => {
+            if let Some(g) = generation
+                && !gens.guide_fetch.is_current(g)
+            {
+                return None;
+            }
+            ui.show_guide_update(
+                guide_progress,
+                slot_matches,
+                &candidate_raw,
+                stage_manual,
+                refreshed.map(|b| *b),
+            );
+            None
+        }
+        UiEvent::GuideStatus {
+            loading,
+            source,
+            status,
+            error,
+            stage_manual,
+            generation,
+        } => {
+            if let Some(g) = generation
+                && !gens.guide_fetch.is_current(g)
+            {
+                return None;
+            }
+            ui.show_guide_status(loading, source, status, error, stage_manual);
+            None
+        }
+        UiEvent::PresetUpdate { preset, refreshed } => {
+            ui.apply_preset_update(preset, refreshed.map(|b| *b));
+            None
+        }
+        UiEvent::ComparisonRefreshed { result, status } => {
+            ui.apply_comparison_refresh(*result, status);
+            None
+        }
+        UiEvent::PriceUpdate {
+            candidate_raw,
+            estimate,
+            generation,
+        } => {
+            ui.show_price_update(&candidate_raw, *estimate, generation);
+            None
+        }
+        UiEvent::PriceCancelled {
+            candidate_raw,
+            generation,
+        } => {
+            ui.cancel_price_loading(&candidate_raw, generation);
+            None
+        }
+        UiEvent::SellPolicyUpdate {
+            threshold_ex,
+            hint,
+            strictness,
+        } => {
+            ui.update_sell_policy(threshold_ex, hint, strictness);
+            None
+        }
+        other => Some(other),
+    }
+}
+
 fn handle_ui_event_on_gtk_thread(ev: UiEvent, shutdown: &ShutdownSignal, gens: &DaemonGenerations) {
     if let UiEvent::Shutdown(reason) = ev {
-        eprintln!("Shutting down cleanly: {reason}");
-        shutdown.request();
-        let shell = UI_SHELL.with(|cell| cell.borrow_mut().take());
-        if let Some(mut shell) = shell {
-            shell.ui.hide();
-            drop(shell.hold_guard.take());
-            shell.app.quit();
-        }
+        handle_ui_shutdown(reason, shutdown);
         return;
     }
     if shutdown.is_requested() {
@@ -268,6 +457,12 @@ fn handle_ui_event_on_gtk_thread(ev: UiEvent, shutdown: &ShutdownSignal, gens: &
     }
     let ui = UI_SHELL.with(|cell| cell.borrow().as_ref().map(|s| s.ui.clone()));
     let Some(ui) = ui else {
+        return;
+    };
+    let Some(ev) = try_dispatch_craft_and_doctor_ui_event(&ui, gens, ev) else {
+        return;
+    };
+    let Some(ev) = try_dispatch_guide_and_price_ui_event(&ui, gens, ev) else {
         return;
     };
     match ev {
@@ -286,140 +481,6 @@ fn handle_ui_event_on_gtk_thread(ev: UiEvent, shutdown: &ShutdownSignal, gens: &
             slot,
             archetype_report,
         } => ui.notify_equip_done(ok, &message, &item_raw, &slot, archetype_report.map(|b| *b)),
-        UiEvent::GuideUpdate {
-            guide_progress,
-            slot_matches,
-            candidate_raw,
-            stage_manual,
-            refreshed,
-            generation,
-        } => {
-            if let Some(g) = generation
-                && !gens.guide_fetch.is_current(g)
-            {
-                return;
-            }
-            ui.show_guide_update(
-                guide_progress,
-                slot_matches,
-                &candidate_raw,
-                stage_manual,
-                refreshed.map(|b| *b),
-            )
-        }
-        UiEvent::GuideStatus {
-            loading,
-            source,
-            status,
-            error,
-            stage_manual,
-            generation,
-        } => {
-            if let Some(g) = generation
-                && !gens.guide_fetch.is_current(g)
-            {
-                return;
-            }
-            ui.show_guide_status(loading, source, status, error, stage_manual)
-        }
-        UiEvent::PresetUpdate { preset, refreshed } => {
-            ui.apply_preset_update(preset, refreshed.map(|b| *b))
-        }
-        UiEvent::ComparisonRefreshed { result, status } => {
-            ui.apply_comparison_refresh(*result, status)
-        }
-        UiEvent::PriceUpdate {
-            candidate_raw,
-            estimate,
-            generation,
-        } => ui.show_price_update(&candidate_raw, *estimate, generation),
-        UiEvent::PriceCancelled {
-            candidate_raw,
-            generation,
-        } => ui.cancel_price_loading(&candidate_raw, generation),
-        UiEvent::SellPolicyUpdate {
-            threshold_ex,
-            hint,
-            strictness,
-        } => ui.update_sell_policy(threshold_ex, hint, strictness),
-        UiEvent::CraftReportReady {
-            candidate_raw,
-            slot,
-            generation,
-            report,
-            pool,
-            weights,
-            economy,
-        } => ui.show_craft_report(
-            candidate_raw,
-            slot,
-            generation,
-            *report,
-            pool,
-            weights,
-            economy,
-        ),
-        UiEvent::CraftReportError {
-            generation,
-            message,
-        } => {
-            ui.clear_craft_loading(generation);
-            if gens.craft.is_current(generation) {
-                ui.show_status_toast(&message, true);
-            }
-        }
-        UiEvent::ProfitVerificationUpdate {
-            candidate_raw,
-            slot,
-            generation,
-            profit_report,
-        } => ui.show_profit_verification_update(candidate_raw, slot, generation, *profit_report),
-        UiEvent::SummaryProfitScreened {
-            candidate_raw,
-            generation,
-            signal,
-        } => ui.show_summary_profit_screened(candidate_raw, generation, signal),
-        UiEvent::CraftPlanReady {
-            candidate_raw,
-            generation,
-            plan,
-        } => {
-            ui.show_craft_plan_ready(candidate_raw, generation, *plan);
-        }
-        UiEvent::CraftPlanError {
-            generation,
-            message,
-        } => {
-            ui.show_craft_plan_error(generation, message.clone());
-            if gens.craft_plan.is_current(generation) {
-                ui.show_status_toast(&message, true);
-            }
-        }
-        UiEvent::BenchPobDeltaReady {
-            generation,
-            dps_pct,
-            ehp_pct,
-            max_hit_delta,
-            summary,
-        } => {
-            ui.show_bench_pob_delta(generation, dps_pct, ehp_pct, max_hit_delta, summary);
-        }
-        UiEvent::WalletUpdated {
-            wallet,
-            refresh_craft,
-        } => ui.update_wallet(*wallet, refresh_craft),
-        UiEvent::BuildDoctorReady { generation, report } => {
-            ui.show_build_doctor_report(generation, *report)
-        }
-        UiEvent::BuildDoctorError {
-            generation,
-            message,
-        } => {
-            ui.clear_doctor_loading(generation);
-            if gens.doctor.is_current(generation) {
-                ui.show_status_toast(&message, true);
-            }
-        }
         UiEvent::MapSessionUpdate {
             snapshot,
             log_configured,
@@ -438,7 +499,24 @@ fn handle_ui_event_on_gtk_thread(ev: UiEvent, shutdown: &ShutdownSignal, gens: &
         UiEvent::PrevTab => ui.step_tab(-1),
         UiEvent::HistPrev => ui.step_history(-1),
         UiEvent::HistNext => ui.step_history(1),
-        UiEvent::Shutdown(_) => unreachable!(),
+        UiEvent::GuideUpdate { .. }
+        | UiEvent::GuideStatus { .. }
+        | UiEvent::PresetUpdate { .. }
+        | UiEvent::ComparisonRefreshed { .. }
+        | UiEvent::PriceUpdate { .. }
+        | UiEvent::PriceCancelled { .. }
+        | UiEvent::SellPolicyUpdate { .. }
+        | UiEvent::CraftReportReady { .. }
+        | UiEvent::CraftReportError { .. }
+        | UiEvent::ProfitVerificationUpdate { .. }
+        | UiEvent::SummaryProfitScreened { .. }
+        | UiEvent::CraftPlanReady { .. }
+        | UiEvent::CraftPlanError { .. }
+        | UiEvent::BenchPobDeltaReady { .. }
+        | UiEvent::WalletUpdated { .. }
+        | UiEvent::BuildDoctorReady { .. }
+        | UiEvent::BuildDoctorError { .. }
+        | UiEvent::Shutdown(_) => unreachable!(),
     }
 }
 
@@ -553,13 +631,7 @@ pub(crate) fn watch_file_stamp(path: &Path) -> Option<WatchFileStamp> {
     }
 }
 
-fn main() {
-    let args: Vec<String> = env::args().collect();
-    if let Some(code) = handle_cli(&args) {
-        std::process::exit(code);
-    }
-    let launch_opts = parse_daemon_args(&args).ok().flatten().unwrap_or_default();
-
+fn configure_process_before_gtk() -> AppConfig {
     // Configure glibc malloc arenas & GSK renderer BEFORE GTK4 initializes or any
     // threads spawn (strictly single-threaded here -> sound to call `mallopt` / `env::set_var`).
     // SAFETY: called strictly single-threaded at process startup before GTK init or thread spawns.
@@ -574,7 +646,351 @@ fn main() {
             env::set_var("GSK_RENDERER", rend.as_ref());
         }
     }
-    let boot_cfg_slot = RefCell::new(Some(boot_cfg));
+    boot_cfg
+}
+
+fn init_pob_engine_or_exit(rt_init: &DaemonRuntime) -> Option<Arc<Mutex<PobEngine>>> {
+    let pre_killer = crate::pob::BridgeKiller::new();
+    rt_init.register_bridge_killer(pre_killer.clone());
+    if rt_init.shutdown.is_requested() {
+        pre_killer.shutdown_and_kill();
+        return None;
+    }
+    let (engine, bridge_killer) = match PobEngine::new_with_killer(pre_killer) {
+        Ok(e) => {
+            let killer = e.bridge_killer();
+            (Arc::new(Mutex::new(e)), killer)
+        }
+        Err(err) => {
+            if rt_init.shutdown.is_requested() {
+                return None;
+            }
+            eprintln!("Fatal: failed to initialize PoB 2 engine: {err:#}");
+            rt_init.cleanup();
+            std::process::exit(1);
+        }
+    };
+    rt_init.register_engine(engine.clone(), bridge_killer);
+    if rt_init.shutdown.is_requested() {
+        lock_engine(&engine).kill_bridge();
+        return None;
+    }
+    Some(engine)
+}
+
+fn spawn_startup_sync_thread(
+    engine: Arc<Mutex<PobEngine>>,
+    price_svc: Arc<PriceService>,
+    rt: DaemonRuntime,
+) {
+    let _ = thread::Builder::new()
+        .name("startup-sync".to_string())
+        .stack_size(worker_stack_medium())
+        .spawn(move || {
+            match run_sync_unlocked(&engine, Some(price_svc.as_ref()), "startup", &rt) {
+                Ok(v) => {
+                    let ch = v.get("character").and_then(|x| x.as_str()).unwrap_or("");
+                    let lv = v.get("level").and_then(|x| x.as_i64()).unwrap_or(0);
+                    println!("Startup sync ok: {ch} Lv {lv}");
+                    let (gp, ar) = {
+                        let eng_g = lock_engine(&engine);
+                        (
+                            eng_g.current_guide_progress(),
+                            eng_g.current_archetype_report(),
+                        )
+                    };
+                    rt.ui.send(UiEvent::SyncDone {
+                        ok: true,
+                        message: format!("✓ Synced {ch} (Lv {lv}) on startup"),
+                        guide_progress: gp,
+                        archetype_report: ar.map(Box::new),
+                    });
+                }
+                Err(e) => eprintln!("Startup sync skipped: {e}"),
+            }
+            platform::trim_process_heap();
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_daemon_subsystems(
+    engine: Arc<Mutex<PobEngine>>,
+    price_svc: Arc<PriceService>,
+    sync_cfg: config::SyncConfig,
+    active_league: String,
+    client_log: Option<std::path::PathBuf>,
+    trade_port: u16,
+    action_rx: mpsc::Receiver<UiAction>,
+    rt_init: DaemonRuntime,
+) {
+    let map_session = Arc::new(Mutex::new(DaemonMapSession::default()));
+    let last_base_stats = Arc::new(Mutex::new(std::collections::HashMap::<String, f64>::new()));
+    let price_dispatcher =
+        spawn_price_worker(price_svc.clone(), map_session.clone(), rt_init.clone());
+    spawn_map_session_poller(
+        engine.clone(),
+        price_svc.clone(),
+        map_session.clone(),
+        active_league,
+        client_log.clone(),
+        rt_init.clone(),
+    );
+
+    // Optional startup background sync so the character XML is immediately fresh
+    if sync_cfg.auto_sync && sync_cfg.sync_on_startup {
+        spawn_startup_sync_thread(engine.clone(), price_svc.clone(), rt_init.clone());
+    }
+
+    // Dynamic Client.txt watcher supporting live hot-reload of [sync] settings
+    start_client_log_watcher(
+        engine.clone(),
+        price_svc.clone(),
+        sync_cfg,
+        client_log,
+        rt_init.clone(),
+    );
+
+    let craft_svc = Arc::new(Mutex::new(DaemonCraftState::new()));
+    let wallet = Arc::new(Mutex::new(DaemonWallet::default()));
+    let profit_verify_tx =
+        spawn_profit_verify_worker(engine.clone(), price_svc.clone(), rt_init.clone());
+    let craft_tx = spawn_craft_worker(
+        engine.clone(),
+        price_svc.clone(),
+        craft_svc.clone(),
+        wallet.clone(),
+        profit_verify_tx.clone(),
+        rt_init.clone(),
+    );
+    let doctor_tx = spawn_doctor_worker(
+        engine.clone(),
+        price_svc.clone(),
+        craft_svc.clone(),
+        rt_init.clone(),
+    );
+
+    spawn_config_watcher(engine.clone(), price_svc.clone(), rt_init.clone());
+    spawn_clipboard_watcher(
+        engine.clone(),
+        price_svc.clone(),
+        craft_svc.clone(),
+        wallet.clone(),
+        map_session.clone(),
+        last_base_stats.clone(),
+        price_dispatcher.clone(),
+        rt_init.clone(),
+    );
+    spawn_ui_action_worker(
+        engine.clone(),
+        price_svc.clone(),
+        craft_svc.clone(),
+        wallet,
+        map_session,
+        last_base_stats.clone(),
+        craft_tx,
+        profit_verify_tx,
+        doctor_tx,
+        action_rx,
+        price_dispatcher.clone(),
+        rt_init.clone(),
+    );
+    trade_http::spawn_trade_http_server(
+        engine.clone(),
+        price_svc.clone(),
+        price_dispatcher.clone(),
+        rt_init.clone(),
+        trade_port,
+    );
+    spawn_control_socket(
+        engine,
+        price_svc,
+        craft_svc,
+        last_base_stats,
+        price_dispatcher,
+        rt_init,
+    );
+    // Reclaim transient cold-startup TOML/JSON/XML parse heap pages back to the OS.
+    platform::trim_process_heap();
+}
+
+fn run_daemon_init(
+    boot_ui_cfg: UiConfig,
+    boot_price_cfg: config::PriceConfig,
+    action_rx: mpsc::Receiver<UiAction>,
+    rt_init: DaemonRuntime,
+) {
+    // Construct PriceService and kick off economy/Trade2 cache warmup immediately in
+    // parallel with cold LuaJIT / PoB 2 startup!
+    let price_svc = Arc::new(PriceService::new(&boot_price_cfg));
+    let boot_league = resolve_league_with_hint(&boot_price_cfg, "");
+    if boot_price_cfg.enabled {
+        PriceService::warm_cache_async(price_svc.clone(), boot_league.clone());
+    }
+
+    let Some(engine) = init_pob_engine_or_exit(&rt_init) else {
+        return;
+    };
+
+    let (
+        ui_cfg,
+        sync_cfg,
+        price_cfg,
+        active_league,
+        client_log,
+        trade_port,
+        pending_guide,
+        init_guide_src,
+        init_stage_manual,
+    ) = {
+        let mut eng = lock_engine(&engine);
+        price_svc.update_config(&eng.config.price);
+        let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt_init);
+        let prof = eng.active_profile();
+        (
+            eng.config.ui.clone(),
+            eng.config.sync.clone(),
+            eng.config.price.clone(),
+            league,
+            eng.config.resolve_client_log(),
+            trade_http::resolve_port(&eng.config),
+            eng.pending_remote_guide_source(),
+            prof.guide_source
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            prof.guide_stage.is_some(),
+        )
+    };
+    if ui_cfg != boot_ui_cfg {
+        rt_init.ui.send(UiEvent::ReloadUiConfig(ui_cfg));
+    }
+    if init_guide_src.is_some() || init_stage_manual {
+        rt_init.ui.send(UiEvent::GuideStatus {
+            loading: false,
+            source: init_guide_src,
+            status: None,
+            error: None,
+            stage_manual: Some(init_stage_manual),
+            generation: None,
+        });
+    }
+    if let Some(src) = pending_guide {
+        spawn_background_guide_fetch(engine.clone(), src, false, rt_init.clone());
+    }
+    if price_cfg.enabled
+        && (!boot_price_cfg.enabled
+            || (!active_league.is_empty() && !active_league.eq_ignore_ascii_case(&boot_league)))
+    {
+        PriceService::warm_cache_async(price_svc.clone(), active_league.clone());
+    }
+
+    spawn_daemon_subsystems(
+        engine,
+        price_svc,
+        sync_cfg,
+        active_league,
+        client_log,
+        trade_port,
+        action_rx,
+        rt_init,
+    );
+}
+
+fn activate_overlay_ui(
+    app: &Application,
+    boot_cfg: AppConfig,
+    launch_opts: cli::DaemonLaunchOpts,
+    rt_activate: &DaemonRuntime,
+) {
+    // Build UI immediately on the GTK main thread so Wayland stays responsive while
+    // LuaJIT startup and any remote guide fetch run asynchronously on a worker thread.
+    let (action_tx, action_rx) = mpsc::channel::<UiAction>();
+    let ui = OverlayUi::build(
+        app,
+        &boot_cfg.ui,
+        action_tx,
+        rt_activate.gens.clone(),
+        rt_activate.focus.clone(),
+        rt_activate.cdn_warm.clone(),
+    );
+    // Keep GTK application alive even if the compositor destroys/closes the overlay window.
+    let hold_guard = Some(app.hold());
+    UI_SHELL.with(|cell| {
+        *cell.borrow_mut() = Some(UiShell {
+            ui,
+            app: app.clone(),
+            hold_guard,
+        });
+    });
+
+    {
+        let focus_ui = rt_activate.ui.clone();
+        focus_watch::spawn_focus_watcher(
+            rt_activate.shutdown.clone(),
+            rt_activate.sway_child.clone(),
+            rt_activate.focus.clone(),
+            move |snap| {
+                focus_ui.send(UiEvent::FocusChanged(snap));
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        install_unix_signal_shutdown(
+            2,
+            "SIGINT",
+            rt_activate.shutdown.clone(),
+            rt_activate.ui.clone(),
+        );
+        install_unix_signal_shutdown(
+            15,
+            "SIGTERM",
+            rt_activate.shutdown.clone(),
+            rt_activate.ui.clone(),
+        );
+    }
+
+    let exit_when_game_closes = !launch_opts.always_on && boot_cfg.sync.exit_when_game_closes;
+    let follow_game = !launch_opts.always_on && launch_opts.follow_game && exit_when_game_closes;
+    {
+        let game_ui = rt_activate.ui.clone();
+        game_watch::spawn_game_watcher(
+            follow_game,
+            exit_when_game_closes,
+            rt_activate.shutdown.clone(),
+            move |reason| {
+                game_ui.send(UiEvent::Shutdown(reason.to_string()));
+            },
+        );
+    }
+
+    let boot_ui_cfg = boot_cfg.ui.clone();
+    let boot_price_cfg = boot_cfg.price.clone();
+    let rt_init = rt_activate.clone();
+    if let Err(err) = thread::Builder::new()
+        .name("daemon-init".to_string())
+        .stack_size(worker_stack_medium())
+        .spawn(move || run_daemon_init(boot_ui_cfg, boot_price_cfg, action_rx, rt_init))
+    {
+        eprintln!("Fatal: failed to spawn daemon-init thread: {err}");
+        UI_SHELL.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        UI_RUNTIME.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        rt_activate.cleanup();
+        std::process::exit(1);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if let Some(code) = handle_cli(&args) {
+        std::process::exit(code);
+    }
+    let launch_opts = parse_daemon_args(&args).ok().flatten().unwrap_or_default();
+    let boot_cfg_slot = RefCell::new(Some(configure_process_before_gtk()));
 
     let shutdown = ShutdownSignal::new();
     let gens = DaemonGenerations::default();
@@ -594,306 +1010,11 @@ fn main() {
         if started.replace(true) {
             return;
         }
-
-        // Build UI immediately on the GTK main thread so Wayland stays responsive while
-        // LuaJIT startup and any remote guide fetch run asynchronously on a worker thread.
         let boot_cfg = boot_cfg_slot
             .borrow_mut()
             .take()
             .unwrap_or_else(|| AppConfig::load_or_create().0);
-        let (action_tx, action_rx) = mpsc::channel::<UiAction>();
-        let ui = OverlayUi::build(
-            app,
-            &boot_cfg.ui,
-            action_tx,
-            rt_activate.gens.clone(),
-            rt_activate.focus.clone(),
-            rt_activate.cdn_warm.clone(),
-        );
-        // Keep GTK application alive even if the compositor destroys/closes the overlay window.
-        let hold_guard = Some(app.hold());
-        UI_SHELL.with(|cell| {
-            *cell.borrow_mut() = Some(UiShell {
-                ui,
-                app: app.clone(),
-                hold_guard,
-            });
-        });
-
-        {
-            let focus_ui = rt_activate.ui.clone();
-            focus_watch::spawn_focus_watcher(
-                rt_activate.shutdown.clone(),
-                rt_activate.sway_child.clone(),
-                rt_activate.focus.clone(),
-                move |snap| {
-                    focus_ui.send(UiEvent::FocusChanged(snap));
-                },
-            );
-        }
-
-        #[cfg(unix)]
-        {
-            install_unix_signal_shutdown(
-                2,
-                "SIGINT",
-                rt_activate.shutdown.clone(),
-                rt_activate.ui.clone(),
-            );
-            install_unix_signal_shutdown(
-                15,
-                "SIGTERM",
-                rt_activate.shutdown.clone(),
-                rt_activate.ui.clone(),
-            );
-        }
-
-        let exit_when_game_closes = !launch_opts.always_on && boot_cfg.sync.exit_when_game_closes;
-        let follow_game =
-            !launch_opts.always_on && launch_opts.follow_game && exit_when_game_closes;
-        {
-            let game_ui = rt_activate.ui.clone();
-            game_watch::spawn_game_watcher(
-                follow_game,
-                exit_when_game_closes,
-                rt_activate.shutdown.clone(),
-                move |reason| {
-                    game_ui.send(UiEvent::Shutdown(reason.to_string()));
-                },
-            );
-        }
-
-        let boot_ui_cfg = boot_cfg.ui.clone();
-        let boot_price_cfg = boot_cfg.price.clone();
-        let rt_init = rt_activate.clone();
-        if let Err(err) = thread::Builder::new()
-            .name("daemon-init".to_string())
-            .stack_size(worker_stack_medium())
-            .spawn(move || {
-                // Construct PriceService and kick off economy/Trade2 cache warmup immediately in
-                // parallel with cold LuaJIT / PoB 2 startup!
-                let price_svc = Arc::new(PriceService::new(&boot_price_cfg));
-                let boot_league = resolve_league_with_hint(&boot_price_cfg, "");
-                if boot_price_cfg.enabled {
-                    PriceService::warm_cache_async(price_svc.clone(), boot_league.clone());
-                }
-
-                let pre_killer = crate::pob::BridgeKiller::new();
-                rt_init.register_bridge_killer(pre_killer.clone());
-                if rt_init.shutdown.is_requested() {
-                    pre_killer.shutdown_and_kill();
-                    return;
-                }
-                let (engine, bridge_killer) = match PobEngine::new_with_killer(pre_killer) {
-                    Ok(e) => {
-                        let killer = e.bridge_killer();
-                        (Arc::new(Mutex::new(e)), killer)
-                    }
-                    Err(err) => {
-                        if rt_init.shutdown.is_requested() {
-                            return;
-                        }
-                        eprintln!("Fatal: failed to initialize PoB 2 engine: {err:#}");
-                        rt_init.cleanup();
-                        std::process::exit(1);
-                    }
-                };
-                rt_init.register_engine(engine.clone(), bridge_killer);
-                if rt_init.shutdown.is_requested() {
-                    lock_engine(&engine).kill_bridge();
-                    return;
-                }
-
-                let (
-                    ui_cfg,
-                    sync_cfg,
-                    price_cfg,
-                    active_league,
-                    client_log,
-                    trade_port,
-                    pending_guide,
-                    init_guide_src,
-                    init_stage_manual,
-                ) = {
-                    let mut eng = lock_engine(&engine);
-                    price_svc.update_config(&eng.config.price);
-                    let league =
-                        resolve_active_league(&mut eng, Some(price_svc.as_ref()), &rt_init);
-                    let prof = eng.active_profile();
-                    (
-                        eng.config.ui.clone(),
-                        eng.config.sync.clone(),
-                        eng.config.price.clone(),
-                        league,
-                        eng.config.resolve_client_log(),
-                        trade_http::resolve_port(&eng.config),
-                        eng.pending_remote_guide_source(),
-                        prof.guide_source
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty()),
-                        prof.guide_stage.is_some(),
-                    )
-                };
-                if ui_cfg != boot_ui_cfg {
-                    rt_init.ui.send(UiEvent::ReloadUiConfig(ui_cfg));
-                }
-                if init_guide_src.is_some() || init_stage_manual {
-                    rt_init.ui.send(UiEvent::GuideStatus {
-                        loading: false,
-                        source: init_guide_src,
-                        status: None,
-                        error: None,
-                        stage_manual: Some(init_stage_manual),
-                        generation: None,
-                    });
-                }
-                if let Some(src) = pending_guide {
-                    spawn_background_guide_fetch(engine.clone(), src, false, rt_init.clone());
-                }
-
-                let map_session = Arc::new(Mutex::new(DaemonMapSession::default()));
-                let last_base_stats =
-                    Arc::new(Mutex::new(std::collections::HashMap::<String, f64>::new()));
-                if price_cfg.enabled
-                    && (!boot_price_cfg.enabled
-                        || (!active_league.is_empty()
-                            && !active_league.eq_ignore_ascii_case(&boot_league)))
-                {
-                    PriceService::warm_cache_async(price_svc.clone(), active_league.clone());
-                }
-                let price_dispatcher =
-                    spawn_price_worker(price_svc.clone(), map_session.clone(), rt_init.clone());
-                spawn_map_session_poller(
-                    engine.clone(),
-                    price_svc.clone(),
-                    map_session.clone(),
-                    active_league,
-                    client_log.clone(),
-                    rt_init.clone(),
-                );
-
-                // Optional startup background sync so the character XML is immediately fresh
-                if sync_cfg.auto_sync && sync_cfg.sync_on_startup {
-                    let eng_boot = engine.clone();
-                    let psvc_boot = price_svc.clone();
-                    let rt_boot = rt_init.clone();
-                    let _ = thread::Builder::new()
-                        .name("startup-sync".to_string())
-                        .stack_size(worker_stack_medium())
-                        .spawn(move || {
-                            match run_sync_unlocked(
-                                &eng_boot,
-                                Some(psvc_boot.as_ref()),
-                                "startup",
-                                &rt_boot,
-                            ) {
-                                Ok(v) => {
-                                    let ch =
-                                        v.get("character").and_then(|x| x.as_str()).unwrap_or("");
-                                    let lv = v.get("level").and_then(|x| x.as_i64()).unwrap_or(0);
-                                    println!("Startup sync ok: {ch} Lv {lv}");
-                                    let (gp, ar) = {
-                                        let eng_g = lock_engine(&eng_boot);
-                                        (
-                                            eng_g.current_guide_progress(),
-                                            eng_g.current_archetype_report(),
-                                        )
-                                    };
-                                    rt_boot.ui.send(UiEvent::SyncDone {
-                                        ok: true,
-                                        message: format!("✓ Synced {ch} (Lv {lv}) on startup"),
-                                        guide_progress: gp,
-                                        archetype_report: ar.map(Box::new),
-                                    });
-                                }
-                                Err(e) => eprintln!("Startup sync skipped: {e}"),
-                            }
-                            platform::trim_process_heap();
-                        });
-                }
-
-                // Dynamic Client.txt watcher supporting live hot-reload of [sync] settings
-                start_client_log_watcher(
-                    engine.clone(),
-                    price_svc.clone(),
-                    sync_cfg,
-                    client_log,
-                    rt_init.clone(),
-                );
-
-                let craft_svc = Arc::new(Mutex::new(DaemonCraftState::new()));
-                let wallet = Arc::new(Mutex::new(DaemonWallet::default()));
-                let profit_verify_tx =
-                    spawn_profit_verify_worker(engine.clone(), price_svc.clone(), rt_init.clone());
-                let craft_tx = spawn_craft_worker(
-                    engine.clone(),
-                    price_svc.clone(),
-                    craft_svc.clone(),
-                    wallet.clone(),
-                    profit_verify_tx.clone(),
-                    rt_init.clone(),
-                );
-                let doctor_tx = spawn_doctor_worker(
-                    engine.clone(),
-                    price_svc.clone(),
-                    craft_svc.clone(),
-                    rt_init.clone(),
-                );
-
-                spawn_config_watcher(engine.clone(), price_svc.clone(), rt_init.clone());
-                spawn_clipboard_watcher(
-                    engine.clone(),
-                    price_svc.clone(),
-                    craft_svc.clone(),
-                    wallet.clone(),
-                    map_session.clone(),
-                    last_base_stats.clone(),
-                    price_dispatcher.clone(),
-                    rt_init.clone(),
-                );
-                spawn_ui_action_worker(
-                    engine.clone(),
-                    price_svc.clone(),
-                    craft_svc.clone(),
-                    wallet,
-                    map_session,
-                    last_base_stats.clone(),
-                    craft_tx,
-                    profit_verify_tx,
-                    doctor_tx,
-                    action_rx,
-                    price_dispatcher.clone(),
-                    rt_init.clone(),
-                );
-                trade_http::spawn_trade_http_server(
-                    engine.clone(),
-                    price_svc.clone(),
-                    price_dispatcher.clone(),
-                    rt_init.clone(),
-                    trade_port,
-                );
-                spawn_control_socket(
-                    engine,
-                    price_svc,
-                    craft_svc,
-                    last_base_stats,
-                    price_dispatcher,
-                    rt_init,
-                );
-                // Reclaim transient cold-startup TOML/JSON/XML parse heap pages back to the OS.
-                platform::trim_process_heap();
-            })
-        {
-            eprintln!("Fatal: failed to spawn daemon-init thread: {err}");
-            UI_SHELL.with(|cell| {
-                *cell.borrow_mut() = None;
-            });
-            UI_RUNTIME.with(|cell| {
-                *cell.borrow_mut() = None;
-            });
-            rt_activate.cleanup();
-            std::process::exit(1);
-        }
+        activate_overlay_ui(app, boot_cfg, launch_opts, &rt_activate);
     });
 
     let prog = args

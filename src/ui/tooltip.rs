@@ -908,6 +908,384 @@ struct BuiltCard {
     chip_buttons: Vec<(&'static str, glib::WeakRef<Button>)>,
 }
 
+struct CardBuildCtx<'a> {
+    mgr: &'a TooltipManager,
+    depth: usize,
+    colors: TooltipPangoColors,
+    scale: f64,
+    ancestors: &'a [Option<&'static str>],
+    allow_nested: bool,
+}
+
+impl CardBuildCtx<'_> {
+    fn apply_rich_label(&self, lbl: &Label, text: &str) {
+        match render_tooltip_pango_attrs(text, self.colors, |key| {
+            self.allow_nested && !self.ancestors.contains(&Some(key))
+        }) {
+            RenderedPangoText::Plain => lbl.set_text(text),
+            RenderedPangoText::Styled {
+                plain,
+                attrs,
+                links,
+            } => {
+                lbl.set_text(&plain);
+                lbl.set_attributes(Some(&attrs));
+                if !links.is_empty() && self.allow_nested {
+                    attach_inline_keyword_hover(lbl, links, self.depth, self.mgr.clone());
+                }
+            }
+        }
+    }
+}
+
+struct SlotOpenTarget<'a> {
+    depth: usize,
+    trigger_id: u64,
+    effective_key: Option<&'static str>,
+    title: &'a str,
+    anchor_widget: Widget,
+    start_locked: bool,
+}
+
+struct OpenSnapshot {
+    app: Option<Application>,
+    host_win: Option<ApplicationWindow>,
+    geo: TooltipGeoSnap,
+    new_win_monitor: Option<String>,
+    scale: f64,
+    mon: MonitorMetrics,
+    hud_origin: (i32, i32),
+    active_keys: [Option<&'static str>; MAX_DEPTH],
+    breadcrumb: String,
+    parent_win: Option<ApplicationWindow>,
+    parent_origin: (i32, i32),
+    parent_size: (i32, i32),
+    parent_placed_left: bool,
+    existing_win: Option<ApplicationWindow>,
+    #[allow(clippy::type_complexity)]
+    old_popover: Option<(
+        Popover,
+        Option<(glib::WeakRef<Widget>, glib::SignalHandlerId)>,
+    )>,
+    old_anchor_guard: Option<(glib::WeakRef<Widget>, glib::SignalHandlerId)>,
+    old_anchor: Option<glib::WeakRef<Widget>>,
+    old_lock_tick: Option<gtk4::TickCallbackId>,
+    old_show_timer: Option<glib::SourceId>,
+    old_close_timer: Option<glib::SourceId>,
+    new_gen: u64,
+}
+
+struct LayerAnchorGeometry {
+    anchor_x: i32,
+    anchor_y: i32,
+    anchor_w: i32,
+    anchor_h: i32,
+    host_x: i32,
+    host_w: i32,
+    prefer_left: Option<bool>,
+}
+
+fn build_card_header(
+    tip: &RichTooltip,
+    start_locked: bool,
+    scale: f64,
+) -> (GtkBox, GtkBox, Image, Label) {
+    let hdr_row = GtkBox::new(Orientation::Horizontal, 9);
+    hdr_row.add_css_class("eu5-tip-hdr-row");
+
+    let emblem_name = assets::tooltip_emblem_for(tip.category, &tip.title);
+    let emblem = assets::emblem_widget(emblem_name, scale_px(32, scale, 26));
+    emblem.set_valign(Align::Center);
+    hdr_row.append(&emblem);
+
+    let hdr = GtkBox::new(Orientation::Vertical, 3);
+    hdr.add_css_class("eu5-tip-hdr");
+    hdr.set_hexpand(true);
+    hdr.set_valign(Align::Center);
+
+    let title_row = GtkBox::new(Orientation::Horizontal, 6);
+    let title_lbl = Label::new(Some(&tip.title));
+    title_lbl.add_css_class("eu5-tip-title");
+    title_lbl.set_wrap(true);
+    title_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+    title_lbl.set_max_width_chars(26);
+    title_lbl.set_hexpand(true);
+    title_lbl.set_xalign(0.0);
+    title_lbl.set_valign(Align::Center);
+    title_row.append(&title_lbl);
+
+    let (lock_pill, lock_icon, lock_lbl) = create_lock_pill(start_locked, scale);
+    title_row.append(&lock_pill);
+    hdr.append(&title_row);
+
+    if let Some(badge) = tip
+        .badge
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let badge_lbl = Label::new(Some(badge));
+        badge_lbl.add_css_class("eu5-tip-badge");
+        if badge.chars().count() > 28 {
+            badge_lbl.set_ellipsize(pango::EllipsizeMode::End);
+            badge_lbl.set_max_width_chars(28);
+        }
+        badge_lbl.set_hexpand(false);
+        badge_lbl.set_halign(Align::Start);
+        badge_lbl.set_xalign(0.0);
+        badge_lbl.set_valign(Align::Center);
+        hdr.append(&badge_lbl);
+    }
+
+    hdr_row.append(&hdr);
+    (hdr_row, lock_pill, lock_icon, lock_lbl)
+}
+
+fn append_card_sections(body: &GtkBox, tip: &RichTooltip, ctx: &CardBuildCtx<'_>) {
+    // Structured sections: split each line into a spacious semantic phrase block with its own
+    // custom vector icon and low-fatigue left rail so dense text is effortlessly scannable.
+    let phrase_icon_px = scale_px(13, ctx.scale, 11);
+    for sec in &tip.sections {
+        if sec.body.trim().is_empty() {
+            continue;
+        }
+        let sec_box = GtkBox::new(Orientation::Vertical, 4);
+        sec_box.add_css_class("eu5-tip-section");
+        if !sec.heading.trim().is_empty() {
+            let sec_hdr_txt: Cow<'_, str> = if sec.heading.bytes().any(|b| b.is_ascii_lowercase()) {
+                Cow::Owned(sec.heading.to_ascii_uppercase())
+            } else {
+                Cow::Borrowed(&sec.heading)
+            };
+            let sec_hdr = Label::new(Some(&sec_hdr_txt));
+            sec_hdr.add_css_class("eu5-tip-sec-hdr");
+            sec_hdr.set_xalign(0.0);
+            sec_hdr.set_wrap(true);
+            sec_hdr.set_wrap_mode(pango::WrapMode::WordChar);
+            sec_hdr.set_max_width_chars(MAX_LABEL_WIDTH_CHARS);
+            sec_box.append(&sec_hdr);
+        }
+        let rows_box = GtkBox::new(Orientation::Vertical, 5);
+        rows_box.add_css_class("eu5-tip-rows");
+        for line in sec.body.lines() {
+            let phrase = parse_tooltip_phrase_line(line);
+            if phrase.body.is_empty() {
+                continue;
+            }
+            let row = GtkBox::new(Orientation::Horizontal, 7);
+            row.add_css_class("eu5-tip-row");
+            row.add_css_class(phrase.tone_class);
+            if let Some(ico_name) = phrase.icon {
+                let ico = assets::icon_widget(ico_name, phrase_icon_px);
+                ico.add_css_class("eu5-tip-row-ico");
+                ico.set_valign(Align::Start);
+                row.append(&ico);
+            }
+            let row_lbl = Label::new(None);
+            row_lbl.add_css_class("eu5-tip-row-lbl");
+            ctx.apply_rich_label(&row_lbl, phrase.body);
+            row_lbl.set_wrap(true);
+            row_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+            row_lbl.set_max_width_chars(if phrase.icon.is_some() { 37 } else { 40 });
+            row_lbl.set_hexpand(true);
+            row_lbl.set_xalign(0.0);
+            row.append(&row_lbl);
+            rows_box.append(&row);
+        }
+        sec_box.append(&rows_box);
+        body.append(&sec_box);
+    }
+}
+
+fn append_card_note(body: &GtkBox, note: &str, ctx: &CardBuildCtx<'_>) {
+    // Optional actionable takeaway callout: strip any leading semantic icon cleanly so we never
+    // show a double icon (e.g. lightbulb + ✓), and tint the left rail to match warning/danger notes.
+    let parsed_note = parse_tooltip_phrase_line(note);
+    let (note_ico_name, note_tone_cls, note_text) = match parsed_note.icon {
+        Some(ico) if ico != assets::TIP_BULLET => {
+            (ico, Some(parsed_note.tone_class), parsed_note.body)
+        }
+        Some(_) => (assets::TIP_TIP, None, parsed_note.body),
+        None => (assets::TIP_TIP, None, note),
+    };
+    let note_wrap = GtkBox::new(Orientation::Horizontal, 7);
+    note_wrap.add_css_class("eu5-tip-note-wrap");
+    if let Some(tone_cls) = note_tone_cls {
+        note_wrap.add_css_class(tone_cls);
+    }
+    let note_ico = assets::icon_widget(note_ico_name, scale_px(14, ctx.scale, 11));
+    note_ico.add_css_class("eu5-tip-note-ico");
+    note_ico.set_valign(Align::Start);
+    note_wrap.append(&note_ico);
+
+    let note_lbl = Label::new(None);
+    note_lbl.add_css_class("eu5-tip-note-lbl");
+    ctx.apply_rich_label(&note_lbl, note_text);
+    note_lbl.set_wrap(true);
+    note_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+    note_lbl.set_max_width_chars(37);
+    note_lbl.set_hexpand(true);
+    note_lbl.set_xalign(0.0);
+    note_wrap.append(&note_lbl);
+    body.append(&note_wrap);
+}
+
+fn build_tooltip_breadcrumb(slots: &[TooltipSlot], depth: usize, title: &str) -> String {
+    if depth == 0 {
+        return String::new();
+    }
+    let mut total_len = title.len();
+    for s in &slots[..depth] {
+        if !s.title.is_empty() {
+            total_len += s.title.len() + 5;
+        }
+    }
+    let mut bc = String::with_capacity(total_len);
+    for s in &slots[..depth] {
+        if !s.title.is_empty() {
+            if !bc.is_empty() {
+                bc.push_str(" › ");
+            }
+            bc.push_str(&s.title);
+        }
+    }
+    if !bc.is_empty() {
+        bc.push_str(" › ");
+    }
+    bc.push_str(title);
+    bc
+}
+
+fn cleanup_replaced_slot_resources(snap: &mut OpenSnapshot) {
+    if let Some(id) = snap.old_close_timer.take() {
+        id.remove();
+    }
+    if let Some(id) = snap.old_lock_tick.take() {
+        id.remove();
+    }
+    if let Some(id) = snap.old_show_timer.take() {
+        id.remove();
+    }
+    disconnect_anchor_guard(snap.old_anchor_guard.take());
+    if let Some((pop, guard)) = snap.old_popover.take() {
+        cleanup_popover(pop, guard);
+    }
+    if let Some(old_a) = snap.old_anchor.take().and_then(|w| w.upgrade()) {
+        old_a.remove_css_class("eu5-kw-active");
+    }
+}
+
+fn resolve_layer_anchor_geometry(
+    depth: usize,
+    anchor_widget: &Widget,
+    snap: &OpenSnapshot,
+    fallback_host_w: i32,
+    fallback_tip_w: i32,
+) -> LayerAnchorGeometry {
+    if depth == 0 {
+        let hw = snap
+            .host_win
+            .as_ref()
+            .map(|w| w.width())
+            .filter(|&w| w > 0)
+            .unwrap_or(fallback_host_w);
+        let hh = snap
+            .host_win
+            .as_ref()
+            .map(|w| w.height())
+            .filter(|&h| h > 0)
+            .unwrap_or(320);
+        let is_layer_free = snap.host_win.as_ref().is_some_and(|w| {
+            w.is_layer_window()
+                && w.is_anchor(Edge::Top)
+                && w.is_anchor(Edge::Left)
+                && !w.is_anchor(Edge::Bottom)
+                && !w.is_anchor(Edge::Right)
+        });
+        let (hx, hy) =
+            snap.geo
+                .resolve_live_hud_origin(snap.hud_origin, hw, hh, snap.mon, is_layer_free);
+        let (ax, ay, aw, ah) = snap
+            .host_win
+            .as_ref()
+            .and_then(|hw_win| anchor_widget.compute_bounds(hw_win))
+            .map(|r| {
+                (
+                    hx + r.x().round() as i32,
+                    hy + r.y().round() as i32,
+                    r.width().round() as i32,
+                    r.height().round() as i32,
+                )
+            })
+            .unwrap_or((hx, hy, hw, 24));
+        LayerAnchorGeometry {
+            anchor_x: ax,
+            anchor_y: ay,
+            anchor_w: aw,
+            anchor_h: ah,
+            host_x: hx,
+            host_w: hw,
+            prefer_left: None,
+        }
+    } else {
+        let (px, py) = snap.parent_origin;
+        let pw = snap
+            .parent_win
+            .as_ref()
+            .map(|w| w.width())
+            .filter(|&w| w > 0)
+            .unwrap_or(snap.parent_size.0.max(fallback_tip_w));
+        let (ax, ay, aw, ah) = snap
+            .parent_win
+            .as_ref()
+            .and_then(|pwin| anchor_widget.compute_bounds(pwin))
+            .map(|r| {
+                (
+                    px + r.x().round() as i32,
+                    py + r.y().round() as i32,
+                    r.width().round() as i32,
+                    r.height().round() as i32,
+                )
+            })
+            .unwrap_or((px, py, pw, 24));
+        LayerAnchorGeometry {
+            anchor_x: ax,
+            anchor_y: ay,
+            anchor_w: aw,
+            anchor_h: ah,
+            host_x: px,
+            host_w: pw,
+            prefer_left: Some(snap.parent_placed_left),
+        }
+    }
+}
+
+fn commit_opened_slot(
+    slot: &mut TooltipSlot,
+    target: &SlotOpenTarget<'_>,
+    unmap_sig: glib::SignalHandlerId,
+    placed_left: bool,
+    built: BuiltCard,
+) {
+    slot.anchor_unmap_guard = Some((target.anchor_widget.downgrade(), unmap_sig));
+    slot.visible = true;
+    slot.hovered = false;
+    slot.locked = target.start_locked;
+    slot.trigger_id = Some(target.trigger_id);
+    slot.active_key = target.effective_key;
+    slot.title.clear();
+    slot.title.push_str(target.title);
+    slot.placed_left = placed_left;
+    slot.anchor_widget = Some(target.anchor_widget.downgrade());
+    slot.card = Some(built.card.downgrade());
+    slot.lock_bar = Some(built.lock_bar.downgrade());
+    slot.lock_pill = Some(built.lock_pill.downgrade());
+    slot.lock_icon = Some(built.lock_icon.downgrade());
+    slot.lock_lbl = Some(built.lock_lbl.downgrade());
+    slot.footer_lbl = Some(built.footer_lbl.downgrade());
+    slot.chip_buttons = built.chip_buttons;
+}
+
 /// Manages the EU5-style multi-depth hover-locking tooltip stack for the PoE 2 HUD.
 #[derive(Clone)]
 pub(crate) struct TooltipManager {
@@ -2001,233 +2379,13 @@ impl TooltipManager {
         self.sync_hover_callback();
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_card(
+    fn build_card_footer(
         &self,
-        depth: usize,
         tip: &RichTooltip,
         start_locked: bool,
-        colors: TooltipPangoColors,
+        allow_nested: bool,
         scale: f64,
-        active_keys: &[Option<&'static str>; MAX_DEPTH],
-        breadcrumb: &str,
-    ) -> BuiltCard {
-        let ancestor_end = (depth + 1).min(active_keys.len());
-        let ancestors = &active_keys[..ancestor_end];
-        let allow_nested = depth + 1 < MAX_DEPTH;
-
-        let apply_rich_label =
-            |lbl: &Label, text: &str| match render_tooltip_pango_attrs(text, colors, |key| {
-                allow_nested && !ancestors.contains(&Some(key))
-            }) {
-                RenderedPangoText::Plain => lbl.set_text(text),
-                RenderedPangoText::Styled {
-                    plain,
-                    attrs,
-                    links,
-                } => {
-                    lbl.set_text(&plain);
-                    lbl.set_attributes(Some(&attrs));
-                    if !links.is_empty() && allow_nested {
-                        attach_inline_keyword_hover(lbl, links, depth, self.clone());
-                    }
-                }
-            };
-
-        let card = GtkBox::new(Orientation::Vertical, 0);
-        card.add_css_class("eu5-tip-card");
-        card.add_css_class(DEPTH_CSS_CLASSES[depth.min(MAX_DEPTH - 1)]);
-        if start_locked {
-            card.add_css_class("eu5-locked");
-        }
-
-        let lock_bar = ProgressBar::new();
-        lock_bar.add_css_class("eu5-lock-bar");
-        lock_bar.set_hexpand(true);
-        if start_locked {
-            lock_bar.add_css_class("eu5-locked");
-            lock_bar.set_fraction(1.0);
-        } else {
-            lock_bar.set_fraction(0.0);
-        }
-        card.append(&lock_bar);
-
-        let body = GtkBox::new(Orientation::Vertical, 4);
-        body.add_css_class("eu5-tip-body");
-        card.append(&body);
-
-        if depth >= 1 && !breadcrumb.is_empty() {
-            let bc_lbl = Label::new(Some(breadcrumb));
-            bc_lbl.add_css_class("eu5-breadcrumb");
-            bc_lbl.set_xalign(0.0);
-            bc_lbl.set_wrap(true);
-            bc_lbl.set_wrap_mode(pango::WrapMode::WordChar);
-            bc_lbl.set_max_width_chars(MAX_LABEL_WIDTH_CHARS);
-            body.append(&bc_lbl);
-        }
-
-        // Header row: bespoke 32px PoE 2 medallion beside Title + Lock pill (and optional subtle badge underneath).
-        let hdr_row = GtkBox::new(Orientation::Horizontal, 9);
-        hdr_row.add_css_class("eu5-tip-hdr-row");
-
-        let emblem_name = assets::tooltip_emblem_for(tip.category, &tip.title);
-        let emblem = assets::emblem_widget(emblem_name, scale_px(32, scale, 26));
-        emblem.set_valign(Align::Center);
-        hdr_row.append(&emblem);
-
-        let hdr = GtkBox::new(Orientation::Vertical, 3);
-        hdr.add_css_class("eu5-tip-hdr");
-        hdr.set_hexpand(true);
-        hdr.set_valign(Align::Center);
-
-        let title_row = GtkBox::new(Orientation::Horizontal, 6);
-        let title_lbl = Label::new(Some(&tip.title));
-        title_lbl.add_css_class("eu5-tip-title");
-        title_lbl.set_wrap(true);
-        title_lbl.set_wrap_mode(pango::WrapMode::WordChar);
-        title_lbl.set_max_width_chars(26);
-        title_lbl.set_hexpand(true);
-        title_lbl.set_xalign(0.0);
-        title_lbl.set_valign(Align::Center);
-        title_row.append(&title_lbl);
-
-        let (lock_pill, lock_icon, lock_lbl) = create_lock_pill(start_locked, scale);
-        title_row.append(&lock_pill);
-        hdr.append(&title_row);
-
-        if let Some(badge) = tip
-            .badge
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let badge_lbl = Label::new(Some(badge));
-            badge_lbl.add_css_class("eu5-tip-badge");
-            if badge.chars().count() > 28 {
-                badge_lbl.set_ellipsize(pango::EllipsizeMode::End);
-                badge_lbl.set_max_width_chars(28);
-            }
-            badge_lbl.set_hexpand(false);
-            badge_lbl.set_halign(Align::Start);
-            badge_lbl.set_xalign(0.0);
-            badge_lbl.set_valign(Align::Center);
-            hdr.append(&badge_lbl);
-        }
-
-        hdr_row.append(&hdr);
-        body.append(&hdr_row);
-
-        // Divider
-        let divider = GtkBox::new(Orientation::Horizontal, 0);
-        divider.add_css_class("eu5-tip-divider");
-        divider.set_hexpand(true);
-        body.append(&divider);
-
-        // Summary
-        if !tip.summary.trim().is_empty() {
-            let sum_lbl = Label::new(None);
-            sum_lbl.add_css_class("eu5-tip-summary");
-            apply_rich_label(&sum_lbl, &tip.summary);
-            sum_lbl.set_wrap(true);
-            sum_lbl.set_wrap_mode(pango::WrapMode::WordChar);
-            sum_lbl.set_max_width_chars(MAX_LABEL_WIDTH_CHARS);
-            sum_lbl.set_xalign(0.0);
-            body.append(&sum_lbl);
-        }
-
-        // Structured sections: split each line into a spacious semantic phrase block with its own
-        // custom vector icon and low-fatigue left rail so dense text is effortlessly scannable.
-        let phrase_icon_px = scale_px(13, scale, 11);
-        for sec in &tip.sections {
-            if sec.body.trim().is_empty() {
-                continue;
-            }
-            let sec_box = GtkBox::new(Orientation::Vertical, 4);
-            sec_box.add_css_class("eu5-tip-section");
-            if !sec.heading.trim().is_empty() {
-                let sec_hdr_txt: Cow<'_, str> =
-                    if sec.heading.bytes().any(|b| b.is_ascii_lowercase()) {
-                        Cow::Owned(sec.heading.to_ascii_uppercase())
-                    } else {
-                        Cow::Borrowed(&sec.heading)
-                    };
-                let sec_hdr = Label::new(Some(&sec_hdr_txt));
-                sec_hdr.add_css_class("eu5-tip-sec-hdr");
-                sec_hdr.set_xalign(0.0);
-                sec_hdr.set_wrap(true);
-                sec_hdr.set_wrap_mode(pango::WrapMode::WordChar);
-                sec_hdr.set_max_width_chars(MAX_LABEL_WIDTH_CHARS);
-                sec_box.append(&sec_hdr);
-            }
-            let rows_box = GtkBox::new(Orientation::Vertical, 5);
-            rows_box.add_css_class("eu5-tip-rows");
-            for line in sec.body.lines() {
-                let phrase = parse_tooltip_phrase_line(line);
-                if phrase.body.is_empty() {
-                    continue;
-                }
-                let row = GtkBox::new(Orientation::Horizontal, 7);
-                row.add_css_class("eu5-tip-row");
-                row.add_css_class(phrase.tone_class);
-                if let Some(ico_name) = phrase.icon {
-                    let ico = assets::icon_widget(ico_name, phrase_icon_px);
-                    ico.add_css_class("eu5-tip-row-ico");
-                    ico.set_valign(Align::Start);
-                    row.append(&ico);
-                }
-                let row_lbl = Label::new(None);
-                row_lbl.add_css_class("eu5-tip-row-lbl");
-                apply_rich_label(&row_lbl, phrase.body);
-                row_lbl.set_wrap(true);
-                row_lbl.set_wrap_mode(pango::WrapMode::WordChar);
-                row_lbl.set_max_width_chars(if phrase.icon.is_some() { 37 } else { 40 });
-                row_lbl.set_hexpand(true);
-                row_lbl.set_xalign(0.0);
-                row.append(&row_lbl);
-                rows_box.append(&row);
-            }
-            sec_box.append(&rows_box);
-            body.append(&sec_box);
-        }
-
-        // Optional actionable takeaway callout: strip any leading semantic icon cleanly so we never
-        // show a double icon (e.g. lightbulb + ✓), and tint the left rail to match warning/danger notes.
-        if let Some(note) = tip.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let parsed_note = parse_tooltip_phrase_line(note);
-            let (note_ico_name, note_tone_cls, note_text) = match parsed_note.icon {
-                Some(ico) if ico != assets::TIP_BULLET => {
-                    (ico, Some(parsed_note.tone_class), parsed_note.body)
-                }
-                Some(_) => (assets::TIP_TIP, None, parsed_note.body),
-                None => (assets::TIP_TIP, None, note),
-            };
-            let note_wrap = GtkBox::new(Orientation::Horizontal, 7);
-            note_wrap.add_css_class("eu5-tip-note-wrap");
-            if let Some(tone_cls) = note_tone_cls {
-                note_wrap.add_css_class(tone_cls);
-            }
-            let note_ico = assets::icon_widget(note_ico_name, scale_px(14, scale, 11));
-            note_ico.add_css_class("eu5-tip-note-ico");
-            note_ico.set_valign(Align::Start);
-            note_wrap.append(&note_ico);
-
-            let note_lbl = Label::new(None);
-            note_lbl.add_css_class("eu5-tip-note-lbl");
-            apply_rich_label(&note_lbl, note_text);
-            note_lbl.set_wrap(true);
-            note_lbl.set_wrap_mode(pango::WrapMode::WordChar);
-            note_lbl.set_max_width_chars(37);
-            note_lbl.set_hexpand(true);
-            note_lbl.set_xalign(0.0);
-            note_wrap.append(&note_lbl);
-            body.append(&note_wrap);
-        }
-
-        // Inline `[[keyword]]` hover links in the tooltip body provide nested inspection cleanly
-        // without cluttering the bottom of every card with a Related Terms button table.
-        let chip_buttons: Vec<(&'static str, glib::WeakRef<Button>)> = Vec::new();
-
-        // Footer row: hint + optional clickable PoE 2 Wiki / Forum reference buttons
+    ) -> (GtkBox, Label) {
         let footer_row = GtkBox::new(Orientation::Horizontal, 6);
         footer_row.add_css_class("eu5-tip-footer-row");
 
@@ -2303,6 +2461,91 @@ impl TooltipManager {
             }
             footer_row.append(&link_box);
         }
+
+        (footer_row, footer_lbl)
+    }
+
+    fn build_card(
+        &self,
+        depth: usize,
+        tip: &RichTooltip,
+        start_locked: bool,
+        snap: &OpenSnapshot,
+    ) -> BuiltCard {
+        let ancestor_end = (depth + 1).min(snap.active_keys.len());
+        let ctx = CardBuildCtx {
+            mgr: self,
+            depth,
+            colors: snap.geo.colors,
+            scale: snap.scale,
+            ancestors: &snap.active_keys[..ancestor_end],
+            allow_nested: depth + 1 < MAX_DEPTH,
+        };
+
+        let card = GtkBox::new(Orientation::Vertical, 0);
+        card.add_css_class("eu5-tip-card");
+        card.add_css_class(DEPTH_CSS_CLASSES[depth.min(MAX_DEPTH - 1)]);
+        if start_locked {
+            card.add_css_class("eu5-locked");
+        }
+
+        let lock_bar = ProgressBar::new();
+        lock_bar.add_css_class("eu5-lock-bar");
+        lock_bar.set_hexpand(true);
+        if start_locked {
+            lock_bar.add_css_class("eu5-locked");
+            lock_bar.set_fraction(1.0);
+        } else {
+            lock_bar.set_fraction(0.0);
+        }
+        card.append(&lock_bar);
+
+        let body = GtkBox::new(Orientation::Vertical, 4);
+        body.add_css_class("eu5-tip-body");
+        card.append(&body);
+
+        if depth >= 1 && !snap.breadcrumb.is_empty() {
+            let bc_lbl = Label::new(Some(&snap.breadcrumb));
+            bc_lbl.add_css_class("eu5-breadcrumb");
+            bc_lbl.set_xalign(0.0);
+            bc_lbl.set_wrap(true);
+            bc_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+            bc_lbl.set_max_width_chars(MAX_LABEL_WIDTH_CHARS);
+            body.append(&bc_lbl);
+        }
+
+        // Header row: bespoke 32px PoE 2 medallion beside Title + Lock pill (and optional subtle badge underneath).
+        let (hdr_row, lock_pill, lock_icon, lock_lbl) =
+            build_card_header(tip, start_locked, snap.scale);
+        body.append(&hdr_row);
+
+        let divider = GtkBox::new(Orientation::Horizontal, 0);
+        divider.add_css_class("eu5-tip-divider");
+        divider.set_hexpand(true);
+        body.append(&divider);
+
+        if !tip.summary.trim().is_empty() {
+            let sum_lbl = Label::new(None);
+            sum_lbl.add_css_class("eu5-tip-summary");
+            ctx.apply_rich_label(&sum_lbl, &tip.summary);
+            sum_lbl.set_wrap(true);
+            sum_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+            sum_lbl.set_max_width_chars(MAX_LABEL_WIDTH_CHARS);
+            sum_lbl.set_xalign(0.0);
+            body.append(&sum_lbl);
+        }
+
+        append_card_sections(&body, tip, &ctx);
+
+        if let Some(note) = tip.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            append_card_note(&body, note, &ctx);
+        }
+
+        // Inline `[[keyword]]` hover links in the tooltip body provide nested inspection cleanly
+        // without cluttering the bottom of every card with a Related Terms button table.
+        let chip_buttons: Vec<(&'static str, glib::WeakRef<Button>)> = Vec::new();
+        let (footer_row, footer_lbl) =
+            self.build_card_footer(tip, start_locked, ctx.allow_nested, snap.scale);
         body.append(&footer_row);
 
         BuiltCard {
@@ -2314,6 +2557,67 @@ impl TooltipManager {
             footer_lbl,
             chip_buttons,
         }
+    }
+
+    fn attach_slot_card_controllers(&self, widget: &impl IsA<Widget>, depth: usize) {
+        let motion = EventControllerMotion::new();
+        {
+            let mgr_w = Rc::downgrade(&self.inner);
+            motion.connect_enter(move |_, _, _| {
+                if let Some(mgr) = TooltipManager::from_weak(&mgr_w) {
+                    mgr.on_slot_enter(depth);
+                }
+            });
+        }
+        {
+            let mgr_w = Rc::downgrade(&self.inner);
+            motion.connect_leave(move |_| {
+                if let Some(mgr) = TooltipManager::from_weak(&mgr_w) {
+                    mgr.on_slot_leave(depth);
+                }
+            });
+        }
+        widget.add_controller(motion);
+
+        // Middle-click anywhere on an unlocked tooltip card locks it immediately.
+        let click = GestureClick::new();
+        click.set_button(gdk::BUTTON_MIDDLE);
+        {
+            let mgr_w = Rc::downgrade(&self.inner);
+            click.connect_pressed(move |_, _, _, _| {
+                if let Some(mgr) = TooltipManager::from_weak(&mgr_w) {
+                    mgr.lock_slot(depth);
+                }
+            });
+        }
+        widget.add_controller(click);
+    }
+
+    fn connect_slot_unmap_guard(
+        &self,
+        anchor_widget: &Widget,
+        depth: usize,
+        expected_gen: u64,
+        require_popover: bool,
+    ) -> glib::SignalHandlerId {
+        let mgr_w = Rc::downgrade(&self.inner);
+        anchor_widget.connect_unmap(move |_| {
+            let Some(mgr) = TooltipManager::from_weak(&mgr_w) else {
+                return;
+            };
+            let matches = mgr.inner.try_borrow().is_ok_and(|st| {
+                let slot = &st.slots[depth];
+                let active = if require_popover {
+                    slot.popover.is_some()
+                } else {
+                    slot.visible
+                };
+                active && slot.generation == expected_gen
+            });
+            if matches {
+                mgr.hide_from(depth, false);
+            }
+        })
     }
 
     fn create_layer_window(
@@ -2348,38 +2652,7 @@ impl TooltipManager {
             });
         }
 
-        let motion = EventControllerMotion::new();
-        {
-            let mgr_w = Rc::downgrade(&self.inner);
-            motion.connect_enter(move |_, _, _| {
-                if let Some(mgr) = TooltipManager::from_weak(&mgr_w) {
-                    mgr.on_slot_enter(depth);
-                }
-            });
-        }
-        {
-            let mgr_w = Rc::downgrade(&self.inner);
-            motion.connect_leave(move |_| {
-                if let Some(mgr) = TooltipManager::from_weak(&mgr_w) {
-                    mgr.on_slot_leave(depth);
-                }
-            });
-        }
-        win.add_controller(motion);
-
-        // Middle-click anywhere on an unlocked tooltip card locks it immediately.
-        let click = GestureClick::new();
-        click.set_button(gdk::BUTTON_MIDDLE);
-        {
-            let mgr_w = Rc::downgrade(&self.inner);
-            click.connect_pressed(move |_, _, _, _| {
-                if let Some(mgr) = TooltipManager::from_weak(&mgr_w) {
-                    mgr.lock_slot(depth);
-                }
-            });
-        }
-        win.add_controller(click);
-
+        self.attach_slot_card_controllers(&win, depth);
         win
     }
 
@@ -2428,6 +2701,277 @@ impl TooltipManager {
             }
         }
         self.sync_hover_callback();
+    }
+
+    fn prepare_open_snapshot(
+        &self,
+        depth: usize,
+        effective_key: Option<&'static str>,
+        title: &str,
+        anchor_widget: &Widget,
+        use_layer_shell: bool,
+    ) -> Option<OpenSnapshot> {
+        let mut st = self.inner.try_borrow_mut().ok()?;
+        if st.suppressed {
+            return None;
+        }
+        if depth >= 1 && !st.slots[depth - 1].visible {
+            return None;
+        }
+        let app = st.app.upgrade();
+        if use_layer_shell && app.is_none() {
+            return None;
+        }
+        if !anchor_widget.is_mapped() {
+            return None;
+        }
+
+        let mut active_keys = [None; MAX_DEPTH];
+        for (d, key) in active_keys.iter_mut().enumerate().take(depth) {
+            *key = st.slots[d].active_key;
+        }
+        active_keys[depth] = effective_key;
+
+        let breadcrumb = build_tooltip_breadcrumb(&st.slots, depth, title);
+        let (parent_win, parent_origin, parent_size, parent_placed_left) = if depth >= 1 {
+            let p = &st.slots[depth - 1];
+            (p.layer_win.clone(), p.origin, p.size, p.placed_left)
+        } else {
+            (None, (0, 0), (0, 0), true)
+        };
+
+        let old_close_timer = st.close_timer.take();
+        let host_win = st.host_win.upgrade();
+        let geo = TooltipGeoSnap::from_cfg(&st.cfg);
+        let scale = st.scale;
+        let mon = st.mon;
+        let hud_origin = st.hud_origin.get();
+        let new_win_monitor = if use_layer_shell && st.slots[depth].layer_win.is_none() {
+            st.cfg.monitor.clone()
+        } else {
+            None
+        };
+
+        let slot = &mut st.slots[depth];
+        slot.generation = slot.generation.wrapping_add(1);
+        let new_gen = slot.generation;
+        let old_lock_tick = slot.lock_tick.take();
+        let old_show_timer = slot.show_timer.take();
+        let (old_popover, old_anchor_guard) = if let Some(pop) = slot.popover.take() {
+            (Some((pop, slot.anchor_unmap_guard.take())), None)
+        } else {
+            (None, slot.anchor_unmap_guard.take())
+        };
+        let old_anchor = if depth == 0 {
+            slot.anchor_widget.take()
+        } else {
+            None
+        };
+        let existing_win = slot.layer_win.clone();
+
+        Some(OpenSnapshot {
+            app,
+            host_win,
+            geo,
+            new_win_monitor,
+            scale,
+            mon,
+            hud_origin,
+            active_keys,
+            breadcrumb,
+            parent_win,
+            parent_origin,
+            parent_size,
+            parent_placed_left,
+            existing_win,
+            old_popover,
+            old_anchor_guard,
+            old_anchor,
+            old_lock_tick,
+            old_show_timer,
+            old_close_timer,
+            new_gen,
+        })
+    }
+
+    fn open_layer_shell_slot(
+        &self,
+        target: SlotOpenTarget<'_>,
+        snap: OpenSnapshot,
+        built: BuiltCard,
+        fallback_host_w: i32,
+        fallback_tip_w: i32,
+    ) -> bool {
+        let Some(app) = snap.app.as_ref() else {
+            self.abort_torn_down_slot(target.depth, snap.new_gen, snap.existing_win, false);
+            return false;
+        };
+        if !target.anchor_widget.is_mapped() {
+            self.abort_torn_down_slot(target.depth, snap.new_gen, snap.existing_win, false);
+            return false;
+        }
+        let win_is_new = snap.existing_win.is_none();
+        let win = snap.existing_win.clone().unwrap_or_else(|| {
+            self.create_layer_window(app, target.depth, snap.new_win_monitor.as_deref())
+        });
+
+        win.set_child(Some(&built.card));
+
+        let (min_w, nat_w, _, _) = built.card.measure(Orientation::Horizontal, -1);
+        let meas_w = clamp_tooltip_width(nat_w, snap.scale, snap.mon).max(min_w);
+        built.card.set_size_request(meas_w, -1);
+        if win.default_width() != meas_w {
+            win.set_default_size(meas_w, -1);
+        }
+        let (_, nat_h, _, _) = built.card.measure(Orientation::Vertical, meas_w);
+        let meas_h = nat_h.max(72);
+
+        let anchor_geo = resolve_layer_anchor_geometry(
+            target.depth,
+            &target.anchor_widget,
+            &snap,
+            fallback_host_w,
+            fallback_tip_w,
+        );
+        let (x, y, placed_left) = compute_tooltip_position(
+            anchor_geo.anchor_x,
+            anchor_geo.anchor_y,
+            anchor_geo.anchor_w,
+            anchor_geo.anchor_h,
+            anchor_geo.host_x,
+            anchor_geo.host_w,
+            meas_w,
+            meas_h,
+            target.depth,
+            anchor_geo.prefer_left,
+            snap.mon,
+        );
+
+        if win.margin(Edge::Left) != x {
+            win.set_margin(Edge::Left, x);
+        }
+        if win.margin(Edge::Top) != y {
+            win.set_margin(Edge::Top, y);
+        }
+
+        // R14-15: Close Wayland layer-shell tooltip automatically if anchor widget unmaps.
+        let unmap_sig =
+            self.connect_slot_unmap_guard(&target.anchor_widget, target.depth, snap.new_gen, false);
+
+        let uncommitted_sig: Option<glib::SignalHandlerId> = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                target.anchor_widget.disconnect(unmap_sig);
+                self.abort_torn_down_slot(target.depth, snap.new_gen, Some(win), win_is_new);
+                return false;
+            };
+            if st.suppressed || st.slots[target.depth].generation != snap.new_gen {
+                Some(unmap_sig)
+            } else {
+                let slot = &mut st.slots[target.depth];
+                slot.layer_win = Some(win.clone());
+                slot.origin = (x, y);
+                slot.size = (meas_w, meas_h);
+                commit_opened_slot(slot, &target, unmap_sig, placed_left, built);
+                None
+            }
+        };
+
+        if let Some(sig) = uncommitted_sig {
+            target.anchor_widget.disconnect(sig);
+            self.abort_torn_down_slot(target.depth, snap.new_gen, Some(win), win_is_new);
+            return false;
+        }
+        if target.depth == 0 {
+            target.anchor_widget.add_css_class("eu5-kw-active");
+        }
+        if !win.is_visible() {
+            win.present();
+        }
+        true
+    }
+
+    fn open_popover_slot(
+        &self,
+        target: SlotOpenTarget<'_>,
+        snap: OpenSnapshot,
+        built: BuiltCard,
+        fallback_host_w: i32,
+    ) -> bool {
+        // Non-autohiding Popover fallback (X11 / headless Broadway).
+        if !target.anchor_widget.is_mapped() {
+            self.abort_torn_down_slot(target.depth, snap.new_gen, snap.existing_win, false);
+            return false;
+        }
+        let placed_left = if target.depth == 0 {
+            let hw = snap
+                .host_win
+                .as_ref()
+                .map(|w| w.width())
+                .filter(|&w| w > 0)
+                .unwrap_or(fallback_host_w);
+            let hh = snap
+                .host_win
+                .as_ref()
+                .map(|w| w.height())
+                .filter(|&h| h > 0)
+                .unwrap_or(320);
+            let (hx, _) =
+                snap.geo
+                    .resolve_live_hud_origin(snap.hud_origin, hw, hh, snap.mon, false);
+            hx + hw / 2 >= snap.mon.width.max(1) / 2
+        } else {
+            snap.parent_placed_left
+        };
+
+        self.attach_slot_card_controllers(&built.card, target.depth);
+
+        let pop = Popover::new();
+        pop.add_css_class("eu5-tip-popover");
+        pop.set_autohide(false);
+        pop.set_has_arrow(false);
+        pop.set_cascade_popdown(false);
+        pop.set_position(if placed_left {
+            PositionType::Left
+        } else {
+            PositionType::Right
+        });
+        pop.set_child(Some(&built.card));
+        pop.set_parent(&target.anchor_widget);
+        let (min_w, nat_w, _, _) = built.card.measure(Orientation::Horizontal, -1);
+        let meas_w = clamp_tooltip_width(nat_w, snap.scale, snap.mon).max(min_w);
+        built.card.set_size_request(meas_w, -1);
+        pop.set_size_request(meas_w, -1);
+
+        // Ensure popover is always unparented if the trigger widget leaves the widget tree.
+        let unmap_sig =
+            self.connect_slot_unmap_guard(&target.anchor_widget, target.depth, snap.new_gen, true);
+
+        let uncommitted_sig: Option<glib::SignalHandlerId> = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                cleanup_popover(pop, Some((target.anchor_widget.downgrade(), unmap_sig)));
+                self.abort_torn_down_slot(target.depth, snap.new_gen, snap.existing_win, false);
+                return false;
+            };
+            if st.suppressed || st.slots[target.depth].generation != snap.new_gen {
+                Some(unmap_sig)
+            } else {
+                let slot = &mut st.slots[target.depth];
+                slot.popover = Some(pop.clone());
+                commit_opened_slot(slot, &target, unmap_sig, placed_left, built);
+                None
+            }
+        };
+
+        if let Some(sig) = uncommitted_sig {
+            cleanup_popover(pop, Some((target.anchor_widget.downgrade(), sig)));
+            self.abort_torn_down_slot(target.depth, snap.new_gen, snap.existing_win, false);
+            return false;
+        }
+        if target.depth == 0 {
+            target.anchor_widget.add_css_class("eu5-kw-active");
+        }
+        pop.popup();
+        true
     }
 
     fn open_slot(
@@ -2479,492 +3023,44 @@ impl TooltipManager {
         }
 
         let effective_key = active_key.or_else(|| canonical_glossary_key(&tip.title));
-
-        struct OpenSnapshot {
-            app: Option<Application>,
-            host_win: Option<ApplicationWindow>,
-            geo: TooltipGeoSnap,
-            new_win_monitor: Option<String>,
-            scale: f64,
-            mon: MonitorMetrics,
-            hud_origin: (i32, i32),
-            active_keys: [Option<&'static str>; MAX_DEPTH],
-            breadcrumb: String,
-            parent_win: Option<ApplicationWindow>,
-            parent_origin: (i32, i32),
-            parent_size: (i32, i32),
-            parent_placed_left: bool,
-            existing_win: Option<ApplicationWindow>,
-            #[allow(clippy::type_complexity)]
-            old_popover: Option<(
-                Popover,
-                Option<(glib::WeakRef<Widget>, glib::SignalHandlerId)>,
-            )>,
-            old_anchor_guard: Option<(glib::WeakRef<Widget>, glib::SignalHandlerId)>,
-            old_anchor: Option<glib::WeakRef<Widget>>,
-            old_lock_tick: Option<gtk4::TickCallbackId>,
-            old_show_timer: Option<glib::SourceId>,
-            old_close_timer: Option<glib::SourceId>,
-            new_gen: u64,
-        }
-
-        let snap = {
-            let Ok(mut st) = self.inner.try_borrow_mut() else {
-                return;
-            };
-            if st.suppressed {
-                return;
-            }
-            if depth >= 1 && !st.slots[depth - 1].visible {
-                return;
-            }
-            let app = st.app.upgrade();
-            if use_layer_shell && app.is_none() {
-                return;
-            }
-            if !anchor_widget.is_mapped() {
-                return;
-            }
-
-            let mut active_keys = [None; MAX_DEPTH];
-            for (d, key) in active_keys.iter_mut().enumerate().take(depth) {
-                *key = st.slots[d].active_key;
-            }
-            active_keys[depth] = effective_key;
-
-            let breadcrumb = if depth >= 1 {
-                let mut total_len = tip.title.len();
-                let mut count = 0usize;
-                for s in &st.slots[..depth] {
-                    if !s.title.is_empty() {
-                        total_len += s.title.len() + 5;
-                        count += 1;
-                    }
-                }
-                let mut bc = String::with_capacity(total_len);
-                let _ = count;
-                for s in &st.slots[..depth] {
-                    if !s.title.is_empty() {
-                        if !bc.is_empty() {
-                            bc.push_str(" › ");
-                        }
-                        bc.push_str(&s.title);
-                    }
-                }
-                if !bc.is_empty() {
-                    bc.push_str(" › ");
-                }
-                bc.push_str(&tip.title);
-                bc
-            } else {
-                String::new()
-            };
-
-            let (parent_win, parent_origin, parent_size, parent_placed_left) = if depth >= 1 {
-                let p = &st.slots[depth - 1];
-                (p.layer_win.clone(), p.origin, p.size, p.placed_left)
-            } else {
-                (None, (0, 0), (0, 0), true)
-            };
-
-            let old_close_timer = st.close_timer.take();
-            let host_win = st.host_win.upgrade();
-            let geo = TooltipGeoSnap::from_cfg(&st.cfg);
-            let scale = st.scale;
-            let mon = st.mon;
-            let hud_origin = st.hud_origin.get();
-            let cfg_monitor_if_needed = if use_layer_shell && st.slots[depth].layer_win.is_none() {
-                st.cfg.monitor.clone()
-            } else {
-                None
-            };
-
-            let slot = &mut st.slots[depth];
-            slot.generation = slot.generation.wrapping_add(1);
-            let new_gen = slot.generation;
-            let old_lock_tick = slot.lock_tick.take();
-            let old_show_timer = slot.show_timer.take();
-            let (old_popover, old_anchor_guard) = if let Some(pop) = slot.popover.take() {
-                (Some((pop, slot.anchor_unmap_guard.take())), None)
-            } else {
-                (None, slot.anchor_unmap_guard.take())
-            };
-            let old_anchor = if depth == 0 {
-                slot.anchor_widget.take()
-            } else {
-                None
-            };
-            let existing_win = slot.layer_win.clone();
-
-            OpenSnapshot {
-                app,
-                host_win,
-                geo,
-                new_win_monitor: cfg_monitor_if_needed,
-                scale,
-                mon,
-                hud_origin,
-                active_keys,
-                breadcrumb,
-                parent_win,
-                parent_origin,
-                parent_size,
-                parent_placed_left,
-                existing_win,
-                old_popover,
-                old_anchor_guard,
-                old_anchor,
-                old_lock_tick,
-                old_show_timer,
-                old_close_timer,
-                new_gen,
-            }
+        let Some(mut snap) = self.prepare_open_snapshot(
+            depth,
+            effective_key,
+            &tip.title,
+            &anchor_widget,
+            use_layer_shell,
+        ) else {
+            return;
         };
 
         // Clean up replaced timers / popovers / guards / old anchor highlight outside RefCell borrow.
-        if let Some(id) = snap.old_close_timer {
-            id.remove();
-        }
-        if let Some(id) = snap.old_lock_tick {
-            id.remove();
-        }
-        if let Some(id) = snap.old_show_timer {
-            id.remove();
-        }
-        disconnect_anchor_guard(snap.old_anchor_guard);
-        if let Some((pop, guard)) = snap.old_popover {
-            cleanup_popover(pop, guard);
-        }
-        if let Some(old_a) = snap.old_anchor.and_then(|w| w.upgrade()) {
-            old_a.remove_css_class("eu5-kw-active");
-        }
+        cleanup_replaced_slot_resources(&mut snap);
 
-        let built = self.build_card(
-            depth,
-            tip,
-            start_locked,
-            snap.geo.colors,
-            snap.scale,
-            &snap.active_keys,
-            &snap.breadcrumb,
-        );
-
+        let built = self.build_card(depth, tip, start_locked, &snap);
+        let new_gen = snap.new_gen;
         let fallback_host_w = scale_px(snap.geo.width.clamp(400, 660), snap.scale, 320);
         let fallback_tip_w = clamp_tooltip_width(0, snap.scale, snap.mon);
+        let target = SlotOpenTarget {
+            depth,
+            trigger_id,
+            effective_key,
+            title: &tip.title,
+            anchor_widget,
+            start_locked,
+        };
 
-        if use_layer_shell {
-            let Some(app) = snap.app else {
-                self.abort_torn_down_slot(depth, snap.new_gen, snap.existing_win, false);
-                return;
-            };
-            if !anchor_widget.is_mapped() {
-                self.abort_torn_down_slot(depth, snap.new_gen, snap.existing_win, false);
-                return;
-            }
-            let win_is_new = snap.existing_win.is_none();
-            let win = snap.existing_win.unwrap_or_else(|| {
-                self.create_layer_window(&app, depth, snap.new_win_monitor.as_deref())
-            });
-
-            win.set_child(Some(&built.card));
-
-            let (min_w, nat_w, _, _) = built.card.measure(Orientation::Horizontal, -1);
-            let meas_w = clamp_tooltip_width(nat_w, snap.scale, snap.mon).max(min_w);
-            built.card.set_size_request(meas_w, -1);
-            if win.default_width() != meas_w {
-                win.set_default_size(meas_w, -1);
-            }
-            let (_, nat_h, _, _) = built.card.measure(Orientation::Vertical, meas_w);
-            let meas_h = nat_h.max(72);
-
-            let (anchor_x, anchor_y, anchor_w, anchor_h, host_x, host_w, prefer_left) =
-                if depth == 0 {
-                    let hw = snap
-                        .host_win
-                        .as_ref()
-                        .map(|w| w.width())
-                        .filter(|&w| w > 0)
-                        .unwrap_or(fallback_host_w);
-                    let hh = snap
-                        .host_win
-                        .as_ref()
-                        .map(|w| w.height())
-                        .filter(|&h| h > 0)
-                        .unwrap_or(320);
-                    let is_layer_free = snap.host_win.as_ref().is_some_and(|w| {
-                        w.is_layer_window()
-                            && w.is_anchor(Edge::Top)
-                            && w.is_anchor(Edge::Left)
-                            && !w.is_anchor(Edge::Bottom)
-                            && !w.is_anchor(Edge::Right)
-                    });
-                    let (hx, hy) = snap.geo.resolve_live_hud_origin(
-                        snap.hud_origin,
-                        hw,
-                        hh,
-                        snap.mon,
-                        is_layer_free,
-                    );
-                    let (ax, ay, aw, ah) = snap
-                        .host_win
-                        .as_ref()
-                        .and_then(|hw_win| anchor_widget.compute_bounds(hw_win))
-                        .map(|r| {
-                            (
-                                hx + r.x().round() as i32,
-                                hy + r.y().round() as i32,
-                                r.width().round() as i32,
-                                r.height().round() as i32,
-                            )
-                        })
-                        .unwrap_or((hx, hy, hw, 24));
-                    (ax, ay, aw, ah, hx, hw, None)
-                } else {
-                    let (px, py) = snap.parent_origin;
-                    let pw = snap
-                        .parent_win
-                        .as_ref()
-                        .map(|w| w.width())
-                        .filter(|&w| w > 0)
-                        .unwrap_or(snap.parent_size.0.max(fallback_tip_w));
-                    let (ax, ay, aw, ah) = snap
-                        .parent_win
-                        .as_ref()
-                        .and_then(|pwin| anchor_widget.compute_bounds(pwin))
-                        .map(|r| {
-                            (
-                                px + r.x().round() as i32,
-                                py + r.y().round() as i32,
-                                r.width().round() as i32,
-                                r.height().round() as i32,
-                            )
-                        })
-                        .unwrap_or((px, py, pw, 24));
-                    (ax, ay, aw, ah, px, pw, Some(snap.parent_placed_left))
-                };
-
-            let (x, y, placed_left) = compute_tooltip_position(
-                anchor_x,
-                anchor_y,
-                anchor_w,
-                anchor_h,
-                host_x,
-                host_w,
-                meas_w,
-                meas_h,
-                depth,
-                prefer_left,
-                snap.mon,
-            );
-
-            if win.margin(Edge::Left) != x {
-                win.set_margin(Edge::Left, x);
-            }
-            if win.margin(Edge::Top) != y {
-                win.set_margin(Edge::Top, y);
-            }
-
-            // R14-15: Close Wayland layer-shell tooltip automatically if anchor widget unmaps.
-            let unmap_sig = {
-                let mgr_w = Rc::downgrade(&self.inner);
-                let expected_gen = snap.new_gen;
-                anchor_widget.connect_unmap(move |_| {
-                    let Some(mgr) = TooltipManager::from_weak(&mgr_w) else {
-                        return;
-                    };
-                    let matches = mgr.inner.try_borrow().is_ok_and(|st| {
-                        st.slots[depth].visible && st.slots[depth].generation == expected_gen
-                    });
-                    if matches {
-                        mgr.hide_from(depth, false);
-                    }
-                })
-            };
-
-            let uncommitted_sig: Option<glib::SignalHandlerId> = {
-                let Ok(mut st) = self.inner.try_borrow_mut() else {
-                    anchor_widget.disconnect(unmap_sig);
-                    self.abort_torn_down_slot(depth, snap.new_gen, Some(win), win_is_new);
-                    return;
-                };
-                if st.suppressed || st.slots[depth].generation != snap.new_gen {
-                    Some(unmap_sig)
-                } else {
-                    let slot = &mut st.slots[depth];
-                    slot.layer_win = Some(win.clone());
-                    slot.anchor_unmap_guard = Some((anchor_widget.downgrade(), unmap_sig));
-                    slot.visible = true;
-                    slot.hovered = false;
-                    slot.locked = start_locked;
-                    slot.trigger_id = Some(trigger_id);
-                    slot.active_key = effective_key;
-                    slot.title.clear();
-                    slot.title.push_str(&tip.title);
-                    slot.origin = (x, y);
-                    slot.size = (meas_w, meas_h);
-                    slot.placed_left = placed_left;
-                    slot.anchor_widget = Some(anchor_widget.downgrade());
-                    slot.card = Some(built.card.downgrade());
-                    slot.lock_bar = Some(built.lock_bar.downgrade());
-                    slot.lock_pill = Some(built.lock_pill.downgrade());
-                    slot.lock_icon = Some(built.lock_icon.downgrade());
-                    slot.lock_lbl = Some(built.lock_lbl.downgrade());
-                    slot.footer_lbl = Some(built.footer_lbl.downgrade());
-                    slot.chip_buttons = built.chip_buttons;
-                    None
-                }
-            };
-
-            if let Some(sig) = uncommitted_sig {
-                anchor_widget.disconnect(sig);
-                self.abort_torn_down_slot(depth, snap.new_gen, Some(win), win_is_new);
-                return;
-            }
-            if depth == 0 {
-                anchor_widget.add_css_class("eu5-kw-active");
-            }
-            if !win.is_visible() {
-                win.present();
-            }
+        let opened = if use_layer_shell {
+            self.open_layer_shell_slot(target, snap, built, fallback_host_w, fallback_tip_w)
         } else {
-            // Non-autohiding Popover fallback (X11 / headless Broadway).
-            if !anchor_widget.is_mapped() {
-                self.abort_torn_down_slot(depth, snap.new_gen, snap.existing_win, false);
-                return;
-            }
-            let placed_left = if depth == 0 {
-                let hw = snap
-                    .host_win
-                    .as_ref()
-                    .map(|w| w.width())
-                    .filter(|&w| w > 0)
-                    .unwrap_or(fallback_host_w);
-                let hh = snap
-                    .host_win
-                    .as_ref()
-                    .map(|w| w.height())
-                    .filter(|&h| h > 0)
-                    .unwrap_or(320);
-                let (hx, _) =
-                    snap.geo
-                        .resolve_live_hud_origin(snap.hud_origin, hw, hh, snap.mon, false);
-                hx + hw / 2 >= snap.mon.width.max(1) / 2
-            } else {
-                snap.parent_placed_left
-            };
-
-            let motion = EventControllerMotion::new();
-            {
-                let mgr_w = Rc::downgrade(&self.inner);
-                motion.connect_enter(move |_, _, _| {
-                    if let Some(mgr) = TooltipManager::from_weak(&mgr_w) {
-                        mgr.on_slot_enter(depth);
-                    }
-                });
-            }
-            {
-                let mgr_w = Rc::downgrade(&self.inner);
-                motion.connect_leave(move |_| {
-                    if let Some(mgr) = TooltipManager::from_weak(&mgr_w) {
-                        mgr.on_slot_leave(depth);
-                    }
-                });
-            }
-            built.card.add_controller(motion);
-
-            let click = GestureClick::new();
-            click.set_button(gdk::BUTTON_MIDDLE);
-            {
-                let mgr_w = Rc::downgrade(&self.inner);
-                click.connect_pressed(move |_, _, _, _| {
-                    if let Some(mgr) = TooltipManager::from_weak(&mgr_w) {
-                        mgr.lock_slot(depth);
-                    }
-                });
-            }
-            built.card.add_controller(click);
-
-            let pop = Popover::new();
-            pop.add_css_class("eu5-tip-popover");
-            pop.set_autohide(false);
-            pop.set_has_arrow(false);
-            pop.set_cascade_popdown(false);
-            pop.set_position(if placed_left {
-                PositionType::Left
-            } else {
-                PositionType::Right
-            });
-            pop.set_child(Some(&built.card));
-            pop.set_parent(&anchor_widget);
-            let (min_w, nat_w, _, _) = built.card.measure(Orientation::Horizontal, -1);
-            let meas_w = clamp_tooltip_width(nat_w, snap.scale, snap.mon).max(min_w);
-            built.card.set_size_request(meas_w, -1);
-            pop.set_size_request(meas_w, -1);
-
-            // Ensure popover is always unparented if the trigger widget leaves the widget tree.
-            let unmap_sig = {
-                let mgr_w = Rc::downgrade(&self.inner);
-                let expected_gen = snap.new_gen;
-                anchor_widget.connect_unmap(move |_| {
-                    let Some(mgr) = TooltipManager::from_weak(&mgr_w) else {
-                        return;
-                    };
-                    let matches = mgr.inner.try_borrow().is_ok_and(|st| {
-                        st.slots[depth].popover.is_some()
-                            && st.slots[depth].generation == expected_gen
-                    });
-                    if matches {
-                        mgr.hide_from(depth, false);
-                    }
-                })
-            };
-
-            let uncommitted_sig: Option<glib::SignalHandlerId> = {
-                let Ok(mut st) = self.inner.try_borrow_mut() else {
-                    cleanup_popover(pop, Some((anchor_widget.downgrade(), unmap_sig)));
-                    self.abort_torn_down_slot(depth, snap.new_gen, snap.existing_win, false);
-                    return;
-                };
-                if st.suppressed || st.slots[depth].generation != snap.new_gen {
-                    Some(unmap_sig)
-                } else {
-                    let slot = &mut st.slots[depth];
-                    slot.popover = Some(pop.clone());
-                    slot.anchor_unmap_guard = Some((anchor_widget.downgrade(), unmap_sig));
-                    slot.visible = true;
-                    slot.hovered = false;
-                    slot.locked = start_locked;
-                    slot.trigger_id = Some(trigger_id);
-                    slot.active_key = effective_key;
-                    slot.title.clear();
-                    slot.title.push_str(&tip.title);
-                    slot.placed_left = placed_left;
-                    slot.anchor_widget = Some(anchor_widget.downgrade());
-                    slot.card = Some(built.card.downgrade());
-                    slot.lock_bar = Some(built.lock_bar.downgrade());
-                    slot.lock_pill = Some(built.lock_pill.downgrade());
-                    slot.lock_icon = Some(built.lock_icon.downgrade());
-                    slot.lock_lbl = Some(built.lock_lbl.downgrade());
-                    slot.footer_lbl = Some(built.footer_lbl.downgrade());
-                    slot.chip_buttons = built.chip_buttons;
-                    None
-                }
-            };
-
-            if let Some(sig) = uncommitted_sig {
-                cleanup_popover(pop, Some((anchor_widget.downgrade(), sig)));
-                self.abort_torn_down_slot(depth, snap.new_gen, snap.existing_win, false);
-                return;
-            }
-            if depth == 0 {
-                anchor_widget.add_css_class("eu5-kw-active");
-            }
-            pop.popup();
+            self.open_popover_slot(target, snap, built, fallback_host_w)
+        };
+        if !opened {
+            return;
         }
 
         self.cancel_close_timer();
         if !start_locked {
-            self.start_lock_timer(depth, snap.new_gen);
+            self.start_lock_timer(depth, new_gen);
         }
     }
 }

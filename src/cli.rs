@@ -579,19 +579,9 @@ pub(crate) fn parse_daemon_args(args: &[String]) -> Result<Option<DaemonLaunchOp
     Ok(Some(opts))
 }
 
-pub(crate) fn handle_cli(args: &[String]) -> Option<i32> {
-    match parse_daemon_args(args) {
-        Ok(Some(_)) => return None,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return Some(2);
-        }
-        Ok(None) => {}
-    }
-    match args[1].as_str() {
-        "help" | "-h" | "--help" => {
-            println!(
-                "poe2-pob-overlay v{VERSION} — Fullscreen PoE 2 PoB HUD with live sync, market pricing & guides\n\n\
+fn cli_help() -> i32 {
+    println!(
+        "poe2-pob-overlay v{VERSION} — Fullscreen PoE 2 PoB HUD with live sync, market pricing & guides\n\n\
 Usage:\n  \
   poe2-pob-overlay [--follow-game|--always-on]  Start background daemon + Wayland overlay\n  \
   poe2-pob-overlay is-game-running          Exit 0 if Path of Exile 2 is running, else 1\n  \
@@ -608,464 +598,471 @@ Usage:\n  \
   poe2-pob-overlay trade-setup              Open 1-click Firefox Trade Ranker bookmarklet page\n  \
   poe2-pob-overlay doctor                   Verify PoB 2, LuaJIT, OAuth, wl-paste & daemon setup\n  \
   poe2-pob-overlay config-path              Print config.toml path\n"
-            );
-            Some(0)
-        }
-        "is-game-running" => Some(if game_watch::is_poe2_running() { 0 } else { 1 }),
-        "doctor" => {
-            let cfg_p = config_path();
-            let cfg = if cfg_p.exists() {
-                match AppConfig::try_load() {
-                    Ok((c, _)) => {
-                        println!("[OK]   config.toml: {}", cfg_p.display());
-                        c
-                    }
-                    Err(e) => {
-                        println!("[FAIL] config.toml parse error: {e}");
-                        AppConfig::default()
-                    }
-                }
-            } else {
-                println!("[INFO] config.toml not created yet ({})", cfg_p.display());
+    );
+    0
+}
+
+fn format_renderer_doctor_detail(cfg: &AppConfig) -> String {
+    let env_overlay_gsk = env::var("POE2_OVERLAY_GSK_RENDERER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_gsk = env::var("GSK_RENDERER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match env_overlay_gsk {
+        Some(ref r) => format!(
+            "{r} (via POE2_OVERLAY_GSK_RENDERER; config={})",
+            cfg.ui.normalized_renderer()
+        ),
+        None => match cfg.ui.gsk_renderer_override() {
+            Some(r) => format!("{r} (config [ui] renderer)"),
+            None => match env_gsk {
+                Some(ref g) => format!("auto -> ambient GSK_RENDERER={g}"),
+                None => "auto (GTK4 hardware GPU default)".to_string(),
+            },
+        },
+    }
+}
+
+fn check_command_ok(cmd: &str, args: &[&str]) -> bool {
+    Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn cli_doctor() -> i32 {
+    let cfg_p = config_path();
+    let cfg = if cfg_p.exists() {
+        match AppConfig::try_load() {
+            Ok((c, _)) => {
+                println!("[OK]   config.toml: {}", cfg_p.display());
+                c
+            }
+            Err(e) => {
+                println!("[FAIL] config.toml parse error: {e}");
                 AppConfig::default()
-            };
-            let chk = |ok: bool, label: &str, detail: String| {
-                println!("[{}] {label}: {detail}", if ok { "OK  " } else { "WARN" });
-            };
-            let env_overlay_gsk = env::var("POE2_OVERLAY_GSK_RENDERER")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let env_gsk = env::var("GSK_RENDERER")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let renderer_detail = match env_overlay_gsk {
-                Some(ref r) => format!(
-                    "{r} (via POE2_OVERLAY_GSK_RENDERER; config={})",
-                    cfg.ui.normalized_renderer()
-                ),
-                None => match cfg.ui.gsk_renderer_override() {
-                    Some(r) => format!("{r} (config [ui] renderer)"),
-                    None => match env_gsk {
-                        Some(ref g) => format!("auto -> ambient GSK_RENDERER={g}"),
-                        None => "auto (GTK4 hardware GPU default)".to_string(),
-                    },
-                },
-            };
-            chk(true, "UI renderer", renderer_detail);
-            let pob_dir = cfg.resolve_pob_dir();
-            chk(pob_dir.exists(), "PoB 2 dir", pob_dir.display().to_string());
-            let builds_dir = cfg.resolve_builds_dir();
-            let (xml_count, _) = scan_build_xmls_recursive(&builds_dir);
-            chk(
-                builds_dir.exists() && xml_count > 0,
-                "PoB 2 builds",
-                format!("{} ({xml_count} .xml files)", builds_dir.display()),
-            );
-            let settings_xml = cfg.resolve_settings_xml();
-            let has_tok = crate::sync::read_pob_tokens(&settings_xml).is_ok();
-            chk(
-                has_tok,
-                "GGG OAuth token",
-                format!("{} (authorized={has_tok})", settings_xml.display()),
-            );
-            let bridge = cfg.resolve_bridge_lua();
-            let sib_json = bridge.with_file_name("json.lua");
-            chk(
-                bridge.exists() && sib_json.exists(),
-                "Lua bridge",
-                format!("{} (json.lua={})", bridge.display(), sib_json.exists()),
-            );
-            let luajit = cfg.resolve_luajit();
-            let luajit_ok = Command::new(&luajit)
-                .arg("-v")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            chk(luajit_ok, "LuaJIT", luajit);
-            let wl_ok = Command::new("wl-paste")
-                .arg("--version")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            chk(wl_ok, "wl-paste", "wl-clipboard".to_string());
-            let awk_ok = Command::new("awk")
-                .arg("BEGIN { exit 0 }")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            chk(awk_ok, "awk", "POSIX awk (clipboard framing)".to_string());
-            let clog = cfg.resolve_client_log();
-            chk(
-                clog.is_some(),
-                "PoE 2 Client.txt",
-                clog.map(|p| p.display().to_string()).unwrap_or_else(|| {
-                    "not found (set [sync] client_log_path in config.toml)".to_string()
-                }),
-            );
-            let poe2_running = game_watch::is_poe2_running();
-            if poe2_running {
-                println!("[OK]   PoE 2 process: running");
-            } else {
-                println!(
-                    "[INFO] PoE 2 process: not running (overlay auto-starts when PoE 2 launches)"
-                );
             }
-            let daemon_ok = send_daemon_rpc(json!({ "action": "ping" })).is_ok();
-            let path_unit_enabled = Command::new("systemctl")
-                .args(["--user", "is-enabled", "poe2-pob-overlay.path"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            if daemon_ok {
-                chk(
-                    true,
-                    "Daemon socket",
-                    format!(
-                        "{} (trade HTTP: http://127.0.0.1:{}/)",
-                        runtime_sock_path().display(),
-                        trade_http::resolve_port(&cfg)
-                    ),
-                );
-            } else if path_unit_enabled && !poe2_running {
-                println!(
-                    "[OK]   Daemon mode: on-demand armed (poe2-pob-overlay.path — starts with PoE 2)"
-                );
-            } else {
-                chk(
-                    false,
-                    "Daemon socket",
-                    format!(
-                        "{} (trade HTTP: http://127.0.0.1:{}/)",
-                        runtime_sock_path().display(),
-                        trade_http::resolve_port(&cfg)
-                    ),
-                );
-            }
-            Some(0)
         }
-        "trade-setup" => {
+    } else {
+        println!("[INFO] config.toml not created yet ({})", cfg_p.display());
+        AppConfig::default()
+    };
+    let chk = |ok: bool, label: &str, detail: String| {
+        println!("[{}] {label}: {detail}", if ok { "OK  " } else { "WARN" });
+    };
+    chk(true, "UI renderer", format_renderer_doctor_detail(&cfg));
+
+    let pob_dir = cfg.resolve_pob_dir();
+    chk(pob_dir.exists(), "PoB 2 dir", pob_dir.display().to_string());
+    let builds_dir = cfg.resolve_builds_dir();
+    let (xml_count, _) = scan_build_xmls_recursive(&builds_dir);
+    chk(
+        builds_dir.exists() && xml_count > 0,
+        "PoB 2 builds",
+        format!("{} ({xml_count} .xml files)", builds_dir.display()),
+    );
+    let settings_xml = cfg.resolve_settings_xml();
+    let has_tok = crate::sync::read_pob_tokens(&settings_xml).is_ok();
+    chk(
+        has_tok,
+        "GGG OAuth token",
+        format!("{} (authorized={has_tok})", settings_xml.display()),
+    );
+    let bridge = cfg.resolve_bridge_lua();
+    let sib_json = bridge.with_file_name("json.lua");
+    chk(
+        bridge.exists() && sib_json.exists(),
+        "Lua bridge",
+        format!("{} (json.lua={})", bridge.display(), sib_json.exists()),
+    );
+    let luajit = cfg.resolve_luajit();
+    chk(check_command_ok(&luajit, &["-v"]), "LuaJIT", luajit);
+    chk(
+        check_command_ok("wl-paste", &["--version"]),
+        "wl-paste",
+        "wl-clipboard".to_string(),
+    );
+    chk(
+        check_command_ok("awk", &["BEGIN { exit 0 }"]),
+        "awk",
+        "POSIX awk (clipboard framing)".to_string(),
+    );
+    let clog = cfg.resolve_client_log();
+    chk(
+        clog.is_some(),
+        "PoE 2 Client.txt",
+        clog.map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found (set [sync] client_log_path in config.toml)".to_string()),
+    );
+
+    let poe2_running = game_watch::is_poe2_running();
+    if poe2_running {
+        println!("[OK]   PoE 2 process: running");
+    } else {
+        println!("[INFO] PoE 2 process: not running (overlay auto-starts when PoE 2 launches)");
+    }
+    let daemon_ok = send_daemon_rpc(json!({ "action": "ping" })).is_ok();
+    let path_unit_enabled = check_command_ok(
+        "systemctl",
+        &["--user", "is-enabled", "poe2-pob-overlay.path"],
+    );
+    let sock_detail = format!(
+        "{} (trade HTTP: http://127.0.0.1:{}/)",
+        runtime_sock_path().display(),
+        trade_http::resolve_port(&cfg)
+    );
+    if daemon_ok {
+        chk(true, "Daemon socket", sock_detail);
+    } else if path_unit_enabled && !poe2_running {
+        println!("[OK]   Daemon mode: on-demand armed (poe2-pob-overlay.path — starts with PoE 2)");
+    } else {
+        chk(false, "Daemon socket", sock_detail);
+    }
+    0
+}
+
+fn cli_trade_setup() -> i32 {
+    let cfg = AppConfig::try_load().map(|(c, _)| c).unwrap_or_default();
+    let url = format!("http://127.0.0.1:{}/", trade_http::resolve_port(&cfg));
+    if send_daemon_rpc(json!({ "action": "ping" })).is_err() {
+        if game_watch::is_poe2_running() {
+            eprintln!(
+                "Warning: poe2-pob-overlay daemon does not appear to be running.\n\
+                 Start it with: systemctl --user start poe2-pob-overlay.service"
+            );
+        } else {
+            eprintln!(
+                "Warning: poe2-pob-overlay daemon is not running (PoE 2 is closed).\n\
+                 Start it without PoE 2 open using: poe2-pob-overlay --always-on"
+            );
+        }
+    }
+    println!("Opening {url}");
+    let _ = Command::new("xdg-open").arg(&url).spawn();
+    0
+}
+
+fn cli_simple_rpc(action: &str, check_ok_field: bool) -> i32 {
+    match send_daemon_rpc(json!({ "action": action })) {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            if check_ok_field {
+                let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
+                if ok { 0 } else { 1 }
+            } else {
+                0
+            }
+        }
+        Err(e) => {
+            eprintln!("{}", e.into_message());
+            1
+        }
+    }
+}
+
+fn cli_set_drawer(args: &[String]) -> i32 {
+    let Some(drawer) = args.get(2) else {
+        eprintln!(
+            "Usage: poe2-pob-overlay set-drawer <none|close|compact|craft|doctor|guide|queue|price|maps> [sub_tab]"
+        );
+        return 2;
+    };
+    let mut payload = json!({ "action": "set_drawer", "drawer": drawer });
+    if let Some(sub) = args.get(3) {
+        payload["sub_tab"] = json!(sub);
+    }
+    match send_daemon_rpc(payload) {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
+            if ok { 0 } else { 1 }
+        }
+        Err(e) => {
+            eprintln!("{}", e.into_message());
+            1
+        }
+    }
+}
+
+fn cli_set_guide(args: &[String]) -> i32 {
+    let Some(url) = args.get(2) else {
+        eprintln!("Usage: poe2-pob-overlay set-guide <url|path> [build_match]");
+        return 2;
+    };
+    let explicit_match = args.get(3).map(String::as_str);
+    let target = match mutate_cli_config_with_active_build(
+        explicit_match,
+        detect_active_build_name_for_cli,
+        |cfg, exp, active| cfg.set_guide_source(url, exp, active),
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    println!("Saved guide for profile '{target}': {url}");
+    match send_daemon_rpc(json!({ "action": "reload_guide", "force": false })) {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+                return 1;
+            }
+        }
+        Err(DaemonRpcError::NotRunning(_)) => {}
+        Err(DaemonRpcError::Other(msg)) => {
+            eprintln!("Warning: daemon guide reload failed: {msg}");
+            return 1;
+        }
+    }
+    0
+}
+
+fn cli_clear_guide(args: &[String]) -> i32 {
+    let explicit_match = args.get(2).map(String::as_str);
+    let target = match mutate_cli_config_with_active_build(
+        explicit_match,
+        detect_active_build_name_for_cli,
+        |cfg, exp, active| cfg.clear_guide_source(exp, active),
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    println!("Cleared build guide for profile '{target}'");
+    match send_daemon_rpc(json!({ "action": "reload_guide", "force": false })) {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        }
+        Err(DaemonRpcError::NotRunning(_)) => {}
+        Err(DaemonRpcError::Other(msg)) => {
+            eprintln!("Warning: daemon guide reload failed: {msg}");
+        }
+    }
+    0
+}
+
+fn cli_preset(args: &[String]) -> i32 {
+    let Some(preset) = args.get(2) else {
+        eprintln!("Usage: poe2-pob-overlay preset <balanced|tank|dps|speed> [build_match]");
+        return 2;
+    };
+    if !is_valid_preset(preset) {
+        eprintln!(
+            "Invalid preset '{preset}'. Valid presets: balanced, tank (hc/hardcore), dps (boss/glass), speed (mapper/rf)."
+        );
+        return 2;
+    }
+    let norm_preset = AppConfig::normalize_preset_name(preset);
+    let explicit_match = args.get(3).map(String::as_str);
+    let target = match mutate_cli_config_with_active_build(
+        explicit_match,
+        detect_active_build_name_for_cli,
+        |cfg, exp, active| cfg.set_preset(norm_preset, exp, active),
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    println!("Updated preset for '{target}' -> {norm_preset}");
+    let _ = send_daemon_rpc(json!({ "action": "ping" }));
+    0
+}
+
+fn cli_theme(args: &[String]) -> i32 {
+    let Some(theme) = args.get(2) else {
+        eprintln!("Usage: poe2-pob-overlay theme <t3|poe2|noctalia|obsidian>");
+        return 2;
+    };
+    if !is_valid_theme(theme) {
+        eprintln!(
+            "Invalid theme '{theme}'. Valid themes: t3 (t3-code), poe2 (poe-gold), noctalia, obsidian."
+        );
+        return 2;
+    }
+    let norm_theme = theme.to_lowercase();
+    if let Err(e) = AppConfig::with_file_lock(|| -> Result<(), String> {
+        let mut cfg = load_config_for_cli_mutation()?;
+        cfg.ui.theme = norm_theme.clone();
+        cfg.save()
+            .map_err(|e| format!("Failed to save config: {e}"))
+    }) {
+        eprintln!("{e}");
+        return 1;
+    }
+    if send_daemon_rpc(json!({ "action": "reload_ui" })).is_ok() {
+        println!("Updated theme -> {norm_theme} (applied live)");
+    } else {
+        println!("Updated theme -> {norm_theme} (will apply when daemon starts)");
+    }
+    0
+}
+
+fn cli_anchor(args: &[String]) -> i32 {
+    let Some(anchor) = args.get(2) else {
+        eprintln!("Usage: poe2-pob-overlay anchor <top-right|top-left|bottom-right|bottom-left>");
+        return 2;
+    };
+    if !is_valid_anchor(anchor) {
+        eprintln!(
+            "Invalid anchor '{anchor}'. Valid anchors: top-right, top-left, bottom-right, bottom-left."
+        );
+        return 2;
+    }
+    if let Err(e) = AppConfig::with_file_lock(|| -> Result<(), String> {
+        let mut cfg = load_config_for_cli_mutation()?;
+        cfg.ui.anchor = anchor.clone();
+        cfg.ui.pos_x = None;
+        cfg.ui.pos_y = None;
+        cfg.save()
+            .map_err(|e| format!("Failed to save config: {e}"))
+    }) {
+        eprintln!("{e}");
+        return 1;
+    }
+    if send_daemon_rpc(json!({ "action": "reload_ui" })).is_ok() {
+        println!("Updated anchor -> {anchor} (applied live)");
+    } else {
+        println!("Updated anchor -> {anchor} (will apply when daemon starts)");
+    }
+    0
+}
+
+fn cli_price(args: &[String]) -> i32 {
+    let item_text = match read_price_cli_input(args.get(2).map(String::as_str)) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    if item_text.trim().is_empty() {
+        eprintln!("No item text provided (clipboard is empty).");
+        return 1;
+    }
+    match send_daemon_rpc(json!({
+        "action": "price",
+        "item_text": item_text,
+    })) {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
+            if ok { 0 } else { 1 }
+        }
+        Err(DaemonRpcError::NotRunning(_)) => {
             let cfg = AppConfig::try_load().map(|(c, _)| c).unwrap_or_default();
-            let url = format!("http://127.0.0.1:{}/", trade_http::resolve_port(&cfg));
-            if send_daemon_rpc(json!({ "action": "ping" })).is_err() {
-                if game_watch::is_poe2_running() {
-                    eprintln!(
-                        "Warning: poe2-pob-overlay daemon does not appear to be running.\n\
-                         Start it with: systemctl --user start poe2-pob-overlay.service"
-                    );
-                } else {
-                    eprintln!(
-                        "Warning: poe2-pob-overlay daemon is not running (PoE 2 is closed).\n\
-                         Start it without PoE 2 open using: poe2-pob-overlay --always-on"
-                    );
-                }
-            }
-            println!("Opening {url}");
-            let _ = Command::new("xdg-open").arg(&url).spawn();
-            Some(0)
+            let league = resolve_cli_price_league(&cfg.price, || {
+                Ok(crate::price::economy::detect_current_league()?)
+            });
+            let svc = PriceService::new(&cfg.price);
+            let opts = default_price_options(&cfg.price);
+            let est = svc
+                .try_instant_economy_price(&item_text, &league)
+                .unwrap_or_else(|| svc.price_item_live(&item_text, &league, opts));
+            println!("{}", serde_json::to_string_pretty(&est).unwrap_or_default());
+            if est.ok { 0 } else { 1 }
         }
+        Err(DaemonRpcError::Other(msg)) => {
+            eprintln!("{msg}");
+            1
+        }
+    }
+}
+
+fn cli_validate_pricing(args: &[String]) -> i32 {
+    let Some(path) = args.get(2) else {
+        eprintln!("Usage: poe2-pob-overlay validate-pricing <json_path>");
+        return 2;
+    };
+    let raw = if path == "-" {
+        let mut buf = String::new();
+        match std::io::stdin().read_to_string(&mut buf) {
+            Ok(_) => buf,
+            Err(e) => {
+                eprintln!("Failed to read stdin: {e}");
+                return 1;
+            }
+        }
+    } else {
+        match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Failed to read {path}: {e}");
+                return 1;
+            }
+        }
+    };
+    match crate::price::estimate_from_json_snapshot(&raw) {
+        Ok(out_json) => {
+            println!("{out_json}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+pub(crate) fn handle_cli(args: &[String]) -> Option<i32> {
+    match parse_daemon_args(args) {
+        Ok(Some(_)) => return None,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return Some(2);
+        }
+        Ok(None) => {}
+    }
+    let code = match args[1].as_str() {
+        "help" | "-h" | "--help" => cli_help(),
+        "is-game-running" => i32::from(!game_watch::is_poe2_running()),
+        "doctor" => cli_doctor(),
+        "trade-setup" => cli_trade_setup(),
         "config-path" => {
             println!("{}", config_path().display());
-            Some(0)
+            0
         }
-        "status" => match send_daemon_rpc(json!({ "action": "ping" })) {
-            Ok(v) => {
-                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-                Some(0)
-            }
-            Err(e) => {
-                eprintln!("{}", e.into_message());
-                Some(1)
-            }
-        },
-        "sync" => match send_daemon_rpc(json!({ "action": "sync" })) {
-            Ok(v) => {
-                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-                let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
-                Some(if ok { 0 } else { 1 })
-            }
-            Err(e) => {
-                eprintln!("{}", e.into_message());
-                Some(1)
-            }
-        },
+        "status" => cli_simple_rpc("ping", false),
+        "sync" => cli_simple_rpc("sync", true),
         "hide" | "reload-ui" | "toggle-pin" | "toggle-compact" | "next-tab" | "prev-tab"
         | "hist-prev" | "hist-next" => {
             let rpc_action = args[1].replace('-', "_");
-            match send_daemon_rpc(json!({ "action": rpc_action })) {
-                Ok(v) => {
-                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-                    Some(0)
-                }
-                Err(e) => {
-                    eprintln!("{}", e.into_message());
-                    Some(1)
-                }
-            }
+            cli_simple_rpc(&rpc_action, false)
         }
-        "set-drawer" => {
-            let Some(drawer) = args.get(2) else {
-                eprintln!(
-                    "Usage: poe2-pob-overlay set-drawer <none|close|compact|craft|doctor|guide|queue|price|maps> [sub_tab]"
-                );
-                return Some(2);
-            };
-            let mut payload = json!({ "action": "set_drawer", "drawer": drawer });
-            if let Some(sub) = args.get(3) {
-                payload["sub_tab"] = json!(sub);
-            }
-            match send_daemon_rpc(payload) {
-                Ok(v) => {
-                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-                    let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
-                    Some(if ok { 0 } else { 1 })
-                }
-                Err(e) => {
-                    eprintln!("{}", e.into_message());
-                    Some(1)
-                }
-            }
-        }
-        "set-guide" => {
-            let Some(url) = args.get(2) else {
-                eprintln!("Usage: poe2-pob-overlay set-guide <url|path> [build_match]");
-                return Some(2);
-            };
-            let explicit_match = args.get(3).map(String::as_str);
-            let target = match mutate_cli_config_with_active_build(
-                explicit_match,
-                detect_active_build_name_for_cli,
-                |cfg, exp, active| cfg.set_guide_source(url, exp, active),
-            ) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return Some(1);
-                }
-            };
-            println!("Saved guide for profile '{target}': {url}");
-            match send_daemon_rpc(json!({ "action": "reload_guide", "force": false })) {
-                Ok(v) => {
-                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-                    if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
-                        return Some(1);
-                    }
-                }
-                Err(DaemonRpcError::NotRunning(_)) => {}
-                Err(DaemonRpcError::Other(msg)) => {
-                    eprintln!("Warning: daemon guide reload failed: {msg}");
-                    return Some(1);
-                }
-            }
-            Some(0)
-        }
-        "clear-guide" => {
-            let explicit_match = args.get(2).map(String::as_str);
-            let target = match mutate_cli_config_with_active_build(
-                explicit_match,
-                detect_active_build_name_for_cli,
-                |cfg, exp, active| cfg.clear_guide_source(exp, active),
-            ) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return Some(1);
-                }
-            };
-            println!("Cleared build guide for profile '{target}'");
-            match send_daemon_rpc(json!({ "action": "reload_guide", "force": false })) {
-                Ok(v) => {
-                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-                }
-                Err(DaemonRpcError::NotRunning(_)) => {}
-                Err(DaemonRpcError::Other(msg)) => {
-                    eprintln!("Warning: daemon guide reload failed: {msg}");
-                }
-            }
-            Some(0)
-        }
-        "preset" => {
-            let Some(preset) = args.get(2) else {
-                eprintln!("Usage: poe2-pob-overlay preset <balanced|tank|dps|speed> [build_match]");
-                return Some(2);
-            };
-            if !is_valid_preset(preset) {
-                eprintln!(
-                    "Invalid preset '{preset}'. Valid presets: balanced, tank (hc/hardcore), dps (boss/glass), speed (mapper/rf)."
-                );
-                return Some(2);
-            }
-            let norm_preset = AppConfig::normalize_preset_name(preset);
-            let explicit_match = args.get(3).map(String::as_str);
-            let target = match mutate_cli_config_with_active_build(
-                explicit_match,
-                detect_active_build_name_for_cli,
-                |cfg, exp, active| cfg.set_preset(norm_preset, exp, active),
-            ) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return Some(1);
-                }
-            };
-            println!("Updated preset for '{target}' -> {norm_preset}");
-            let _ = send_daemon_rpc(json!({ "action": "ping" }));
-            Some(0)
-        }
-        "theme" => {
-            let Some(theme) = args.get(2) else {
-                eprintln!("Usage: poe2-pob-overlay theme <t3|poe2|noctalia|obsidian>");
-                return Some(2);
-            };
-            if !is_valid_theme(theme) {
-                eprintln!(
-                    "Invalid theme '{theme}'. Valid themes: t3 (t3-code), poe2 (poe-gold), noctalia, obsidian."
-                );
-                return Some(2);
-            }
-            let norm_theme = theme.to_lowercase();
-            if let Err(e) = AppConfig::with_file_lock(|| -> Result<(), String> {
-                let mut cfg = load_config_for_cli_mutation()?;
-                cfg.ui.theme = norm_theme.clone();
-                cfg.save()
-                    .map_err(|e| format!("Failed to save config: {e}"))
-            }) {
-                eprintln!("{e}");
-                return Some(1);
-            }
-            if send_daemon_rpc(json!({ "action": "reload_ui" })).is_ok() {
-                println!("Updated theme -> {norm_theme} (applied live)");
-            } else {
-                println!("Updated theme -> {norm_theme} (will apply when daemon starts)");
-            }
-            Some(0)
-        }
-        "anchor" => {
-            let Some(anchor) = args.get(2) else {
-                eprintln!(
-                    "Usage: poe2-pob-overlay anchor <top-right|top-left|bottom-right|bottom-left>"
-                );
-                return Some(2);
-            };
-            if !is_valid_anchor(anchor) {
-                eprintln!(
-                    "Invalid anchor '{anchor}'. Valid anchors: top-right, top-left, bottom-right, bottom-left."
-                );
-                return Some(2);
-            }
-            if let Err(e) = AppConfig::with_file_lock(|| -> Result<(), String> {
-                let mut cfg = load_config_for_cli_mutation()?;
-                cfg.ui.anchor = anchor.clone();
-                cfg.ui.pos_x = None;
-                cfg.ui.pos_y = None;
-                cfg.save()
-                    .map_err(|e| format!("Failed to save config: {e}"))
-            }) {
-                eprintln!("{e}");
-                return Some(1);
-            }
-            if send_daemon_rpc(json!({ "action": "reload_ui" })).is_ok() {
-                println!("Updated anchor -> {anchor} (applied live)");
-            } else {
-                println!("Updated anchor -> {anchor} (will apply when daemon starts)");
-            }
-            Some(0)
-        }
-        "price" => {
-            let item_text = match read_price_cli_input(args.get(2).map(String::as_str)) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return Some(1);
-                }
-            };
-            if item_text.trim().is_empty() {
-                eprintln!("No item text provided (clipboard is empty).");
-                return Some(1);
-            }
-            match send_daemon_rpc(json!({
-                "action": "price",
-                "item_text": item_text,
-            })) {
-                Ok(v) => {
-                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-                    let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
-                    Some(if ok { 0 } else { 1 })
-                }
-                Err(DaemonRpcError::NotRunning(_)) => {
-                    let cfg = AppConfig::try_load().map(|(c, _)| c).unwrap_or_default();
-                    let league = resolve_cli_price_league(&cfg.price, || {
-                        Ok(crate::price::economy::detect_current_league()?)
-                    });
-                    let svc = PriceService::new(&cfg.price);
-                    let opts = default_price_options(&cfg.price);
-                    let est = svc
-                        .try_instant_economy_price(&item_text, &league)
-                        .unwrap_or_else(|| svc.price_item_live(&item_text, &league, opts));
-                    println!("{}", serde_json::to_string_pretty(&est).unwrap_or_default());
-                    Some(if est.ok { 0 } else { 1 })
-                }
-                Err(DaemonRpcError::Other(msg)) => {
-                    eprintln!("{msg}");
-                    Some(1)
-                }
-            }
-        }
-        "validate-pricing" => {
-            let Some(path) = args.get(2) else {
-                eprintln!("Usage: poe2-pob-overlay validate-pricing <json_path>");
-                return Some(2);
-            };
-            let raw = if path == "-" {
-                let mut buf = String::new();
-                match std::io::stdin().read_to_string(&mut buf) {
-                    Ok(_) => buf,
-                    Err(e) => {
-                        eprintln!("Failed to read stdin: {e}");
-                        return Some(1);
-                    }
-                }
-            } else {
-                match fs::read_to_string(path) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("Failed to read {path}: {e}");
-                        return Some(1);
-                    }
-                }
-            };
-            match crate::price::estimate_from_json_snapshot(&raw) {
-                Ok(out_json) => {
-                    println!("{out_json}");
-                    Some(0)
-                }
-                Err(e) => {
-                    eprintln!("{e}");
-                    Some(1)
-                }
-            }
-        }
+        "set-drawer" => cli_set_drawer(args),
+        "set-guide" => cli_set_guide(args),
+        "clear-guide" => cli_clear_guide(args),
+        "preset" => cli_preset(args),
+        "theme" => cli_theme(args),
+        "anchor" => cli_anchor(args),
+        "price" => cli_price(args),
+        "validate-pricing" => cli_validate_pricing(args),
         "validate-v4-parity" => {
             let path_opt = args.get(2).map(Path::new);
             match crate::price::model_v3::run_v4_parity_500_bench(path_opt) {
-                Ok(()) => Some(0),
+                Ok(()) => 0,
                 Err(e) => {
                     eprintln!("{e}");
-                    Some(1)
+                    1
                 }
             }
         }
         other => {
             eprintln!("Unknown command '{other}'. Run `poe2-pob-overlay --help`.");
-            Some(2)
+            2
         }
-    }
+    };
+    Some(code)
 }
 
 fn read_price_cli_input(arg: Option<&str>) -> Result<String, String> {

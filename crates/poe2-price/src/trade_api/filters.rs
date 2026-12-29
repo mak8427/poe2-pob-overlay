@@ -3,8 +3,12 @@ use super::stats_index::{
     is_live_comp_equipment_category, normalize_cleaned_into,
 };
 use crate::estimator::ItemFeatures;
+use crate::model_v3::model_v3;
 use poe2_core::affix::{is_downside_mod, is_property_line};
-use poe2_core::item_text::{first_signed_num as first_signed_number, strip_ascii_suffix_ci};
+use poe2_core::item_text::{
+    first_signed_num as first_signed_number, normalize_mod_skeleton_from_low_into,
+    strip_ascii_suffix_ci,
+};
 use poe2_core::text::strip_ascii_prefix_ci;
 use poe2_core::types::{ItemHeader, ItemRarity, PriceFilterSpec, PriceQueryOptions};
 
@@ -13,6 +17,10 @@ use poe2_core::types::{ItemHeader, ItemRarity, PriceFilterSpec, PriceQueryOption
 // without brittle level-specific filter count or roll-ratio overrides.
 const MAX_AUTO_ENABLED: usize = 3;
 const MAX_TOTAL_FILTERS: usize = 16;
+
+// Exact same `n_brick` percentile boundary (`0.30`) used by `model_v3/features_pass2.rs`.
+const NON_BRICK_ROLL_PCT: f64 = 0.30;
+const DISCRETE_CHASE_POB_RATIO: f64 = 0.45;
 
 fn scaled_filter_min(val: f64, ratio: f64) -> f64 {
     if !val.is_finite() || val <= 0.0 {
@@ -62,6 +70,111 @@ fn to_lowercase_into(src: &str, out: &mut String) {
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum PseudoStatKind {
+    Life,
+    EleRes,
+    ChaosRes,
+    Attrs,
+}
+
+/// Evaluates whether an aggregate pseudo total (Life / Ele Res / Chaos Res / Attributes) is a
+/// non-brick roll on `cat` using the empirical roll distributions baked into `price_model_v4.bin`.
+fn is_non_brick_pseudo_stat(cat: &str, val: f64, kind: PseudoStatKind) -> bool {
+    if !val.is_finite() || val <= 0.0 {
+        return false;
+    }
+    let Some(model) = model_v3() else {
+        return true;
+    };
+    match kind {
+        PseudoStatKind::Life => {
+            let Some(sig) = model.mod_filter_signal(cat, "# to maximum life", Some(val)) else {
+                return true;
+            };
+            let Some(pct) = sig.roll_pct else {
+                return true;
+            };
+            let pob = sig.pob_ratio.unwrap_or(0.0);
+            pct >= NON_BRICK_ROLL_PCT || (pct >= 0.20 && pob >= 0.35)
+        }
+        PseudoStatKind::EleRes => {
+            let single = model.stat_roll_pct(cat, "#% to fire resistance", val);
+            let all_res = model.stat_roll_pct(cat, "#% to all elemental resistances", val / 3.0);
+            match (single, all_res) {
+                (Some(a), Some(b)) => a.max(b) >= NON_BRICK_ROLL_PCT,
+                (Some(p), None) | (None, Some(p)) => p >= NON_BRICK_ROLL_PCT,
+                (None, None) => true,
+            }
+        }
+        PseudoStatKind::ChaosRes => model
+            .stat_roll_pct(cat, "#% to chaos resistance", val)
+            .is_none_or(|pct| pct >= NON_BRICK_ROLL_PCT),
+        PseudoStatKind::Attrs => {
+            let mut best: Option<f64> = None;
+            for skel in ["# to strength", "# to dexterity", "# to intelligence"] {
+                if let Some(p) = model.stat_roll_pct(cat, skel, val) {
+                    best = Some(best.map_or(p, |cur| cur.max(p)));
+                }
+            }
+            best.is_none_or(|pct| pct >= NON_BRICK_ROLL_PCT)
+        }
+    }
+}
+
+/// Scores an explicit modifier using `model_v3()`'s learned sparse linear `market_weight`,
+/// empirical slot roll percentile (`roll_pct`), and PoB 2 slot max-roll ratio (`pob_ratio`),
+/// returning `(priority_score, is_brick)`. Falls back to `explicit_mod_market_priority` only for
+/// boolean/unseen mods or categories outside `model_v3()`.
+fn score_explicit_mod(
+    low: &str,
+    val: Option<f64>,
+    cat: &str,
+    skel_buf: &mut String,
+) -> (i32, bool) {
+    if val.is_none() {
+        return (explicit_mod_market_priority(low), false);
+    }
+    let Some(model) = model_v3() else {
+        return (explicit_mod_market_priority(low), false);
+    };
+    normalize_mod_skeleton_from_low_into(low, skel_buf);
+    let Some(sig) = model.mod_filter_signal(cat, skel_buf, val) else {
+        return (explicit_mod_market_priority(low), false);
+    };
+
+    let is_brick = match (sig.roll_pct, sig.pob_ratio) {
+        (Some(pct), pob) => {
+            let pr = pob.unwrap_or(0.0);
+            if sig.roll_pct_is_cat {
+                pct < NON_BRICK_ROLL_PCT && pr < DISCRETE_CHASE_POB_RATIO
+            } else {
+                // Global `gm::` fallback aggregates across slots (e.g. 2H Staves + Quivers/Jewels);
+                // avoid misclassifying solid small-slot offensive mods with positive learned weight.
+                pct < NON_BRICK_ROLL_PCT
+                    && pr < DISCRETE_CHASE_POB_RATIO
+                    && !(pr >= 0.35 && sig.market_weight > 0.15)
+            }
+        }
+        (None, Some(pr)) => pr < NON_BRICK_ROLL_PCT,
+        (None, None) => false,
+    };
+    if is_brick {
+        return (0, true);
+    }
+
+    let qual = sig
+        .roll_pct
+        .unwrap_or(0.5)
+        .max(sig.pob_ratio.unwrap_or(0.0).min(1.0));
+    let combined = sig.market_weight + 0.35 * qual;
+    if sig.market_weight < -0.05 || combined < 0.15 {
+        return (35, false);
+    }
+    let score = (50.0 + combined * 40.0).round().clamp(50.0, 140.0) as i32;
+    (score, false)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -144,6 +257,7 @@ impl ExplicitModFlags {
 struct ParsedExplicitMod<'a> {
     flags: ExplicitModFlags,
     priority: i32,
+    is_brick: bool,
     val: Option<f64>,
     stat: Option<(&'a str, &'a str)>,
 }
@@ -213,9 +327,140 @@ impl SlotFlags {
     }
 }
 
-/// Single-pass extraction + pre-parsing of explicit & implicit mod lines:
-/// uses a single reusable `low_buf`, `Copy` mod flags, and pre-parsed implicit metadata
-/// to avoid redundant lowercasing, per-mod `String` allocations, and duplicate `stats_idx` lookups.
+/// Strips trailing neutral tags (`(unscalable)`, `(augmented)`, `(unmet)`, `(scourged)`,
+/// `(mutated)`) so source tags like `(implicit)`, `(rune)`, and `(enchant)` are exposed.
+fn strip_neutral_mod_tags(mut tag_view: &str) -> &str {
+    loop {
+        let trimmed_end = tag_view.trim_end();
+        let next = strip_ascii_suffix_ci(trimmed_end, "(unscalable)")
+            .or_else(|| strip_ascii_suffix_ci(trimmed_end, "(augmented)"))
+            .or_else(|| strip_ascii_suffix_ci(trimmed_end, "(unmet)"))
+            .or_else(|| strip_ascii_suffix_ci(trimmed_end, "(scourged)"))
+            .or_else(|| strip_ascii_suffix_ci(trimmed_end, "(mutated)"));
+        match next {
+            Some(rest) => tag_view = rest,
+            None => return trimmed_end,
+        }
+    }
+}
+
+fn try_parse_implicit_mod<'a>(
+    tag_view: &str,
+    stats_idx: &'a TradeStatsIndex,
+    clean_buf: &mut String,
+    low_buf: &mut String,
+    norm_buf: &mut String,
+) -> Option<ParsedImplicitMod<'a>> {
+    let cleaned = clean_mod_line_cow(tag_view, clean_buf);
+    if cleaned.is_empty() || is_ignored_cleaned_mod(cleaned) {
+        return None;
+    }
+    to_lowercase_into(cleaned, low_buf);
+    if is_downside_mod(low_buf) {
+        return None;
+    }
+    let val =
+        extract_mod_filter_value_cleaned(cleaned, low_buf).filter(|v| v.is_finite() && *v > 0.0)?;
+    normalize_cleaned_into(cleaned, norm_buf);
+    let (stat_id, raw_label) = stats_idx.lookup_implicit_norm_ref(norm_buf)?;
+    let is_chase_charm_slots = low_buf.contains("charm slot") && val >= 2.0;
+    Some(ParsedImplicitMod {
+        stat_id,
+        raw_label,
+        val,
+        is_chase_charm_slots,
+    })
+}
+
+struct ModParseScratch<'a> {
+    clean_buf: &'a mut String,
+    low_buf: &'a mut String,
+    norm_buf: &'a mut String,
+    skel_buf: &'a mut String,
+}
+
+fn ingest_explicit_mod_line<'a>(
+    tag_view: &str,
+    cat: &str,
+    stats_idx: &'a TradeStatsIndex,
+    scratch: &mut ModParseScratch<'_>,
+    explicit_mods: &mut Vec<ParsedExplicitMod<'a>>,
+    explicit_ms_sum: &mut f64,
+    explicit_spirit_sum: &mut f64,
+) {
+    let cleaned = clean_mod_line_cow(tag_view, scratch.clean_buf);
+    if cleaned.is_empty() || is_ignored_cleaned_mod(cleaned) {
+        return;
+    }
+    to_lowercase_into(cleaned, scratch.low_buf);
+    let is_downside = is_downside_mod(scratch.low_buf);
+    let flags = ExplicitModFlags::from_low(scratch.low_buf, is_downside);
+    let val = (!is_downside)
+        .then(|| extract_mod_filter_value_cleaned(cleaned, scratch.low_buf))
+        .flatten()
+        .filter(|v| v.is_finite() && *v > 0.0);
+
+    let stat = if !is_downside {
+        normalize_cleaned_into(cleaned, scratch.norm_buf);
+        stats_idx.lookup_norm_for_category_ref(scratch.norm_buf, cat)
+    } else {
+        None
+    };
+
+    // Restrict explicit MS / Spirit anchor totals strictly to unconditional templates so
+    // conditional mods ("while Sprinting", "per Socket filled") never over-constrain anchors.
+    if let (Some(v), Some((stat_id, _))) = (val, stat) {
+        if stat_id == "explicit.stat_2250533757" {
+            *explicit_ms_sum += v;
+        } else if stat_id == "explicit.stat_3981240776" {
+            *explicit_spirit_sum += v;
+        }
+    } else if is_downside && let Some(v) = first_signed_number(cleaned) {
+        normalize_cleaned_into(cleaned, scratch.norm_buf);
+        if scratch.norm_buf == "#% reduced movement speed"
+            || scratch.norm_buf == "-#% increased movement speed"
+        {
+            *explicit_ms_sum -= v.abs();
+        } else if scratch.norm_buf == "-# to spirit" || scratch.norm_buf == "# reduced spirit" {
+            *explicit_spirit_sum -= v.abs();
+        }
+    }
+
+    // Aggregate duplicate `stat_id` values emitted by `Alt+Ctrl+C` hybrid+pure splits
+    // (e.g. `60% increased Energy Shield` + `24% increased Energy Shield` -> `84%`).
+    if let (Some(v), Some((stat_id, _))) = (val, stat)
+        && let Some(existing) = explicit_mods.iter_mut().find(|prev| {
+            !prev.flags.is_downside()
+                && prev.val.is_some()
+                && prev.stat.is_some_and(|(prev_id, _)| prev_id == stat_id)
+        })
+    {
+        if let Some(ref mut prev_v) = existing.val {
+            *prev_v += v;
+            let (priority, is_brick) =
+                score_explicit_mod(scratch.low_buf, Some(*prev_v), cat, scratch.skel_buf);
+            existing.priority = priority;
+            existing.is_brick = is_brick;
+        }
+        return;
+    }
+
+    let (priority, is_brick) = if is_downside {
+        (0, false)
+    } else {
+        score_explicit_mod(scratch.low_buf, val, cat, scratch.skel_buf)
+    };
+    explicit_mods.push(ParsedExplicitMod {
+        flags,
+        priority,
+        is_brick,
+        val,
+        stat,
+    });
+}
+
+/// Single-pass extraction + pre-parsing of explicit & implicit mod lines using reusable buffers,
+/// `Copy` mod flags, and `model_v3()` roll-distribution scoring.
 fn parse_clipboard_mods<'a>(
     raw_text: &str,
     hdr: &ItemHeader,
@@ -225,12 +470,13 @@ fn parse_clipboard_mods<'a>(
 ) -> ParsedClipboardMods<'a> {
     let mut clean_buf = String::with_capacity(96);
     let mut low_buf = String::with_capacity(96);
+    let mut skel_buf = String::with_capacity(96);
     let mut explicit_mods: Vec<ParsedExplicitMod<'a>> = Vec::with_capacity(8);
     let mut implicit_mods: Vec<ParsedImplicitMod<'a>> = Vec::new();
     let mut explicit_ms_sum = 0.0f64;
     let mut explicit_spirit_sum = 0.0f64;
-
     let mut seen_first_non_empty = false;
+
     for sec_str in raw_text.split("--------") {
         let mut sec_has_line = false;
         for raw_l in sec_str.lines() {
@@ -242,54 +488,24 @@ fn parse_clipboard_mods<'a>(
                 sec_has_line = true;
                 break;
             }
-            if l.starts_with('{') || (l.starts_with('(') && l.ends_with(')')) {
+            if l.starts_with('{')
+                || (l.starts_with('(') && l.ends_with(')'))
+                || is_property_line(l)
+                || l == hdr.name
+                || l == hdr.base
+            {
                 continue;
             }
-            if is_property_line(l) || l == hdr.name || l == hdr.base {
-                continue;
-            }
-
-            // Strip trailing neutral tags in a loop before classifying `(implicit)`, `(rune)`,
-            // and `(enchant)` (e.g. `Has 2 Charm Slots (implicit) (unscalable)`).
-            let mut tag_view = l;
-            loop {
-                let trimmed_end = tag_view.trim_end();
-                let next = strip_ascii_suffix_ci(trimmed_end, "(unscalable)")
-                    .or_else(|| strip_ascii_suffix_ci(trimmed_end, "(augmented)"))
-                    .or_else(|| strip_ascii_suffix_ci(trimmed_end, "(unmet)"))
-                    .or_else(|| strip_ascii_suffix_ci(trimmed_end, "(scourged)"))
-                    .or_else(|| strip_ascii_suffix_ci(trimmed_end, "(mutated)"));
-                match next {
-                    Some(rest) => tag_view = rest,
-                    None => {
-                        tag_view = trimmed_end;
-                        break;
-                    }
-                }
-            }
-
+            let tag_view = strip_neutral_mod_tags(l);
             if strip_ascii_suffix_ci(tag_view, "(implicit)").is_some() {
-                let cleaned = clean_mod_line_cow(tag_view, &mut clean_buf);
-                if !cleaned.is_empty() && !is_ignored_cleaned_mod(cleaned) {
-                    to_lowercase_into(cleaned, &mut low_buf);
-                    if !is_downside_mod(&low_buf)
-                        && let Some(val) = extract_mod_filter_value_cleaned(cleaned, &low_buf)
-                        && val.is_finite()
-                        && val > 0.0
-                    {
-                        normalize_cleaned_into(cleaned, norm_buf);
-                        if let Some((stat_id, raw_label)) =
-                            stats_idx.lookup_implicit_norm_ref(norm_buf)
-                        {
-                            let is_chase_charm_slots = low_buf.contains("charm slot") && val >= 2.0;
-                            implicit_mods.push(ParsedImplicitMod {
-                                stat_id,
-                                raw_label,
-                                val,
-                                is_chase_charm_slots,
-                            });
-                        }
-                    }
+                if let Some(imp) = try_parse_implicit_mod(
+                    tag_view,
+                    stats_idx,
+                    &mut clean_buf,
+                    &mut low_buf,
+                    norm_buf,
+                ) {
+                    implicit_mods.push(imp);
                 }
                 continue;
             }
@@ -298,77 +514,21 @@ fn parse_clipboard_mods<'a>(
             {
                 continue;
             }
-            let cleaned = clean_mod_line_cow(tag_view, &mut clean_buf);
-            if cleaned.is_empty() || is_ignored_cleaned_mod(cleaned) {
-                continue;
-            }
-
-            to_lowercase_into(cleaned, &mut low_buf);
-            let is_downside = is_downside_mod(&low_buf);
-            let flags = ExplicitModFlags::from_low(&low_buf, is_downside);
-            let priority = if is_downside {
-                0
-            } else {
-                explicit_mod_market_priority(&low_buf)
+            let mut scratch = ModParseScratch {
+                clean_buf: &mut clean_buf,
+                low_buf: &mut low_buf,
+                norm_buf,
+                skel_buf: &mut skel_buf,
             };
-
-            let val = if !is_downside {
-                extract_mod_filter_value_cleaned(cleaned, &low_buf)
-                    .filter(|v| v.is_finite() && *v > 0.0)
-            } else {
-                None
-            };
-            // Resolve BOTH numeric AND non-numeric boolean stats (`Upgrades Radius to Large`,
-            // `Loads an additional bolt`, `Attacks Chain an additional time`, `Cannot be Frozen`,
-            // `Corrupted Blood cannot be inflicted on you`, etc.).
-            let stat = if !is_downside {
-                normalize_cleaned_into(cleaned, norm_buf);
-                stats_idx.lookup_norm_for_category_ref(norm_buf, cat)
-            } else {
-                None
-            };
-
-            // Restrict explicit MS / Spirit anchor totals strictly to unconditional templates
-            // (`explicit.stat_2250533757` / `explicit.stat_3981240776`) so conditional mods like
-            // "while Sprinting" or "per Socket filled" never over-constrain anchors!
-            if let (Some(v), Some((stat_id, _))) = (val, stat) {
-                if stat_id == "explicit.stat_2250533757" {
-                    explicit_ms_sum += v;
-                } else if stat_id == "explicit.stat_3981240776" {
-                    explicit_spirit_sum += v;
-                }
-            } else if is_downside && let Some(v) = first_signed_number(cleaned) {
-                normalize_cleaned_into(cleaned, norm_buf);
-                if norm_buf == "#% reduced movement speed"
-                    || norm_buf == "-#% increased movement speed"
-                {
-                    explicit_ms_sum -= v.abs();
-                } else if norm_buf == "-# to spirit" || norm_buf == "# reduced spirit" {
-                    explicit_spirit_sum -= v.abs();
-                }
-            }
-
-            // Aggregate duplicate `stat_id` values emitted by `Alt+Ctrl+C` hybrid+pure splits
-            // (e.g. `60% increased Energy Shield` + `24% increased Energy Shield` -> `84%`).
-            if let (Some(v), Some((stat_id, _))) = (val, stat)
-                && let Some(existing) = explicit_mods.iter_mut().find(|prev| {
-                    !prev.flags.is_downside()
-                        && prev.val.is_some()
-                        && prev.stat.is_some_and(|(prev_id, _)| prev_id == stat_id)
-                })
-            {
-                if let Some(ref mut prev_v) = existing.val {
-                    *prev_v += v;
-                }
-                continue;
-            }
-
-            explicit_mods.push(ParsedExplicitMod {
-                flags,
-                priority,
-                val,
-                stat,
-            });
+            ingest_explicit_mod_line(
+                tag_view,
+                cat,
+                stats_idx,
+                &mut scratch,
+                &mut explicit_mods,
+                &mut explicit_ms_sum,
+                &mut explicit_spirit_sum,
+            );
         }
         if !seen_first_non_empty && sec_has_line {
             seen_first_non_empty = true;
@@ -383,25 +543,41 @@ fn parse_clipboard_mods<'a>(
     }
 }
 
-/// Phase 1: Smart Default Anchors (`enabled: true`, `is_anchor: true`, max 2, or 3 for martial +Skills).
-#[allow(clippy::too_many_arguments)]
-fn append_anchor_filters(
+fn push_equip_anchor(
     filters: &mut Vec<PriceFilterSpec>,
+    anchor_count: &mut usize,
     enabled_count: &mut usize,
-    cat: &str,
-    slots: SlotFlags,
-    is_high_ilvl_normal: bool,
-    features: &ItemFeatures,
-    stats_idx: &TradeStatsIndex,
-    parsed: &ParsedClipboardMods<'_>,
+    id: &str,
+    label: &str,
+    val: f64,
     ratio: f64,
-) {
-    let mut anchor_count = 0usize;
+) -> bool {
+    let pushed = push_filter(
+        filters,
+        PriceFilterSpec {
+            id: id.to_string(),
+            label: label.to_string(),
+            item_value: val.round(),
+            min_value: Some((val * ratio).floor().max(1.0)),
+            enabled: true,
+            is_anchor: true,
+        },
+    );
+    if pushed {
+        *anchor_count += 1;
+        *enabled_count += 1;
+    }
+    pushed
+}
 
-    // Chase `Has >=2 Charm Slots (implicit)` anchor belongs in Phase 1 so Phase 2 flex stats
-    // (Life / Ele Res / Chaos Res / Attrs) can never starve out multi-Divine 2-/3-Charm belts!
-    for imp in &parsed.implicit_mods {
-        if imp.is_chase_charm_slots && anchor_count < 2 && !has_filter_id(filters, imp.stat_id) {
+fn append_charm_slot_anchors(
+    filters: &mut Vec<PriceFilterSpec>,
+    anchor_count: &mut usize,
+    enabled_count: &mut usize,
+    implicit_mods: &[ParsedImplicitMod<'_>],
+) {
+    for imp in implicit_mods {
+        if imp.is_chase_charm_slots && *anchor_count < 2 && !has_filter_id(filters, imp.stat_id) {
             let label = if strip_ascii_suffix_ci(imp.raw_label, "(implicit)").is_some() {
                 imp.raw_label.to_string()
             } else {
@@ -418,179 +594,145 @@ fn append_anchor_filters(
                     is_anchor: true,
                 },
             ) {
-                anchor_count += 1;
+                *anchor_count += 1;
                 *enabled_count += 1;
             }
         }
     }
+}
 
-    // For high-iLvl Normal crafting bases (ilvl >= 75), skip white base-property anchors
-    // (`equip.pdps`/`edps`/`es`/`ar`/`ev`/`spirit`) so the crafting base anchors on `type.ilvl`.
-    if !is_high_ilvl_normal && slots.is_martial_weapon {
-        if features.pdps >= 50.0
-            && features.pdps >= features.edps * 0.5
-            && anchor_count < 2
-            && push_filter(
+fn append_equip_property_anchors(
+    filters: &mut Vec<PriceFilterSpec>,
+    anchor_count: &mut usize,
+    enabled_count: &mut usize,
+    slots: SlotFlags,
+    features: &ItemFeatures,
+    ratio: f64,
+) {
+    if slots.is_martial_weapon {
+        if features.pdps >= 50.0 && features.pdps >= features.edps * 0.5 && *anchor_count < 2 {
+            push_equip_anchor(
                 filters,
-                PriceFilterSpec {
-                    id: "equip.pdps".to_string(),
-                    label: "Physical DPS".to_string(),
-                    item_value: features.pdps.round(),
-                    min_value: Some((features.pdps * ratio).floor().max(1.0)),
-                    enabled: true,
-                    is_anchor: true,
-                },
-            )
-        {
-            anchor_count += 1;
-            *enabled_count += 1;
+                anchor_count,
+                enabled_count,
+                "equip.pdps",
+                "Physical DPS",
+                features.pdps,
+                ratio,
+            );
         }
-        if features.edps >= 50.0
-            && features.edps >= features.pdps * 0.5
-            && anchor_count < 2
-            && push_filter(
+        if features.edps >= 50.0 && features.edps >= features.pdps * 0.5 && *anchor_count < 2 {
+            push_equip_anchor(
                 filters,
-                PriceFilterSpec {
-                    id: "equip.edps".to_string(),
-                    label: "Elemental DPS".to_string(),
-                    item_value: features.edps.round(),
-                    min_value: Some((features.edps * ratio).floor().max(1.0)),
-                    enabled: true,
-                    is_anchor: true,
-                },
-            )
-        {
-            anchor_count += 1;
-            *enabled_count += 1;
+                anchor_count,
+                enabled_count,
+                "equip.edps",
+                "Elemental DPS",
+                features.edps,
+                ratio,
+            );
         }
     }
-
-    if !is_high_ilvl_normal
-        && slots.is_sceptre
-        && features.spirit >= 100.0
-        && anchor_count < 2
-        && push_filter(
+    if slots.is_sceptre && features.spirit >= 100.0 && *anchor_count < 2 {
+        push_equip_anchor(
             filters,
-            PriceFilterSpec {
-                id: "equip.spirit".to_string(),
-                label: "Spirit".to_string(),
-                item_value: features.spirit.round(),
-                min_value: Some((features.spirit * ratio).floor().max(1.0)),
-                enabled: true,
-                is_anchor: true,
-            },
-        )
-    {
-        anchor_count += 1;
-        *enabled_count += 1;
+            anchor_count,
+            enabled_count,
+            "equip.spirit",
+            "Spirit",
+            features.spirit,
+            ratio,
+        );
     }
-
-    if !is_high_ilvl_normal
-        && (slots.is_chest || slots.is_helm || slots.is_shield_or_focus)
-        && anchor_count < 2
-    {
+    if (slots.is_chest || slots.is_helm || slots.is_shield_or_focus) && *anchor_count < 2 {
         let es_min = if slots.is_chest { 200.0 } else { 120.0 };
         let ar_ev_min = if slots.is_chest { 400.0 } else { 220.0 };
-        // Pick the single strongest defense anchor on armour pieces
         if features.es >= es_min && features.es * 2.0 >= features.armour.max(features.evasion) {
-            if push_filter(
+            push_equip_anchor(
                 filters,
-                PriceFilterSpec {
-                    id: "equip.es".to_string(),
-                    label: "Energy Shield".to_string(),
-                    item_value: features.es.round(),
-                    min_value: Some((features.es * ratio).floor().max(1.0)),
-                    enabled: true,
-                    is_anchor: true,
-                },
-            ) {
-                anchor_count += 1;
-                *enabled_count += 1;
-            }
+                anchor_count,
+                enabled_count,
+                "equip.es",
+                "Energy Shield",
+                features.es,
+                ratio,
+            );
         } else if features.armour >= ar_ev_min && features.armour >= features.evasion {
-            if push_filter(
+            push_equip_anchor(
                 filters,
-                PriceFilterSpec {
-                    id: "equip.ar".to_string(),
-                    label: "Armour".to_string(),
-                    item_value: features.armour.round(),
-                    min_value: Some((features.armour * ratio).floor().max(1.0)),
-                    enabled: true,
-                    is_anchor: true,
-                },
-            ) {
-                anchor_count += 1;
-                *enabled_count += 1;
-            }
-        } else if features.evasion >= ar_ev_min
-            && push_filter(
+                anchor_count,
+                enabled_count,
+                "equip.ar",
+                "Armour",
+                features.armour,
+                ratio,
+            );
+        } else if features.evasion >= ar_ev_min {
+            push_equip_anchor(
                 filters,
-                PriceFilterSpec {
-                    id: "equip.ev".to_string(),
-                    label: "Evasion Rating".to_string(),
-                    item_value: features.evasion.round(),
-                    min_value: Some((features.evasion * ratio).floor().max(1.0)),
-                    enabled: true,
-                    is_anchor: true,
-                },
-            )
-        {
-            anchor_count += 1;
-            *enabled_count += 1;
+                anchor_count,
+                enabled_count,
+                "equip.ev",
+                "Evasion Rating",
+                features.evasion,
+                ratio,
+            );
         }
     }
-
-    // High-ES Boots & Gloves (e.g. >= 180 ES endgame bases) also anchor Energy Shield
-    if !is_high_ilvl_normal
-        && (slots.is_boots || slots.is_gloves)
+    if (slots.is_boots || slots.is_gloves)
         && features.es >= 180.0
         && features.es * 2.0 >= features.armour.max(features.evasion)
-        && anchor_count < 2
-        && push_filter(
-            filters,
-            PriceFilterSpec {
-                id: "equip.es".to_string(),
-                label: "Energy Shield".to_string(),
-                item_value: features.es.round(),
-                min_value: Some((features.es * ratio).floor().max(1.0)),
-                enabled: true,
-                is_anchor: true,
-            },
-        )
+        && *anchor_count < 2
     {
-        anchor_count += 1;
-        *enabled_count += 1;
+        push_equip_anchor(
+            filters,
+            anchor_count,
+            enabled_count,
+            "equip.es",
+            "Energy Shield",
+            features.es,
+            ratio,
+        );
     }
+}
 
-    // Boots Movement Speed anchor uses explicit-only MS (never rune/implicit MS!)
+#[allow(clippy::too_many_arguments)]
+fn append_explicit_mod_anchors(
+    filters: &mut Vec<PriceFilterSpec>,
+    anchor_count: &mut usize,
+    enabled_count: &mut usize,
+    cat: &str,
+    slots: SlotFlags,
+    stats_idx: &TradeStatsIndex,
+    parsed: &ParsedClipboardMods<'_>,
+    ratio: f64,
+) {
+    // Boots Movement Speed anchor uses explicit-only MS (never rune/implicit MS).
     if slots.is_boots
         && parsed.explicit_move_speed >= 10.0
-        && anchor_count < 2
+        && *anchor_count < 2
         && let Some((ms_id, _)) =
             stats_idx.lookup_norm_for_category_ref("#% increased movement speed", cat)
         && !has_filter_id(filters, ms_id)
-    {
-        let min_ms = (parsed.explicit_move_speed * ratio).floor().max(10.0);
-        if push_filter(
+        && push_filter(
             filters,
             PriceFilterSpec {
                 id: ms_id.to_string(),
                 label: "Movement Speed".to_string(),
                 item_value: parsed.explicit_move_speed.round(),
-                min_value: Some(min_ms),
+                min_value: Some((parsed.explicit_move_speed * ratio).floor().max(10.0)),
                 enabled: true,
                 is_anchor: true,
             },
-        ) {
-            anchor_count += 1;
-            *enabled_count += 1;
-        }
+        )
+    {
+        *anchor_count += 1;
+        *enabled_count += 1;
     }
 
-    // +Level of all ... Skills anchor on Weapons / Amulets / Gloves / Shields / Focus / Quivers / Helms
-    // Allow +Skills even when hybrid phys+ele martial weapons already used both DPS anchors.
+    // +Level of all ... Skills anchor (allow even when hybrid martial weapons used both DPS slots).
     let skill_anchor_cap = if slots.is_martial_weapon { 3 } else { 2 };
-    if anchor_count < skill_anchor_cap {
+    if *anchor_count < skill_anchor_cap {
         for m in &parsed.explicit_mods {
             if m.flags.is_plus_skills()
                 && let Some(val) = m.val
@@ -614,9 +756,9 @@ fn append_anchor_filters(
                         is_anchor: true,
                     },
                 ) {
-                    anchor_count += 1;
+                    *anchor_count += 1;
                     *enabled_count += 1;
-                    if anchor_count >= skill_anchor_cap {
+                    if *anchor_count >= skill_anchor_cap {
                         break;
                     }
                 }
@@ -624,11 +766,10 @@ fn append_anchor_filters(
         }
     }
 
-    // Spirit anchor on Body Armour / Amulet uses explicit-only Spirit (never implicit/rune Spirit!).
-    // (`equipment_filters.filters.spirit` only exists on Sceptres.)
+    // Spirit anchor on Body Armour / Amulet uses explicit-only Spirit (`equip.spirit` is Sceptre-only).
     if (slots.is_chest || cat == "accessory.amulet")
         && parsed.explicit_spirit >= 20.0
-        && anchor_count < 2
+        && *anchor_count < 2
         && let Some((sp_id, _)) = stats_idx.lookup_norm_for_category_ref("+# to spirit", cat)
         && !has_filter_id(filters, sp_id)
         && push_filter(
@@ -647,256 +788,223 @@ fn append_anchor_filters(
     }
 }
 
-/// Phase 2: High-Signal Enabled Flex Group (`enabled: true`, total enabled <= 3) + Campaign cap.
-/// On offensive slots (Weapons, Quivers, Focus, Jewels), defer generic `pseudo_attrs` /
-/// `pseudo_ele_res` until AFTER primary offensive explicit mods so Spell/Attack Damage,
-/// Cast/Attack Speed, Crit, Gain as Extra, Mana on Kill, and Time-Lost Radius mods are never
-/// starved by `+28 Int` or `+26% Fire Res`.
-///
-/// Returns `is_campaign_gear`.
+/// Phase 1: Smart Default Anchors (`enabled: true`, `is_anchor: true`, max 2, or 3 for martial +Skills).
 #[allow(clippy::too_many_arguments)]
-fn append_flex_filters(
+fn append_anchor_filters(
+    filters: &mut Vec<PriceFilterSpec>,
+    enabled_count: &mut usize,
+    cat: &str,
+    slots: SlotFlags,
+    is_high_ilvl_normal: bool,
+    features: &ItemFeatures,
+    stats_idx: &TradeStatsIndex,
+    parsed: &ParsedClipboardMods<'_>,
+    ratio: f64,
+) {
+    let mut anchor_count = 0usize;
+    append_charm_slot_anchors(
+        filters,
+        &mut anchor_count,
+        enabled_count,
+        &parsed.implicit_mods,
+    );
+    if !is_high_ilvl_normal {
+        append_equip_property_anchors(
+            filters,
+            &mut anchor_count,
+            enabled_count,
+            slots,
+            features,
+            ratio,
+        );
+    }
+    append_explicit_mod_anchors(
+        filters,
+        &mut anchor_count,
+        enabled_count,
+        cat,
+        slots,
+        stats_idx,
+        parsed,
+        ratio,
+    );
+}
+
+#[derive(Default)]
+struct CoveredPseudos {
+    life: bool,
+    ele_res: bool,
+    chaos_res: bool,
+    attrs: bool,
+}
+
+fn append_pseudo_flex_filters(
+    filters: &mut Vec<PriceFilterSpec>,
+    enabled_count: &mut usize,
+    cat: &str,
+    features: &ItemFeatures,
+    stats_idx: &TradeStatsIndex,
+    ratio: f64,
+) -> CoveredPseudos {
+    let mut covered = CoveredPseudos::default();
+    let specs = [
+        (
+            PseudoStatKind::Life,
+            features.life,
+            stats_idx.pseudo_life(),
+            "Total Maximum Life",
+        ),
+        (
+            PseudoStatKind::EleRes,
+            features.total_ele_res,
+            stats_idx.pseudo_ele_res(),
+            "Total Elemental Resistance",
+        ),
+        (
+            PseudoStatKind::ChaosRes,
+            features.chaos_res,
+            stats_idx.pseudo_chaos_res(),
+            "Total Chaos Resistance",
+        ),
+        (
+            PseudoStatKind::Attrs,
+            features.total_attrs,
+            stats_idx.pseudo_attrs(),
+            "Total Attributes",
+        ),
+    ];
+    for (kind, val, id_opt, label) in specs {
+        if *enabled_count >= MAX_AUTO_ENABLED {
+            break;
+        }
+        if is_non_brick_pseudo_stat(cat, val, kind)
+            && let Some(id) = id_opt
+            && !has_filter_id(filters, id)
+            && push_filter(
+                filters,
+                PriceFilterSpec {
+                    id: id.to_string(),
+                    label: label.to_string(),
+                    item_value: val.round(),
+                    min_value: Some(scaled_filter_min(val.round(), ratio)),
+                    enabled: true,
+                    is_anchor: false,
+                },
+            )
+        {
+            match kind {
+                PseudoStatKind::Life => covered.life = true,
+                PseudoStatKind::EleRes => covered.ele_res = true,
+                PseudoStatKind::ChaosRes => covered.chaos_res = true,
+                PseudoStatKind::Attrs => covered.attrs = true,
+            }
+            *enabled_count += 1;
+        }
+    }
+    covered
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_top_explicit_flex_filters(
     filters: &mut Vec<PriceFilterSpec>,
     enabled_count: &mut usize,
     cat: &str,
     slots: SlotFlags,
     features: &ItemFeatures,
-    stats_idx: &TradeStatsIndex,
+    covered: &CoveredPseudos,
     explicit_mods: &[ParsedExplicitMod<'_>],
     ratio: f64,
+) {
+    let has_weapon_dps_anchor = slots.is_martial_weapon
+        && (has_filter_id(filters, "equip.pdps") || has_filter_id(filters, "equip.edps"));
+    let skip_life = covered.life
+        || slots.is_offensive_slot
+        || !is_non_brick_pseudo_stat(cat, features.life, PseudoStatKind::Life);
+    let skip_ele_res = covered.ele_res
+        || slots.is_offensive_slot
+        || !is_non_brick_pseudo_stat(cat, features.total_ele_res, PseudoStatKind::EleRes);
+    let skip_chaos_res = covered.chaos_res
+        || slots.is_offensive_slot
+        || !is_non_brick_pseudo_stat(cat, features.chaos_res, PseudoStatKind::ChaosRes);
+    let skip_attrs = covered.attrs
+        || (!slots.is_offensive_slot
+            && !is_non_brick_pseudo_stat(cat, features.total_attrs, PseudoStatKind::Attrs));
+
+    let mut top: [(i32, &str, &str, Option<f64>); MAX_AUTO_ENABLED] =
+        [(0, "", "", None); MAX_AUTO_ENABLED];
+    let mut top_len = 0usize;
+
+    for m in explicit_mods {
+        if m.flags.is_downside() || m.is_brick {
+            continue;
+        }
+        if (skip_life && m.flags.is_flat_life())
+            || (skip_ele_res && m.flags.is_ele_res())
+            || (skip_chaos_res && m.flags.is_chaos_res())
+            || (skip_attrs && m.flags.is_attr())
+            || (has_weapon_dps_anchor && m.flags.is_weapon_dmg())
+        {
+            continue;
+        }
+        let Some((stat_id, label)) = m.stat else {
+            continue;
+        };
+        if has_filter_id(filters, stat_id) || m.priority < 50 {
+            continue;
+        }
+        if top[..top_len].iter().any(|(_, id, _, _)| *id == stat_id) {
+            continue;
+        }
+        let mut pos = top_len;
+        while pos > 0 && m.priority > top[pos - 1].0 {
+            pos -= 1;
+        }
+        if pos < MAX_AUTO_ENABLED {
+            let end = top_len.min(MAX_AUTO_ENABLED - 1);
+            for i in (pos..end).rev() {
+                top[i + 1] = top[i];
+            }
+            top[pos] = (m.priority, stat_id, label, m.val);
+            if top_len < MAX_AUTO_ENABLED {
+                top_len += 1;
+            }
+        }
+    }
+
+    for &(_score, stat_id, label, val_opt) in &top[..top_len] {
+        if *enabled_count >= MAX_AUTO_ENABLED {
+            break;
+        }
+        if has_filter_id(filters, stat_id) {
+            continue;
+        }
+        let (item_value, min_value) = match val_opt {
+            Some(v) => (v, Some(scaled_filter_min(v, ratio))),
+            None => (0.0, None),
+        };
+        if push_filter(
+            filters,
+            PriceFilterSpec {
+                id: stat_id.to_string(),
+                label: label.to_string(),
+                item_value,
+                min_value,
+                enabled: true,
+                is_anchor: false,
+            },
+        ) {
+            *enabled_count += 1;
+        }
+    }
+}
+
+/// Natural Campaign vs. Endgame Equipability Cap (`req_filters.filters.lvl.max`).
+fn maybe_append_campaign_req_lvl_cap(
+    filters: &mut Vec<PriceFilterSpec>,
+    cat: &str,
+    slots: SlotFlags,
+    features: &ItemFeatures,
 ) -> bool {
-    let mut covered_life = false;
-    let mut covered_ele_res = false;
-    let mut covered_chaos_res = false;
-    let mut covered_attrs = false;
-
-    if !slots.is_offensive_slot
-        && *enabled_count < MAX_AUTO_ENABLED
-        && features.life >= 30.0
-        && let Some(id) = stats_idx.pseudo_life()
-        && push_filter(
-            filters,
-            PriceFilterSpec {
-                id: id.to_string(),
-                label: "Total Maximum Life".to_string(),
-                item_value: features.life.round(),
-                min_value: Some((features.life * ratio).floor().max(15.0)),
-                enabled: true,
-                is_anchor: false,
-            },
-        )
-    {
-        covered_life = true;
-        *enabled_count += 1;
-    }
-
-    if !slots.is_offensive_slot
-        && *enabled_count < MAX_AUTO_ENABLED
-        && features.total_ele_res >= 25.0
-        && let Some(id) = stats_idx.pseudo_ele_res()
-        && push_filter(
-            filters,
-            PriceFilterSpec {
-                id: id.to_string(),
-                label: "Total Elemental Resistance".to_string(),
-                item_value: features.total_ele_res.round(),
-                min_value: Some((features.total_ele_res * ratio).floor().max(15.0)),
-                enabled: true,
-                is_anchor: false,
-            },
-        )
-    {
-        covered_ele_res = true;
-        *enabled_count += 1;
-    }
-
-    if !slots.is_offensive_slot
-        && *enabled_count < MAX_AUTO_ENABLED
-        && features.chaos_res >= 12.0
-        && let Some(id) = stats_idx.pseudo_chaos_res()
-        && push_filter(
-            filters,
-            PriceFilterSpec {
-                id: id.to_string(),
-                label: "Total Chaos Resistance".to_string(),
-                item_value: features.chaos_res.round(),
-                min_value: Some((features.chaos_res * ratio).floor().max(8.0)),
-                enabled: true,
-                is_anchor: false,
-            },
-        )
-    {
-        covered_chaos_res = true;
-        *enabled_count += 1;
-    }
-
-    if !slots.is_offensive_slot
-        && *enabled_count < MAX_AUTO_ENABLED
-        && features.total_attrs >= 25.0
-        && let Some(id) = stats_idx.pseudo_attrs()
-        && push_filter(
-            filters,
-            PriceFilterSpec {
-                id: id.to_string(),
-                label: "Total Attributes".to_string(),
-                item_value: features.total_attrs.round(),
-                min_value: Some((features.total_attrs * ratio).floor().max(15.0)),
-                enabled: true,
-                is_anchor: false,
-            },
-        )
-    {
-        covered_attrs = true;
-        *enabled_count += 1;
-    }
-
-    // Score remaining high-priority explicit mods (including non-numeric boolean chase mods!)
-    // into a fixed stack top-3 array to fill up to `MAX_AUTO_ENABLED` with zero heap allocs.
-    if *enabled_count < MAX_AUTO_ENABLED {
-        let has_weapon_dps_anchor = slots.is_martial_weapon
-            && (has_filter_id(filters, "equip.pdps") || has_filter_id(filters, "equip.edps"));
-        let mut top: [(i32, &str, &str, Option<f64>); MAX_AUTO_ENABLED] =
-            [(0, "", "", None); MAX_AUTO_ENABLED];
-        let mut top_len = 0usize;
-
-        for m in explicit_mods {
-            if m.flags.is_downside() {
-                continue;
-            }
-            if (covered_life || slots.is_offensive_slot) && m.flags.is_flat_life() {
-                continue;
-            }
-            if (covered_ele_res || slots.is_offensive_slot) && m.flags.is_ele_res() {
-                continue;
-            }
-            if (covered_chaos_res || slots.is_offensive_slot) && m.flags.is_chaos_res() {
-                continue;
-            }
-            if covered_attrs && m.flags.is_attr() {
-                continue;
-            }
-            // Skip local weapon damage mods already anchored via equip.pdps / equip.edps
-            if has_weapon_dps_anchor && m.flags.is_weapon_dmg() {
-                continue;
-            }
-
-            let Some((stat_id, label)) = m.stat else {
-                continue;
-            };
-            if has_filter_id(filters, stat_id) {
-                continue;
-            }
-
-            let score = m.priority;
-            if score >= 50 {
-                if top[..top_len].iter().any(|(_, id, _, _)| *id == stat_id) {
-                    continue;
-                }
-                let mut pos = top_len;
-                while pos > 0 && score > top[pos - 1].0 {
-                    pos -= 1;
-                }
-                if pos < MAX_AUTO_ENABLED {
-                    let end = top_len.min(MAX_AUTO_ENABLED - 1);
-                    for i in (pos..end).rev() {
-                        top[i + 1] = top[i];
-                    }
-                    top[pos] = (score, stat_id, label, m.val);
-                    if top_len < MAX_AUTO_ENABLED {
-                        top_len += 1;
-                    }
-                }
-            }
-        }
-
-        for &(_score, stat_id, label, val_opt) in &top[..top_len] {
-            if *enabled_count >= MAX_AUTO_ENABLED {
-                break;
-            }
-            if has_filter_id(filters, stat_id) {
-                continue;
-            }
-            let (item_value, min_value) = match val_opt {
-                Some(v) => (v, Some(scaled_filter_min(v, ratio))),
-                None => (0.0, None),
-            };
-            if push_filter(
-                filters,
-                PriceFilterSpec {
-                    id: stat_id.to_string(),
-                    label: label.to_string(),
-                    item_value,
-                    min_value,
-                    enabled: true,
-                    is_anchor: false,
-                },
-            ) {
-                *enabled_count += 1;
-            }
-        }
-    }
-
-    // For offensive slots that still have spare slots after scoring primary damage/speed/crit
-    // mods, allow high-value Life / Ele Res / Chaos Res / Attrs pseudos to fill remaining slots.
-    if slots.is_offensive_slot && *enabled_count < MAX_AUTO_ENABLED {
-        for (val, thresh, floor_min, id_opt, label) in [
-            (
-                features.life,
-                30.0,
-                15.0,
-                stats_idx.pseudo_life(),
-                "Total Maximum Life",
-            ),
-            (
-                features.total_ele_res,
-                25.0,
-                15.0,
-                stats_idx.pseudo_ele_res(),
-                "Total Elemental Resistance",
-            ),
-            (
-                features.chaos_res,
-                12.0,
-                8.0,
-                stats_idx.pseudo_chaos_res(),
-                "Total Chaos Resistance",
-            ),
-            (
-                features.total_attrs,
-                25.0,
-                15.0,
-                stats_idx.pseudo_attrs(),
-                "Total Attributes",
-            ),
-        ] {
-            if *enabled_count >= MAX_AUTO_ENABLED {
-                break;
-            }
-            if val >= thresh
-                && let Some(id) = id_opt
-                && !has_filter_id(filters, id)
-                && push_filter(
-                    filters,
-                    PriceFilterSpec {
-                        id: id.to_string(),
-                        label: label.to_string(),
-                        item_value: val.round(),
-                        min_value: Some((val * ratio).floor().max(floor_min)),
-                        enabled: true,
-                        is_anchor: false,
-                    },
-                )
-            {
-                *enabled_count += 1;
-            }
-        }
-    }
-
-    // Natural Campaign vs. Endgame Equipability Cap (`req_filters.filters.lvl.max`):
-    // Separates campaign gear from Lv 65+ endgame mapping dump tabs using the item's true
-    // progression tier `max(req_lvl, ilvl)` with a generous campaign window (`(tier + 15).clamp(40, 62)`)
-    // so Lv 17–32 campaign drops are NEVER trapped inside tiny 1–2 Div twink micro-brackets,
-    // while Lv 65–82 endgame gear stays completely excluded.
     let tier_lvl = features.req_lvl.max(features.ilvl);
     let is_campaign_gear = !slots.is_jewel
         && is_live_comp_equipment_category(cat)
@@ -922,64 +1030,64 @@ fn append_flex_filters(
             },
         );
     }
-
     is_campaign_gear
 }
 
-/// Phase 3: ALL Remaining Equipment Stats & Selectable Modifiers (`enabled: false`),
-/// ordered cleanly: enabled anchors/mods first, then unchecked equipment stats,
-/// then unchecked explicit/implicit/pseudo modifiers (capped at 16 total).
+/// Phase 2: High-Signal Enabled Flex Group (`enabled: true`, total enabled <= 3) + Campaign cap.
+/// On offensive slots (Weapons, Quivers, Focus, Jewels), defer generic pseudos until AFTER primary
+/// offensive explicit mods so Spell/Attack Damage, Speed, Crit, Gain as Extra, and Radius mods
+/// are never starved by Life/Res/Attrs.
 #[allow(clippy::too_many_arguments)]
-fn append_remaining_filters(
+fn append_flex_filters(
     filters: &mut Vec<PriceFilterSpec>,
     enabled_count: &mut usize,
-    hdr: &ItemHeader,
     cat: &str,
     slots: SlotFlags,
-    is_campaign_gear: bool,
     features: &ItemFeatures,
     stats_idx: &TradeStatsIndex,
-    parsed: &ParsedClipboardMods<'_>,
+    explicit_mods: &[ParsedExplicitMod<'_>],
     ratio: f64,
-) {
-    if slots.is_martial_weapon {
-        if features.pdps > 0.0 && !has_filter_id(filters, "equip.pdps") {
-            let v = features.pdps.round();
-            push_filter(
-                filters,
-                PriceFilterSpec {
-                    id: "equip.pdps".to_string(),
-                    label: "Physical DPS".to_string(),
-                    item_value: v,
-                    min_value: Some(scaled_filter_min(v, ratio)),
-                    enabled: false,
-                    is_anchor: false,
-                },
-            );
-        }
-        if features.edps > 0.0 && !has_filter_id(filters, "equip.edps") {
-            let v = features.edps.round();
-            push_filter(
-                filters,
-                PriceFilterSpec {
-                    id: "equip.edps".to_string(),
-                    label: "Elemental DPS".to_string(),
-                    item_value: v,
-                    min_value: Some(scaled_filter_min(v, ratio)),
-                    enabled: false,
-                    is_anchor: false,
-                },
-            );
-        }
+) -> bool {
+    let covered = if !slots.is_offensive_slot {
+        append_pseudo_flex_filters(filters, enabled_count, cat, features, stats_idx, ratio)
+    } else {
+        CoveredPseudos::default()
+    };
+
+    if *enabled_count < MAX_AUTO_ENABLED {
+        append_top_explicit_flex_filters(
+            filters,
+            enabled_count,
+            cat,
+            slots,
+            features,
+            &covered,
+            explicit_mods,
+            ratio,
+        );
     }
 
-    if slots.is_sceptre && features.spirit > 0.0 && !has_filter_id(filters, "equip.spirit") {
-        let v = features.spirit.round();
+    if slots.is_offensive_slot && *enabled_count < MAX_AUTO_ENABLED {
+        let _ = append_pseudo_flex_filters(filters, enabled_count, cat, features, stats_idx, ratio);
+    }
+
+    maybe_append_campaign_req_lvl_cap(filters, cat, slots, features)
+}
+
+fn push_unchecked_equip_stat(
+    filters: &mut Vec<PriceFilterSpec>,
+    id: &str,
+    label: &str,
+    raw_val: f64,
+    ratio: f64,
+) {
+    if raw_val > 0.0 && !has_filter_id(filters, id) {
+        let v = raw_val.round();
         push_filter(
             filters,
             PriceFilterSpec {
-                id: "equip.spirit".to_string(),
-                label: "Spirit".to_string(),
+                id: id.to_string(),
+                label: label.to_string(),
                 item_value: v,
                 min_value: Some(scaled_filter_min(v, ratio)),
                 enabled: false,
@@ -987,66 +1095,48 @@ fn append_remaining_filters(
             },
         );
     }
+}
 
-    if slots.is_armour_piece {
-        if features.armour > 0.0 && !has_filter_id(filters, "equip.ar") {
-            let v = features.armour.round();
-            push_filter(
-                filters,
-                PriceFilterSpec {
-                    id: "equip.ar".to_string(),
-                    label: "Armour".to_string(),
-                    item_value: v,
-                    min_value: Some(scaled_filter_min(v, ratio)),
-                    enabled: false,
-                    is_anchor: false,
-                },
-            );
-        }
-        if features.evasion > 0.0 && !has_filter_id(filters, "equip.ev") {
-            let v = features.evasion.round();
-            push_filter(
-                filters,
-                PriceFilterSpec {
-                    id: "equip.ev".to_string(),
-                    label: "Evasion Rating".to_string(),
-                    item_value: v,
-                    min_value: Some(scaled_filter_min(v, ratio)),
-                    enabled: false,
-                    is_anchor: false,
-                },
-            );
-        }
-        if features.es > 0.0 && !has_filter_id(filters, "equip.es") {
-            let v = features.es.round();
-            push_filter(
-                filters,
-                PriceFilterSpec {
-                    id: "equip.es".to_string(),
-                    label: "Energy Shield".to_string(),
-                    item_value: v,
-                    min_value: Some(scaled_filter_min(v, ratio)),
-                    enabled: false,
-                    is_anchor: false,
-                },
-            );
-        }
-        if features.block > 0.0 && !has_filter_id(filters, "equip.block") {
-            let v = features.block.round();
-            push_filter(
-                filters,
-                PriceFilterSpec {
-                    id: "equip.block".to_string(),
-                    label: "Block Chance".to_string(),
-                    item_value: v,
-                    min_value: Some(scaled_filter_min(v, ratio)),
-                    enabled: false,
-                    is_anchor: false,
-                },
-            );
-        }
+fn append_unchecked_equipment_stats(
+    filters: &mut Vec<PriceFilterSpec>,
+    slots: SlotFlags,
+    features: &ItemFeatures,
+    ratio: f64,
+) {
+    if slots.is_martial_weapon {
+        push_unchecked_equip_stat(filters, "equip.pdps", "Physical DPS", features.pdps, ratio);
+        push_unchecked_equip_stat(filters, "equip.edps", "Elemental DPS", features.edps, ratio);
     }
+    if slots.is_sceptre {
+        push_unchecked_equip_stat(filters, "equip.spirit", "Spirit", features.spirit, ratio);
+    }
+    if slots.is_armour_piece {
+        push_unchecked_equip_stat(filters, "equip.ar", "Armour", features.armour, ratio);
+        push_unchecked_equip_stat(
+            filters,
+            "equip.ev",
+            "Evasion Rating",
+            features.evasion,
+            ratio,
+        );
+        push_unchecked_equip_stat(filters, "equip.es", "Energy Shield", features.es, ratio);
+        push_unchecked_equip_stat(
+            filters,
+            "equip.block",
+            "Block Chance",
+            features.block,
+            ratio,
+        );
+    }
+}
 
+fn append_unchecked_metadata_filters(
+    filters: &mut Vec<PriceFilterSpec>,
+    cat: &str,
+    slots: SlotFlags,
+    is_campaign_gear: bool,
+    features: &ItemFeatures,
+) {
     if !slots.is_jewel
         && !is_campaign_gear
         && features.req_lvl > 0
@@ -1064,12 +1154,7 @@ fn append_remaining_filters(
             },
         );
     }
-
     if features.ilvl >= 1 && !has_filter_id(filters, "type.ilvl") {
-        let v = features.ilvl as f64;
-        // Exiled Exchange 2–style useful iLvl breakpoint floor:
-        // keep exact endgame crafting breakpoints (82, or 81 on Wands/Staves) instead of scaling
-        // iLv 82 down to 61 via `min_roll_ratio`.
         let max_useful_ilvl = if matches!(cat, "weapon.wand" | "weapon.staff") {
             81
         } else {
@@ -1087,15 +1172,22 @@ fn append_remaining_filters(
             PriceFilterSpec {
                 id: "type.ilvl".to_string(),
                 label: "Item Level".to_string(),
-                item_value: v,
+                item_value: features.ilvl as f64,
                 min_value: Some(smart_min_ilvl),
                 enabled: false,
                 is_anchor: false,
             },
         );
     }
+}
 
-    // Remaining parseable explicit modifiers on the item (in tooltip order, including boolean mods)
+fn append_unchecked_mod_and_pseudo_filters(
+    filters: &mut Vec<PriceFilterSpec>,
+    features: &ItemFeatures,
+    stats_idx: &TradeStatsIndex,
+    parsed: &ParsedClipboardMods<'_>,
+    ratio: f64,
+) {
     for m in &parsed.explicit_mods {
         if filters.len() >= MAX_TOTAL_FILTERS {
             break;
@@ -1126,7 +1218,6 @@ fn append_remaining_filters(
         );
     }
 
-    // Remaining parseable implicit modifiers on the item (strictly via `implicit.*` stat IDs)
     for imp in &parsed.implicit_mods {
         if filters.len() >= MAX_TOTAL_FILTERS {
             break;
@@ -1157,8 +1248,6 @@ fn append_remaining_filters(
         );
     }
 
-    // Remaining pseudo totals present on the item (unchecked) so the user can toggle e.g.
-    // Total Ele Res / Total Life / Chaos Res / Total Attrs even below auto-enable thresholds.
     for (val, id_opt, label) in [
         (features.life, stats_idx.pseudo_life(), "Total Maximum Life"),
         (
@@ -1198,11 +1287,16 @@ fn append_remaining_filters(
             );
         }
     }
+}
 
-    // For high-iLv Normal crafting bases (ilvl >= 75), unconditionally auto-enable `type.ilvl`
-    // as an anchor so white crafting bases always price by their iLvl crafting breakpoint.
-    let is_normal_base = hdr.rarity == ItemRarity::Normal;
-    if is_normal_base
+fn promote_crafting_base_or_fallback_filter(
+    filters: &mut Vec<PriceFilterSpec>,
+    enabled_count: &mut usize,
+    hdr: &ItemHeader,
+    features: &ItemFeatures,
+) {
+    // High-iLv Normal crafting bases (ilvl >= 75) unconditionally anchor on `type.ilvl`.
+    if hdr.rarity == ItemRarity::Normal
         && features.ilvl >= 75
         && let Some(pos) = filters.iter().position(|f| f.id == "type.ilvl")
     {
@@ -1217,10 +1311,8 @@ fn append_remaining_filters(
         }
     }
 
-    // If a leveling/niche rare had no endgame anchor or high-signal mod (`enabled_count == 0`),
-    // promote the single first real equipment/explicit/implicit/pseudo stat — NEVER metadata
-    // (`type.ilvl`, `misc.ilvl`, `req.lvl_max`) so Normal crafting bases & low-mod endgame rares
-    // never turn into Lv 12 wildcard searches!
+    // If a leveling/niche rare had no enabled anchor or high-signal mod, promote the first
+    // real equipment/mod/pseudo filter — NEVER metadata (`type.ilvl`, `misc.ilvl`, `req.lvl_max`).
     if *enabled_count == 0
         && let Some(pos) = filters
             .iter()
@@ -1232,6 +1324,28 @@ fn append_remaining_filters(
             filters.insert(0, promoted);
         }
     }
+}
+
+/// Phase 3: ALL Remaining Equipment Stats & Selectable Modifiers (`enabled: false`),
+/// ordered cleanly: enabled anchors/mods first, then unchecked equipment stats,
+/// then unchecked explicit/implicit/pseudo modifiers (capped at 16 total).
+#[allow(clippy::too_many_arguments)]
+fn append_remaining_filters(
+    filters: &mut Vec<PriceFilterSpec>,
+    enabled_count: &mut usize,
+    hdr: &ItemHeader,
+    cat: &str,
+    slots: SlotFlags,
+    is_campaign_gear: bool,
+    features: &ItemFeatures,
+    stats_idx: &TradeStatsIndex,
+    parsed: &ParsedClipboardMods<'_>,
+    ratio: f64,
+) {
+    append_unchecked_equipment_stats(filters, slots, features, ratio);
+    append_unchecked_metadata_filters(filters, cat, slots, is_campaign_gear, features);
+    append_unchecked_mod_and_pseudo_filters(filters, features, stats_idx, parsed, ratio);
+    promote_crafting_base_or_fallback_filter(filters, enabled_count, hdr, features);
 }
 
 /// Builds smart, non-over-restricted default Trade2 filters for an item:

@@ -572,384 +572,28 @@ pub fn validate_action(
 
     match action {
         CraftAction::RestartFreshBase => ActionLegality::ok(),
-
-        CraftAction::Transmute(orb) => {
-            if !matches!(
-                orb,
-                CurrencyOrb::Transmutation
-                    | CurrencyOrb::GreaterTransmutation
-                    | CurrencyOrb::PerfectTransmutation
-            ) {
-                return ActionLegality::illegal("Expected an Orb of Transmutation");
-            }
-            if state.rarity != ItemRarity::Normal {
-                return ActionLegality::illegal("Requires a Normal item");
-            }
-            ActionLegality::ok()
-        }
-
-        CraftAction::Augment(orb) => {
-            if !matches!(
-                orb,
-                CurrencyOrb::Augmentation
-                    | CurrencyOrb::GreaterAugmentation
-                    | CurrencyOrb::PerfectAugmentation
-            ) {
-                return ActionLegality::illegal("Expected an Orb of Augmentation");
-            }
-            if state.rarity != ItemRarity::Magic {
-                return ActionLegality::illegal("Requires a Magic item");
-            }
-            if state.open_prefixes == 0 && state.open_suffixes == 0 {
-                return ActionLegality::illegal(
-                    "Blocked: Magic item already has both Prefix and Suffix",
-                );
-            }
-            ActionLegality::ok()
-        }
-
-        CraftAction::Alchemy => {
-            if is_flask_or_charm(state) {
-                return ActionLegality::illegal(
-                    "Blocked: Alchemy cannot be used on Flasks or Charms",
-                );
-            }
-            if state.rarity != ItemRarity::Normal {
-                return ActionLegality::illegal("Requires a Normal item");
-            }
-            if state.max_prefixes == 0 && state.max_suffixes == 0 {
-                return ActionLegality::illegal("Blocked: base cannot hold explicit modifiers");
-            }
-            ActionLegality::ok()
-        }
-
-        CraftAction::Regal { orb, omens } => {
-            if is_flask_or_charm(state) {
-                return ActionLegality::illegal(
-                    "Blocked: Regal cannot be used on Flasks or Charms",
-                );
-            }
-            if !matches!(
-                orb,
-                CurrencyOrb::Regal | CurrencyOrb::GreaterRegal | CurrencyOrb::PerfectRegal
-            ) {
-                return ActionLegality::illegal("Expected a Regal Orb");
-            }
-            if state.rarity != ItemRarity::Magic {
-                return ActionLegality::illegal("Requires a Magic item");
-            }
-            if state.rare_open_prefixes() == 0 && state.rare_open_suffixes() == 0 {
-                return ActionLegality::illegal("Blocked: no open Rare affix slots after upgrade");
-            }
-            if omens.legacy_homogenising_coronation && !config.allow_legacy_standard_omens {
-                return ActionLegality::illegal(
-                    "Blocked: Homogenising Coronation is Standard-only (enable Legacy Omens)",
-                );
-            }
-            ActionLegality::ok()
-        }
-
-        CraftAction::Exalt { orb, omens } => {
-            if !matches!(
-                orb,
-                CurrencyOrb::Exalted | CurrencyOrb::GreaterExalted | CurrencyOrb::PerfectExalted
-            ) {
-                return ActionLegality::illegal("Expected an Exalted Orb");
-            }
-            if state.rarity != ItemRarity::Rare {
-                return ActionLegality::illegal("Requires a Rare item");
-            }
-            if omens.legacy_homogenising && !config.allow_legacy_standard_omens {
-                return ActionLegality::illegal(
-                    "Blocked: Homogenising Exaltation is Standard-only (enable Legacy Omens)",
-                );
-            }
-            let open_on_target = match omens.side {
-                Some(SideOmen::Sinistral) => state.open_prefixes,
-                Some(SideOmen::Dextral) => state.open_suffixes,
-                None => state.open_prefixes.saturating_add(state.open_suffixes),
-            };
-            if open_on_target == 0 {
-                return ActionLegality::illegal(match omens.side {
-                    Some(SideOmen::Sinistral) => {
-                        "Blocked: no open Prefix slot for Sinistral Exaltation"
-                    }
-                    Some(SideOmen::Dextral) => {
-                        "Blocked: no open Suffix slot for Dextral Exaltation"
-                    }
-                    None => "Blocked: no open affix slots",
-                });
-            }
-            if omens.catalysing {
-                let accepts_catalysts = state.item_type.eq_ignore_ascii_case("Ring")
-                    || state.item_type.eq_ignore_ascii_case("Amulet")
-                    || state.catalyst_kind.is_some()
-                    || state
-                        .base_name
-                        .to_ascii_lowercase()
-                        .contains("grasping mail")
-                    || state
-                        .implicit_lines
-                        .iter()
-                        .any(|l| l.to_ascii_lowercase().contains("catalysts can be applied"));
-                if !accepts_catalysts {
-                    return ActionLegality::illegal(
-                        "Blocked: Catalysing Exaltation only works on Rings, Amulets, or Grasping Mail",
-                    );
-                }
-                if state.quality == 0 {
-                    return ActionLegality::illegal(
-                        "Requires Catalyst Quality before using Catalysing Exaltation",
-                    );
-                }
-            }
-            if omens.greater_exaltation && open_on_target < 2 {
-                return ActionLegality::ok_with_note(
-                    "Only 1 open slot on the targeted side. Omen of Greater Exaltation needs 2+ open slots for full value.",
-                );
-            }
-            ActionLegality::ok()
-        }
-
-        CraftAction::Chaos { orb, omens } => {
-            if !matches!(
-                orb,
-                CurrencyOrb::Chaos | CurrencyOrb::GreaterChaos | CurrencyOrb::PerfectChaos
-            ) {
-                return ActionLegality::illegal("Expected a Chaos Orb");
-            }
-            if state.rarity != ItemRarity::Rare {
-                return ActionLegality::illegal("Requires a Rare item");
-            }
-            let removable = match omens.erasure {
-                Some(SideOmen::Sinistral) => state.non_fractured_count(Some(AffixSlot::Prefix)),
-                Some(SideOmen::Dextral) => state.non_fractured_count(Some(AffixSlot::Suffix)),
-                None => state.non_fractured_count(None),
-            };
-            if removable == 0 {
-                return ActionLegality::illegal(
-                    "Blocked: no removable non-fractured mod on that side",
-                );
-            }
-            if omens.whittling && state.has_unrevealed_desecrated() {
-                return ActionLegality::illegal(
-                    "Blocked: unrevealed Desecrated mod desyncs Whittling. Reveal it at the Well of Souls first.",
-                );
-            }
-            if omens.whittling {
-                let assess = match omens.erasure {
-                    Some(side) => state.whittling_with_erasure_target(side.target_slot()),
-                    None => state.whittling_target(),
-                };
-                if assess.is_ambiguous {
-                    return ActionLegality::ok_with_note(
-                        "Ambiguous Whittling target: press Alt+Ctrl+C to verify exact mod levels.",
-                    );
-                }
-            }
-            ActionLegality::ok()
-        }
-
-        CraftAction::Annul { omen } => {
-            if !matches!(state.rarity, ItemRarity::Magic | ItemRarity::Rare) {
-                return ActionLegality::illegal("Requires a Magic or Rare item");
-            }
-            match omen {
-                Some(AnnulOmen::Light) => {
-                    let has_removable_desecrated = state.explicit_mods.iter().any(|m| {
-                        (m.is_desecrated || m.is_unrevealed_desecrated) && !m.is_fractured
-                    });
-                    if !has_removable_desecrated {
-                        return ActionLegality::illegal(if state.has_desecrated() {
-                            "Blocked: Desecrated mod is Fractured and cannot be removed"
-                        } else {
-                            "Requires a Desecrated mod on the item"
-                        });
-                    }
-                    ActionLegality::ok()
-                }
-                Some(AnnulOmen::SinistralAnnulment) => {
-                    if state.non_fractured_count(Some(AffixSlot::Prefix)) == 0 {
-                        return ActionLegality::illegal(
-                            "Blocked: no removable Prefix for Sinistral Annulment",
-                        );
-                    }
-                    ActionLegality::ok()
-                }
-                Some(AnnulOmen::DextralAnnulment) => {
-                    if state.non_fractured_count(Some(AffixSlot::Suffix)) == 0 {
-                        return ActionLegality::illegal(
-                            "Blocked: no removable Suffix for Dextral Annulment",
-                        );
-                    }
-                    ActionLegality::ok()
-                }
-                None => {
-                    if state.non_fractured_count(None) == 0 {
-                        return ActionLegality::illegal("Blocked: no removable non-fractured mod");
-                    }
-                    ActionLegality::ok()
-                }
-            }
-        }
-
+        CraftAction::Transmute(orb) => validate_transmute_action(state, *orb),
+        CraftAction::Augment(orb) => validate_augment_action(state, *orb),
+        CraftAction::Alchemy => validate_alchemy_action(state),
+        CraftAction::Regal { orb, omens } => validate_regal_action(state, *orb, *omens, config),
+        CraftAction::Exalt { orb, omens } => validate_exalt_action(state, *orb, *omens, config),
+        CraftAction::Chaos { orb, omens } => validate_chaos_action(state, *orb, *omens),
+        CraftAction::Annul { omen } => validate_annul_action(state, *omen),
         CraftAction::Essence {
             tier,
             target_slot,
             omens,
             ..
-        } => {
-            if is_flask_or_charm(state) || is_jewel(state) {
-                return ActionLegality::illegal(
-                    "Blocked: Essences do not work on Flasks, Charms, or Jewels",
-                );
-            }
-            if tier.is_magic_only() {
-                if state.rarity != ItemRarity::Magic {
-                    return ActionLegality::illegal(
-                        "Requires a Magic item (Lesser, Normal, and Greater Essences)",
-                    );
-                }
-                if omens.crystallisation.is_some() {
-                    return ActionLegality::illegal(
-                        "Blocked: Crystallisation requires a Perfect or Corrupted Essence on a Rare item",
-                    );
-                }
-                let has_rare_room = match target_slot {
-                    AffixSlot::Prefix => state.rare_open_prefixes() > 0,
-                    AffixSlot::Suffix => state.rare_open_suffixes() > 0,
-                    _ => state.rare_open_prefixes() > 0 || state.rare_open_suffixes() > 0,
-                };
-                if !has_rare_room {
-                    return ActionLegality::illegal(
-                        "Blocked: no open Rare slot on that side for this Essence",
-                    );
-                }
-                return ActionLegality::ok();
-            }
-            // Perfect / Corrupted Essence = Rare-only!
-            if state.rarity != ItemRarity::Rare {
-                return ActionLegality::illegal(
-                    "Requires a Rare item (Perfect and Corrupted Essences)",
-                );
-            }
-            let has_open_target = match target_slot {
-                AffixSlot::Prefix => state.open_prefixes > 0,
-                AffixSlot::Suffix => state.open_suffixes > 0,
-                _ => state.open_prefixes > 0 || state.open_suffixes > 0,
-            };
-            let removable = match omens.crystallisation {
-                Some(side) => state.non_fractured_count(Some(side.target_slot())),
-                None if !has_open_target && *target_slot != AffixSlot::Unknown => {
-                    state.non_fractured_count(Some(*target_slot))
-                }
-                None => state.non_fractured_count(None),
-            };
-            if removable == 0 {
-                return ActionLegality::illegal(if omens.crystallisation.is_some() {
-                    "Blocked: no removable mod on the Crystallisation side"
-                } else {
-                    "Blocked: target side is full with no removable mod"
-                });
-            }
-            // Check whether removing from the crystallisation side leaves room for target_slot.
-            if let Some(side) = omens.crystallisation
-                && *target_slot != AffixSlot::Unknown
-            {
-                let frees_target = side.target_slot() == *target_slot;
-                if !frees_target && !has_open_target {
-                    return ActionLegality::illegal(
-                        "Blocked: target side is full; Crystallisation removes from the opposite side",
-                    );
-                }
-            }
-            ActionLegality::ok()
-        }
-
+        } => validate_essence_action(state, *tier, *target_slot, *omens),
         CraftAction::DesecrateApply { bone, omens } => {
-            if is_flask_or_charm(state) || is_jewel(state) {
-                return ActionLegality::illegal(
-                    "Blocked: Abyssal Bones do not work on Flasks, Charms, or Jewels",
-                );
-            }
-            if state.rarity != ItemRarity::Rare {
-                return ActionLegality::illegal("Requires a Rare item");
-            }
-            if state.has_desecrated() {
-                return ActionLegality::illegal(
-                    "Blocked: item already has a Desecrated mod (max 1; clear it with Omen of Light + Annul first).",
-                );
-            }
-            if *bone == AbyssalBoneTier::Gnawed && state.ilvl > 64 {
-                return ActionLegality::illegal(
-                    "Blocked: Gnawed Bones cap at iLv 64 (use Preserved or Ancient)",
-                );
-            }
-            if omens.lord.is_some() {
-                let lord_allowed = matches!(
-                    state.item_type.as_str(),
-                    "Ring"
-                        | "Amulet"
-                        | "Belt"
-                        | "Bow"
-                        | "Crossbow"
-                        | "Wand"
-                        | "Staff"
-                        | "Quarterstaff"
-                        | "Sceptre"
-                        | "One Hand Mace"
-                        | "Two Hand Mace"
-                        | "One Hand Sword"
-                        | "Two Hand Sword"
-                        | "One Hand Axe"
-                        | "Two Hand Axe"
-                        | "Spear"
-                        | "Dagger"
-                        | "Claw"
-                        | "Flail"
-                        | "Talisman"
-                ) || state.effective_tags.contains("weapon")
-                    || state.effective_tags.contains("ring")
-                    || state.effective_tags.contains("amulet")
-                    || state.effective_tags.contains("belt");
-                if !lord_allowed {
-                    return ActionLegality::illegal(
-                        "Blocked: Abyssal Lord Omens only work on Weapons and Jewellery",
-                    );
-                }
-            }
-            let is_full = state.open_prefixes == 0 && state.open_suffixes == 0;
-            if is_full {
-                let removable = match omens.necromancy {
-                    Some(side) => state.non_fractured_count(Some(side.target_slot())),
-                    None => state.non_fractured_count(None),
-                };
-                if removable == 0 {
-                    return ActionLegality::illegal(
-                        "Blocked: full Rare has no removable mod on that side",
-                    );
-                }
-            } else if let Some(side) = omens.necromancy {
-                let has_open = match side {
-                    SideOmen::Sinistral => state.open_prefixes > 0,
-                    SideOmen::Dextral => state.open_suffixes > 0,
-                };
-                if !has_open {
-                    return ActionLegality::illegal(
-                        "Blocked: no open slot on the targeted Necromancy side",
-                    );
-                }
-            }
-            ActionLegality::ok()
+            validate_desecrate_apply_action(state, *bone, *omens)
         }
-
         CraftAction::DesecrateUnveil { .. } => {
             if !state.has_unrevealed_desecrated() {
                 return ActionLegality::illegal("Requires an unrevealed Desecrated mod");
             }
             ActionLegality::ok()
         }
-
         CraftAction::Fracture => {
             let outcome = evaluate_fracturing_orb(state);
             if outcome.eligible {
@@ -962,7 +606,6 @@ pub fn validate_action(
                 )
             }
         }
-
         CraftAction::Divine => {
             if !matches!(state.rarity, ItemRarity::Magic | ItemRarity::Rare)
                 || state.explicit_mods.is_empty()
@@ -971,23 +614,397 @@ pub fn validate_action(
             }
             ActionLegality::ok()
         }
+        CraftAction::Vaal | CraftAction::Sanctify => validate_pre_lock_action(state),
+    }
+}
 
-        CraftAction::Vaal | CraftAction::Sanctify => {
-            let missing: Vec<String> = state
-                .pre_lock_checklist()
-                .into_iter()
-                .filter(|c| c.applicable && !c.passed)
-                .map(|c| c.label)
-                .collect();
-            if missing.is_empty() {
-                ActionLegality::ok()
-            } else {
-                ActionLegality::ok_with_note(format!(
-                    "Pre-lock check: finish before locking ({})",
-                    missing.join(", ")
-                ))
-            }
+fn validate_transmute_action(state: &CraftItemState, orb: CurrencyOrb) -> ActionLegality {
+    if !matches!(
+        orb,
+        CurrencyOrb::Transmutation
+            | CurrencyOrb::GreaterTransmutation
+            | CurrencyOrb::PerfectTransmutation
+    ) {
+        return ActionLegality::illegal("Expected an Orb of Transmutation");
+    }
+    if state.rarity != ItemRarity::Normal {
+        return ActionLegality::illegal("Requires a Normal item");
+    }
+    ActionLegality::ok()
+}
+
+fn validate_augment_action(state: &CraftItemState, orb: CurrencyOrb) -> ActionLegality {
+    if !matches!(
+        orb,
+        CurrencyOrb::Augmentation
+            | CurrencyOrb::GreaterAugmentation
+            | CurrencyOrb::PerfectAugmentation
+    ) {
+        return ActionLegality::illegal("Expected an Orb of Augmentation");
+    }
+    if state.rarity != ItemRarity::Magic {
+        return ActionLegality::illegal("Requires a Magic item");
+    }
+    if state.open_prefixes == 0 && state.open_suffixes == 0 {
+        return ActionLegality::illegal("Blocked: Magic item already has both Prefix and Suffix");
+    }
+    ActionLegality::ok()
+}
+
+fn validate_alchemy_action(state: &CraftItemState) -> ActionLegality {
+    if is_flask_or_charm(state) {
+        return ActionLegality::illegal("Blocked: Alchemy cannot be used on Flasks or Charms");
+    }
+    if state.rarity != ItemRarity::Normal {
+        return ActionLegality::illegal("Requires a Normal item");
+    }
+    if state.max_prefixes == 0 && state.max_suffixes == 0 {
+        return ActionLegality::illegal("Blocked: base cannot hold explicit modifiers");
+    }
+    ActionLegality::ok()
+}
+
+fn validate_regal_action(
+    state: &CraftItemState,
+    orb: CurrencyOrb,
+    omens: RegalOmens,
+    config: RulesConfig,
+) -> ActionLegality {
+    if is_flask_or_charm(state) {
+        return ActionLegality::illegal("Blocked: Regal cannot be used on Flasks or Charms");
+    }
+    if !matches!(
+        orb,
+        CurrencyOrb::Regal | CurrencyOrb::GreaterRegal | CurrencyOrb::PerfectRegal
+    ) {
+        return ActionLegality::illegal("Expected a Regal Orb");
+    }
+    if state.rarity != ItemRarity::Magic {
+        return ActionLegality::illegal("Requires a Magic item");
+    }
+    if state.rare_open_prefixes() == 0 && state.rare_open_suffixes() == 0 {
+        return ActionLegality::illegal("Blocked: no open Rare affix slots after upgrade");
+    }
+    if omens.legacy_homogenising_coronation && !config.allow_legacy_standard_omens {
+        return ActionLegality::illegal(
+            "Blocked: Homogenising Coronation is Standard-only (enable Legacy Omens)",
+        );
+    }
+    ActionLegality::ok()
+}
+
+fn validate_exalt_action(
+    state: &CraftItemState,
+    orb: CurrencyOrb,
+    omens: ExaltOmens,
+    config: RulesConfig,
+) -> ActionLegality {
+    if !matches!(
+        orb,
+        CurrencyOrb::Exalted | CurrencyOrb::GreaterExalted | CurrencyOrb::PerfectExalted
+    ) {
+        return ActionLegality::illegal("Expected an Exalted Orb");
+    }
+    if state.rarity != ItemRarity::Rare {
+        return ActionLegality::illegal("Requires a Rare item");
+    }
+    if omens.legacy_homogenising && !config.allow_legacy_standard_omens {
+        return ActionLegality::illegal(
+            "Blocked: Homogenising Exaltation is Standard-only (enable Legacy Omens)",
+        );
+    }
+    let open_on_target = match omens.side {
+        Some(SideOmen::Sinistral) => state.open_prefixes,
+        Some(SideOmen::Dextral) => state.open_suffixes,
+        None => state.open_prefixes.saturating_add(state.open_suffixes),
+    };
+    if open_on_target == 0 {
+        return ActionLegality::illegal(match omens.side {
+            Some(SideOmen::Sinistral) => "Blocked: no open Prefix slot for Sinistral Exaltation",
+            Some(SideOmen::Dextral) => "Blocked: no open Suffix slot for Dextral Exaltation",
+            None => "Blocked: no open affix slots",
+        });
+    }
+    if omens.catalysing {
+        let accepts_catalysts = state.item_type.eq_ignore_ascii_case("Ring")
+            || state.item_type.eq_ignore_ascii_case("Amulet")
+            || state.catalyst_kind.is_some()
+            || state
+                .base_name
+                .to_ascii_lowercase()
+                .contains("grasping mail")
+            || state
+                .implicit_lines
+                .iter()
+                .any(|l| l.to_ascii_lowercase().contains("catalysts can be applied"));
+        if !accepts_catalysts {
+            return ActionLegality::illegal(
+                "Blocked: Catalysing Exaltation only works on Rings, Amulets, or Grasping Mail",
+            );
         }
+        if state.quality == 0 {
+            return ActionLegality::illegal(
+                "Requires Catalyst Quality before using Catalysing Exaltation",
+            );
+        }
+    }
+    if omens.greater_exaltation && open_on_target < 2 {
+        return ActionLegality::ok_with_note(
+            "Only 1 open slot on the targeted side. Omen of Greater Exaltation needs 2+ open slots for full value.",
+        );
+    }
+    ActionLegality::ok()
+}
+
+fn validate_chaos_action(
+    state: &CraftItemState,
+    orb: CurrencyOrb,
+    omens: ChaosOmens,
+) -> ActionLegality {
+    if !matches!(
+        orb,
+        CurrencyOrb::Chaos | CurrencyOrb::GreaterChaos | CurrencyOrb::PerfectChaos
+    ) {
+        return ActionLegality::illegal("Expected a Chaos Orb");
+    }
+    if state.rarity != ItemRarity::Rare {
+        return ActionLegality::illegal("Requires a Rare item");
+    }
+    let removable = match omens.erasure {
+        Some(SideOmen::Sinistral) => state.non_fractured_count(Some(AffixSlot::Prefix)),
+        Some(SideOmen::Dextral) => state.non_fractured_count(Some(AffixSlot::Suffix)),
+        None => state.non_fractured_count(None),
+    };
+    if removable == 0 {
+        return ActionLegality::illegal("Blocked: no removable non-fractured mod on that side");
+    }
+    if omens.whittling && state.has_unrevealed_desecrated() {
+        return ActionLegality::illegal(
+            "Blocked: unrevealed Desecrated mod desyncs Whittling. Reveal it at the Well of Souls first.",
+        );
+    }
+    if omens.whittling {
+        let assess = match omens.erasure {
+            Some(side) => state.whittling_with_erasure_target(side.target_slot()),
+            None => state.whittling_target(),
+        };
+        if assess.is_ambiguous {
+            return ActionLegality::ok_with_note(
+                "Ambiguous Whittling target: press Alt+Ctrl+C to verify exact mod levels.",
+            );
+        }
+    }
+    ActionLegality::ok()
+}
+
+fn validate_annul_action(state: &CraftItemState, omen: Option<AnnulOmen>) -> ActionLegality {
+    if !matches!(state.rarity, ItemRarity::Magic | ItemRarity::Rare) {
+        return ActionLegality::illegal("Requires a Magic or Rare item");
+    }
+    match omen {
+        Some(AnnulOmen::Light) => {
+            let has_removable_desecrated = state
+                .explicit_mods
+                .iter()
+                .any(|m| (m.is_desecrated || m.is_unrevealed_desecrated) && !m.is_fractured);
+            if !has_removable_desecrated {
+                return ActionLegality::illegal(if state.has_desecrated() {
+                    "Blocked: Desecrated mod is Fractured and cannot be removed"
+                } else {
+                    "Requires a Desecrated mod on the item"
+                });
+            }
+            ActionLegality::ok()
+        }
+        Some(AnnulOmen::SinistralAnnulment) => {
+            if state.non_fractured_count(Some(AffixSlot::Prefix)) == 0 {
+                return ActionLegality::illegal(
+                    "Blocked: no removable Prefix for Sinistral Annulment",
+                );
+            }
+            ActionLegality::ok()
+        }
+        Some(AnnulOmen::DextralAnnulment) => {
+            if state.non_fractured_count(Some(AffixSlot::Suffix)) == 0 {
+                return ActionLegality::illegal(
+                    "Blocked: no removable Suffix for Dextral Annulment",
+                );
+            }
+            ActionLegality::ok()
+        }
+        None => {
+            if state.non_fractured_count(None) == 0 {
+                return ActionLegality::illegal("Blocked: no removable non-fractured mod");
+            }
+            ActionLegality::ok()
+        }
+    }
+}
+
+fn validate_essence_action(
+    state: &CraftItemState,
+    tier: EssenceTier,
+    target_slot: AffixSlot,
+    omens: EssenceOmens,
+) -> ActionLegality {
+    if is_flask_or_charm(state) || is_jewel(state) {
+        return ActionLegality::illegal(
+            "Blocked: Essences do not work on Flasks, Charms, or Jewels",
+        );
+    }
+    if tier.is_magic_only() {
+        if state.rarity != ItemRarity::Magic {
+            return ActionLegality::illegal(
+                "Requires a Magic item (Lesser, Normal, and Greater Essences)",
+            );
+        }
+        if omens.crystallisation.is_some() {
+            return ActionLegality::illegal(
+                "Blocked: Crystallisation requires a Perfect or Corrupted Essence on a Rare item",
+            );
+        }
+        let has_rare_room = match target_slot {
+            AffixSlot::Prefix => state.rare_open_prefixes() > 0,
+            AffixSlot::Suffix => state.rare_open_suffixes() > 0,
+            _ => state.rare_open_prefixes() > 0 || state.rare_open_suffixes() > 0,
+        };
+        if !has_rare_room {
+            return ActionLegality::illegal(
+                "Blocked: no open Rare slot on that side for this Essence",
+            );
+        }
+        return ActionLegality::ok();
+    }
+    // Perfect / Corrupted Essence = Rare-only!
+    if state.rarity != ItemRarity::Rare {
+        return ActionLegality::illegal("Requires a Rare item (Perfect and Corrupted Essences)");
+    }
+    let has_open_target = match target_slot {
+        AffixSlot::Prefix => state.open_prefixes > 0,
+        AffixSlot::Suffix => state.open_suffixes > 0,
+        _ => state.open_prefixes > 0 || state.open_suffixes > 0,
+    };
+    let removable = match omens.crystallisation {
+        Some(side) => state.non_fractured_count(Some(side.target_slot())),
+        None if !has_open_target && target_slot != AffixSlot::Unknown => {
+            state.non_fractured_count(Some(target_slot))
+        }
+        None => state.non_fractured_count(None),
+    };
+    if removable == 0 {
+        return ActionLegality::illegal(if omens.crystallisation.is_some() {
+            "Blocked: no removable mod on the Crystallisation side"
+        } else {
+            "Blocked: target side is full with no removable mod"
+        });
+    }
+    if let Some(side) = omens.crystallisation
+        && target_slot != AffixSlot::Unknown
+    {
+        let frees_target = side.target_slot() == target_slot;
+        if !frees_target && !has_open_target {
+            return ActionLegality::illegal(
+                "Blocked: target side is full; Crystallisation removes from the opposite side",
+            );
+        }
+    }
+    ActionLegality::ok()
+}
+
+fn validate_desecrate_apply_action(
+    state: &CraftItemState,
+    bone: AbyssalBoneTier,
+    omens: DesecrateApplyOmens,
+) -> ActionLegality {
+    if is_flask_or_charm(state) || is_jewel(state) {
+        return ActionLegality::illegal(
+            "Blocked: Abyssal Bones do not work on Flasks, Charms, or Jewels",
+        );
+    }
+    if state.rarity != ItemRarity::Rare {
+        return ActionLegality::illegal("Requires a Rare item");
+    }
+    if state.has_desecrated() {
+        return ActionLegality::illegal(
+            "Blocked: item already has a Desecrated mod (max 1; clear it with Omen of Light + Annul first).",
+        );
+    }
+    if bone == AbyssalBoneTier::Gnawed && state.ilvl > 64 {
+        return ActionLegality::illegal(
+            "Blocked: Gnawed Bones cap at iLv 64 (use Preserved or Ancient)",
+        );
+    }
+    if omens.lord.is_some() && !item_allows_abyssal_lord_omen(state) {
+        return ActionLegality::illegal(
+            "Blocked: Abyssal Lord Omens only work on Weapons and Jewellery",
+        );
+    }
+    let is_full = state.open_prefixes == 0 && state.open_suffixes == 0;
+    if is_full {
+        let removable = match omens.necromancy {
+            Some(side) => state.non_fractured_count(Some(side.target_slot())),
+            None => state.non_fractured_count(None),
+        };
+        if removable == 0 {
+            return ActionLegality::illegal("Blocked: full Rare has no removable mod on that side");
+        }
+    } else if let Some(side) = omens.necromancy {
+        let has_open = match side {
+            SideOmen::Sinistral => state.open_prefixes > 0,
+            SideOmen::Dextral => state.open_suffixes > 0,
+        };
+        if !has_open {
+            return ActionLegality::illegal(
+                "Blocked: no open slot on the targeted Necromancy side",
+            );
+        }
+    }
+    ActionLegality::ok()
+}
+
+fn item_allows_abyssal_lord_omen(state: &CraftItemState) -> bool {
+    matches!(
+        state.item_type.as_str(),
+        "Ring"
+            | "Amulet"
+            | "Belt"
+            | "Bow"
+            | "Crossbow"
+            | "Wand"
+            | "Staff"
+            | "Quarterstaff"
+            | "Sceptre"
+            | "One Hand Mace"
+            | "Two Hand Mace"
+            | "One Hand Sword"
+            | "Two Hand Sword"
+            | "One Hand Axe"
+            | "Two Hand Axe"
+            | "Spear"
+            | "Dagger"
+            | "Claw"
+            | "Flail"
+            | "Talisman"
+    ) || state.effective_tags.contains("weapon")
+        || state.effective_tags.contains("ring")
+        || state.effective_tags.contains("amulet")
+        || state.effective_tags.contains("belt")
+}
+
+fn validate_pre_lock_action(state: &CraftItemState) -> ActionLegality {
+    let missing: Vec<String> = state
+        .pre_lock_checklist()
+        .into_iter()
+        .filter(|c| c.applicable && !c.passed)
+        .map(|c| c.label)
+        .collect();
+    if missing.is_empty() {
+        ActionLegality::ok()
+    } else {
+        ActionLegality::ok_with_note(format!(
+            "Pre-lock check: finish before locking ({})",
+            missing.join(", ")
+        ))
     }
 }
 

@@ -108,6 +108,30 @@ pub fn recommend_next_moves(
     )
 }
 
+/// Shared read-only context for rarity-specific advisor evaluators.
+struct AdvisorEvalCtx<'a> {
+    pool: &'a CraftPool,
+    item: &'a CraftItemState,
+    weights: &'a WeightTable,
+    wallet: &'a WalletState,
+    economy: Option<&'a EconomySnapshot>,
+    rules_cfg: &'a RulesConfig,
+    scorer: &'a BuildModScorer,
+    base_bucket: &'a str,
+    ilvl: u8,
+    is_jewel: bool,
+    is_non_equip: bool,
+    include_veiled: bool,
+    item_pools: &'a [ModPoolKind],
+    existing_groups: &'a HashSet<&'a str>,
+    tier_ranks: &'a HashMap<&'a str, (u8, u8)>,
+    prepared_item_refs: &'a [&'a PreparedMod<'a>],
+    prepared_bone_refs: &'a [&'a PreparedMod<'a>],
+    target_threshold: f64,
+    existing_values: &'a [f64],
+    div_rate: f64,
+}
+
 /// Internal entry point reusing a precomputed `[Item/Jewel, Veiled]` eligible slice at `item.ilvl`
 /// from `CraftService::analyze_item_with_context` (eliminates duplicate `eligible_mods_for_item`).
 #[allow(clippy::too_many_arguments)]
@@ -132,19 +156,7 @@ pub(crate) fn recommend_next_moves_with_precomputed(
     let scorer = BuildModScorer::new(&item.item_type, sensitivities, guide_targets);
     let base_bucket = normalize_base_bucket(&item.item_type);
     let ilvl = if item.ilvl > 0 { item.ilvl } else { 82 };
-    let is_jewel = item.item_type.eq_ignore_ascii_case("Jewel");
-    let is_flask = item.item_type.eq_ignore_ascii_case("Flask");
-    let is_charm = item.item_type.eq_ignore_ascii_case("Charm");
-    let is_non_equip = is_jewel || is_flask || is_charm;
-    let item_pools: &[ModPoolKind] = if is_jewel {
-        &[ModPoolKind::Jewel]
-    } else if is_flask {
-        &[ModPoolKind::Flask]
-    } else if is_charm {
-        &[ModPoolKind::Charm]
-    } else {
-        &[ModPoolKind::Item]
-    };
+    let (is_jewel, is_non_equip, item_pools) = resolve_advisor_item_pools(&item.item_type);
 
     // Precompute eligible base pools ONCE for `< 5 ms` speed!
     let include_veiled = item.rarity == ItemRarity::Rare
@@ -200,395 +212,426 @@ pub(crate) fn recommend_next_moves_with_precomputed(
         Vec::new()
     };
 
-    // Precompute existing explicit mod values once for removal-risk & fracture analysis.
     let existing_values: Vec<f64> = item
         .explicit_mods
         .iter()
         .map(|m| scorer.existing_mod_value(m, pool))
         .collect();
-
     let div_rate = economy
         .map(|e| e.divine_ex_rate)
         .filter(|&r| r.is_finite() && r > 1.0)
         .unwrap_or(100.0);
 
+    let ctx = AdvisorEvalCtx {
+        pool,
+        item,
+        weights,
+        wallet,
+        economy,
+        rules_cfg,
+        scorer: &scorer,
+        base_bucket,
+        ilvl,
+        is_jewel,
+        is_non_equip,
+        include_veiled,
+        item_pools,
+        existing_groups: &existing_groups,
+        tier_ranks: &tier_ranks,
+        prepared_item_refs: &prepared_item_refs,
+        prepared_bone_refs: &prepared_bone_refs,
+        target_threshold,
+        existing_values: &existing_values,
+        div_rate,
+    };
+
     let mut recs: Vec<NextMoveRecommendation> = Vec::with_capacity(24);
-
     match item.rarity {
-        ItemRarity::Magic => {
-            // 1. Augment / Greater Augment / Perfect Augment (if an open Magic slot exists)
-            for (orb, orb_name, short_label) in [
-                (CurrencyOrb::Augmentation, "Orb of Augmentation", "Augment"),
-                (
-                    CurrencyOrb::GreaterAugmentation,
-                    "Greater Orb of Augmentation",
-                    "Greater Augment",
-                ),
-                (
-                    CurrencyOrb::PerfectAugmentation,
-                    "Perfect Orb of Augmentation",
-                    "Perfect Augment",
-                ),
-            ] {
-                let action = CraftAction::Augment(orb);
-                if !validate_action(item, &action, *rules_cfg).legal {
-                    continue;
-                }
-                let open_slots = item.open_affix_slots();
-                let filtered = filter_prepared_refs_for_roll(
-                    &prepared_item_refs,
-                    &existing_groups,
-                    &open_slots,
-                    orb_level_floor(orb),
-                    false,
-                );
-                if let Some(rec) = score_single_roll_mixed_slots_str(
-                    short_label,
-                    &[(orb_name, 1)],
-                    &filtered,
-                    &open_slots,
-                    wallet,
-                    economy,
-                    div_rate,
-                    format!(
-                        "✓ Safe: adds to open Magic {}",
-                        slot_list_label(&open_slots)
-                    ),
-                ) {
-                    recs.push(rec);
-                }
-            }
-
-            // 2. Regal / Greater Regal / Perfect Regal (respecting true Rare caps & optional legacy Homogenising Coronation)
-            let rare_slots = item.open_rare_affix_slots();
-            let homog_tags = if rules_cfg.allow_legacy_standard_omens {
-                collect_item_homogenising_tags(item)
-            } else {
-                HashSet::new()
-            };
-            if !rare_slots.is_empty() {
-                for (orb, orb_name, short_label) in [
-                    (CurrencyOrb::Regal, "Regal Orb", "Regal Orb"),
-                    (
-                        CurrencyOrb::GreaterRegal,
-                        "Greater Regal Orb",
-                        "Greater Regal",
-                    ),
-                    (
-                        CurrencyOrb::PerfectRegal,
-                        "Perfect Regal Orb",
-                        "Perfect Regal",
-                    ),
-                ] {
-                    let action = CraftAction::Regal {
-                        orb,
-                        omens: RegalOmens::default(),
-                    };
-                    if !validate_action(item, &action, *rules_cfg).legal {
-                        continue;
-                    }
-                    let filtered = filter_prepared_refs_for_roll(
-                        &prepared_item_refs,
-                        &existing_groups,
-                        &rare_slots,
-                        orb_level_floor(orb),
-                        false,
-                    );
-                    if let Some(rec) = score_single_roll_mixed_slots_str(
-                        short_label,
-                        &[(orb_name, 1)],
-                        &filtered,
-                        &rare_slots,
-                        wallet,
-                        economy,
-                        div_rate,
-                        format!(
-                            "✓ Safe: upgrades Magic to Rare (+1 {})",
-                            slot_list_label(&rare_slots)
-                        ),
-                    ) {
-                        recs.push(rec);
-                    }
-
-                    // Legacy Standard-only `Omen of Homogenising Coronation` when explicitly enabled.
-                    if rules_cfg.allow_legacy_standard_omens && !homog_tags.is_empty() {
-                        let homog_action = CraftAction::Regal {
-                            orb,
-                            omens: RegalOmens {
-                                legacy_homogenising_coronation: true,
-                            },
-                        };
-                        if validate_action(item, &homog_action, *rules_cfg).legal {
-                            let homog_filtered =
-                                filter_prepared_homogenising(pool, &filtered, &homog_tags);
-                            if homog_filtered.len() < filtered.len()
-                                && let Some(rec) = score_single_roll_mixed_slots_str(
-                                    &format!("{short_label} + Omen of Homogenising Coronation"),
-                                    &[(orb_name, 1), ("Omen of Homogenising Coronation", 1)],
-                                    &homog_filtered,
-                                    &rare_slots,
-                                    wallet,
-                                    economy,
-                                    div_rate,
-                                    "Legacy Standard: matches existing mod tags on Regal"
-                                        .to_string(),
-                                )
-                            {
-                                recs.push(rec);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 3. Top applicable Lesser / Normal / Greater Essences
-            evaluate_magic_essences(
-                pool,
-                item,
-                &existing_groups,
-                &tier_ranks,
-                ilvl,
-                &scorer,
-                wallet,
-                economy,
-                div_rate,
-                rules_cfg,
-                &mut recs,
-            );
-
-            // 4. Magic 2-mod Annul (isolate a single high-tier keeper from a dead 2nd mod)
-            evaluate_annul_moves(
-                item,
-                &existing_values,
-                wallet,
-                economy,
-                div_rate,
-                rules_cfg,
-                &mut recs,
-            );
-        }
-
-        ItemRarity::Rare => {
-            // 1. Exalted / Greater Exalted / Perfect Exalted × {None, Sinistral, Dextral} × {None, Greater Exaltation, Catalysing}
-            evaluate_rare_exalts(
-                pool,
-                item,
-                &prepared_item_refs,
-                &existing_groups,
-                wallet,
-                economy,
-                div_rate,
-                rules_cfg,
-                &mut recs,
-            );
-
-            // 2. Chaos / Greater / Perfect Chaos + Omen of Whittling (× {None, Sinistral/Dextral Erasure})
-            //    + Plain/Greater/Perfect Chaos & standalone Erasure on Fractured / full-junk Rares
-            let mut post_removal_item_cache: [Option<Vec<PreparedMod<'_>>>; 8] = Default::default();
-            evaluate_whittling_chaos(
-                pool,
-                item,
-                &prepared_item_refs,
-                &mut post_removal_item_cache,
-                &existing_values,
-                ilvl,
-                is_non_equip,
-                item_pools,
-                &scorer,
-                target_threshold,
-                weights,
-                base_bucket,
-                wallet,
-                economy,
-                div_rate,
-                rules_cfg,
-                &mut recs,
-            );
-            evaluate_plain_and_erasure_chaos(
-                pool,
-                item,
-                &prepared_item_refs,
-                &mut post_removal_item_cache,
-                &existing_values,
-                ilvl,
-                is_non_equip,
-                item_pools,
-                &scorer,
-                target_threshold,
-                weights,
-                base_bucket,
-                wallet,
-                economy,
-                div_rate,
-                rules_cfg,
-                &mut recs,
-            );
-
-            // 3. Top applicable Perfect & Corrupted Essences × {None, Sinistral/Dextral Crystallisation}
-            evaluate_rare_perfect_essences(
-                pool,
-                item,
-                &existing_groups,
-                &tier_ranks,
-                ilvl,
-                &existing_values,
-                &scorer,
-                wallet,
-                economy,
-                div_rate,
-                rules_cfg,
-                &mut recs,
-            );
-
-            // 4. Annulment (Omen of Light to clear bricked Desecrated mod + Sinistral/Dextral/Plain Annul)
-            evaluate_annul_moves(
-                item,
-                &existing_values,
-                wallet,
-                economy,
-                div_rate,
-                rules_cfg,
-                &mut recs,
-            );
-
-            // 5. Gnawed / Preserved / Ancient Abyssal Bone × {None, Sinistral/Dextral Necromancy} × {None, AbyssalLordOmen} × {None, Abyssal Echoes}
-            //    OR Well of Souls Unveil (+ optional Omen of Abyssal Echoes) when an unrevealed Desecrated mod is present!
-            if include_veiled {
-                if item.has_unrevealed_desecrated() {
-                    evaluate_desecrate_unveil(
-                        item,
-                        &prepared_bone_refs,
-                        &existing_groups,
-                        wallet,
-                        economy,
-                        div_rate,
-                        rules_cfg,
-                        &mut recs,
-                    );
-                } else {
-                    evaluate_abyssal_bones(
-                        pool,
-                        item,
-                        &prepared_bone_refs,
-                        &existing_groups,
-                        &existing_values,
-                        ilvl,
-                        is_jewel,
-                        &scorer,
-                        target_threshold,
-                        weights,
-                        base_bucket,
-                        wallet,
-                        economy,
-                        div_rate,
-                        rules_cfg,
-                        &mut recs,
-                    );
-                }
-            }
-
-            // 6. Fracturing Orb (highlighting 33.3% unrevealed-desecrated bonus & 3-mod stage setup!)
-            evaluate_fracture_move(
-                item,
-                &existing_values,
-                wallet,
-                economy,
-                div_rate,
-                rules_cfg,
-                &mut recs,
-            );
-        }
-
-        ItemRarity::Normal => {
-            // Concise baseline starter recommendations for Normal bases:
-            // Evaluate Orb of Alchemy across all legal `alchemy_affix_splits(max_p, max_s)`
-            // with sequential without-replacement group draws (not a 1-mod roll!).
-            if validate_action(item, &CraftAction::Alchemy, *rules_cfg).legal {
-                evaluate_alchemy_move(
-                    item,
-                    &prepared_item_refs,
-                    &existing_groups,
-                    wallet,
-                    economy,
-                    div_rate,
-                    &mut recs,
-                );
-            }
-            // Normal Transmute upgrades to Magic — compute true Magic affix caps (skipping
-            // `(0, 0)` Absent Amulets and restricting asymmetric Dusk/Gloam bases to legal sides).
-            let mut extra_cap_lines: Vec<String> = Vec::with_capacity(
-                item.runes.len() + item.enchant_lines.len() + item.explicit_mods.len(),
-            );
-            extra_cap_lines.extend(item.runes.iter().cloned());
-            extra_cap_lines.extend(item.enchant_lines.iter().cloned());
-            extra_cap_lines.extend(item.explicit_mods.iter().map(|m| m.line.clone()));
-            let (magic_p, magic_s) = pool.max_affix_caps_detailed(
-                &item.base_name,
-                &item.item_type,
-                "Magic",
-                &item.implicit_lines,
-                &extra_cap_lines,
-                item.corrupted,
-            );
-            let mut magic_slots = Vec::with_capacity(2);
-            if magic_p > 0 {
-                magic_slots.push(AffixSlot::Prefix);
-            }
-            if magic_s > 0 {
-                magic_slots.push(AffixSlot::Suffix);
-            }
-            if !magic_slots.is_empty() {
-                for (orb, orb_name, label, note) in [
-                    (
-                        CurrencyOrb::Transmutation,
-                        "Orb of Transmutation",
-                        "Transmute",
-                        "✓ Safe: upgrades Normal base to Magic (+1 affix)",
-                    ),
-                    (
-                        CurrencyOrb::GreaterTransmutation,
-                        "Greater Orb of Transmutation",
-                        "Greater Transmute",
-                        "✓ Safe: starts Magic canvas with iLv 44 tier floor",
-                    ),
-                    (
-                        CurrencyOrb::PerfectTransmutation,
-                        "Perfect Orb of Transmutation",
-                        "Perfect Transmute",
-                        "✓ Safe: starts Magic canvas with iLv 70 tier floor",
-                    ),
-                ] {
-                    let action = CraftAction::Transmute(orb);
-                    if !validate_action(item, &action, *rules_cfg).legal {
-                        continue;
-                    }
-                    let filtered = filter_prepared_refs_for_roll(
-                        &prepared_item_refs,
-                        &existing_groups,
-                        &magic_slots,
-                        orb_level_floor(orb),
-                        false,
-                    );
-                    if let Some(rec) = score_single_roll_mixed_slots_str(
-                        label,
-                        &[(orb_name, 1)],
-                        &filtered,
-                        &magic_slots,
-                        wallet,
-                        economy,
-                        div_rate,
-                        note.to_string(),
-                    ) {
-                        recs.push(rec);
-                    }
-                }
-            }
-        }
-
+        ItemRarity::Magic => evaluate_magic_advisor_moves(&ctx, &mut recs),
+        ItemRarity::Rare => evaluate_rare_advisor_moves(&ctx, &mut recs),
+        ItemRarity::Normal => evaluate_normal_advisor_moves(&ctx, &mut recs),
         _ => {}
     }
 
-    // Sort descending by net build value / Exalt, tie-breaking on hit prob then lower cost.
+    finalize_advisor_output(recs)
+}
+
+fn resolve_advisor_item_pools(item_type: &str) -> (bool, bool, &'static [ModPoolKind]) {
+    let is_jewel = item_type.eq_ignore_ascii_case("Jewel");
+    let is_flask = item_type.eq_ignore_ascii_case("Flask");
+    let is_charm = item_type.eq_ignore_ascii_case("Charm");
+    let is_non_equip = is_jewel || is_flask || is_charm;
+    let item_pools: &'static [ModPoolKind] = if is_jewel {
+        &[ModPoolKind::Jewel]
+    } else if is_flask {
+        &[ModPoolKind::Flask]
+    } else if is_charm {
+        &[ModPoolKind::Charm]
+    } else {
+        &[ModPoolKind::Item]
+    };
+    (is_jewel, is_non_equip, item_pools)
+}
+
+fn evaluate_magic_advisor_moves(ctx: &AdvisorEvalCtx<'_>, recs: &mut Vec<NextMoveRecommendation>) {
+    evaluate_magic_augment_moves(ctx, recs);
+    evaluate_magic_regal_moves(ctx, recs);
+    evaluate_magic_essences(
+        ctx.pool,
+        ctx.item,
+        ctx.existing_groups,
+        ctx.tier_ranks,
+        ctx.ilvl,
+        ctx.scorer,
+        ctx.wallet,
+        ctx.economy,
+        ctx.div_rate,
+        ctx.rules_cfg,
+        recs,
+    );
+    evaluate_annul_moves(
+        ctx.item,
+        ctx.existing_values,
+        ctx.wallet,
+        ctx.economy,
+        ctx.div_rate,
+        ctx.rules_cfg,
+        recs,
+    );
+}
+
+fn evaluate_magic_augment_moves(ctx: &AdvisorEvalCtx<'_>, recs: &mut Vec<NextMoveRecommendation>) {
+    for (orb, orb_name, short_label) in [
+        (CurrencyOrb::Augmentation, "Orb of Augmentation", "Augment"),
+        (
+            CurrencyOrb::GreaterAugmentation,
+            "Greater Orb of Augmentation",
+            "Greater Augment",
+        ),
+        (
+            CurrencyOrb::PerfectAugmentation,
+            "Perfect Orb of Augmentation",
+            "Perfect Augment",
+        ),
+    ] {
+        if !validate_action(ctx.item, &CraftAction::Augment(orb), *ctx.rules_cfg).legal {
+            continue;
+        }
+        let open_slots = ctx.item.open_affix_slots();
+        let filtered = filter_prepared_refs_for_roll(
+            ctx.prepared_item_refs,
+            ctx.existing_groups,
+            &open_slots,
+            orb_level_floor(orb),
+            false,
+        );
+        if let Some(rec) = score_single_roll_mixed_slots_str(
+            short_label,
+            &[(orb_name, 1)],
+            &filtered,
+            &open_slots,
+            ctx.wallet,
+            ctx.economy,
+            ctx.div_rate,
+            format!(
+                "✓ Safe: adds to open Magic {}",
+                slot_list_label(&open_slots)
+            ),
+        ) {
+            recs.push(rec);
+        }
+    }
+}
+
+fn evaluate_magic_regal_moves(ctx: &AdvisorEvalCtx<'_>, recs: &mut Vec<NextMoveRecommendation>) {
+    let rare_slots = ctx.item.open_rare_affix_slots();
+    if rare_slots.is_empty() {
+        return;
+    }
+    let homog_tags = if ctx.rules_cfg.allow_legacy_standard_omens {
+        collect_item_homogenising_tags(ctx.item)
+    } else {
+        HashSet::new()
+    };
+    for (orb, orb_name, short_label) in [
+        (CurrencyOrb::Regal, "Regal Orb", "Regal Orb"),
+        (
+            CurrencyOrb::GreaterRegal,
+            "Greater Regal Orb",
+            "Greater Regal",
+        ),
+        (
+            CurrencyOrb::PerfectRegal,
+            "Perfect Regal Orb",
+            "Perfect Regal",
+        ),
+    ] {
+        let action = CraftAction::Regal {
+            orb,
+            omens: RegalOmens::default(),
+        };
+        if !validate_action(ctx.item, &action, *ctx.rules_cfg).legal {
+            continue;
+        }
+        let filtered = filter_prepared_refs_for_roll(
+            ctx.prepared_item_refs,
+            ctx.existing_groups,
+            &rare_slots,
+            orb_level_floor(orb),
+            false,
+        );
+        if let Some(rec) = score_single_roll_mixed_slots_str(
+            short_label,
+            &[(orb_name, 1)],
+            &filtered,
+            &rare_slots,
+            ctx.wallet,
+            ctx.economy,
+            ctx.div_rate,
+            format!(
+                "✓ Safe: upgrades Magic to Rare (+1 {})",
+                slot_list_label(&rare_slots)
+            ),
+        ) {
+            recs.push(rec);
+        }
+
+        // Legacy Standard-only `Omen of Homogenising Coronation` when explicitly enabled.
+        if ctx.rules_cfg.allow_legacy_standard_omens && !homog_tags.is_empty() {
+            let homog_action = CraftAction::Regal {
+                orb,
+                omens: RegalOmens {
+                    legacy_homogenising_coronation: true,
+                },
+            };
+            if validate_action(ctx.item, &homog_action, *ctx.rules_cfg).legal {
+                let homog_filtered = filter_prepared_homogenising(ctx.pool, &filtered, &homog_tags);
+                if homog_filtered.len() < filtered.len()
+                    && let Some(rec) = score_single_roll_mixed_slots_str(
+                        &format!("{short_label} + Omen of Homogenising Coronation"),
+                        &[(orb_name, 1), ("Omen of Homogenising Coronation", 1)],
+                        &homog_filtered,
+                        &rare_slots,
+                        ctx.wallet,
+                        ctx.economy,
+                        ctx.div_rate,
+                        "Legacy Standard: matches existing mod tags on Regal".to_string(),
+                    )
+                {
+                    recs.push(rec);
+                }
+            }
+        }
+    }
+}
+
+fn evaluate_rare_advisor_moves(ctx: &AdvisorEvalCtx<'_>, recs: &mut Vec<NextMoveRecommendation>) {
+    evaluate_rare_exalts(
+        ctx.pool,
+        ctx.item,
+        ctx.prepared_item_refs,
+        ctx.existing_groups,
+        ctx.wallet,
+        ctx.economy,
+        ctx.div_rate,
+        ctx.rules_cfg,
+        recs,
+    );
+
+    let mut post_removal_item_cache: [Option<Vec<PreparedMod<'_>>>; 8] = Default::default();
+    evaluate_whittling_chaos(
+        ctx.pool,
+        ctx.item,
+        ctx.prepared_item_refs,
+        &mut post_removal_item_cache,
+        ctx.existing_values,
+        ctx.ilvl,
+        ctx.is_non_equip,
+        ctx.item_pools,
+        ctx.scorer,
+        ctx.target_threshold,
+        ctx.weights,
+        ctx.base_bucket,
+        ctx.wallet,
+        ctx.economy,
+        ctx.div_rate,
+        ctx.rules_cfg,
+        recs,
+    );
+    evaluate_plain_and_erasure_chaos(
+        ctx.pool,
+        ctx.item,
+        ctx.prepared_item_refs,
+        &mut post_removal_item_cache,
+        ctx.existing_values,
+        ctx.ilvl,
+        ctx.is_non_equip,
+        ctx.item_pools,
+        ctx.scorer,
+        ctx.target_threshold,
+        ctx.weights,
+        ctx.base_bucket,
+        ctx.wallet,
+        ctx.economy,
+        ctx.div_rate,
+        ctx.rules_cfg,
+        recs,
+    );
+
+    evaluate_rare_perfect_essences(
+        ctx.pool,
+        ctx.item,
+        ctx.existing_groups,
+        ctx.tier_ranks,
+        ctx.ilvl,
+        ctx.existing_values,
+        ctx.scorer,
+        ctx.wallet,
+        ctx.economy,
+        ctx.div_rate,
+        ctx.rules_cfg,
+        recs,
+    );
+
+    evaluate_annul_moves(
+        ctx.item,
+        ctx.existing_values,
+        ctx.wallet,
+        ctx.economy,
+        ctx.div_rate,
+        ctx.rules_cfg,
+        recs,
+    );
+
+    if ctx.include_veiled {
+        if ctx.item.has_unrevealed_desecrated() {
+            evaluate_desecrate_unveil(
+                ctx.item,
+                ctx.prepared_bone_refs,
+                ctx.existing_groups,
+                ctx.wallet,
+                ctx.economy,
+                ctx.div_rate,
+                ctx.rules_cfg,
+                recs,
+            );
+        } else {
+            evaluate_abyssal_bones(
+                ctx.pool,
+                ctx.item,
+                ctx.prepared_bone_refs,
+                ctx.existing_groups,
+                ctx.existing_values,
+                ctx.ilvl,
+                ctx.is_jewel,
+                ctx.scorer,
+                ctx.target_threshold,
+                ctx.weights,
+                ctx.base_bucket,
+                ctx.wallet,
+                ctx.economy,
+                ctx.div_rate,
+                ctx.rules_cfg,
+                recs,
+            );
+        }
+    }
+
+    evaluate_fracture_move(
+        ctx.item,
+        ctx.existing_values,
+        ctx.wallet,
+        ctx.economy,
+        ctx.div_rate,
+        ctx.rules_cfg,
+        recs,
+    );
+}
+
+fn evaluate_normal_advisor_moves(ctx: &AdvisorEvalCtx<'_>, recs: &mut Vec<NextMoveRecommendation>) {
+    if validate_action(ctx.item, &CraftAction::Alchemy, *ctx.rules_cfg).legal {
+        evaluate_alchemy_move(
+            ctx.item,
+            ctx.prepared_item_refs,
+            ctx.existing_groups,
+            ctx.wallet,
+            ctx.economy,
+            ctx.div_rate,
+            recs,
+        );
+    }
+
+    let mut extra_cap_lines: Vec<String> = Vec::with_capacity(
+        ctx.item.runes.len() + ctx.item.enchant_lines.len() + ctx.item.explicit_mods.len(),
+    );
+    extra_cap_lines.extend(ctx.item.runes.iter().cloned());
+    extra_cap_lines.extend(ctx.item.enchant_lines.iter().cloned());
+    extra_cap_lines.extend(ctx.item.explicit_mods.iter().map(|m| m.line.clone()));
+    let (magic_p, magic_s) = ctx.pool.max_affix_caps_detailed(
+        &ctx.item.base_name,
+        &ctx.item.item_type,
+        "Magic",
+        &ctx.item.implicit_lines,
+        &extra_cap_lines,
+        ctx.item.corrupted,
+    );
+    let mut magic_slots = Vec::with_capacity(2);
+    if magic_p > 0 {
+        magic_slots.push(AffixSlot::Prefix);
+    }
+    if magic_s > 0 {
+        magic_slots.push(AffixSlot::Suffix);
+    }
+    if magic_slots.is_empty() {
+        return;
+    }
+
+    for (orb, orb_name, label, note) in [
+        (
+            CurrencyOrb::Transmutation,
+            "Orb of Transmutation",
+            "Transmute",
+            "✓ Safe: upgrades Normal base to Magic (+1 affix)",
+        ),
+        (
+            CurrencyOrb::GreaterTransmutation,
+            "Greater Orb of Transmutation",
+            "Greater Transmute",
+            "✓ Safe: starts Magic canvas with iLv 44 tier floor",
+        ),
+        (
+            CurrencyOrb::PerfectTransmutation,
+            "Perfect Orb of Transmutation",
+            "Perfect Transmute",
+            "✓ Safe: starts Magic canvas with iLv 70 tier floor",
+        ),
+    ] {
+        if !validate_action(ctx.item, &CraftAction::Transmute(orb), *ctx.rules_cfg).legal {
+            continue;
+        }
+        let filtered = filter_prepared_refs_for_roll(
+            ctx.prepared_item_refs,
+            ctx.existing_groups,
+            &magic_slots,
+            orb_level_floor(orb),
+            false,
+        );
+        if let Some(rec) = score_single_roll_mixed_slots_str(
+            label,
+            &[(orb_name, 1)],
+            &filtered,
+            &magic_slots,
+            ctx.wallet,
+            ctx.economy,
+            ctx.div_rate,
+            note.to_string(),
+        ) {
+            recs.push(rec);
+        }
+    }
+}
+
+fn finalize_advisor_output(mut recs: Vec<NextMoveRecommendation>) -> AdvisorOutput {
     recs.sort_by(|a, b| {
         b.ev_score
             .total_cmp(&a.ev_score)

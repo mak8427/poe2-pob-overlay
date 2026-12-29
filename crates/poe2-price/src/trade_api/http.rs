@@ -574,8 +574,10 @@ pub(crate) fn fetch_live_comps_with_prefilters(
         });
     }
 
-    // Stratified fetch of up to 20 items (2 batches of 10):
-    // Batch 1 = [0..min(10, n)] (floor); Batch 2 = [10..n] if n <= 20, else stratified middle of top 50!
+    // Contiguous top-20 order-book fetch (2 batches of 10):
+    // Batch 1 = [0..min(10, n)]; Batch 2 = [10..min(20, n)] when n > 10.
+    // Because `collapse: true` enforces 1 listing per GGG account, ids[0..20] captures the
+    // continuous top-20 floor without skipping [10..20] into upper-tier dump tabs.
     // Dispatch Batch 1 & Batch 2 concurrently in `std::thread::scope` (parsing each batch inside
     // its own fetch thread!) whenever rate-limit headroom allows (`>= 2` tokens).
     let batches = select_stratified_batches(&ids);
@@ -847,13 +849,6 @@ pub(super) fn select_stratified_batches(ids: &[String]) -> Vec<Vec<String>> {
     if n <= 10 {
         return vec![b1];
     }
-    let b2 = if n <= 20 {
-        ids[10..n].to_vec()
-    } else {
-        let cap = n.min(50);
-        let mid = ((cap - 10) / 2).max(10);
-        let end = (mid + 10).min(n);
-        ids[mid..end].to_vec()
-    };
+    let b2 = ids[10..n.min(20)].to_vec();
     vec![b1, b2]
 }

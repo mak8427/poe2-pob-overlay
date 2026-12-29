@@ -332,14 +332,30 @@ fn parses_curl_headers_across_100_continue_and_listing_json() {
 }
 
 #[test]
-fn stratified_batches_cover_floor_and_middle_of_top_50() {
+fn stratified_batches_cover_contiguous_top_20() {
     let ids: Vec<String> = (0..40).map(|i| format!("id_{i}")).collect();
     let batches = select_stratified_batches(&ids);
     assert_eq!(batches.len(), 2);
     assert_eq!(batches[0].len(), 10);
     assert_eq!(batches[0][0], "id_0");
+    assert_eq!(batches[0][9], "id_9");
     assert_eq!(batches[1].len(), 10);
-    assert_eq!(batches[1][0], "id_15");
+    assert_eq!(batches[1][0], "id_10");
+    assert_eq!(batches[1][9], "id_19");
+
+    // Edge cases: empty, <= 10, and 11..20
+    assert!(select_stratified_batches(&[]).is_empty());
+    let seven: Vec<String> = (0..7).map(|i| format!("id_{i}")).collect();
+    let b7 = select_stratified_batches(&seven);
+    assert_eq!(b7.len(), 1);
+    assert_eq!(b7[0].len(), 7);
+    let fifteen: Vec<String> = (0..15).map(|i| format!("id_{i}")).collect();
+    let b15 = select_stratified_batches(&fifteen);
+    assert_eq!(b15.len(), 2);
+    assert_eq!(b15[0].len(), 10);
+    assert_eq!(b15[1].len(), 5);
+    assert_eq!(b15[1][0], "id_10");
+    assert_eq!(b15[1][4], "id_14");
 }
 
 #[test]
@@ -771,11 +787,29 @@ Item Level: 32
         );
     }
 
-    // Default query strictly ignores disabled filters (no equipment_filters, no misc_filters),
-    // and auto-enables `req_filters.filters.lvl.max` for campaign gear so endgame Lv 65+ items
-    // cannot pollute campaign shield pricing!
+    // Default query strictly ignores disabled filters (equip.block, type.ilvl, misc_filters)
+    // while emitting the promoted primary stat (equip.ar, since +12% Cold Res stays below the
+    // 25% ele-res threshold) and auto-enabling `req_filters.filters.lvl.max` for campaign gear
+    // so endgame Lv 65+ items cannot pollute campaign shield pricing!
     let q0 = build_trade_query(&hdr, &feat, &filters, &opts, 0);
-    assert!(q0["query"]["filters"].get("equipment_filters").is_none());
+    assert!(
+        q0["query"]["filters"]["equipment_filters"]["filters"]
+            .get("ar")
+            .is_some(),
+        "promoted primary stat equip.ar must be emitted in q0: {q0}"
+    );
+    assert!(
+        q0["query"]["filters"]["equipment_filters"]["filters"]
+            .get("block")
+            .is_none(),
+        "disabled equip.block must be ignored in q0: {q0}"
+    );
+    assert!(
+        q0["query"]["filters"]["type_filters"]["filters"]
+            .get("ilvl")
+            .is_none(),
+        "disabled type.ilvl must be ignored in q0: {q0}"
+    );
     assert!(q0["query"]["filters"].get("misc_filters").is_none());
     assert!(
         q0["query"]["filters"]["req_filters"]["filters"]["lvl"]["max"]
@@ -3177,4 +3211,377 @@ fn p4_8_parse_curl_http_response_owned_retains_only_rate_limit_headers() {
                 || k.eq_ignore_ascii_case("x-rate-limit-ip-state")
                 || k.eq_ignore_ascii_case("retry-after"))
     );
+}
+
+#[test]
+fn phoenix_grasp_default_filters_skip_subthreshold_life_and_keep_endgame_gloves() {
+    let idx = TradeStatsIndex::builtin_fallback();
+    let opts = PriceQueryOptions::default();
+
+    // Exact Phoenix Grasp clipboard: +23 maximum Life is below the 30.0 pseudo_life threshold
+    // and MUST stay unchecked under "Edit all" rather than bypassing via raw explicit Life.
+    let phoenix = "\
+Item Class: Gloves
+Rarity: Rare
+Phoenix Grasp
+Rope Cuffs
+--------
+Armour: 14 (augmented)
+Energy Shield: 7 (augmented)
+--------
+Requirements:
+Level: 8
+--------
+Item Level: 11
+--------
+10% increased Armour and Energy Shield
+Adds 2 to 3 Fire damage to Attacks
++23 to maximum Life
++1 to Level of all Melee Skills
++12 to Dexterity
+";
+    let p_hdr = parse_item_header(phoenix);
+    let p_feat = ItemFeatures::from_clipboard(phoenix);
+    let p_filters = build_default_filters(phoenix, &p_hdr, &p_feat, &idx, &opts);
+    assert!(
+        p_filters
+            .iter()
+            .any(|f| f.enabled && f.label.to_ascii_lowercase().contains("melee skills")),
+        "Phoenix Grasp must auto-enable +1 Melee Skills anchor: {p_filters:?}"
+    );
+    assert!(
+        !p_filters
+            .iter()
+            .any(|f| f.enabled && f.label.to_ascii_lowercase().contains("maximum life")),
+        "Phoenix Grasp +23 Life (< 30 threshold) must NOT be auto-enabled: {p_filters:?}"
+    );
+    assert!(
+        p_filters
+            .iter()
+            .any(|f| !f.enabled && f.label.to_ascii_lowercase().contains("maximum life")),
+        "Phoenix Grasp +23 Life must remain selectable (unchecked) under Edit all: {p_filters:?}"
+    );
+    assert!(
+        p_filters
+            .iter()
+            .any(|f| f.enabled && f.id == "req.lvl_max" && f.min_value == Some(40.0)),
+        "Phoenix Grasp campaign req.lvl_max must be enabled at 40: {p_filters:?}"
+    );
+
+    // High-roll endgame gloves with +75 Life, +2 Melee Skills, and Adds 18 to 32 Fire Damage
+    // MUST still auto-enable all 3 high-signal stats cleanly!
+    let endgame_gloves = "\
+Item Class: Gloves
+Rarity: Rare
+Dragon Claws
+Expert Riveted Mitts
+--------
+Armour: 120
+--------
+Requirements:
+Level: 72
+--------
+Item Level: 82
+--------
+Adds 18 to 32 Fire damage to Attacks
++75 to maximum Life
++2 to Level of all Melee Skills
+";
+    let e_hdr = parse_item_header(endgame_gloves);
+    let e_feat = ItemFeatures::from_clipboard(endgame_gloves);
+    let e_filters = build_default_filters(endgame_gloves, &e_hdr, &e_feat, &idx, &opts);
+    assert!(
+        e_filters
+            .iter()
+            .any(|f| f.enabled && f.label.to_ascii_lowercase().contains("melee skills")),
+        "Endgame gloves must enable +2 Melee Skills: {e_filters:?}"
+    );
+    assert!(
+        e_filters
+            .iter()
+            .any(|f| f.enabled && f.label.to_ascii_lowercase().contains("maximum life")),
+        "Endgame gloves with +75 Life must enable Life filter: {e_filters:?}"
+    );
+}
+
+#[test]
+fn data_driven_mod_filter_signal_phoenix_endgame_gloves_jewel_and_armour() {
+    let stats_json = json!({
+        "result": [
+            {
+                "id": "explicit",
+                "entries": [
+                    { "id": "explicit.stat_3299347043", "text": "+# to maximum Life" },
+                    { "id": "explicit.stat_9187492", "text": "+# to Level of all Melee Skills" },
+                    { "id": "explicit.stat_1573130764", "text": "Adds # to # Fire damage to Attacks" },
+                    { "id": "explicit.stat_3261801346", "text": "+# to Dexterity" },
+                    { "id": "explicit.stat_4080418644", "text": "+# to Strength" },
+                    { "id": "explicit.stat_3321629045", "text": "#% increased Armour and Energy Shield (Local)" },
+                    { "id": "explicit.stat_681332047", "text": "#% increased Attack Speed" },
+                    { "id": "explicit.stat_587431675", "text": "#% increased Critical Hit Chance" },
+                    { "id": "explicit.stat_2250533757", "text": "#% increased Movement Speed" },
+                    { "id": "explicit.stat_3372524247", "text": "+#% to Fire Resistance" },
+                    { "id": "explicit.stat_4220027924", "text": "+#% to Cold Resistance" },
+                    { "id": "explicit.stat_1671376347", "text": "+#% to Lightning Resistance" },
+                    { "id": "explicit.stat_2923486259", "text": "+#% to Chaos Resistance" },
+                    { "id": "explicit.stat_53045048", "text": "+# to Evasion Rating (Local)" },
+                    { "id": "explicit.stat_124859000", "text": "#% increased Evasion Rating (Local)" }
+                ]
+            },
+            {
+                "id": "pseudo",
+                "entries": [
+                    { "id": "pseudo.pseudo_total_life", "text": "+# total maximum Life" },
+                    { "id": "pseudo.pseudo_total_elemental_resistance", "text": "+#% total Elemental Resistance" },
+                    { "id": "pseudo.pseudo_total_chaos_resistance", "text": "+#% total Chaos Resistance" },
+                    { "id": "pseudo.pseudo_total_attributes", "text": "+# total to Attributes" }
+                ]
+            }
+        ]
+    });
+    let idx = TradeStatsIndex::from_stats_json(&stats_json).expect("stats json");
+    let opts = PriceQueryOptions::default();
+
+    // 1. Phoenix Grasp (iLv 11 Rope Cuffs): ONLY `+1 Melee Skills` + `Max Req. Level <= 40`
+    // auto-enabled; bottom-tier bricks (`Adds 2 to 3 Fire`, `+23 Life`, `+12 Dex`, `10% Ar/ES`)
+    // MUST stay unchecked under "Edit all".
+    let phoenix = "\
+Item Class: Gloves
+Rarity: Rare
+Phoenix Grasp
+Rope Cuffs
+--------
+Armour: 14 (augmented)
+Energy Shield: 7 (augmented)
+--------
+Requirements:
+Level: 8
+--------
+Item Level: 11
+--------
+10% increased Armour and Energy Shield
+Adds 2 to 3 Fire damage to Attacks
++23 to maximum Life
++1 to Level of all Melee Skills
++12 to Dexterity
+";
+    let p_hdr = parse_item_header(phoenix);
+    let p_feat = ItemFeatures::from_clipboard(phoenix);
+    let p_filters = build_default_filters(phoenix, &p_hdr, &p_feat, &idx, &opts);
+    let p_enabled: Vec<&PriceFilterSpec> = p_filters.iter().filter(|f| f.enabled).collect();
+    assert_eq!(
+        p_enabled.len(),
+        2,
+        "Phoenix Grasp must auto-enable ONLY +1 Melee Skills + req.lvl_max; got {p_enabled:?}"
+    );
+    assert!(
+        p_enabled
+            .iter()
+            .any(|f| f.label.to_ascii_lowercase().contains("melee skills")),
+        "Phoenix Grasp must enable +1 Melee Skills: {p_enabled:?}"
+    );
+    assert!(
+        p_enabled
+            .iter()
+            .any(|f| f.id == "req.lvl_max" && f.min_value == Some(40.0)),
+        "Phoenix Grasp must enable Max Req. Level <= 40: {p_enabled:?}"
+    );
+    assert!(
+        !p_enabled
+            .iter()
+            .any(|f| f.label.to_ascii_lowercase().contains("fire damage")),
+        "Phoenix Grasp Adds 2 to 3 Fire brick must NOT be auto-enabled: {p_enabled:?}"
+    );
+    assert!(
+        !p_enabled
+            .iter()
+            .any(|f| f.label.to_ascii_lowercase().contains("maximum life")),
+        "Phoenix Grasp +23 Life brick must NOT be auto-enabled: {p_enabled:?}"
+    );
+    assert!(
+        p_filters
+            .iter()
+            .any(|f| !f.enabled && f.label.to_ascii_lowercase().contains("fire damage")),
+        "Phoenix Grasp Adds 2 to 3 Fire must remain selectable (unchecked) under Edit all: {p_filters:?}"
+    );
+    assert!(
+        p_filters
+            .iter()
+            .any(|f| !f.enabled && f.label.to_ascii_lowercase().contains("maximum life")),
+        "Phoenix Grasp +23 Life must remain selectable (unchecked) under Edit all: {p_filters:?}"
+    );
+
+    // 2. Endgame Gloves (iLv 82): +2 Melee + top endgame mods (`Attack Speed` / `Life` / `Fire`).
+    let endgame_gloves = "\
+Item Class: Gloves
+Rarity: Rare
+Brimstone Grips
+Expert Riveted Mitts
+--------
+Armour: 140
+--------
+Requirements:
+Level: 72
+--------
+Item Level: 82
+--------
++2 to Level of all Melee Skills
+Adds 22 to 41 Fire damage to Attacks
++85 to maximum Life
+16% increased Attack Speed
+";
+    let eg_hdr = parse_item_header(endgame_gloves);
+    let eg_feat = ItemFeatures::from_clipboard(endgame_gloves);
+    let eg_filters = build_default_filters(endgame_gloves, &eg_hdr, &eg_feat, &idx, &opts);
+    let eg_enabled: Vec<&PriceFilterSpec> = eg_filters.iter().filter(|f| f.enabled).collect();
+    assert_eq!(
+        eg_enabled.len(),
+        3,
+        "Endgame Gloves must fill all 3 top filter slots; got {eg_enabled:?}"
+    );
+    assert!(
+        eg_enabled
+            .iter()
+            .any(|f| f.label.to_ascii_lowercase().contains("melee skills"))
+    );
+    assert!(
+        eg_enabled
+            .iter()
+            .any(|f| f.label.to_ascii_lowercase().contains("attack speed")
+                || f.label.to_ascii_lowercase().contains("fire damage"))
+    );
+    assert!(
+        eg_enabled
+            .iter()
+            .any(|f| f.label.to_ascii_lowercase().contains("maximum life"))
+    );
+
+    // Also verify Endgame Gloves without Attack Speed auto-enables `Adds 22 to 41 Fire`!
+    let endgame_fire_gloves = "\
+Item Class: Gloves
+Rarity: Rare
+Ember Grips
+Expert Riveted Mitts
+--------
+Armour: 140
+--------
+Item Level: 82
+--------
++2 to Level of all Melee Skills
+Adds 22 to 41 Fire damage to Attacks
++85 to maximum Life
+";
+    let efg_hdr = parse_item_header(endgame_fire_gloves);
+    let efg_feat = ItemFeatures::from_clipboard(endgame_fire_gloves);
+    let efg_filters = build_default_filters(endgame_fire_gloves, &efg_hdr, &efg_feat, &idx, &opts);
+    assert!(
+        efg_filters
+            .iter()
+            .any(|f| f.enabled && f.label.to_ascii_lowercase().contains("fire damage")),
+        "Endgame Gloves Adds 22 to 41 Fire must be auto-enabled: {efg_filters:?}"
+    );
+
+    // 3. Jewel (15% Crit, 12% Attack Speed): auto-enables both using jewel's own distribution.
+    let jewel = "\
+Item Class: Jewels
+Rarity: Rare
+Viper Eye
+Emerald
+--------
+Item Level: 82
+--------
+15% increased Critical Hit Chance
+12% increased Attack Speed
+";
+    let j_hdr = parse_item_header(jewel);
+    let j_feat = ItemFeatures::from_clipboard(jewel);
+    let j_filters = build_default_filters(jewel, &j_hdr, &j_feat, &idx, &opts);
+    let j_enabled: Vec<&PriceFilterSpec> = j_filters.iter().filter(|f| f.enabled).collect();
+    assert!(
+        j_enabled
+            .iter()
+            .any(|f| f.label.to_ascii_lowercase().contains("critical hit chance")),
+        "Jewel 15% Crit must be auto-enabled: {j_filters:?}"
+    );
+    assert!(
+        j_enabled
+            .iter()
+            .any(|f| f.label.to_ascii_lowercase().contains("attack speed")),
+        "Jewel 12% Attack Speed must be auto-enabled: {j_filters:?}"
+    );
+
+    // 4. Gale Greaves (30% MS, +40 Life, +27% Cold, +11% Light, +27% Chaos) & Empyrean Carapace.
+    let gale_greaves = "\
+Item Class: Boots
+Rarity: Rare
+Gale Greaves
+Pious Leggings
+--------
+Armour: 175 (augmented)
+Energy Shield: 49 (augmented)
+--------
+Item Level: 82
+--------
+30% increased Movement Speed
+39% increased Armour and Energy Shield
++40 to maximum Life
++27% to Cold Resistance
++11% to Lightning Resistance
++27% to Chaos Resistance
+";
+    let gg_hdr = parse_item_header(gale_greaves);
+    let gg_feat = ItemFeatures::from_clipboard(gale_greaves);
+    let gg_filters = build_default_filters(gale_greaves, &gg_hdr, &gg_feat, &idx, &opts);
+    assert!(
+        gg_filters
+            .iter()
+            .any(|f| f.enabled && f.label.to_ascii_lowercase().contains("movement speed"))
+    );
+    assert!(
+        gg_filters
+            .iter()
+            .any(|f| f.enabled && f.label.to_ascii_lowercase().contains("chaos resistance")),
+        "Gale Greaves +27% Chaos Res must be auto-enabled: {gg_filters:?}"
+    );
+    assert!(
+        gg_filters.iter().any(|f| f.enabled
+            && f.label
+                .to_ascii_lowercase()
+                .contains("elemental resistance")),
+        "Gale Greaves +38% Ele Res must be auto-enabled: {gg_filters:?}"
+    );
+
+    let empyrean = "\
+Item Class: Body Armours
+Rarity: Rare
+Empyrean Carapace
+Corsair Coat
+--------
+Quality: +20% (augmented)
+Evasion Rating: 1782 (augmented)
+--------
+Item Level: 82
+--------
++215 to Evasion Rating
+87% increased Evasion Rating
++198 to maximum Life
++44% to Lightning Resistance
++31% to Cold Resistance
+";
+    let ec_hdr = parse_item_header(empyrean);
+    let ec_feat = ItemFeatures::from_clipboard(empyrean);
+    let ec_filters = build_default_filters(empyrean, &ec_hdr, &ec_feat, &idx, &opts);
+    assert_eq!(ec_filters.iter().filter(|f| f.enabled).count(), 3);
+    assert!(ec_filters.iter().any(|f| f.enabled && f.id == "equip.ev"));
+    assert!(
+        ec_filters
+            .iter()
+            .any(|f| f.enabled && f.label.to_ascii_lowercase().contains("maximum life"))
+    );
+    assert!(ec_filters.iter().any(|f| {
+        f.enabled
+            && f.label
+                .to_ascii_lowercase()
+                .contains("elemental resistance")
+    }));
 }

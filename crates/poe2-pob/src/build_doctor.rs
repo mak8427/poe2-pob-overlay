@@ -330,20 +330,72 @@ pub fn build_doctor_report(input: &BuildDoctorInput<'_>) -> BuildDoctorReport {
     }
 }
 
-fn run_diagnostic_checks(
-    input: &BuildDoctorInput<'_>,
+struct EsThresholdState {
     ci: bool,
     low_stun_trap: bool,
     low_ailment_trap: bool,
     has_es_stun_notable: bool,
     has_es_ailment_notable: bool,
-    anoint_options: &[AnointOption],
-) -> Vec<DoctorFinding> {
-    let bs = input.base_stats;
-    let level = input.character.level;
-    let mut findings: Vec<DoctorFinding> = Vec::new();
+}
 
-    // --- Check 1: Elemental Resistances & Exposure Overcap ---
+fn push_uncapped_elemental_finding(
+    uncapped_elems: &[(&'static str, f64, f64, i64)],
+    level: i64,
+    economy: Option<&EconomySnapshot>,
+    findings: &mut Vec<DoctorFinding>,
+) {
+    let summary_parts: Vec<String> = uncapped_elems
+        .iter()
+        .map(|(e, cur, cap, _)| format!("{e} {cur:.0}%/{cap:.0}%"))
+        .collect();
+    let mut fix_parts = Vec::new();
+    let mut fix_cost = 0.0;
+    let mut fix_sockets = 0i64;
+    for &(elem, _, _, need) in uncapped_elems {
+        let (rname, cnt, grant, cost) = price_resist_socketable(elem, need, economy);
+        let short_e = if elem == "Lightning" { "Light" } else { elem };
+        fix_parts.push(format!("{cnt}× {rname} (+{grant}% {short_e})"));
+        fix_cost += cost;
+        fix_sockets += cnt;
+    }
+    let cap_note = if fix_sockets > 6 {
+        " (exceeds 6 max armour sockets; cover with gear suffixes too)"
+    } else {
+        ""
+    };
+    let worst = uncapped_elems.iter().max_by_key(|x| x.3).copied().unwrap();
+    let extra_dmg_pct = ((100.0 - worst.1) / (100.0 - worst.2).max(1.0) - 1.0) * 100.0;
+    // Soften early-campaign leveling builds (Lv 1..44) from critical to warn
+    let severity = if level > 0 && level < 45 {
+        DoctorSeverity::Warn
+    } else {
+        DoctorSeverity::Critical
+    };
+    findings.push(DoctorFinding {
+        severity,
+        category: DoctorCategory::Resists,
+        title: format!(
+            "Uncapped Elemental Resistances ({})",
+            summary_parts.join(", ")
+        ),
+        detail: format!(
+            "Taking {:.0}% more {} hit damage ({:.0}% vs {:.0}% cap).",
+            extra_dmg_pct.max(0.0),
+            worst.0,
+            worst.1,
+            worst.2
+        ),
+        cheapest_fix: Some(format!("{}{cap_note}", fix_parts.join(" + "))),
+        fix_cost_ex: Some(round1(fix_cost)),
+    });
+}
+
+fn check_elemental_resists(
+    bs: &HashMap<String, f64>,
+    level: i64,
+    economy: Option<&EconomySnapshot>,
+    findings: &mut Vec<DoctorFinding>,
+) -> Vec<(&'static str, f64, f64, i64)> {
     let fire_r = stat(bs, "FireResist");
     let cold_r = stat(bs, "ColdResist");
     let light_r = stat(bs, "LightningResist");
@@ -355,107 +407,78 @@ fn run_diagnostic_checks(
         || bs.contains_key("LightningResist");
 
     let mut uncapped_elems: Vec<(&'static str, f64, f64, i64)> = Vec::new();
-    if has_ele_stats {
-        for (elem, cur, cap) in [
-            ("Fire", fire_r, fire_cap),
-            ("Cold", cold_r, cold_cap),
-            ("Lightning", light_r, light_cap),
-        ] {
-            if cur < cap - 0.5 {
-                uncapped_elems.push((elem, cur, cap, (cap - cur).ceil() as i64));
-            }
-        }
-        if !uncapped_elems.is_empty() {
-            let summary_parts: Vec<String> = uncapped_elems
-                .iter()
-                .map(|(e, cur, cap, _)| format!("{e} {cur:.0}%/{cap:.0}%"))
-                .collect();
-            let mut fix_parts = Vec::new();
-            let mut fix_cost = 0.0;
-            let mut fix_sockets = 0i64;
-            for &(elem, _, _, need) in &uncapped_elems {
-                let (rname, cnt, grant, cost) = price_resist_socketable(elem, need, input.economy);
-                let short_e = if elem == "Lightning" { "Light" } else { elem };
-                fix_parts.push(format!("{cnt}× {rname} (+{grant}% {short_e})"));
-                fix_cost += cost;
-                fix_sockets += cnt;
-            }
-            let cap_note = if fix_sockets > 6 {
-                " (exceeds 6 max armour sockets; cover with gear suffixes too)"
-            } else {
-                ""
-            };
-            let worst = uncapped_elems.iter().max_by_key(|x| x.3).copied().unwrap();
-            let extra_dmg_pct = ((100.0 - worst.1) / (100.0 - worst.2).max(1.0) - 1.0) * 100.0;
-            // Soften early-campaign leveling builds (Lv 1..44) from critical to warn
-            let severity = if level > 0 && level < 45 {
-                DoctorSeverity::Warn
-            } else {
-                DoctorSeverity::Critical
-            };
-            findings.push(DoctorFinding {
-                severity,
-                category: DoctorCategory::Resists,
-                title: format!(
-                    "Uncapped Elemental Resistances ({})",
-                    summary_parts.join(", ")
-                ),
-                detail: format!(
-                    "Taking {:.0}% more {} hit damage ({:.0}% vs {:.0}% cap).",
-                    extra_dmg_pct.max(0.0),
-                    worst.0,
-                    worst.1,
-                    worst.2
-                ),
-                cheapest_fix: Some(format!("{}{cap_note}", fix_parts.join(" + "))),
-                fix_cost_ex: Some(round1(fix_cost)),
-            });
-        } else {
-            let has_overcap = bs.contains_key("FireResistOverCap")
-                || bs.contains_key("ColdResistOverCap")
-                || bs.contains_key("LightningResistOverCap");
-            let f_oc = stat(bs, "FireResistOverCap");
-            let c_oc = stat(bs, "ColdResistOverCap");
-            let l_oc = stat(bs, "LightningResistOverCap");
-            let min_oc = f_oc.min(c_oc).min(l_oc);
-            if level >= 65 && has_overcap && min_oc < 15.0 {
-                let low_elem = if f_oc <= c_oc && f_oc <= l_oc {
-                    "Fire"
-                } else if c_oc <= l_oc {
-                    "Cold"
-                } else {
-                    "Lightning"
-                };
-                let (rname, cnt, grant, cost) =
-                    price_resist_socketable(low_elem, (15.0 - min_oc).ceil() as i64, input.economy);
-                findings.push(DoctorFinding {
-                    severity: DoctorSeverity::Warn,
-                    category: DoctorCategory::Resists,
-                    title: format!("Low Elemental Overcap ({low_elem} +{min_oc:.0}% / 15%+ target)"),
-                    detail: format!(
-                        "Exposure and Elemental Weakness strip 15–20% resist in T15 maps. Overcaps: Fire +{f_oc:.0}% · Cold +{c_oc:.0}% · Light +{l_oc:.0}%."
-                    ),
-                    cheapest_fix: Some(format!("{cnt}× {rname} (+{grant}% {low_elem}) or swap 1 ring suffix")),
-                    fix_cost_ex: Some(round1(cost)),
-                });
-            } else {
-                findings.push(DoctorFinding {
-                    severity: DoctorSeverity::Good,
-                    category: DoctorCategory::Resists,
-                    title: "Elemental Resistances Capped".to_string(),
-                    detail: if has_overcap {
-                        format!("Fire {fire_r:.0}% (+{f_oc:.0}%) · Cold {cold_r:.0}% (+{c_oc:.0}%) · Light {light_r:.0}% (+{l_oc:.0}%).")
-                    } else {
-                        format!("Fire {fire_r:.0}% · Cold {cold_r:.0}% · Light {light_r:.0}%.")
-                    },
-                    cheapest_fix: None,
-                    fix_cost_ex: None,
-                });
-            }
-        }
+    if !has_ele_stats {
+        return uncapped_elems;
     }
 
-    // --- Check 2: Chaos Resistance (CI-aware) ---
+    for (elem, cur, cap) in [
+        ("Fire", fire_r, fire_cap),
+        ("Cold", cold_r, cold_cap),
+        ("Lightning", light_r, light_cap),
+    ] {
+        if cur < cap - 0.5 {
+            uncapped_elems.push((elem, cur, cap, (cap - cur).ceil() as i64));
+        }
+    }
+    if !uncapped_elems.is_empty() {
+        push_uncapped_elemental_finding(&uncapped_elems, level, economy, findings);
+    } else {
+        let has_overcap = bs.contains_key("FireResistOverCap")
+            || bs.contains_key("ColdResistOverCap")
+            || bs.contains_key("LightningResistOverCap");
+        let f_oc = stat(bs, "FireResistOverCap");
+        let c_oc = stat(bs, "ColdResistOverCap");
+        let l_oc = stat(bs, "LightningResistOverCap");
+        let min_oc = f_oc.min(c_oc).min(l_oc);
+        if level >= 65 && has_overcap && min_oc < 15.0 {
+            let low_elem = if f_oc <= c_oc && f_oc <= l_oc {
+                "Fire"
+            } else if c_oc <= l_oc {
+                "Cold"
+            } else {
+                "Lightning"
+            };
+            let (rname, cnt, grant, cost) =
+                price_resist_socketable(low_elem, (15.0 - min_oc).ceil() as i64, economy);
+            findings.push(DoctorFinding {
+                severity: DoctorSeverity::Warn,
+                category: DoctorCategory::Resists,
+                title: format!("Low Elemental Overcap ({low_elem} +{min_oc:.0}% / 15%+ target)"),
+                detail: format!(
+                    "Exposure and Elemental Weakness strip 15–20% resist in T15 maps. Overcaps: Fire +{f_oc:.0}% · Cold +{c_oc:.0}% · Light +{l_oc:.0}%."
+                ),
+                cheapest_fix: Some(format!(
+                    "{cnt}× {rname} (+{grant}% {low_elem}) or swap 1 ring suffix"
+                )),
+                fix_cost_ex: Some(round1(cost)),
+            });
+        } else {
+            findings.push(DoctorFinding {
+                severity: DoctorSeverity::Good,
+                category: DoctorCategory::Resists,
+                title: "Elemental Resistances Capped".to_string(),
+                detail: if has_overcap {
+                    format!(
+                        "Fire {fire_r:.0}% (+{f_oc:.0}%) · Cold {cold_r:.0}% (+{c_oc:.0}%) · Light {light_r:.0}% (+{l_oc:.0}%)."
+                    )
+                } else {
+                    format!("Fire {fire_r:.0}% · Cold {cold_r:.0}% · Light {light_r:.0}%.")
+                },
+                cheapest_fix: None,
+                fix_cost_ex: None,
+            });
+        }
+    }
+    uncapped_elems
+}
+
+fn check_chaos_resist(
+    bs: &HashMap<String, f64>,
+    level: i64,
+    ci: bool,
+    economy: Option<&EconomySnapshot>,
+    findings: &mut Vec<DoctorFinding>,
+) {
     if ci {
         findings.push(DoctorFinding {
             severity: DoctorSeverity::Good,
@@ -469,8 +492,7 @@ fn run_diagnostic_checks(
         let chaos_r = stat(bs, "ChaosResist");
         if level >= 65 && chaos_r < 0.0 {
             let need = (25.0 - chaos_r).ceil() as i64;
-            let (cname, cnt, grant, cost) =
-                price_resist_socketable("Chaos", need.min(22), input.economy);
+            let (cname, cnt, grant, cost) = price_resist_socketable("Chaos", need.min(22), economy);
             findings.push(DoctorFinding {
                 severity: DoctorSeverity::Critical,
                 category: DoctorCategory::Resists,
@@ -483,7 +505,7 @@ fn run_diagnostic_checks(
             });
         } else if level >= 75 && chaos_r < 35.0 {
             let (cname, cnt, grant, cost) =
-                price_resist_socketable("Chaos", (35.0 - chaos_r).ceil() as i64, input.economy);
+                price_resist_socketable("Chaos", (35.0 - chaos_r).ceil() as i64, economy);
             findings.push(DoctorFinding {
                 severity: DoctorSeverity::Warn,
                 category: DoctorCategory::Resists,
@@ -506,24 +528,30 @@ fn run_diagnostic_checks(
             });
         }
     }
+}
 
-    // --- Check 3: CI / Energy Shield Stun & Freeze Threshold Trap ---
+fn check_es_stun_ailment_traps(
+    bs: &HashMap<String, f64>,
+    es_state: &EsThresholdState,
+    anoint_options: &[AnointOption],
+    findings: &mut Vec<DoctorFinding>,
+) {
     let life = stat(bs, "Life");
     let es = stat(bs, "EnergyShield");
     let stun_th = stat(bs, "StunThreshold");
     let ail_th = stat(bs, "AilmentThreshold");
-    if low_stun_trap || low_ailment_trap {
+    if es_state.low_stun_trap || es_state.low_ailment_trap {
         let suggested = anoint_options.iter().find(|a| {
             let low = a.stats_summary.to_ascii_lowercase();
             let covers_stun = low.contains("stun threshold") && low.contains("energy shield");
             let covers_ail = (low.contains("freeze threshold")
                 || low.contains("ailment threshold"))
                 && low.contains("energy shield");
-            (low_stun_trap && covers_stun)
-                || (low_ailment_trap
+            (es_state.low_stun_trap && covers_stun)
+                || (es_state.low_ailment_trap
                     && (covers_ail || a.notable.eq_ignore_ascii_case("icebreaker")))
         });
-        let (title, fallback_fix) = match (low_stun_trap, low_ailment_trap) {
+        let (title, fallback_fix) = match (es_state.low_stun_trap, es_state.low_ailment_trap) {
             (true, true) => (
                 "CI / Energy Shield Stun & Freeze Threshold Trap",
                 "Anoint Icebreaker / Abasement / Hallowed or equip Stone + Thawing Charms",
@@ -553,15 +581,15 @@ fn run_diagnostic_checks(
         // Compute min only over trapped present threshold keys so an absent or covered key
         // never falsely escalates a partial-coverage or non-CI warn into critical.
         let min_trapped_th = [
-            (low_stun_trap && bs.contains_key("StunThreshold")).then_some(stun_th),
-            (low_ailment_trap && bs.contains_key("AilmentThreshold")).then_some(ail_th),
+            (es_state.low_stun_trap && bs.contains_key("StunThreshold")).then_some(stun_th),
+            (es_state.low_ailment_trap && bs.contains_key("AilmentThreshold")).then_some(ail_th),
         ]
         .into_iter()
         .flatten()
         .reduce(f64::min);
-        let neither_notable = !has_es_stun_notable && !has_es_ailment_notable;
-        let is_critical = (low_stun_trap && low_ailment_trap && ci)
-            || (neither_notable && (ci || min_trapped_th.is_some_and(|m| m < 400.0)));
+        let neither_notable = !es_state.has_es_stun_notable && !es_state.has_es_ailment_notable;
+        let is_critical = (es_state.low_stun_trap && es_state.low_ailment_trap && es_state.ci)
+            || (neither_notable && (es_state.ci || min_trapped_th.is_some_and(|m| m < 400.0)));
         findings.push(DoctorFinding {
             severity: if is_critical {
                 DoctorSeverity::Critical
@@ -576,7 +604,7 @@ fn run_diagnostic_checks(
             cheapest_fix: Some(fix_txt),
             fix_cost_ex: fix_cost,
         });
-    } else if (ci || es > 2.5 * life.max(1.0)) && es >= 500.0 {
+    } else if (es_state.ci || es > 2.5 * life.max(1.0)) && es >= 500.0 {
         findings.push(DoctorFinding {
             severity: DoctorSeverity::Good,
             category: DoctorCategory::StunFreeze,
@@ -588,118 +616,153 @@ fn run_diagnostic_checks(
             fix_cost_ex: None,
         });
     }
+}
 
-    // --- Check 4: Physical vs Elemental Max Hit / Armour-vs-Slam (Endgame Lv 65+) ---
-    if level >= 65 {
-        let phys_max = stat(bs, "PhysicalMaximumHitTaken");
-        let fire_max = stat(bs, "FireMaximumHitTaken");
-        let cold_max = stat(bs, "ColdMaximumHitTaken");
-        let light_max = stat(bs, "LightningMaximumHitTaken");
-        let ele_hits: Vec<(&'static str, f64)> = [
-            ("Fire", fire_max),
-            ("Cold", cold_max),
-            ("Lightning", light_max),
-        ]
-        .into_iter()
-        .filter(|(_, v)| *v > 0.0 && *v < INF_SENTINEL)
-        .collect();
-        let min_ele = ele_hits
-            .iter()
-            .map(|(_, v)| *v)
-            .reduce(f64::min)
-            .unwrap_or(0.0);
-
-        let (phys_warn_floor, phys_crit_floor) = if level >= 75 {
-            (3500.0, 2200.0)
-        } else {
-            (2500.0, 1600.0)
-        };
-
-        let mut flagged_max_hit = false;
-        if phys_max > 0.0 && phys_max < phys_warn_floor {
-            flagged_max_hit = true;
-            findings.push(DoctorFinding {
-                severity: if phys_max < phys_crit_floor {
-                    DoctorSeverity::Critical
-                } else {
-                    DoctorSeverity::Warn
-                },
-                category: DoctorCategory::Defense,
-                title: format!("Low Physical Max Hit ({phys_max:.0})"),
-                detail: format!("Boss slam one-shot risk ({phys_max:.0} Phys Max Hit): Armour falls off against giant hits. Stack Life/ES, Block, or Phys taken as Ele."),
-                cheapest_fix: Some("Upgrade Body Armour / Shield base or stack flat Life/ES + Phys-taken-as-Ele".to_string()),
-                fix_cost_ex: Some(30.0),
-            });
-        }
-        // Compare Elemental-vs-Elemental max hits with 0.55 ratio
-        if ele_hits.len() >= 2 {
-            let min_h = ele_hits
-                .iter()
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .copied()
-                .unwrap();
-            let max_h = ele_hits
-                .iter()
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .copied()
-                .unwrap();
-            let min_already_uncapped = uncapped_elems.iter().any(|(e, _, _, _)| *e == min_h.0);
-            if max_h.1 > 0.0 && min_h.1 < max_h.1 * 0.55 && !min_already_uncapped {
-                flagged_max_hit = true;
-                findings.push(DoctorFinding {
-                    severity: DoctorSeverity::Warn,
-                    category: DoctorCategory::Defense,
-                    title: format!(
-                        "{} Max Hit Lags Behind ({:.0} vs {:.0} {})",
-                        min_h.0, min_h.1, max_h.1, max_h.0
-                    ),
-                    detail: format!(
-                        "Biggest one-shot risk: {} Max Hit ({:.0}) is only {:.0}% of your {} Max Hit ({:.0}).",
-                        min_h.0,
-                        min_h.1,
-                        (min_h.1 / max_h.1) * 100.0,
-                        max_h.0,
-                        max_h.1
-                    ),
-                    cheapest_fix: Some("Add +Max Elemental Res or Armour-applies-to-Elemental rolls".to_string()),
-                    fix_cost_ex: None,
-                });
-            }
-        }
-        // Compare Physical vs min-Elemental with a realistic PoE 2 ratio (0.28, since 75% Ele Res
-        // naturally makes Ele Max Hit ~4× raw pool before Phys mitigation).
-        if !flagged_max_hit
-            && phys_max > 0.0
-            && phys_max < INF_SENTINEL
-            && min_ele > 0.0
-            && phys_max < min_ele * 0.28
-        {
-            flagged_max_hit = true;
-            findings.push(DoctorFinding {
-                severity: DoctorSeverity::Warn,
-                category: DoctorCategory::Defense,
-                title: format!("Physical Max Hit Lags Behind ({phys_max:.0} vs {min_ele:.0} Ele)"),
-                detail: format!(
-                    "Biggest one-shot risk: Physical Max Hit ({phys_max:.0}) is only {:.0}% of your Elemental Max Hit ({min_ele:.0}).",
-                    (phys_max / min_ele) * 100.0
-                ),
-                cheapest_fix: Some("Add flat Life/ES, Armour, Block, or Phys-taken-as-Ele".to_string()),
-                fix_cost_ex: None,
-            });
-        }
-        if !flagged_max_hit && level >= 75 && phys_max >= 5000.0 && min_ele >= 8000.0 {
-            findings.push(DoctorFinding {
-                severity: DoctorSeverity::Good,
-                category: DoctorCategory::Defense,
-                title: format!("Balanced Endgame Max Hits (Phys {phys_max:.0}, Ele {min_ele:.0})"),
-                detail: format!("Phys ({phys_max:.0}) and Elemental ({min_ele:.0}) Max Hits are well balanced for T15 maps."),
-                cheapest_fix: None,
-                fix_cost_ex: None,
-            });
-        }
+fn check_ele_max_hit_imbalance(
+    ele_hits: &[(&'static str, f64)],
+    uncapped_elems: &[(&'static str, f64, f64, i64)],
+    findings: &mut Vec<DoctorFinding>,
+) -> bool {
+    if ele_hits.len() < 2 {
+        return false;
     }
+    let min_h = ele_hits
+        .iter()
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .copied()
+        .unwrap();
+    let max_h = ele_hits
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .copied()
+        .unwrap();
+    let min_already_uncapped = uncapped_elems.iter().any(|(e, _, _, _)| *e == min_h.0);
+    if max_h.1 > 0.0 && min_h.1 < max_h.1 * 0.55 && !min_already_uncapped {
+        findings.push(DoctorFinding {
+            severity: DoctorSeverity::Warn,
+            category: DoctorCategory::Defense,
+            title: format!(
+                "{} Max Hit Lags Behind ({:.0} vs {:.0} {})",
+                min_h.0, min_h.1, max_h.1, max_h.0
+            ),
+            detail: format!(
+                "Biggest one-shot risk: {} Max Hit ({:.0}) is only {:.0}% of your {} Max Hit ({:.0}).",
+                min_h.0,
+                min_h.1,
+                (min_h.1 / max_h.1) * 100.0,
+                max_h.0,
+                max_h.1
+            ),
+            cheapest_fix: Some(
+                "Add +Max Elemental Res or Armour-applies-to-Elemental rolls".to_string(),
+            ),
+            fix_cost_ex: None,
+        });
+        return true;
+    }
+    false
+}
 
-    // --- Check 5: Spirit Balance ---
+fn check_endgame_max_hits(
+    bs: &HashMap<String, f64>,
+    level: i64,
+    uncapped_elems: &[(&'static str, f64, f64, i64)],
+    findings: &mut Vec<DoctorFinding>,
+) {
+    if level < 65 {
+        return;
+    }
+    let phys_max = stat(bs, "PhysicalMaximumHitTaken");
+    let fire_max = stat(bs, "FireMaximumHitTaken");
+    let cold_max = stat(bs, "ColdMaximumHitTaken");
+    let light_max = stat(bs, "LightningMaximumHitTaken");
+    let ele_hits: Vec<(&'static str, f64)> = [
+        ("Fire", fire_max),
+        ("Cold", cold_max),
+        ("Lightning", light_max),
+    ]
+    .into_iter()
+    .filter(|(_, v)| *v > 0.0 && *v < INF_SENTINEL)
+    .collect();
+    let min_ele = ele_hits
+        .iter()
+        .map(|(_, v)| *v)
+        .reduce(f64::min)
+        .unwrap_or(0.0);
+
+    let (phys_warn_floor, phys_crit_floor) = if level >= 75 {
+        (3500.0, 2200.0)
+    } else {
+        (2500.0, 1600.0)
+    };
+
+    let mut flagged_max_hit = false;
+    if phys_max > 0.0 && phys_max < phys_warn_floor {
+        flagged_max_hit = true;
+        findings.push(DoctorFinding {
+            severity: if phys_max < phys_crit_floor {
+                DoctorSeverity::Critical
+            } else {
+                DoctorSeverity::Warn
+            },
+            category: DoctorCategory::Defense,
+            title: format!("Low Physical Max Hit ({phys_max:.0})"),
+            detail: format!(
+                "Boss slam one-shot risk ({phys_max:.0} Phys Max Hit): Armour falls off against giant hits. Stack Life/ES, Block, or Phys taken as Ele."
+            ),
+            cheapest_fix: Some(
+                "Upgrade Body Armour / Shield base or stack flat Life/ES + Phys-taken-as-Ele"
+                    .to_string(),
+            ),
+            fix_cost_ex: Some(30.0),
+        });
+    }
+    if check_ele_max_hit_imbalance(&ele_hits, uncapped_elems, findings) {
+        flagged_max_hit = true;
+    }
+    // Compare Physical vs min-Elemental with a realistic PoE 2 ratio (0.28, since 75% Ele Res
+    // naturally makes Ele Max Hit ~4× raw pool before Phys mitigation).
+    if !flagged_max_hit
+        && phys_max > 0.0
+        && phys_max < INF_SENTINEL
+        && min_ele > 0.0
+        && phys_max < min_ele * 0.28
+    {
+        flagged_max_hit = true;
+        findings.push(DoctorFinding {
+            severity: DoctorSeverity::Warn,
+            category: DoctorCategory::Defense,
+            title: format!("Physical Max Hit Lags Behind ({phys_max:.0} vs {min_ele:.0} Ele)"),
+            detail: format!(
+                "Biggest one-shot risk: Physical Max Hit ({phys_max:.0}) is only {:.0}% of your Elemental Max Hit ({min_ele:.0}).",
+                (phys_max / min_ele) * 100.0
+            ),
+            cheapest_fix: Some(
+                "Add flat Life/ES, Armour, Block, or Phys-taken-as-Ele".to_string(),
+            ),
+            fix_cost_ex: None,
+        });
+    }
+    if !flagged_max_hit && level >= 75 && phys_max >= 5000.0 && min_ele >= 8000.0 {
+        findings.push(DoctorFinding {
+            severity: DoctorSeverity::Good,
+            category: DoctorCategory::Defense,
+            title: format!("Balanced Endgame Max Hits (Phys {phys_max:.0}, Ele {min_ele:.0})"),
+            detail: format!(
+                "Phys ({phys_max:.0}) and Elemental ({min_ele:.0}) Max Hits are well balanced for T15 maps."
+            ),
+            cheapest_fix: None,
+            fix_cost_ex: None,
+        });
+    }
+}
+
+fn check_spirit_and_campaign_bonuses(
+    bs: &HashMap<String, f64>,
+    level: i64,
+    input: &BuildDoctorInput<'_>,
+    findings: &mut Vec<DoctorFinding>,
+) {
     let has_spirit = bs.contains_key("Spirit") || bs.contains_key("SpiritUnreserved");
     let spirit_total = stat(bs, "Spirit");
     let spirit_unres = stat(bs, "SpiritUnreserved");
@@ -709,8 +772,14 @@ fn run_diagnostic_checks(
                 severity: DoctorSeverity::Critical,
                 category: DoctorCategory::Spirit,
                 title: format!("Spirit Deficit ({spirit_unres:.0} Unreserved)"),
-                detail: format!("Persistent aura or Herald turned off: reservations exceed total Spirit by {:.0}.", spirit_unres.abs()),
-                cheapest_fix: Some("Add +Spirit on Amulet / Body Armour or turn off lowest-priority buff".to_string()),
+                detail: format!(
+                    "Persistent aura or Herald turned off: reservations exceed total Spirit by {:.0}.",
+                    spirit_unres.abs()
+                ),
+                cheapest_fix: Some(
+                    "Add +Spirit on Amulet / Body Armour or turn off lowest-priority buff"
+                        .to_string(),
+                ),
                 fix_cost_ex: Some(15.0),
             });
         } else if spirit_unres >= 30.0 {
@@ -718,8 +787,12 @@ fn run_diagnostic_checks(
                 severity: DoctorSeverity::Warn,
                 category: DoctorCategory::Spirit,
                 title: format!("{spirit_unres:.0} Unused Spirit"),
-                detail: format!("{spirit_unres:.0} free Spirit sitting idle. Add a Herald, Wind Dancer, Ghost Dance, or Scavenged Plating."),
-                cheapest_fix: Some("Socket a 30-Spirit buff gem or Vitality / Clarity support".to_string()),
+                detail: format!(
+                    "{spirit_unres:.0} free Spirit sitting idle. Add a Herald, Wind Dancer, Ghost Dance, or Scavenged Plating."
+                ),
+                cheapest_fix: Some(
+                    "Socket a 30-Spirit buff gem or Vitality / Clarity support".to_string(),
+                ),
                 fix_cost_ex: Some(1.0),
             });
         } else if spirit_total > 0.0 {
@@ -738,49 +811,57 @@ fn run_diagnostic_checks(
         }
     }
 
-    // --- Check 6: Campaign Permanent Bonus Audit (No /passives in PoE 2!) ---
-    if level >= 45 {
-        let expected_spirit = if level >= 65 { 100.0 } else { 60.0 };
-        if bs.contains_key("Spirit") && spirit_total > 0.0 && spirit_total < expected_spirit {
+    if level < 45 {
+        return;
+    }
+    let expected_spirit = if level >= 65 { 100.0 } else { 60.0 };
+    if bs.contains_key("Spirit") && spirit_total > 0.0 && spirit_total < expected_spirit {
+        findings.push(DoctorFinding {
+            severity: DoctorSeverity::Warn,
+            category: DoctorCategory::Campaign,
+            title: format!("Missed Spirit? ({spirit_total:.0}/{expected_spirit:.0})"),
+            detail: if level >= 65 {
+                "Campaign bosses grant 100 base Spirit: Act 1 King in the Mists (+30), Act 3 Ignagduk in Azak Bog (+30), and Acts 4–6 Spirit bosses (+40). Gear or uniques can shift this total.".to_string()
+            } else {
+                "Campaign bosses grant 60 base Spirit through Act 3: Act 1 King in the Mists (+30) and Act 3 Ignagduk (+30), plus +40 in Acts 4–6.".to_string()
+            },
+            cheapest_fix: Some(
+                "Check World Map skull icons across Acts 1–6 for campaign Spirit bosses (0 Ex)"
+                    .to_string(),
+            ),
+            fix_cost_ex: Some(0.0),
+        });
+    }
+    let points_used = input
+        .passive_points_used
+        .unwrap_or(input.allocated_node_count);
+    if points_used > 0 {
+        let expected_quest: i64 = if level >= 65 {
+            24
+        } else if level >= 55 {
+            18
+        } else {
+            12
+        };
+        let expected_passives = (level - 1 + expected_quest).max(0) as usize;
+        if points_used + 4 < expected_passives {
             findings.push(DoctorFinding {
                 severity: DoctorSeverity::Warn,
                 category: DoctorCategory::Campaign,
-                title: format!("Missed Spirit? ({spirit_total:.0}/{expected_spirit:.0})"),
-                detail: if level >= 65 {
-                    "Campaign bosses grant 100 base Spirit: Act 1 King in the Mists (+30), Act 3 Ignagduk in Azak Bog (+30), and Acts 4–6 Spirit bosses (+40). Gear or uniques can shift this total.".to_string()
-                } else {
-                    "Campaign bosses grant 60 base Spirit through Act 3: Act 1 King in the Mists (+30) and Act 3 Ignagduk (+30), plus +40 in Acts 4–6.".to_string()
-                },
-                cheapest_fix: Some("Check World Map skull icons across Acts 1–6 for campaign Spirit bosses (0 Ex)".to_string()),
+                title: format!("Missed Passives? ({points_used}/~{expected_passives})"),
+                detail: "PoE 2 has no /passives command. Check Acts 1–6 World Map skull icons for missed Book of Specialisation bosses (+2 Passives each).".to_string(),
+                cheapest_fix: Some(
+                    "Complete remaining skull boss quests for +2 Passive books (0 Ex)".to_string(),
+                ),
                 fix_cost_ex: Some(0.0),
             });
         }
-        let points_used = input
-            .passive_points_used
-            .unwrap_or(input.allocated_node_count);
-        if points_used > 0 {
-            let expected_quest: i64 = if level >= 65 {
-                24
-            } else if level >= 55 {
-                18
-            } else {
-                12
-            };
-            let expected_passives = (level - 1 + expected_quest).max(0) as usize;
-            if points_used + 4 < expected_passives {
-                findings.push(DoctorFinding {
-                    severity: DoctorSeverity::Warn,
-                    category: DoctorCategory::Campaign,
-                    title: format!("Missed Passives? ({points_used}/~{expected_passives})"),
-                    detail: "PoE 2 has no /passives command. Check Acts 1–6 World Map skull icons for missed Book of Specialisation bosses (+2 Passives each).".to_string(),
-                    cheapest_fix: Some("Complete remaining skull boss quests for +2 Passive books (0 Ex)".to_string()),
-                    fix_cost_ex: Some(0.0),
-                });
-            }
-        }
     }
+}
 
-    // --- Check 7: Main Skill Hit Chance (Attack skills only) & Check 8: Mana Sustain Loop ---
+fn detect_main_skill_kind<'a>(
+    input: &'a BuildDoctorInput<'a>,
+) -> (Option<&'a crate::archetypes::LiveSkill>, bool, bool) {
     let main_live = input
         .archetype_input
         .live_skills
@@ -811,34 +892,55 @@ fn run_diagnostic_checks(
             .any(|t| t.eq_ignore_ascii_case("Attack")),
         _ => !main_is_spell,
     };
+    (main_live, main_is_spell, main_is_attack)
+}
 
+fn check_attack_hit_chance(
+    bs: &HashMap<String, f64>,
+    main_is_attack: bool,
+    findings: &mut Vec<DoctorFinding>,
+) {
     let hit_chance = stat(bs, "HitChance");
-    if main_is_attack && bs.contains_key("HitChance") && hit_chance > 0.0 {
-        if hit_chance < 90.0 {
-            findings.push(DoctorFinding {
-                severity: if hit_chance < 80.0 {
-                    DoctorSeverity::Critical
-                } else {
-                    DoctorSeverity::Warn
-                },
-                category: DoctorCategory::Sockets,
-                title: format!("Low Attack Hit Chance ({hit_chance:.1}%)"),
-                detail: format!("Missing attacks cuts DPS, leech, and ailment buildup ({hit_chance:.1}% vs 95–100% target)."),
-                cheapest_fix: Some("Add flat Accuracy on Gloves/Ring/Helmet or socket Precision support".to_string()),
-                fix_cost_ex: Some(5.0),
-            });
-        } else if hit_chance >= 95.0 {
-            findings.push(DoctorFinding {
-                severity: DoctorSeverity::Good,
-                category: DoctorCategory::Sockets,
-                title: format!("Accuracy Solid ({hit_chance:.1}% Hit)"),
-                detail: format!("Main attack Hit Chance is at or near cap ({hit_chance:.1}%)."),
-                cheapest_fix: None,
-                fix_cost_ex: None,
-            });
-        }
+    if !main_is_attack || !bs.contains_key("HitChance") || hit_chance <= 0.0 {
+        return;
     }
+    if hit_chance < 90.0 {
+        findings.push(DoctorFinding {
+            severity: if hit_chance < 80.0 {
+                DoctorSeverity::Critical
+            } else {
+                DoctorSeverity::Warn
+            },
+            category: DoctorCategory::Sockets,
+            title: format!("Low Attack Hit Chance ({hit_chance:.1}%)"),
+            detail: format!(
+                "Missing attacks cuts DPS, leech, and ailment buildup ({hit_chance:.1}% vs 95–100% target)."
+            ),
+            cheapest_fix: Some(
+                "Add flat Accuracy on Gloves/Ring/Helmet or socket Precision support".to_string(),
+            ),
+            fix_cost_ex: Some(5.0),
+        });
+    } else if hit_chance >= 95.0 {
+        findings.push(DoctorFinding {
+            severity: DoctorSeverity::Good,
+            category: DoctorCategory::Sockets,
+            title: format!("Accuracy Solid ({hit_chance:.1}% Hit)"),
+            detail: format!("Main attack Hit Chance is at or near cap ({hit_chance:.1}%)."),
+            cheapest_fix: None,
+            fix_cost_ex: None,
+        });
+    }
+}
 
+fn check_mana_sustain(
+    bs: &HashMap<String, f64>,
+    input: &BuildDoctorInput<'_>,
+    main_live: Option<&crate::archetypes::LiveSkill>,
+    main_is_spell: bool,
+    main_is_attack: bool,
+    findings: &mut Vec<DoctorFinding>,
+) {
     let has_blood_magic = stat(bs, "BloodMagic") > 0.5
         || input
             .archetype_input
@@ -854,46 +956,96 @@ fn run_diagnostic_checks(
                     || t.eq_ignore_ascii_case("Triggered")
             })
     }) || stat(bs, "Cooldown") > 0.5;
-
-    if !has_blood_magic && !has_es_protects_mana && !is_cooldown_or_triggered {
-        let mana_cost_ps = match bs
-            .get("ManaPerSecondCost")
-            .copied()
-            .filter(|v| v.is_finite() && *v >= 0.0)
-        {
-            Some(mps) => mps,
-            None => stat(bs, "ManaCost") * stat(bs, "Speed"),
-        };
-        let mana_recovery = stat(bs, "ManaRegenRecovery")
-            + stat(bs, "ManaLeechRateTotal")
-            + stat(bs, "ManaOnHitRate");
-        let mana_pool = stat(bs, "Mana");
-        if mana_cost_ps > 10.0
-            && mana_pool > 0.0
-            && mana_cost_ps > mana_recovery * 1.8
-            && (mana_cost_ps - mana_recovery) > mana_pool * 0.25
-        {
-            let spell_only = main_is_spell && !main_is_attack;
-            findings.push(DoctorFinding {
-                severity: DoctorSeverity::Warn,
-                category: DoctorCategory::Sockets,
-                title: format!(
-                    "Mana Sustain Deficit ({mana_cost_ps:.0}/s cost vs {mana_recovery:.0}/s recovery)"
-                ),
-                detail: if spell_only {
-                    format!("Continuous casting empties your Mana pool in under 4s ({mana_cost_ps:.0}/s spent vs {mana_recovery:.0}/s recovered).")
-                } else {
-                    format!("Continuous attacking empties your Mana pool in under 4s ({mana_cost_ps:.0}/s spent vs {mana_recovery:.0}/s recovered).")
-                },
-                cheapest_fix: Some(if spell_only {
-                    "Add % Mana Regeneration / Mana on Kill on Rings/Amulet or link Inspiration / Clarity support".to_string()
-                } else {
-                    "Add Mana Leech / Mana on Kill on Ring/Gloves or link Inspiration support".to_string()
-                }),
-                fix_cost_ex: Some(5.0),
-            });
-        }
+    if has_blood_magic || has_es_protects_mana || is_cooldown_or_triggered {
+        return;
     }
+
+    let mana_cost_ps = match bs
+        .get("ManaPerSecondCost")
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+    {
+        Some(mps) => mps,
+        None => stat(bs, "ManaCost") * stat(bs, "Speed"),
+    };
+    let mana_recovery =
+        stat(bs, "ManaRegenRecovery") + stat(bs, "ManaLeechRateTotal") + stat(bs, "ManaOnHitRate");
+    let mana_pool = stat(bs, "Mana");
+    if mana_cost_ps > 10.0
+        && mana_pool > 0.0
+        && mana_cost_ps > mana_recovery * 1.8
+        && (mana_cost_ps - mana_recovery) > mana_pool * 0.25
+    {
+        let spell_only = main_is_spell && !main_is_attack;
+        findings.push(DoctorFinding {
+            severity: DoctorSeverity::Warn,
+            category: DoctorCategory::Sockets,
+            title: format!(
+                "Mana Sustain Deficit ({mana_cost_ps:.0}/s cost vs {mana_recovery:.0}/s recovery)"
+            ),
+            detail: if spell_only {
+                format!(
+                    "Continuous casting empties your Mana pool in under 4s ({mana_cost_ps:.0}/s spent vs {mana_recovery:.0}/s recovered)."
+                )
+            } else {
+                format!(
+                    "Continuous attacking empties your Mana pool in under 4s ({mana_cost_ps:.0}/s spent vs {mana_recovery:.0}/s recovered)."
+                )
+            },
+            cheapest_fix: Some(if spell_only {
+                "Add % Mana Regeneration / Mana on Kill on Rings/Amulet or link Inspiration / Clarity support".to_string()
+            } else {
+                "Add Mana Leech / Mana on Kill on Ring/Gloves or link Inspiration support"
+                    .to_string()
+            }),
+            fix_cost_ex: Some(5.0),
+        });
+    }
+}
+
+fn check_accuracy_and_mana_sustain(
+    bs: &HashMap<String, f64>,
+    input: &BuildDoctorInput<'_>,
+    findings: &mut Vec<DoctorFinding>,
+) {
+    let (main_live, main_is_spell, main_is_attack) = detect_main_skill_kind(input);
+    check_attack_hit_chance(bs, main_is_attack, findings);
+    check_mana_sustain(
+        bs,
+        input,
+        main_live,
+        main_is_spell,
+        main_is_attack,
+        findings,
+    );
+}
+
+fn run_diagnostic_checks(
+    input: &BuildDoctorInput<'_>,
+    ci: bool,
+    low_stun_trap: bool,
+    low_ailment_trap: bool,
+    has_es_stun_notable: bool,
+    has_es_ailment_notable: bool,
+    anoint_options: &[AnointOption],
+) -> Vec<DoctorFinding> {
+    let bs = input.base_stats;
+    let level = input.character.level;
+    let mut findings: Vec<DoctorFinding> = Vec::new();
+    let es_state = EsThresholdState {
+        ci,
+        low_stun_trap,
+        low_ailment_trap,
+        has_es_stun_notable,
+        has_es_ailment_notable,
+    };
+
+    let uncapped_elems = check_elemental_resists(bs, level, input.economy, &mut findings);
+    check_chaos_resist(bs, level, ci, input.economy, &mut findings);
+    check_es_stun_ailment_traps(bs, &es_state, anoint_options, &mut findings);
+    check_endgame_max_hits(bs, level, &uncapped_elems, &mut findings);
+    check_spirit_and_campaign_bonuses(bs, level, input, &mut findings);
+    check_accuracy_and_mana_sustain(bs, input, &mut findings);
 
     // Order: critical -> warn -> good
     findings.sort_by_key(|f| match f.severity {
@@ -978,70 +1130,369 @@ impl AnointScoringContext {
     }
 }
 
+struct AnointTagAcc {
+    tags: [&'static str; 3],
+    len: usize,
+}
+
+impl AnointTagAcc {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            tags: [""; 3],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, t: &'static str) {
+        if self.len < 3 && !self.tags[..self.len].contains(&t) {
+            self.tags[self.len] = t;
+            self.len += 1;
+        }
+    }
+}
+
+#[inline]
+fn is_non_player_anoint_line(low: &str) -> bool {
+    low.contains("companion")
+        || low.contains("shades")
+        || low.contains("shade ")
+        || low.contains("shade's")
+        || low.ends_with("shade")
+        || low.contains("totem")
+        || low.contains("banner")
+        || (low.contains("enemies")
+            && (low.contains(" have ")
+                || low.contains(" gain ")
+                || low.contains(" deal ")
+                || low.contains(" explode")
+                || low.contains(" maximum life")))
+}
+
+#[inline]
+fn score_special_polarity_anoint_line(
+    low: &str,
+    mag: f64,
+    total: &mut f64,
+    tags: &mut AnointTagAcc,
+) -> bool {
+    // Handle "Hits against you ..." explicitly:
+    // - reduced/less critical damage/chance on hits against you is BENEFICIAL defensive Crit DR
+    // - increased/more critical on hits against you is a downside
+    // - never let "Hits against you" score as player offense!
+    if low.contains("hits against you") {
+        if low.contains("critical") {
+            if low.contains("reduced ") || low.contains("less ") {
+                *total += mag.min(50.0) * 0.14;
+                tags.push("Crit DR");
+            } else if low.contains("increased ") || low.contains("more ") {
+                *total -= mag.min(50.0) * 0.15;
+            }
+        }
+        return true;
+    }
+
+    // Handle "Movement Speed Penalty" explicitly (inverted polarity vs Movement Speed!)
+    if low.contains("movement speed penalty") {
+        if low.contains("reduced ") || low.contains("less ") {
+            *total += mag.min(25.0) * 0.25;
+            tags.push("Move Speed");
+        } else if low.contains("increased ") || low.contains("more ") {
+            *total -= mag.min(25.0) * 0.35;
+        }
+        return true;
+    }
+
+    false
+}
+
+#[inline]
+fn score_es_threshold_anoint_line(
+    low: &str,
+    mag: f64,
+    sign: f64,
+    ctx: &AnointScoringContext,
+    total: &mut f64,
+    tags: &mut AnointTagAcc,
+) -> bool {
+    // CI / High-ES Stun & Freeze threshold conversion (massive priority when trapped!)
+    let is_es_stun = (low.contains("energy shield to your stun threshold")
+        || low.contains("energy shield instead of life")
+        || (low.contains("stun threshold") && low.contains("energy shield")))
+        && (ctx.low_stun_trap || ctx.es_s > 2.0);
+    let is_es_ailment = (low.contains("energy shield to your ailment threshold")
+        || low.contains("energy shield to your freeze threshold")
+        || ((low.contains("freeze threshold") || low.contains("ailment threshold"))
+            && low.contains("energy shield")))
+        && (ctx.low_ailment_trap || ctx.es_s > 2.0);
+    if is_es_stun || is_es_ailment {
+        let trapped_match =
+            (is_es_stun && ctx.low_stun_trap) || (is_es_ailment && ctx.low_ailment_trap);
+        let mult = if trapped_match { 0.95 } else { 0.25 };
+        *total += sign * (mag.min(100.0) * mult);
+        if sign > 0.0 {
+            tags.push("ES Threshold");
+        }
+        return true;
+    }
+    if (low.contains("stun threshold") && ctx.low_stun_trap)
+        || ((low.contains("freeze threshold") || low.contains("ailment threshold"))
+            && ctx.low_ailment_trap)
+    {
+        *total += sign * (mag.min(100.0) * 0.25);
+        if sign > 0.0 {
+            tags.push("Stun/Freeze");
+        }
+    }
+    false
+}
+
+#[inline]
+fn score_core_defense_anoint_line(
+    low: &str,
+    mag: f64,
+    sign: f64,
+    ctx: &AnointScoringContext,
+    total: &mut f64,
+    tags: &mut AnointTagAcc,
+) -> bool {
+    // Evaluate core defensive layers independently so hybrid notables credit every matching layer.
+    let mut matched_def = false;
+    let is_max_life_stat = (low.contains("increased maximum life")
+        || low.contains("to maximum life")
+        || low.contains("reduced maximum life")
+        || low.contains("less maximum life"))
+        && !low.contains("recover")
+        && !low.contains("regenerate")
+        && !low.contains("lose")
+        && !low.contains("explode");
+    if is_max_life_stat {
+        matched_def = true;
+        if !ctx.ci && ctx.life_s > 0.5 {
+            let scale = if low.contains('%') { 4.0 } else { 40.0 };
+            *total += sign * (mag.min(120.0) / scale) * ctx.life_s * 0.6;
+            if sign > 0.0 {
+                tags.push("Life");
+            }
+        }
+    }
+    if low.contains("maximum energy shield")
+        || low.contains("increased energy shield")
+        || (low.contains("increased ")
+            && low.contains("energy shield")
+            && !low.contains("recharge")
+            && !low.contains("delay")
+            && !low.contains("faster start"))
+    {
+        matched_def = true;
+        if ctx.es_s > 0.5 {
+            let scale = if low.contains('%') { 18.0 } else { 60.0 };
+            *total += sign * (mag.min(100.0) / scale) * ctx.es_s * 0.85;
+            if sign > 0.0 {
+                tags.push("ES");
+            }
+        }
+    }
+    if low.contains("increased armour")
+        || low.contains("armour also applies")
+        || (low.contains("increased ") && low.contains("armour") && !low.contains("break"))
+    {
+        matched_def = true;
+        if ctx.arm_s > 0.5 {
+            *total += sign * (mag.min(80.0) / 25.0) * ctx.arm_s * 0.8;
+            if sign > 0.0 {
+                tags.push("Armour");
+            }
+        }
+    }
+    if low.contains("increased evasion") || (low.contains("increased ") && low.contains("evasion"))
+    {
+        matched_def = true;
+        if ctx.eva_s > 0.5 {
+            *total += sign * (mag.min(80.0) / 25.0) * ctx.eva_s * 0.8;
+            if sign > 0.0 {
+                tags.push("Evasion");
+            }
+        }
+    }
+    if low.contains("block chance") {
+        matched_def = true;
+        if ctx.blk_s > 0.5 || ctx.block_chance > 10.0 {
+            *total += sign * (mag.min(30.0) / 8.0) * ctx.blk_s.max(3.0);
+            if sign > 0.0 {
+                tags.push("Block");
+            }
+        }
+    }
+    matched_def
+}
+
+#[inline]
+fn score_resist_anoint_line(
+    low: &str,
+    mag: f64,
+    sign: f64,
+    ctx: &AnointScoringContext,
+    total: &mut f64,
+    tags: &mut AnointTagAcc,
+) -> bool {
+    let res_rejected = low.contains("penetrat")
+        || low.contains("enemies")
+        || low.contains("enemy")
+        || low.contains("exposure");
+    let neg_res = has_negative_number(low) || sign < 0.0;
+
+    if low.contains("all elemental resistances") {
+        if !res_rejected {
+            if neg_res {
+                *total -= mag.min(25.0) * 0.45;
+            } else {
+                let w = if ctx.ele_uncapped { 1.1 } else { 0.35 };
+                *total += mag.min(25.0) * w;
+                tags.push("All Res");
+            }
+        }
+        return true;
+    }
+    if low.contains("chaos resistance") {
+        if !res_rejected && !ctx.ci {
+            if neg_res {
+                *total -= mag.min(35.0) * 0.30;
+            } else {
+                let w = if ctx.chaos_low { 0.85 } else { 0.25 };
+                *total += mag.min(35.0) * w;
+                tags.push("Chaos Res");
+            }
+        }
+        return true;
+    }
+    if low.contains("fire resistance")
+        || low.contains("cold resistance")
+        || low.contains("lightning resistance")
+    {
+        if !res_rejected {
+            if neg_res {
+                *total -= mag.min(35.0) * 0.30;
+            } else if ctx.ele_uncapped {
+                *total += mag.min(35.0) * 0.45;
+                tags.push("Ele Res");
+            }
+        }
+        return true;
+    }
+    false
+}
+
+#[inline]
+fn score_offense_and_speed_anoint_line(
+    low: &str,
+    mag: f64,
+    sign: f64,
+    ctx: &AnointScoringContext,
+    total: &mut f64,
+    tags: &mut AnointTagAcc,
+) {
+    if low.contains("movement speed") {
+        *total += sign * mag.min(15.0) * 1.1;
+        if sign > 0.0 {
+            tags.push("Move Speed");
+        }
+    } else if low.contains("critical damage bonus") || low.contains("critical strike multiplier") {
+        if ctx.cdmg_s > 0.5 {
+            *total += sign * (mag.min(60.0) / 20.0) * ctx.cdmg_s;
+            if sign > 0.0 {
+                tags.push("Crit Dmg");
+            }
+        }
+    } else if low.contains("critical hit chance") || low.contains("critical strike chance") {
+        if ctx.crit_s > 0.5 {
+            *total += sign * (mag.min(60.0) / 25.0) * ctx.crit_s;
+            if sign > 0.0 {
+                tags.push("Crit");
+            }
+        }
+    } else if low.contains("attack speed") {
+        if ctx.aspd_s > 0.5 {
+            *total += sign * (mag.min(25.0) / 8.0) * ctx.aspd_s;
+            if sign > 0.0 {
+                tags.push("Atk Spd");
+            }
+        }
+    } else if low.contains("cast speed") {
+        if ctx.cspd_s > 0.5 {
+            *total += sign * (mag.min(25.0) / 8.0) * ctx.cspd_s;
+            if sign > 0.0 {
+                tags.push("Cast Spd");
+            }
+        }
+    } else if low.contains("spell damage") {
+        if ctx.spell_s > 0.5 {
+            *total += sign * (mag.min(60.0) / 22.0) * ctx.spell_s;
+            if sign > 0.0 {
+                tags.push("Spell Dmg");
+            }
+        }
+    } else if (low.contains("damage over time")
+        || low.contains("ignite")
+        || low.contains("bleed")
+        || low.contains("poison"))
+        && !low.contains("duration on you")
+        && !low.contains("on you")
+        && !low.contains("avoid")
+        && !low.contains("immune")
+        && !low.contains("taken")
+    {
+        if ctx.dot_s > 0.5 {
+            *total += sign * (mag.min(60.0) / 22.0) * ctx.dot_s;
+            if sign > 0.0 {
+                tags.push("DoT");
+            }
+        }
+    } else if low.contains("physical damage") {
+        if ctx.phys_s > 0.5 {
+            *total += sign * (mag.min(60.0) / 22.0) * ctx.phys_s;
+            if sign > 0.0 {
+                tags.push("Phys Dmg");
+            }
+        }
+    } else if low.contains("elemental damage")
+        || low.contains("fire damage")
+        || low.contains("cold damage")
+        || low.contains("lightning damage")
+    {
+        if ctx.ele_s > 0.5 {
+            *total += sign * (mag.min(60.0) / 22.0) * ctx.ele_s;
+            if sign > 0.0 {
+                tags.push("Ele Dmg");
+            }
+        }
+    } else if low.contains("attack damage")
+        && (ctx.phys_s > 0.5 || ctx.ele_s > 0.5 || ctx.aspd_s > 0.5)
+    {
+        *total += sign * (mag.min(60.0) / 24.0) * ctx.phys_s.max(ctx.ele_s).max(ctx.aspd_s);
+        if sign > 0.0 {
+            tags.push("Attack Dmg");
+        }
+    }
+}
+
 fn score_anoint_notable_fast(
     emo: &CraftLiquidEmotion,
     ctx: &AnointScoringContext,
     low_buf: &mut String,
 ) -> (f64, [&'static str; 3], usize) {
     let mut total = 0.0;
-    let mut tags = [""; 3];
-    let mut tag_len = 0usize;
-    let mut push_tag = |t: &'static str| {
-        if tag_len < 3 && !tags[..tag_len].contains(&t) {
-            tags[tag_len] = t;
-            tag_len += 1;
-        }
-    };
+    let mut tags = AnointTagAcc::new();
 
     for line in &emo.stats {
         lowercase_into(line, low_buf);
         let low = low_buf.as_str();
         let mag = first_positive_number(low);
 
-        // Skip non-player actor lines (Companions, Shades, Totems, Banners, and enemy-subject lines)
-        if low.contains("companion")
-            || low.contains("shades")
-            || low.contains("shade ")
-            || low.contains("shade's")
-            || low.ends_with("shade")
-            || low.contains("totem")
-            || low.contains("banner")
-            || (low.contains("enemies")
-                && (low.contains(" have ")
-                    || low.contains(" gain ")
-                    || low.contains(" deal ")
-                    || low.contains(" explode")
-                    || low.contains(" maximum life")))
+        if is_non_player_anoint_line(low)
+            || score_special_polarity_anoint_line(low, mag, &mut total, &mut tags)
         {
-            continue;
-        }
-
-        // Handle "Hits against you ..." explicitly:
-        // - reduced/less critical damage/chance on hits against you is BENEFICIAL defensive Crit DR
-        // - increased/more critical on hits against you is a downside
-        // - never let "Hits against you" score as player offense!
-        if low.contains("hits against you") {
-            if low.contains("critical") {
-                if low.contains("reduced ") || low.contains("less ") {
-                    total += mag.min(50.0) * 0.14;
-                    push_tag("Crit DR");
-                } else if low.contains("increased ") || low.contains("more ") {
-                    total -= mag.min(50.0) * 0.15;
-                }
-            }
-            continue;
-        }
-
-        // Handle "Movement Speed Penalty" explicitly (inverted polarity vs Movement Speed!):
-        // - reduced/less movement speed penalty is positive mobility QoL
-        // - increased/more movement speed penalty is a downside
-        if low.contains("movement speed penalty") {
-            if low.contains("reduced ") || low.contains("less ") {
-                total += mag.min(25.0) * 0.25;
-                push_tag("Move Speed");
-            } else if low.contains("increased ") || low.contains("more ") {
-                total -= mag.min(25.0) * 0.35;
-            }
             continue;
         }
 
@@ -1063,247 +1514,27 @@ fn score_anoint_notable_fast(
                 1.0
             };
 
-        // CI / High-ES Stun & Freeze threshold conversion (massive priority when trapped!)
-        let is_es_stun = (low.contains("energy shield to your stun threshold")
-            || low.contains("energy shield instead of life")
-            || (low.contains("stun threshold") && low.contains("energy shield")))
-            && (ctx.low_stun_trap || ctx.es_s > 2.0);
-        let is_es_ailment = (low.contains("energy shield to your ailment threshold")
-            || low.contains("energy shield to your freeze threshold")
-            || ((low.contains("freeze threshold") || low.contains("ailment threshold"))
-                && low.contains("energy shield")))
-            && (ctx.low_ailment_trap || ctx.es_s > 2.0);
-        if is_es_stun || is_es_ailment {
-            let trapped_match =
-                (is_es_stun && ctx.low_stun_trap) || (is_es_ailment && ctx.low_ailment_trap);
-            let mult = if trapped_match { 0.95 } else { 0.25 };
-            total += sign * (mag.min(100.0) * mult);
-            if sign > 0.0 {
-                push_tag("ES Threshold");
-            }
+        if score_es_threshold_anoint_line(low, mag, sign, ctx, &mut total, &mut tags) {
             continue;
         }
-        if (low.contains("stun threshold") && ctx.low_stun_trap)
-            || ((low.contains("freeze threshold") || low.contains("ailment threshold"))
-                && ctx.low_ailment_trap)
-        {
-            total += sign * (mag.min(100.0) * 0.25);
-            if sign > 0.0 {
-                push_tag("Stun/Freeze");
-            }
-        }
-
-        // Minion lines only count for minion builds
         if low.contains("minion") {
             if ctx.minion_s > 0.5 {
                 total += sign * (mag.min(80.0) / 20.0) * ctx.minion_s;
                 if sign > 0.0 {
-                    push_tag("Minions");
+                    tags.push("Minions");
                 }
             }
             continue;
         }
-
-        // Evaluate core defensive layers independently so hybrid notables
-        // (e.g. "increased Armour and Energy Shield", "increased Evasion and Energy Shield")
-        // credit every matching layer.
-        let mut matched_def = false;
-        let is_max_life_stat = (low.contains("increased maximum life")
-            || low.contains("to maximum life")
-            || low.contains("reduced maximum life")
-            || low.contains("less maximum life"))
-            && !low.contains("recover")
-            && !low.contains("regenerate")
-            && !low.contains("lose")
-            && !low.contains("explode");
-        if is_max_life_stat {
-            matched_def = true;
-            if !ctx.ci && ctx.life_s > 0.5 {
-                let scale = if low.contains('%') { 4.0 } else { 40.0 };
-                total += sign * (mag.min(120.0) / scale) * ctx.life_s * 0.6;
-                if sign > 0.0 {
-                    push_tag("Life");
-                }
-            }
-        }
-        if low.contains("maximum energy shield")
-            || low.contains("increased energy shield")
-            || (low.contains("increased ")
-                && low.contains("energy shield")
-                && !low.contains("recharge")
-                && !low.contains("delay")
-                && !low.contains("faster start"))
-        {
-            matched_def = true;
-            if ctx.es_s > 0.5 {
-                let scale = if low.contains('%') { 18.0 } else { 60.0 };
-                total += sign * (mag.min(100.0) / scale) * ctx.es_s * 0.85;
-                if sign > 0.0 {
-                    push_tag("ES");
-                }
-            }
-        }
-        if low.contains("increased armour")
-            || low.contains("armour also applies")
-            || (low.contains("increased ") && low.contains("armour") && !low.contains("break"))
-        {
-            matched_def = true;
-            if ctx.arm_s > 0.5 {
-                total += sign * (mag.min(80.0) / 25.0) * ctx.arm_s * 0.8;
-                if sign > 0.0 {
-                    push_tag("Armour");
-                }
-            }
-        }
-        if low.contains("increased evasion")
-            || (low.contains("increased ") && low.contains("evasion"))
-        {
-            matched_def = true;
-            if ctx.eva_s > 0.5 {
-                total += sign * (mag.min(80.0) / 25.0) * ctx.eva_s * 0.8;
-                if sign > 0.0 {
-                    push_tag("Evasion");
-                }
-            }
-        }
-        if low.contains("block chance") {
-            matched_def = true;
-            if ctx.blk_s > 0.5 || ctx.block_chance > 10.0 {
-                total += sign * (mag.min(30.0) / 8.0) * ctx.blk_s.max(3.0);
-                if sign > 0.0 {
-                    push_tag("Block");
-                }
-            }
-        }
-        if matched_def {
+        if score_core_defense_anoint_line(low, mag, sign, ctx, &mut total, &mut tags) {
             continue;
         }
-
-        let res_rejected = low.contains("penetrat")
-            || low.contains("enemies")
-            || low.contains("enemy")
-            || low.contains("exposure");
-        let neg_res = has_negative_number(low) || sign < 0.0;
-
-        if low.contains("all elemental resistances") {
-            if !res_rejected {
-                if neg_res {
-                    total -= mag.min(25.0) * 0.45;
-                } else {
-                    let w = if ctx.ele_uncapped { 1.1 } else { 0.35 };
-                    total += mag.min(25.0) * w;
-                    push_tag("All Res");
-                }
-            }
-        } else if low.contains("chaos resistance") {
-            if !res_rejected && !ctx.ci {
-                if neg_res {
-                    total -= mag.min(35.0) * 0.30;
-                } else {
-                    let w = if ctx.chaos_low { 0.85 } else { 0.25 };
-                    total += mag.min(35.0) * w;
-                    push_tag("Chaos Res");
-                }
-            }
-        } else if low.contains("fire resistance")
-            || low.contains("cold resistance")
-            || low.contains("lightning resistance")
-        {
-            if !res_rejected {
-                if neg_res {
-                    total -= mag.min(35.0) * 0.30;
-                } else if ctx.ele_uncapped {
-                    total += mag.min(35.0) * 0.45;
-                    push_tag("Ele Res");
-                }
-            }
-        } else if low.contains("movement speed") {
-            total += sign * mag.min(15.0) * 1.1;
-            if sign > 0.0 {
-                push_tag("Move Speed");
-            }
-        } else if low.contains("critical damage bonus")
-            || low.contains("critical strike multiplier")
-        {
-            if ctx.cdmg_s > 0.5 {
-                total += sign * (mag.min(60.0) / 20.0) * ctx.cdmg_s;
-                if sign > 0.0 {
-                    push_tag("Crit Dmg");
-                }
-            }
-        } else if low.contains("critical hit chance") || low.contains("critical strike chance") {
-            if ctx.crit_s > 0.5 {
-                total += sign * (mag.min(60.0) / 25.0) * ctx.crit_s;
-                if sign > 0.0 {
-                    push_tag("Crit");
-                }
-            }
-        } else if low.contains("attack speed") {
-            if ctx.aspd_s > 0.5 {
-                total += sign * (mag.min(25.0) / 8.0) * ctx.aspd_s;
-                if sign > 0.0 {
-                    push_tag("Atk Spd");
-                }
-            }
-        } else if low.contains("cast speed") {
-            if ctx.cspd_s > 0.5 {
-                total += sign * (mag.min(25.0) / 8.0) * ctx.cspd_s;
-                if sign > 0.0 {
-                    push_tag("Cast Spd");
-                }
-            }
-        } else if low.contains("spell damage") {
-            if ctx.spell_s > 0.5 {
-                total += sign * (mag.min(60.0) / 22.0) * ctx.spell_s;
-                if sign > 0.0 {
-                    push_tag("Spell Dmg");
-                }
-            }
-        } else if (low.contains("damage over time")
-            || low.contains("ignite")
-            || low.contains("bleed")
-            || low.contains("poison"))
-            && !low.contains("duration on you")
-            && !low.contains("on you")
-            && !low.contains("avoid")
-            && !low.contains("immune")
-            && !low.contains("taken")
-        {
-            if ctx.dot_s > 0.5 {
-                total += sign * (mag.min(60.0) / 22.0) * ctx.dot_s;
-                if sign > 0.0 {
-                    push_tag("DoT");
-                }
-            }
-        } else if low.contains("physical damage") {
-            if ctx.phys_s > 0.5 {
-                total += sign * (mag.min(60.0) / 22.0) * ctx.phys_s;
-                if sign > 0.0 {
-                    push_tag("Phys Dmg");
-                }
-            }
-        } else if low.contains("elemental damage")
-            || low.contains("fire damage")
-            || low.contains("cold damage")
-            || low.contains("lightning damage")
-        {
-            if ctx.ele_s > 0.5 {
-                total += sign * (mag.min(60.0) / 22.0) * ctx.ele_s;
-                if sign > 0.0 {
-                    push_tag("Ele Dmg");
-                }
-            }
-        } else if low.contains("attack damage")
-            && (ctx.phys_s > 0.5 || ctx.ele_s > 0.5 || ctx.aspd_s > 0.5)
-        {
-            total += sign * (mag.min(60.0) / 24.0) * ctx.phys_s.max(ctx.ele_s).max(ctx.aspd_s);
-            if sign > 0.0 {
-                push_tag("Attack Dmg");
-            }
+        if !score_resist_anoint_line(low, mag, sign, ctx, &mut total, &mut tags) {
+            score_offense_and_speed_anoint_line(low, mag, sign, ctx, &mut total, &mut tags);
         }
     }
 
-    (total.max(0.0), tags, tag_len)
+    (total.max(0.0), tags.tags, tags.len)
 }
 
 #[cfg(test)]
@@ -1610,148 +1841,156 @@ fn build_slot_trade_links(
     links
 }
 
-fn build_upgrade_roi(
-    input: &BuildDoctorInput<'_>,
-    findings: &[DoctorFinding],
-    anoint_options: &[AnointOption],
-    trade_links: &[SlotTradeLink],
-    div_rate: f64,
-) -> Vec<UpgradeRoiItem> {
-    let mut items: Vec<UpgradeRoiItem> = Vec::new();
-    let eff_div = div_rate.max(1.0);
-
-    // 1. Cheapest critical/warn defensive fix from Build Doctor findings
-    if let Some(top_fix) = findings.iter().find(|f| {
+fn push_top_finding_roi(findings: &[DoctorFinding], eff_div: f64, items: &mut Vec<UpgradeRoiItem>) {
+    let Some(top_fix) = findings.iter().find(|f| {
         matches!(f.severity, DoctorSeverity::Critical | DoctorSeverity::Warn)
             && f.cheapest_fix.is_some()
-    }) {
-        let cost = top_fix.fix_cost_ex.unwrap_or(2.0).max(0.5);
-        let base_power = if top_fix.severity == DoctorSeverity::Critical {
-            42.0
+    }) else {
+        return;
+    };
+    let cost = top_fix.fix_cost_ex.unwrap_or(2.0).max(0.5);
+    let base_power = if top_fix.severity == DoctorSeverity::Critical {
+        42.0
+    } else {
+        22.0
+    };
+    let roi = round2(base_power / (cost / eff_div + 0.08));
+    items.push(UpgradeRoiItem {
+        rank: 0,
+        category: RoiCategory::Rune,
+        title: format!("Fix: {}", top_fix.title),
+        impact_label: if top_fix.severity == DoctorSeverity::Critical {
+            "Critical survivability fix".to_string()
         } else {
-            22.0
-        };
-        let roi = round2(base_power / (cost / eff_div + 0.08));
-        items.push(UpgradeRoiItem {
-            rank: 0,
-            category: RoiCategory::Rune,
-            title: format!("Fix: {}", top_fix.title),
-            impact_label: if top_fix.severity == DoctorSeverity::Critical {
-                "Critical survivability fix".to_string()
-            } else {
-                "High-value survivability fix".to_string()
-            },
-            est_cost_ex: round1(cost),
-            roi_score: roi,
-            detail: top_fix
-                .cheapest_fix
-                .clone()
-                .unwrap_or_else(|| top_fix.detail.clone()),
-            trade_url: None,
-        });
+            "High-value survivability fix".to_string()
+        },
+        est_cost_ex: round1(cost),
+        roi_score: roi,
+        detail: top_fix
+            .cheapest_fix
+            .clone()
+            .unwrap_or_else(|| top_fix.detail.clone()),
+        trade_url: None,
+    });
+}
+
+fn push_top_anoint_roi(
+    input: &BuildDoctorInput<'_>,
+    anoint_options: &[AnointOption],
+    eff_div: f64,
+    items: &mut Vec<UpgradeRoiItem>,
+) {
+    let Some(top_anoint) = anoint_options.first() else {
+        return;
+    };
+    let cost = top_anoint.cost_ex.max(0.5);
+    let cur_anoint = input
+        .equipped_amulet_anoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (base_power, detail) = if let Some(cur) = cur_anoint {
+        (
+            10.0,
+            format!(
+                "Replaces {cur} · Recipe: {} · {}",
+                top_anoint.recipe.join(" + "),
+                top_anoint.stats_summary
+            ),
+        )
+    } else {
+        (
+            28.0,
+            format!(
+                "Recipe: {} · {}",
+                top_anoint.recipe.join(" + "),
+                top_anoint.stats_summary
+            ),
+        )
+    };
+    let roi = round2(base_power / (cost / eff_div + 0.12));
+    items.push(UpgradeRoiItem {
+        rank: 0,
+        category: RoiCategory::Anoint,
+        title: format!("Anoint: {}", top_anoint.notable),
+        impact_label: top_anoint.note.clone(),
+        est_cost_ex: round1(cost),
+        roi_score: roi,
+        detail,
+        trade_url: None,
+    });
+}
+
+fn push_main_gem_roi(input: &BuildDoctorInput<'_>, eff_div: f64, items: &mut Vec<UpgradeRoiItem>) {
+    if input.character.level < 65 {
+        return;
+    }
+    let live_main_name = input
+        .archetype_input
+        .live_skills
+        .iter()
+        .find(|s| s.is_main)
+        .map(|s| s.name.as_str());
+    let gem_name = input
+        .main_gem_name
+        .or(live_main_name)
+        .unwrap_or("Main Skill");
+    let target_gem_lvl: i64 = match input.character.level {
+        l if l >= 90 => 20,
+        l if l >= 84 => 19,
+        l if l >= 78 => 18,
+        l if l >= 72 => 17,
+        l if l >= 66 => 16,
+        _ => 15,
+    };
+    let gem_lvl = input.main_gem_level.unwrap_or(target_gem_lvl);
+    let gem_qual = input.main_gem_quality.unwrap_or(20);
+    if gem_lvl >= target_gem_lvl && gem_qual >= 20 {
+        return;
     }
 
-    // 2. Top unallocated Liquid Emotion Amulet Anoint (scaled down when an anoint is already equipped)
-    if let Some(top_anoint) = anoint_options.first() {
-        let cost = top_anoint.cost_ex.max(0.5);
-        let cur_anoint = input
-            .equipped_amulet_anoint
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let (base_power, detail) = if let Some(cur) = cur_anoint {
-            (
-                10.0,
-                format!(
-                    "Replaces {cur} · Recipe: {} · {}",
-                    top_anoint.recipe.join(" + "),
-                    top_anoint.stats_summary
-                ),
-            )
+    let gcp_ex = live_price(input.economy, "gemcutter's prism").unwrap_or(3.0);
+    let missing_q = (20 - gem_qual).max(0);
+    // PoE 2 Gemcutter's Prisms grant +5% quality per prism.
+    let gcps_needed = (missing_q + 4) / 5;
+    let q_cost = (gcps_needed as f64) * gcp_ex;
+    let lvl_cost = if gem_lvl < target_gem_lvl {
+        let uncut_key = format!("uncut skill gem (level {target_gem_lvl})");
+        let fallback = if target_gem_lvl >= 20 {
+            eff_div * 0.4
+        } else if target_gem_lvl == 19 {
+            eff_div * 0.1
         } else {
-            (
-                28.0,
-                format!(
-                    "Recipe: {} · {}",
-                    top_anoint.recipe.join(" + "),
-                    top_anoint.stats_summary
-                ),
-            )
+            3.0
         };
-        let roi = round2(base_power / (cost / eff_div + 0.12));
-        items.push(UpgradeRoiItem {
-            rank: 0,
-            category: RoiCategory::Anoint,
-            title: format!("Anoint: {}", top_anoint.notable),
-            impact_label: top_anoint.note.clone(),
-            est_cost_ex: round1(cost),
-            roi_score: roi,
-            detail,
-            trade_url: None,
-        });
-    }
+        live_price(input.economy, &uncut_key).unwrap_or(fallback)
+    } else {
+        0.0
+    };
+    let est_cost = (q_cost + lvl_cost).max(2.0);
+    let roi = round2(24.0 / (est_cost / eff_div + 0.15));
+    let missing_lvls = (target_gem_lvl - gem_lvl).max(0);
+    items.push(UpgradeRoiItem {
+        rank: 0,
+        category: RoiCategory::Gem,
+        title: format!("{gem_name} (Lv {gem_lvl}→{target_gem_lvl}, {gem_qual}%Q)"),
+        impact_label: "Guaranteed skill scaling".to_string(),
+        est_cost_ex: round1(est_cost),
+        roi_score: roi,
+        detail: format!(
+            "Missing {missing_lvls} gem {} and {missing_q}% quality ({gcps_needed} GCP{}, ~{est_cost:.0} Ex total).",
+            if missing_lvls == 1 { "level" } else { "levels" },
+            if gcps_needed == 1 { "" } else { "s" },
+        ),
+        trade_url: None,
+    });
+}
 
-    // 3. Main Skill Gem Level / Quality Reminder
-    if input.character.level >= 65 {
-        let live_main_name = input
-            .archetype_input
-            .live_skills
-            .iter()
-            .find(|s| s.is_main)
-            .map(|s| s.name.as_str());
-        let gem_name = input
-            .main_gem_name
-            .or(live_main_name)
-            .unwrap_or("Main Skill");
-        let target_gem_lvl: i64 = match input.character.level {
-            l if l >= 90 => 20,
-            l if l >= 84 => 19,
-            l if l >= 78 => 18,
-            l if l >= 72 => 17,
-            l if l >= 66 => 16,
-            _ => 15,
-        };
-        let gem_lvl = input.main_gem_level.unwrap_or(target_gem_lvl);
-        let gem_qual = input.main_gem_quality.unwrap_or(20);
-        if gem_lvl < target_gem_lvl || gem_qual < 20 {
-            let gcp_ex = live_price(input.economy, "gemcutter's prism").unwrap_or(3.0);
-            let missing_q = (20 - gem_qual).max(0);
-            // PoE 2 Gemcutter's Prisms grant +5% quality per prism.
-            let gcps_needed = (missing_q + 4) / 5;
-            let q_cost = (gcps_needed as f64) * gcp_ex;
-            let lvl_cost = if gem_lvl < target_gem_lvl {
-                let uncut_key = format!("uncut skill gem (level {target_gem_lvl})");
-                let fallback = if target_gem_lvl >= 20 {
-                    eff_div * 0.4
-                } else if target_gem_lvl == 19 {
-                    eff_div * 0.1
-                } else {
-                    3.0
-                };
-                live_price(input.economy, &uncut_key).unwrap_or(fallback)
-            } else {
-                0.0
-            };
-            let est_cost = (q_cost + lvl_cost).max(2.0);
-            let roi = round2(24.0 / (est_cost / eff_div + 0.15));
-            let missing_lvls = (target_gem_lvl - gem_lvl).max(0);
-            items.push(UpgradeRoiItem {
-                rank: 0,
-                category: RoiCategory::Gem,
-                title: format!("{gem_name} (Lv {gem_lvl}→{target_gem_lvl}, {gem_qual}%Q)"),
-                impact_label: "Guaranteed skill scaling".to_string(),
-                est_cost_ex: round1(est_cost),
-                roi_score: roi,
-                detail: format!(
-                    "Missing {missing_lvls} gem {} and {missing_q}% quality ({gcps_needed} GCP{}, ~{est_cost:.0} Ex total).",
-                    if missing_lvls == 1 { "level" } else { "levels" },
-                    if gcps_needed == 1 { "" } else { "s" },
-                ),
-                trade_url: None,
-            });
-        }
-    }
-
-    // 4. Weakest gear slots from Leave-One-Out slot_leverage (lowest share = highest upgrade headroom!)
+fn push_weakest_slot_rois(
+    input: &BuildDoctorInput<'_>,
+    trade_links: &[SlotTradeLink],
+    eff_div: f64,
+    items: &mut Vec<UpgradeRoiItem>,
+) {
     // Lua outputs `SlotLeverage` shares as fractions in `[0.05, 1.0]` (e.g. `0.47` = 47% share).
     let mut slot_rows: Vec<(&str, f64, f64, f64)> = Vec::new();
     for (slot, lev) in input.slot_leverage {
@@ -1830,6 +2069,22 @@ fn build_upgrade_roi(
             });
         }
     }
+}
+
+fn build_upgrade_roi(
+    input: &BuildDoctorInput<'_>,
+    findings: &[DoctorFinding],
+    anoint_options: &[AnointOption],
+    trade_links: &[SlotTradeLink],
+    div_rate: f64,
+) -> Vec<UpgradeRoiItem> {
+    let mut items: Vec<UpgradeRoiItem> = Vec::new();
+    let eff_div = div_rate.max(1.0);
+
+    push_top_finding_roi(findings, eff_div, &mut items);
+    push_top_anoint_roi(input, anoint_options, eff_div, &mut items);
+    push_main_gem_roi(input, eff_div, &mut items);
+    push_weakest_slot_rois(input, trade_links, eff_div, &mut items);
 
     items.sort_by(|a, b| {
         b.roi_score

@@ -5,371 +5,356 @@ use poe2_core::text::{contains_ascii_ci, lowercase_into, starts_with_ascii_ci};
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-impl ParsedDemandItem {
-    /// Parses raw PoE 2 clipboard text into a `ParsedDemandItem` using the same category mapping,
-    /// property parsing, and downside filtering conventions as `src/pob/item_parse.rs`,
-    /// `src/affix.rs`, and `src/price/estimator.rs`.
-    pub fn from_clipboard(raw: &str) -> Self {
-        let mut item = Self {
-            affixes: HashMap::with_capacity(12),
-            ..Self::default()
-        };
+#[derive(Default)]
+struct RawAffixAccum {
+    phys_avg: f64,
+    ele_avg: f64,
+    aps: f64,
+    armour: f64,
+    evasion: f64,
+    prop_es: f64,
+    mod_es: f64,
+    prop_block: f64,
+    mod_block: f64,
+    prop_spirit: f64,
+    mod_spirit: f64,
+    life: f64,
+    mana: f64,
+    ele_res: f64,
+    chaos_res: f64,
+    ms: f64,
+    atk_spd: f64,
+    cast_spd: f64,
+    crit: f64,
+    crit_dmg: f64,
+    spell_dmg: f64,
+    extra_dmg: f64,
+    flat_atk: f64,
+    accuracy: f64,
+    aoe: f64,
+    proj_spd: f64,
+    mana_reg: f64,
+    life_reg: f64,
+    leech: f64,
+    str_v: f64,
+    dex_v: f64,
+    int_v: f64,
+    attrs_v: f64,
+    rarity_v: f64,
+    light_rad: f64,
+    thorns: f64,
+    minion_dmg: f64,
+    trap: f64,
+    ailment: f64,
+    cdr: f64,
+    charm_slot: f64,
+    stun_brk: f64,
+    dur: f64,
+    armour_ele: f64,
+    melee_lvls: f64,
+    spell_lvls: f64,
+    proj_lvls: f64,
+    minion_lvls: f64,
+    all_lvls: f64,
+}
 
-        // 1. Parse header (Item Class / Rarity / Name / Base) without collecting lines into a Vec
-        let mut header_lines = raw
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .peekable();
-        if let Some(&l) = header_lines.peek()
-            && l.starts_with("Item Class:")
+fn parse_clipboard_header(raw: &str, item: &mut ParsedDemandItem) {
+    let mut header_lines = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .peekable();
+    if let Some(&l) = header_lines.peek()
+        && l.starts_with("Item Class:")
+    {
+        if let Some((_, v)) = l.split_once(':') {
+            item.item_class = v.trim().to_string();
+        }
+        header_lines.next();
+    }
+    if let Some(&l) = header_lines.peek()
+        && l.starts_with("Rarity:")
+    {
+        if let Some((_, v)) = l.split_once(':') {
+            item.rarity = v.trim().to_string();
+        }
+        header_lines.next();
+    }
+    if let Some(&l) = header_lines.peek()
+        && !l.starts_with("--------")
+    {
+        item.item_name = l.to_string();
+        header_lines.next();
+    }
+    if let Some(&l) = header_lines.peek()
+        && !l.starts_with("--------")
+    {
+        item.base_name = l.to_string();
+    }
+    item.is_unique =
+        item.rarity.eq_ignore_ascii_case("unique") || item.rarity.eq_ignore_ascii_case("relic");
+    item.category = map_item_class_to_category(&item.item_class, &item.base_name).to_string();
+}
+
+impl RawAffixAccum {
+    fn parse_property_line(&mut self, l: &str, item: &mut ParsedDemandItem) -> bool {
+        if l.eq_ignore_ascii_case("corrupted")
+            || l.eq_ignore_ascii_case("twice corrupted")
+            || l.eq_ignore_ascii_case("mirrored")
+            || l.eq_ignore_ascii_case("sanctified")
         {
-            if let Some((_, v)) = l.split_once(':') {
-                item.item_class = v.trim().to_string();
-            }
-            header_lines.next();
+            item.corrupted = true;
+            return true;
         }
-        if let Some(&l) = header_lines.peek()
-            && l.starts_with("Rarity:")
+        if let Some(rest) = l.strip_prefix("Item Level:") {
+            if let Some(v) = first_number_opt(rest) {
+                item.ilvl = v.round() as i64;
+            }
+            return true;
+        }
+        if let Some(rest) = l.strip_prefix("Sockets:") {
+            let c = rest
+                .split(|ch: char| ch.is_whitespace() || ch == '-')
+                .filter(|t| matches!(*t, "S" | "A"))
+                .count() as i64;
+            item.sockets = item.sockets.max(c);
+            return true;
+        }
+        if let Some(rest) = strip_prefix_ci(l, "Armour:") {
+            self.armour = first_number_opt(rest).unwrap_or(self.armour);
+            return true;
+        }
+        if let Some(rest) =
+            strip_prefix_ci(l, "Evasion Rating:").or_else(|| strip_prefix_ci(l, "Evasion:"))
         {
-            if let Some((_, v)) = l.split_once(':') {
-                item.rarity = v.trim().to_string();
-            }
-            header_lines.next();
+            self.evasion = first_number_opt(rest).unwrap_or(self.evasion);
+            return true;
         }
-        if let Some(&l) = header_lines.peek()
-            && !l.starts_with("--------")
+        if let Some(rest) = strip_prefix_ci(l, "Energy Shield:") {
+            self.prop_es = first_number_opt(rest).unwrap_or(self.prop_es);
+            return true;
+        }
+        if let Some(rest) =
+            strip_prefix_ci(l, "Block chance:").or_else(|| strip_prefix_ci(l, "Chance to Block:"))
         {
-            item.item_name = l.to_string();
-            header_lines.next();
+            self.prop_block = first_number_opt(rest).unwrap_or(self.prop_block);
+            return true;
         }
-        if let Some(&l) = header_lines.peek()
-            && !l.starts_with("--------")
+        if let Some(rest) = l.strip_prefix("Spirit:") {
+            self.prop_spirit = first_number_opt(rest).unwrap_or(self.prop_spirit);
+            return true;
+        }
+        if let Some(rest) = l.strip_prefix("Physical Damage:") {
+            self.phys_avg += parse_damage_ranges_avg(rest);
+            return true;
+        }
+        if let Some(rest) = l
+            .strip_prefix("Elemental Damage:")
+            .or_else(|| l.strip_prefix("Fire Damage:"))
+            .or_else(|| l.strip_prefix("Cold Damage:"))
+            .or_else(|| l.strip_prefix("Lightning Damage:"))
         {
-            item.base_name = l.to_string();
+            self.ele_avg += parse_damage_ranges_avg(rest);
+            return true;
         }
-        item.is_unique =
-            item.rarity.eq_ignore_ascii_case("unique") || item.rarity.eq_ignore_ascii_case("relic");
-        item.category = map_item_class_to_category(&item.item_class, &item.base_name).to_string();
+        if let Some(rest) = l.strip_prefix("Attacks per Second:") {
+            self.aps = first_number_opt(rest).unwrap_or(self.aps);
+            return true;
+        }
+        false
+    }
 
-        // 2. Parse properties + positive modifiers
-        let mut phys_avg = 0.0f64;
-        let mut ele_avg = 0.0f64;
-        let mut aps = 0.0f64;
-        let mut armour = 0.0f64;
-        let mut evasion = 0.0f64;
-        let mut prop_es = 0.0f64;
-        let mut mod_es = 0.0f64;
-        let mut prop_block = 0.0f64;
-        let mut mod_block = 0.0f64;
-        let mut prop_spirit = 0.0f64;
-        let mut mod_spirit = 0.0f64;
-
-        let mut life = 0.0f64;
-        let mut mana = 0.0f64;
-        let mut ele_res = 0.0f64;
-        let mut chaos_res = 0.0f64;
-        let mut ms = 0.0f64;
-        let mut atk_spd = 0.0f64;
-        let mut cast_spd = 0.0f64;
-        let mut crit = 0.0f64;
-        let mut crit_dmg = 0.0f64;
-        let mut spell_dmg = 0.0f64;
-        let mut extra_dmg = 0.0f64;
-        let mut flat_atk = 0.0f64;
-        let mut accuracy = 0.0f64;
-        let mut aoe = 0.0f64;
-        let mut proj_spd = 0.0f64;
-        let mut mana_reg = 0.0f64;
-        let mut life_reg = 0.0f64;
-        let mut leech = 0.0f64;
-        let mut str_v = 0.0f64;
-        let mut dex_v = 0.0f64;
-        let mut int_v = 0.0f64;
-        let mut attrs_v = 0.0f64;
-        let mut rarity_v = 0.0f64;
-        let mut light_rad = 0.0f64;
-        let mut thorns = 0.0f64;
-        let mut minion_dmg = 0.0f64;
-        let mut trap = 0.0f64;
-        let mut ailment = 0.0f64;
-        let mut cdr = 0.0f64;
-        let mut charm_slot = 0.0f64;
-        let mut stun_brk = 0.0f64;
-        let mut dur = 0.0f64;
-        let mut armour_ele = 0.0f64;
-
-        let mut melee_lvls = 0.0f64;
-        let mut spell_lvls = 0.0f64;
-        let mut proj_lvls = 0.0f64;
-        let mut minion_lvls = 0.0f64;
-        let mut all_lvls = 0.0f64;
-        let mut low_buf = String::with_capacity(96);
-
-        for raw_line in raw.lines() {
-            let l = raw_line.trim();
-            if l.is_empty() || l.starts_with("--------") || l.starts_with('{') {
-                continue;
-            }
-            if l.eq_ignore_ascii_case("corrupted")
-                || l.eq_ignore_ascii_case("twice corrupted")
-                || l.eq_ignore_ascii_case("mirrored")
-                || l.eq_ignore_ascii_case("sanctified")
+    fn accumulate_defense_and_level_mod(&mut self, m: &str, val: f64) -> bool {
+        // Separate minion / ally lines from player stats!
+        if m.contains("minion") || m.contains("companion") || m.contains("allies in your presence")
+        {
+            if m.contains("level of all minion") {
+                self.minion_lvls += val;
+            } else if m.contains("damage")
+                || m.contains("attack speed")
+                || m.contains("cast speed")
+                || m.contains("critical")
+                || m.contains("adds ")
             {
-                item.corrupted = true;
-                continue;
+                self.minion_dmg += val.max(15.0);
             }
-            if let Some(rest) = l.strip_prefix("Item Level:") {
-                if let Some(v) = first_number_opt(rest) {
-                    item.ilvl = v.round() as i64;
-                }
-                continue;
-            }
-            if let Some(rest) = l.strip_prefix("Sockets:") {
-                let c = rest
-                    .split(|ch: char| ch.is_whitespace() || ch == '-')
-                    .filter(|t| matches!(*t, "S" | "A"))
-                    .count() as i64;
-                item.sockets = item.sockets.max(c);
-                continue;
-            }
-            if let Some(rest) = strip_prefix_ci(l, "Armour:") {
-                armour = first_number_opt(rest).unwrap_or(armour);
-                continue;
-            }
-            if let Some(rest) =
-                strip_prefix_ci(l, "Evasion Rating:").or_else(|| strip_prefix_ci(l, "Evasion:"))
-            {
-                evasion = first_number_opt(rest).unwrap_or(evasion);
-                continue;
-            }
-            if let Some(rest) = strip_prefix_ci(l, "Energy Shield:") {
-                prop_es = first_number_opt(rest).unwrap_or(prop_es);
-                continue;
-            }
-            if let Some(rest) = strip_prefix_ci(l, "Block chance:")
-                .or_else(|| strip_prefix_ci(l, "Chance to Block:"))
-            {
-                prop_block = first_number_opt(rest).unwrap_or(prop_block);
-                continue;
-            }
-            if let Some(rest) = l.strip_prefix("Spirit:") {
-                prop_spirit = first_number_opt(rest).unwrap_or(prop_spirit);
-                continue;
-            }
-            if let Some(rest) = l.strip_prefix("Physical Damage:") {
-                phys_avg += parse_damage_ranges_avg(rest);
-                continue;
-            }
-            if let Some(rest) = l
-                .strip_prefix("Elemental Damage:")
-                .or_else(|| l.strip_prefix("Fire Damage:"))
-                .or_else(|| l.strip_prefix("Cold Damage:"))
-                .or_else(|| l.strip_prefix("Lightning Damage:"))
-            {
-                ele_avg += parse_damage_ranges_avg(rest);
-                continue;
-            }
-            if let Some(rest) = l.strip_prefix("Attacks per Second:") {
-                aps = first_number_opt(rest).unwrap_or(aps);
-                continue;
-            }
-            if is_non_mod_line(l) || l == item.item_name || l == item.base_name {
-                continue;
-            }
-
-            lowercase_into(l, &mut low_buf);
-            let m = low_buf.as_str();
-            if is_downside_mod_line(m) {
-                continue;
-            }
-            let val = first_number_opt(l).unwrap_or(0.0);
-
-            // Separate minion / ally lines from player stats!
-            let is_minion_or_ally = m.contains("minion")
-                || m.contains("companion")
-                || m.contains("allies in your presence");
-            if is_minion_or_ally {
-                if m.contains("level of all minion") {
-                    minion_lvls += val;
-                } else if m.contains("damage")
-                    || m.contains("attack speed")
-                    || m.contains("cast speed")
-                    || m.contains("critical")
-                    || m.contains("adds ")
-                {
-                    minion_dmg += val.max(15.0);
-                }
-                continue;
-            }
-
-            // Skill levels
-            if m.contains("level of all") {
-                if m.contains("melee") {
-                    melee_lvls += val;
-                } else if m.contains("spell")
-                    || m.contains("lightning skill")
-                    || m.contains("cold skill")
-                    || m.contains("fire skill")
-                    || m.contains("chaos skill")
-                    || m.contains("physical spell")
-                {
-                    spell_lvls += val;
-                } else if m.contains("projectile") {
-                    proj_lvls += val;
-                } else if m.contains("minion") {
-                    minion_lvls += val;
-                } else {
-                    all_lvls += val;
-                }
-                continue;
-            }
-
-            // Armour applies to Elemental Damage (PoE 2 chase mod!)
-            if m.contains("armour") && m.contains("elemental") && !m.contains("break") {
-                armour_ele += val.max(20.0);
-                continue;
-            }
-            if m.contains("armour break") || m.contains("stun buildup") || m.contains("heavy stun")
-            {
-                stun_brk += val.max(15.0);
-                continue;
-            }
-            if m.contains("movement speed") {
-                ms += val;
-            } else if m.contains("spirit") && !m.contains("reservation") {
-                mod_spirit += val;
-            } else if m.contains("charm slot") {
-                charm_slot += val.max(1.0);
-            } else if m.contains("maximum life") {
-                life += if m.contains('%') { val * 15.0 } else { val };
-            } else if m.contains("maximum energy shield") || m.contains("increased energy shield") {
-                mod_es += if m.contains('%') { val * 4.0 } else { val };
-            } else if m.contains("maximum mana") {
-                mana += if m.contains('%') { val * 15.0 } else { val };
-            } else if m.contains("all elemental resistances") {
-                if !m.contains("penetrates") && !m.contains("enemies") {
-                    ele_res += val * 3.0;
-                }
-            } else if (m.contains("resistance") || m.contains("resistances"))
-                && !m.contains("penetrates")
-                && !m.contains("enemies")
-            {
-                if m.contains("fire") {
-                    ele_res += val;
-                }
-                if m.contains("cold") {
-                    ele_res += val;
-                }
-                if m.contains("lightning") {
-                    ele_res += val;
-                }
-                if m.contains("chaos") {
-                    chaos_res += val;
-                }
-            } else if m.contains("block chance") && !m.contains("recovery") {
-                mod_block += val;
-            } else if m.contains("trap") || m.contains("mine") {
-                trap += val.max(12.0);
-            } else if m.contains("attack speed") {
-                atk_spd += val;
-            } else if m.contains("cast speed") {
-                cast_spd += val;
-            } else if m.contains("critical damage bonus")
-                || m.contains("critical strike multiplier")
-            {
-                crit_dmg += val;
-            } else if m.contains("critical hit chance") || m.contains("critical strike chance") {
-                crit += val;
-            } else if m.contains("gain ") && m.contains("as extra ") {
-                extra_dmg += val;
-            } else if m.contains("adds ") && m.contains("damage") {
-                let avg = parse_damage_ranges_avg(l);
-                if m.contains("spell") {
-                    spell_dmg += avg;
-                } else if !item.category.starts_with("weapon.") {
-                    flat_atk += avg.max(val);
-                }
-            } else if (m.contains("spell damage")
-                || m.contains("lightning damage")
-                || m.contains("cold damage")
-                || m.contains("fire damage")
-                || m.contains("chaos damage")
-                || m.contains("elemental damage"))
-                && !m.contains("taken")
-                && !m.contains("recoup")
-                && !m.contains("leech")
-                && !m.contains("reflect")
-            {
-                if m.contains("with attack") {
-                    flat_atk += val * 0.7;
-                } else {
-                    spell_dmg += val;
-                }
-            } else if m.contains("accuracy") {
-                accuracy += val;
-            } else if m.contains("area of effect") {
-                aoe += val;
-            } else if m.contains("projectile speed")
-                || m.contains("additional projectile")
-                || m.contains("chain")
-                || m.contains("fork")
-            {
-                proj_spd += val.max(20.0);
-            } else if m.contains("mana regeneration") {
-                mana_reg += val;
-            } else if m.contains("regenerate") && m.contains("life") {
-                life_reg += val;
-            } else if m.contains("leech") {
-                leech += val.max(5.0);
-            } else if m.contains("all attributes") {
-                attrs_v += val;
-            } else if (m.contains("strength")
-                || m.contains("dexterity")
-                || m.contains("intelligence"))
-                && !m.contains("requirement")
-                && !m.contains("per ")
-                && !m.contains("damage")
-            {
-                if m.contains("strength") {
-                    str_v += val;
-                }
-                if m.contains("dexterity") {
-                    dex_v += val;
-                }
-                if m.contains("intelligence") {
-                    int_v += val;
-                }
-            } else if m.contains("rarity of items") {
-                rarity_v += val;
-            } else if m.contains("light radius") {
-                light_rad += val;
-            } else if m.contains("thorns") {
-                thorns += val.max(15.0);
-            } else if m.contains("poison")
-                || m.contains("bleed")
-                || m.contains("ignite")
-                || m.contains("ailment")
-                || m.contains("damage over time")
-            {
-                if !m.contains("duration on you") && !m.contains("threshold") {
-                    ailment += val.max(15.0);
-                }
-            } else if m.contains("cooldown recovery") {
-                cdr += val;
-            } else if m.contains("skill effect duration") {
-                dur += val;
-            }
+            return true;
         }
 
-        let eff_aps = if aps > 0.0 { aps } else { 1.0 };
-        let pdps = phys_avg * eff_aps;
-        let edps = ele_avg * eff_aps;
-        let es = if prop_es > 0.0 { prop_es } else { mod_es };
-        let spirit = if prop_spirit > 0.0 {
-            prop_spirit
+        // Skill levels
+        if m.contains("level of all") {
+            if m.contains("melee") {
+                self.melee_lvls += val;
+            } else if m.contains("spell")
+                || m.contains("lightning skill")
+                || m.contains("cold skill")
+                || m.contains("fire skill")
+                || m.contains("chaos skill")
+                || m.contains("physical spell")
+            {
+                self.spell_lvls += val;
+            } else if m.contains("projectile") {
+                self.proj_lvls += val;
+            } else if m.contains("minion") {
+                self.minion_lvls += val;
+            } else {
+                self.all_lvls += val;
+            }
+            return true;
+        }
+
+        // Armour applies to Elemental Damage (PoE 2 chase mod!)
+        if m.contains("armour") && m.contains("elemental") && !m.contains("break") {
+            self.armour_ele += val.max(20.0);
+            return true;
+        }
+        if m.contains("armour break") || m.contains("stun buildup") || m.contains("heavy stun") {
+            self.stun_brk += val.max(15.0);
+            return true;
+        }
+        if m.contains("movement speed") {
+            self.ms += val;
+        } else if m.contains("spirit") && !m.contains("reservation") {
+            self.mod_spirit += val;
+        } else if m.contains("charm slot") {
+            self.charm_slot += val.max(1.0);
+        } else if m.contains("maximum life") {
+            self.life += if m.contains('%') { val * 15.0 } else { val };
+        } else if m.contains("maximum energy shield") || m.contains("increased energy shield") {
+            self.mod_es += if m.contains('%') { val * 4.0 } else { val };
+        } else if m.contains("maximum mana") {
+            self.mana += if m.contains('%') { val * 15.0 } else { val };
+        } else if m.contains("all elemental resistances") {
+            if !m.contains("penetrates") && !m.contains("enemies") {
+                self.ele_res += val * 3.0;
+            }
+        } else if (m.contains("resistance") || m.contains("resistances"))
+            && !m.contains("penetrates")
+            && !m.contains("enemies")
+        {
+            if m.contains("fire") {
+                self.ele_res += val;
+            }
+            if m.contains("cold") {
+                self.ele_res += val;
+            }
+            if m.contains("lightning") {
+                self.ele_res += val;
+            }
+            if m.contains("chaos") {
+                self.chaos_res += val;
+            }
+        } else if m.contains("block chance") && !m.contains("recovery") {
+            self.mod_block += val;
         } else {
-            mod_spirit
+            return false;
+        }
+        true
+    }
+
+    fn accumulate_offense_and_attr_mod(&mut self, l: &str, m: &str, val: f64, category: &str) {
+        if m.contains("trap") || m.contains("mine") {
+            self.trap += val.max(12.0);
+        } else if m.contains("attack speed") {
+            self.atk_spd += val;
+        } else if m.contains("cast speed") {
+            self.cast_spd += val;
+        } else if m.contains("critical damage bonus") || m.contains("critical strike multiplier") {
+            self.crit_dmg += val;
+        } else if m.contains("critical hit chance") || m.contains("critical strike chance") {
+            self.crit += val;
+        } else if m.contains("gain ") && m.contains("as extra ") {
+            self.extra_dmg += val;
+        } else if m.contains("adds ") && m.contains("damage") {
+            let avg = parse_damage_ranges_avg(l);
+            if m.contains("spell") {
+                self.spell_dmg += avg;
+            } else if !category.starts_with("weapon.") {
+                self.flat_atk += avg.max(val);
+            }
+        } else if (m.contains("spell damage")
+            || m.contains("lightning damage")
+            || m.contains("cold damage")
+            || m.contains("fire damage")
+            || m.contains("chaos damage")
+            || m.contains("elemental damage"))
+            && !m.contains("taken")
+            && !m.contains("recoup")
+            && !m.contains("leech")
+            && !m.contains("reflect")
+        {
+            if m.contains("with attack") {
+                self.flat_atk += val * 0.7;
+            } else {
+                self.spell_dmg += val;
+            }
+        } else if m.contains("accuracy") {
+            self.accuracy += val;
+        } else if m.contains("area of effect") {
+            self.aoe += val;
+        } else if m.contains("projectile speed")
+            || m.contains("additional projectile")
+            || m.contains("chain")
+            || m.contains("fork")
+        {
+            self.proj_spd += val.max(20.0);
+        } else if m.contains("mana regeneration") {
+            self.mana_reg += val;
+        } else if m.contains("regenerate") && m.contains("life") {
+            self.life_reg += val;
+        } else if m.contains("leech") {
+            self.leech += val.max(5.0);
+        } else if m.contains("all attributes") {
+            self.attrs_v += val;
+        } else if (m.contains("strength") || m.contains("dexterity") || m.contains("intelligence"))
+            && !m.contains("requirement")
+            && !m.contains("per ")
+            && !m.contains("damage")
+        {
+            if m.contains("strength") {
+                self.str_v += val;
+            }
+            if m.contains("dexterity") {
+                self.dex_v += val;
+            }
+            if m.contains("intelligence") {
+                self.int_v += val;
+            }
+        } else if m.contains("rarity of items") {
+            self.rarity_v += val;
+        } else if m.contains("light radius") {
+            self.light_rad += val;
+        } else if m.contains("thorns") {
+            self.thorns += val.max(15.0);
+        } else if m.contains("poison")
+            || m.contains("bleed")
+            || m.contains("ignite")
+            || m.contains("ailment")
+            || m.contains("damage over time")
+        {
+            if !m.contains("duration on you") && !m.contains("threshold") {
+                self.ailment += val.max(15.0);
+            }
+        } else if m.contains("cooldown recovery") {
+            self.cdr += val;
+        } else if m.contains("skill effect duration") {
+            self.dur += val;
+        }
+    }
+
+    fn normalize_into_affixes(&self, item: &mut ParsedDemandItem) {
+        let eff_aps = if self.aps > 0.0 { self.aps } else { 1.0 };
+        let pdps = self.phys_avg * eff_aps;
+        let edps = self.ele_avg * eff_aps;
+        let es = if self.prop_es > 0.0 {
+            self.prop_es
+        } else {
+            self.mod_es
+        };
+        let spirit = if self.prop_spirit > 0.0 {
+            self.prop_spirit
+        } else {
+            self.mod_spirit
         };
 
         // Normalize into canonical 0..1.5 strength scores (1.0 ≈ endgame T1/T2 roll for that slot)
@@ -382,8 +367,10 @@ impl ParsedDemandItem {
             }
         };
 
+        let cat = item.category.as_str();
+        let is_jewel = cat == "jewel";
         let is_2h = matches!(
-            item.category.as_str(),
+            cat,
             "weapon.twosword"
                 | "weapon.twomace"
                 | "weapon.twoaxe"
@@ -393,125 +380,134 @@ impl ParsedDemandItem {
                 | "weapon.talisman"
         );
         let dps_scale = if is_2h { 480.0 } else { 280.0 };
-        put("pdps", pdps, dps_scale);
-        put("edps", edps, dps_scale);
-
-        let is_chest = item.category == "armour.chest";
-        let is_shield = item.category == "armour.shield";
-        let def_scale = if is_chest {
+        let def_scale = if cat == "armour.chest" {
             1100.0
-        } else if is_shield {
+        } else if cat == "armour.shield" {
             700.0
         } else {
             350.0
         };
-        let es_scale = if is_chest {
+        let es_scale = if cat == "armour.chest" {
             520.0
-        } else if item.category == "armour.focus" || item.category == "armour.helmet" {
+        } else if cat == "armour.focus" || cat == "armour.helmet" {
             260.0
-        } else if item.category == "jewel" {
+        } else if is_jewel {
             15.0
         } else {
             160.0
         };
-        put("armour", armour, def_scale);
-        put("evasion", evasion, def_scale);
-        put("es", es, es_scale);
-        let eff_block = if prop_block > 0.0 {
-            (prop_block - 15.0).max(0.0)
+        let eff_block = if self.prop_block > 0.0 {
+            (self.prop_block - 15.0).max(0.0)
         } else {
-            mod_block
+            self.mod_block
         };
-        put("block", eff_block, 20.0);
+        let spi_scale = if cat == "weapon.sceptre" { 140.0 } else { 42.0 };
+        let lvl_scale = if cat.starts_with("weapon.") { 4.0 } else { 2.0 };
 
-        let spi_scale = if item.category == "weapon.sceptre" {
-            140.0
-        } else {
-            42.0
-        };
-        put("spirit", spirit, spi_scale);
-        put(
-            "life",
-            life,
-            if item.category == "jewel" {
-                20.0
-            } else {
-                100.0
-            },
-        );
-        put("mana", mana, 120.0);
-        put(
-            "ele_res",
-            ele_res,
-            if item.category == "jewel" { 25.0 } else { 85.0 },
-        );
-        put("chaos_res", chaos_res, 28.0);
-        put("ms", ms, 30.0);
-
-        let lvl_scale = if item.category.starts_with("weapon.") {
-            4.0
-        } else {
-            2.0
-        };
-        put("melee_lvls", melee_lvls, lvl_scale);
-        put("spell_lvls", spell_lvls, lvl_scale);
-        put("proj_lvls", proj_lvls, lvl_scale);
-        put("minion_lvls", minion_lvls, lvl_scale);
-        put("all_lvls", all_lvls, lvl_scale);
-
-        put(
-            "atk_spd",
-            atk_spd,
-            if item.category == "jewel" { 6.0 } else { 14.0 },
-        );
-        put(
-            "cast_spd",
-            cast_spd,
-            if item.category == "jewel" { 6.0 } else { 18.0 },
-        );
-        put(
-            "crit",
-            crit,
-            if item.category == "jewel" { 15.0 } else { 30.0 },
-        );
-        put(
-            "crit_dmg",
-            crit_dmg,
-            if item.category == "jewel" { 15.0 } else { 30.0 },
-        );
-        put(
-            "spell_dmg",
-            spell_dmg,
-            if item.category == "jewel" { 15.0 } else { 65.0 },
-        );
-        put("extra_dmg", extra_dmg, 20.0);
-        put("flat_atk", flat_atk, 28.0);
-        put("accuracy", accuracy, 250.0);
-        put("aoe", aoe, 15.0);
-        put("proj_spd", proj_spd, 25.0);
-        put("mana_reg", mana_reg, 45.0);
-        put("life_reg", life_reg, 25.0);
-        put("leech", leech, 6.0);
-        put("str", str_v, 35.0);
-        put("dex", dex_v, 35.0);
-        put("int", int_v, 35.0);
-        put("attrs", attrs_v, 22.0);
-        put("rarity", rarity_v, 25.0);
-        put("light_rad", light_rad, 15.0);
-        put("thorns", thorns, 60.0);
-        put("minion_dmg", minion_dmg, 25.0);
-        put("trap", trap, 18.0);
-        put("ailment", ailment, 20.0);
-        put("cdr", cdr, 15.0);
-        put("charm_slot", charm_slot, 1.0);
-        put("stun_brk", stun_brk, 25.0);
-        put("dur", dur, 18.0);
-        put("armour_ele", armour_ele, 30.0);
+        for (k, v, scale) in [
+            ("pdps", pdps, dps_scale),
+            ("edps", edps, dps_scale),
+            ("armour", self.armour, def_scale),
+            ("evasion", self.evasion, def_scale),
+            ("es", es, es_scale),
+            ("block", eff_block, 20.0),
+            ("spirit", spirit, spi_scale),
+            ("life", self.life, if is_jewel { 20.0 } else { 100.0 }),
+            ("mana", self.mana, 120.0),
+            ("ele_res", self.ele_res, if is_jewel { 25.0 } else { 85.0 }),
+            ("chaos_res", self.chaos_res, 28.0),
+            ("ms", self.ms, 30.0),
+            ("melee_lvls", self.melee_lvls, lvl_scale),
+            ("spell_lvls", self.spell_lvls, lvl_scale),
+            ("proj_lvls", self.proj_lvls, lvl_scale),
+            ("minion_lvls", self.minion_lvls, lvl_scale),
+            ("all_lvls", self.all_lvls, lvl_scale),
+            ("atk_spd", self.atk_spd, if is_jewel { 6.0 } else { 14.0 }),
+            ("cast_spd", self.cast_spd, if is_jewel { 6.0 } else { 18.0 }),
+            ("crit", self.crit, if is_jewel { 15.0 } else { 30.0 }),
+            (
+                "crit_dmg",
+                self.crit_dmg,
+                if is_jewel { 15.0 } else { 30.0 },
+            ),
+            (
+                "spell_dmg",
+                self.spell_dmg,
+                if is_jewel { 15.0 } else { 65.0 },
+            ),
+            ("extra_dmg", self.extra_dmg, 20.0),
+            ("flat_atk", self.flat_atk, 28.0),
+            ("accuracy", self.accuracy, 250.0),
+            ("aoe", self.aoe, 15.0),
+            ("proj_spd", self.proj_spd, 25.0),
+            ("mana_reg", self.mana_reg, 45.0),
+            ("life_reg", self.life_reg, 25.0),
+            ("leech", self.leech, 6.0),
+            ("str", self.str_v, 35.0),
+            ("dex", self.dex_v, 35.0),
+            ("int", self.int_v, 35.0),
+            ("attrs", self.attrs_v, 22.0),
+            ("rarity", self.rarity_v, 25.0),
+            ("light_rad", self.light_rad, 15.0),
+            ("thorns", self.thorns, 60.0),
+            ("minion_dmg", self.minion_dmg, 25.0),
+            ("trap", self.trap, 18.0),
+            ("ailment", self.ailment, 20.0),
+            ("cdr", self.cdr, 15.0),
+            ("charm_slot", self.charm_slot, 1.0),
+            ("stun_brk", self.stun_brk, 25.0),
+            ("dur", self.dur, 18.0),
+            ("armour_ele", self.armour_ele, 30.0),
+        ] {
+            put(k, v, scale);
+        }
         if item.sockets >= 2 {
             item.affixes
                 .insert("sockets".to_string(), (item.sockets as f64 / 2.0).min(1.5));
         }
+    }
+}
 
+impl ParsedDemandItem {
+    /// Parses raw PoE 2 clipboard text into a `ParsedDemandItem` using the same category mapping,
+    /// property parsing, and downside filtering conventions as `src/pob/item_parse.rs`,
+    /// `src/affix.rs`, and `src/price/estimator.rs`.
+    pub fn from_clipboard(raw: &str) -> Self {
+        let mut item = Self {
+            affixes: HashMap::with_capacity(12),
+            ..Self::default()
+        };
+
+        parse_clipboard_header(raw, &mut item);
+
+        let mut acc = RawAffixAccum::default();
+        let mut low_buf = String::with_capacity(96);
+
+        for raw_line in raw.lines() {
+            let l = raw_line.trim();
+            if l.is_empty() || l.starts_with("--------") || l.starts_with('{') {
+                continue;
+            }
+            if acc.parse_property_line(l, &mut item)
+                || is_non_mod_line(l)
+                || l == item.item_name
+                || l == item.base_name
+            {
+                continue;
+            }
+
+            lowercase_into(l, &mut low_buf);
+            let m = low_buf.as_str();
+            if is_downside_mod_line(m) {
+                continue;
+            }
+            let val = first_number_opt(l).unwrap_or(0.0);
+            if !acc.accumulate_defense_and_level_mod(m, val) {
+                acc.accumulate_offense_and_attr_mod(l, m, val, &item.category);
+            }
+        }
+
+        acc.normalize_into_affixes(&mut item);
         item
     }
 }

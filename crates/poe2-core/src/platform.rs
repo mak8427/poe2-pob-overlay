@@ -1,4 +1,4 @@
-//! Isolated OS & platform abstraction layer (`pdx-tools` sibling module style).
+//! Isolated OS & platform abstraction layer (sibling module layout).
 //!
 //! Pure Rust with zero `gtk4`, `glib`, or external error-crate dependencies. Quarantines all OS/FFI
 //! `unsafe` behind safe RAII handles and audited leaf helpers.

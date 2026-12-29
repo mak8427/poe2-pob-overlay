@@ -21,80 +21,173 @@ pub(super) fn evaluate_v3_from_trade_json(item: &Value, category: &str) -> Optio
     evaluate_v3_from_trade_json_mode(item, category, V3EvalMode::Full)
 }
 
-/// Parses a GGG Trade2 JSON `item` object and evaluates `model_v3` with the requested [`V3EvalMode`].
-pub(crate) fn evaluate_v3_from_trade_json_mode(
-    item: &Value,
-    category: &str,
-    mode: V3EvalMode,
-) -> Option<V3Prediction> {
-    let frame_type = item.get("frameType").and_then(Value::as_u64);
+#[derive(Default)]
+struct ParsedTradeReqs {
+    req_level: i64,
+    req_str: i64,
+    req_dex: i64,
+    req_int: i64,
+}
+
+#[derive(Default)]
+struct ParsedTradeProps {
+    quality: f64,
+    catalyst_qual: f64,
+    catalyst_type: String,
+    jewel_radius: f64,
+    runic_ward: f64,
+    reload_time: f64,
+    armour: f64,
+    evasion: f64,
+    prop_es: f64,
+    block: f64,
+    prop_spirit: f64,
+    phys_avg: f64,
+    ele_avg: f64,
+    chaos_avg: f64,
+    aps: f64,
+    crit_base: f64,
+}
+
+struct ParsedTradeMods<'a> {
+    pure_exp_mods: Vec<&'a str>,
+    frac_mods: Vec<&'a str>,
+    desec_mods: Vec<&'a str>,
+    imp_mods: Vec<&'a str>,
+    ench_mods: Vec<&'a str>,
+    rune_mods: Vec<&'a str>,
+    is_forgemarked: bool,
+    n_forgemarked: usize,
+}
+
+#[inline]
+fn resolve_trade_rarity(frame_type: Option<u64>, rarity_field: Option<&str>) -> (&str, bool) {
     let rarity_str = match frame_type {
         Some(0) => "Normal",
         Some(1) => "Magic",
         Some(2) => "Rare",
         Some(3 | 9) => "Unique",
-        _ => item.get("rarity").and_then(Value::as_str).unwrap_or("Rare"),
+        _ => rarity_field.unwrap_or("Rare"),
     };
     let is_unique = matches!(frame_type, Some(3 | 9))
         || rarity_str.eq_ignore_ascii_case("unique")
         || rarity_str.eq_ignore_ascii_case("relic");
-    if is_unique || canonical_cat_id(category).0 < 0 {
-        return None;
+    (rarity_str, is_unique)
+}
+
+#[inline]
+fn apply_trade_req(reqs: &mut ParsedTradeReqs, raw_name: &str, first_val: &str) {
+    let rn = strip_poe2_brackets(raw_name);
+    let rnl = rn.trim();
+    let Some(v) = first_signed_num(first_val) else {
+        return;
+    };
+    let iv = v.abs().round() as i64;
+    if rnl.eq_ignore_ascii_case("level") {
+        reqs.req_level = iv;
+    } else if rnl.eq_ignore_ascii_case("str") || rnl.eq_ignore_ascii_case("strength") {
+        reqs.req_str = iv;
+    } else if rnl.eq_ignore_ascii_case("dex") || rnl.eq_ignore_ascii_case("dexterity") {
+        reqs.req_dex = iv;
+    } else if rnl.eq_ignore_ascii_case("int") || rnl.eq_ignore_ascii_case("intelligence") {
+        reqs.req_int = iv;
     }
-    if item.get("identified").and_then(Value::as_bool) == Some(false) {
-        return None;
+}
+
+#[inline]
+fn apply_trade_scalar_prop(
+    props: &mut ParsedTradeProps,
+    pn: &str,
+    pnl: &str,
+    first_v: &str,
+) -> bool {
+    if pnl == "quality" {
+        if let Some(v) = first_signed_num(first_v) {
+            props.quality = props.quality.max(v.abs());
+        }
+    } else if let Some(cat_k) = parse_catalyst_key(pn) {
+        if let Some(v) = first_signed_num(first_v) {
+            props.catalyst_qual = props.catalyst_qual.max(v.abs());
+            props.quality = props.quality.max(v.abs());
+            props.catalyst_type = cat_k;
+        }
+    } else if pnl == "radius" {
+        let rl = first_v.trim().to_ascii_lowercase();
+        if rl.contains("large") {
+            props.jewel_radius = 3.0;
+        } else if rl.contains("medium") {
+            props.jewel_radius = 2.0;
+        } else if rl.contains("small") {
+            props.jewel_radius = 1.0;
+        }
+    } else if pnl.contains("ward") {
+        if let Some(v) = first_signed_num(first_v) {
+            props.runic_ward = props.runic_ward.max(v.abs());
+        }
+    } else if pnl == "reload time" {
+        if let Some(v) = first_signed_num(first_v) {
+            props.reload_time = props.reload_time.max(v.abs());
+        }
+    } else if pnl == "armour" {
+        if let Some(v) = first_signed_num(first_v) {
+            props.armour = v.abs();
+        }
+    } else if pnl == "evasion rating" || pnl == "evasion" {
+        if let Some(v) = first_signed_num(first_v) {
+            props.evasion = v.abs();
+        }
+    } else if pnl == "energy shield" {
+        if let Some(v) = first_signed_num(first_v) {
+            props.prop_es = v.abs();
+        }
+    } else if pnl == "block chance" || pnl == "chance to block" {
+        if let Some(v) = first_signed_num(first_v) {
+            props.block = v.abs();
+        }
+    } else if pnl == "spirit" {
+        if let Some(v) = first_signed_num(first_v) {
+            props.prop_spirit = v.abs();
+        }
+    } else if pnl == "attacks per second" {
+        if let Some(v) = first_signed_num(first_v) {
+            props.aps = v.abs();
+        }
+    } else if pnl == "critical hit chance" || pnl == "critical strike chance" {
+        if let Some(v) = first_signed_num(first_v) {
+            props.crit_base = v.abs();
+        }
+    } else {
+        return false;
     }
+    true
+}
 
-    let base_type = item
-        .get("baseType")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| item.get("typeLine").and_then(Value::as_str))
-        .unwrap_or("");
+#[inline]
+fn apply_trade_damage_prop<'a>(
+    props: &mut ParsedTradeProps,
+    pnl: &str,
+    values: impl Iterator<Item = &'a str>,
+) {
+    if pnl == "physical damage" {
+        for s in values {
+            props.phys_avg += parse_range_avg(s);
+        }
+    } else if pnl == "elemental damage"
+        || pnl == "fire damage"
+        || pnl == "cold damage"
+        || pnl == "lightning damage"
+    {
+        for s in values {
+            props.ele_avg += parse_range_avg(s);
+        }
+    } else if pnl == "chaos damage" {
+        for s in values {
+            props.chaos_avg += parse_range_avg(s);
+        }
+    }
+}
 
-    let ilvl = item.get("ilvl").and_then(Value::as_i64).unwrap_or(0);
-    let corrupted = item
-        .get("corrupted")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let double_corrupted = item
-        .get("doubleCorrupted")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || item
-            .get("double_corrupted")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-    let sanctified = item
-        .get("sanctified")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let mirrored = item
-        .get("duplicated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || item
-            .get("mirrored")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-    let fractured = item
-        .get("fractured")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let desecrated = item
-        .get("desecrated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let mut is_forgemarked = item
-        .get("is_forgemarked")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || item
-            .get("forgemarked")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-    let mut n_forgemarked = 0usize;
-
+fn parse_json_sockets(item: &Value) -> (i64, i64) {
     let mut sockets = 0i64;
     let mut jewel_sockets = 0i64;
     if let Some(socks) = item.get("sockets").and_then(Value::as_array) {
@@ -117,15 +210,14 @@ pub(crate) fn evaluate_v3_from_trade_json_mode(
             }
         }
     }
+    (sockets, jewel_sockets)
+}
 
-    let mut req_level = 0i64;
-    let mut req_str = 0i64;
-    let mut req_dex = 0i64;
-    let mut req_int = 0i64;
-    if let Some(reqs) = item.get("requirements").and_then(Value::as_array) {
-        for rq in reqs {
-            let rn = strip_poe2_brackets(rq.get("name").and_then(Value::as_str).unwrap_or(""));
-            let rnl = rn.trim();
+fn parse_json_requirements(item: &Value) -> ParsedTradeReqs {
+    let mut reqs = ParsedTradeReqs::default();
+    if let Some(arr) = item.get("requirements").and_then(Value::as_array) {
+        for rq in arr {
+            let raw_name = rq.get("name").and_then(Value::as_str).unwrap_or("");
             let fv = rq
                 .get("values")
                 .and_then(Value::as_array)
@@ -134,41 +226,16 @@ pub(crate) fn evaluate_v3_from_trade_json_mode(
                 .and_then(|p| p.first())
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let Some(v) = first_signed_num(fv) else {
-                continue;
-            };
-            let iv = v.abs().round() as i64;
-            if rnl.eq_ignore_ascii_case("level") {
-                req_level = iv;
-            } else if rnl.eq_ignore_ascii_case("str") || rnl.eq_ignore_ascii_case("strength") {
-                req_str = iv;
-            } else if rnl.eq_ignore_ascii_case("dex") || rnl.eq_ignore_ascii_case("dexterity") {
-                req_dex = iv;
-            } else if rnl.eq_ignore_ascii_case("int") || rnl.eq_ignore_ascii_case("intelligence") {
-                req_int = iv;
-            }
+            apply_trade_req(&mut reqs, raw_name, fv);
         }
     }
+    reqs
+}
 
-    let mut quality = 0.0f64;
-    let mut catalyst_qual = 0.0f64;
-    let mut catalyst_type = String::new();
-    let mut jewel_radius = 0.0f64;
-    let mut runic_ward = 0.0f64;
-    let mut reload_time = 0.0f64;
-    let mut armour = 0.0f64;
-    let mut evasion = 0.0f64;
-    let mut prop_es = 0.0f64;
-    let mut block = 0.0f64;
-    let mut prop_spirit = 0.0f64;
-    let mut phys_avg = 0.0f64;
-    let mut ele_avg = 0.0f64;
-    let mut chaos_avg = 0.0f64;
-    let mut aps = 0.0f64;
-    let mut crit_base = 0.0f64;
-
-    if let Some(props) = item.get("properties").and_then(Value::as_array) {
-        for prop in props {
+fn parse_json_properties(item: &Value) -> ParsedTradeProps {
+    let mut props = ParsedTradeProps::default();
+    if let Some(arr) = item.get("properties").and_then(Value::as_array) {
+        for prop in arr {
             let pn = strip_poe2_brackets(prop.get("name").and_then(Value::as_str).unwrap_or(""));
             let pnl = pn.trim().to_ascii_lowercase();
             let vals = prop.get("values").and_then(Value::as_array);
@@ -177,105 +244,22 @@ pub(crate) fn evaluate_v3_from_trade_json_mode(
                 .and_then(|v| v.as_array().and_then(|p| p.first()).or(Some(v)))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if pnl == "quality" {
-                if let Some(v) = first_signed_num(first_v) {
-                    quality = quality.max(v.abs());
-                }
-            } else if let Some(cat_k) = parse_catalyst_key(&pn) {
-                if let Some(v) = first_signed_num(first_v) {
-                    catalyst_qual = catalyst_qual.max(v.abs());
-                    quality = quality.max(v.abs());
-                    catalyst_type = cat_k;
-                }
-            } else if pnl == "radius" {
-                let rl = first_v.trim().to_ascii_lowercase();
-                if rl.contains("large") {
-                    jewel_radius = 3.0;
-                } else if rl.contains("medium") {
-                    jewel_radius = 2.0;
-                } else if rl.contains("small") {
-                    jewel_radius = 1.0;
-                }
-            } else if pnl.contains("ward") {
-                if let Some(v) = first_signed_num(first_v) {
-                    runic_ward = runic_ward.max(v.abs());
-                }
-            } else if pnl == "reload time" {
-                if let Some(v) = first_signed_num(first_v) {
-                    reload_time = reload_time.max(v.abs());
-                }
-            } else if pnl == "armour" {
-                if let Some(v) = first_signed_num(first_v) {
-                    armour = v.abs();
-                }
-            } else if pnl == "evasion rating" || pnl == "evasion" {
-                if let Some(v) = first_signed_num(first_v) {
-                    evasion = v.abs();
-                }
-            } else if pnl == "energy shield" {
-                if let Some(v) = first_signed_num(first_v) {
-                    prop_es = v.abs();
-                }
-            } else if pnl == "block chance" || pnl == "chance to block" {
-                if let Some(v) = first_signed_num(first_v) {
-                    block = v.abs();
-                }
-            } else if pnl == "spirit" {
-                if let Some(v) = first_signed_num(first_v) {
-                    prop_spirit = v.abs();
-                }
-            } else if pnl == "physical damage" {
-                if let Some(arr) = vals {
-                    for pair in arr {
-                        if let Some(s) = pair
-                            .as_array()
-                            .and_then(|p| p.first())
-                            .and_then(Value::as_str)
-                        {
-                            phys_avg += parse_range_avg(s);
-                        }
-                    }
-                }
-            } else if pnl == "elemental damage"
-                || pnl == "fire damage"
-                || pnl == "cold damage"
-                || pnl == "lightning damage"
+            if !apply_trade_scalar_prop(&mut props, &pn, &pnl, first_v)
+                && let Some(val_arr) = vals
             {
-                if let Some(arr) = vals {
-                    for pair in arr {
-                        if let Some(s) = pair
-                            .as_array()
-                            .and_then(|p| p.first())
-                            .and_then(Value::as_str)
-                        {
-                            ele_avg += parse_range_avg(s);
-                        }
-                    }
-                }
-            } else if pnl == "chaos damage" {
-                if let Some(arr) = vals {
-                    for pair in arr {
-                        if let Some(s) = pair
-                            .as_array()
-                            .and_then(|p| p.first())
-                            .and_then(Value::as_str)
-                        {
-                            chaos_avg += parse_range_avg(s);
-                        }
-                    }
-                }
-            } else if pnl == "attacks per second" {
-                if let Some(v) = first_signed_num(first_v) {
-                    aps = v.abs();
-                }
-            } else if (pnl == "critical hit chance" || pnl == "critical strike chance")
-                && let Some(v) = first_signed_num(first_v)
-            {
-                crit_base = v.abs();
+                let strs = val_arr.iter().filter_map(|pair| {
+                    pair.as_array()
+                        .and_then(|p| p.first())
+                        .and_then(Value::as_str)
+                });
+                apply_trade_damage_prop(&mut props, &pnl, strs);
             }
         }
     }
+    props
+}
 
+fn parse_json_granted_skills(item: &Value) -> (bool, Vec<&str>) {
     let mut has_granted_skill = false;
     let mut granted_skills: Vec<&str> = Vec::new();
     if let Some(gs) = item.get("grantedSkills").and_then(Value::as_array) {
@@ -294,37 +278,43 @@ pub(crate) fn evaluate_v3_from_trade_json_mode(
             }
         }
     }
+    (has_granted_skill, granted_skills)
+}
 
+fn push_json_simple_mods<'a>(item: &'a Value, key: &str, dst: &mut Vec<&'a str>) {
+    if let Some(arr) = item.get(key).and_then(Value::as_array) {
+        for m in arr {
+            if let Some(s) = m.as_str() {
+                if !s.trim().is_empty() {
+                    dst.push(s);
+                }
+            } else if let Some(s) = m
+                .get("description")
+                .or_else(|| m.get("text"))
+                .and_then(Value::as_str)
+                && !s.trim().is_empty()
+            {
+                dst.push(s);
+            }
+        }
+    }
+}
+
+fn parse_json_mods(item: &Value, is_forgemarked_init: bool) -> ParsedTradeMods<'_> {
     let mut pure_exp_mods: Vec<&str> = Vec::with_capacity(8);
     let mut frac_mods: Vec<&str> = Vec::new();
     let mut desec_mods: Vec<&str> = Vec::new();
     let mut imp_mods: Vec<&str> = Vec::new();
     let mut ench_mods: Vec<&str> = Vec::new();
     let mut rune_mods: Vec<&str> = Vec::new();
+    let mut is_forgemarked = is_forgemarked_init;
+    let mut n_forgemarked = 0usize;
 
-    fn push_simple_mods<'a>(item: &'a Value, key: &str, dst: &mut Vec<&'a str>) {
-        if let Some(arr) = item.get(key).and_then(Value::as_array) {
-            for m in arr {
-                if let Some(s) = m.as_str() {
-                    if !s.trim().is_empty() {
-                        dst.push(s);
-                    }
-                } else if let Some(s) = m
-                    .get("description")
-                    .or_else(|| m.get("text"))
-                    .and_then(Value::as_str)
-                    && !s.trim().is_empty()
-                {
-                    dst.push(s);
-                }
-            }
-        }
-    }
-    push_simple_mods(item, "fracturedMods", &mut frac_mods);
-    push_simple_mods(item, "desecratedMods", &mut desec_mods);
-    push_simple_mods(item, "implicitMods", &mut imp_mods);
-    push_simple_mods(item, "enchantMods", &mut ench_mods);
-    push_simple_mods(item, "runeMods", &mut rune_mods);
+    push_json_simple_mods(item, "fracturedMods", &mut frac_mods);
+    push_json_simple_mods(item, "desecratedMods", &mut desec_mods);
+    push_json_simple_mods(item, "implicitMods", &mut imp_mods);
+    push_json_simple_mods(item, "enchantMods", &mut ench_mods);
+    push_json_simple_mods(item, "runeMods", &mut rune_mods);
 
     let mut frac_set: BTreeSet<String> = frac_mods
         .iter()
@@ -393,92 +383,104 @@ pub(crate) fn evaluate_v3_from_trade_json_mode(
             }
         }
     }
-    push_simple_mods(item, "craftedMods", &mut pure_exp_mods);
+    push_json_simple_mods(item, "craftedMods", &mut pure_exp_mods);
+
+    ParsedTradeMods {
+        pure_exp_mods,
+        frac_mods,
+        desec_mods,
+        imp_mods,
+        ench_mods,
+        rune_mods,
+        is_forgemarked,
+        n_forgemarked,
+    }
+}
+
+/// Parses a GGG Trade2 JSON `item` object and evaluates `model_v3` with the requested [`V3EvalMode`].
+pub(crate) fn evaluate_v3_from_trade_json_mode(
+    item: &Value,
+    category: &str,
+    mode: V3EvalMode,
+) -> Option<V3Prediction> {
+    let frame_type = item.get("frameType").and_then(Value::as_u64);
+    let (rarity_str, is_unique) =
+        resolve_trade_rarity(frame_type, item.get("rarity").and_then(Value::as_str));
+    if is_unique || canonical_cat_id(category).0 < 0 {
+        return None;
+    }
+    if item.get("identified").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+
+    let base_type = item
+        .get("baseType")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| item.get("typeLine").and_then(Value::as_str))
+        .unwrap_or("");
+    let bool_flag = |k: &str| item.get(k).and_then(Value::as_bool).unwrap_or(false);
+
+    let (sockets, jewel_sockets) = parse_json_sockets(item);
+    let reqs = parse_json_requirements(item);
+    let props = parse_json_properties(item);
+    let (has_granted_skill, granted_skills) = parse_json_granted_skills(item);
+    let mods = parse_json_mods(
+        item,
+        bool_flag("is_forgemarked") || bool_flag("forgemarked"),
+    );
 
     let input = V3Input {
         category,
         base_type,
         rarity: rarity_str,
         is_unique,
-        ilvl,
-        req_level,
-        req_str,
-        req_dex,
-        req_int,
-        quality,
-        catalyst_qual,
-        catalyst_type: &catalyst_type,
-        jewel_radius,
-        runic_ward,
-        reload_time,
+        ilvl: item.get("ilvl").and_then(Value::as_i64).unwrap_or(0),
+        req_level: reqs.req_level,
+        req_str: reqs.req_str,
+        req_dex: reqs.req_dex,
+        req_int: reqs.req_int,
+        quality: props.quality,
+        catalyst_qual: props.catalyst_qual,
+        catalyst_type: &props.catalyst_type,
+        jewel_radius: props.jewel_radius,
+        runic_ward: props.runic_ward,
+        reload_time: props.reload_time,
         sockets,
         jewel_sockets,
-        corrupted,
-        double_corrupted,
-        sanctified,
-        mirrored,
-        fractured,
-        desecrated,
-        is_forgemarked,
-        n_forgemarked,
+        corrupted: bool_flag("corrupted"),
+        double_corrupted: bool_flag("doubleCorrupted") || bool_flag("double_corrupted"),
+        sanctified: bool_flag("sanctified"),
+        mirrored: bool_flag("duplicated") || bool_flag("mirrored"),
+        fractured: bool_flag("fractured"),
+        desecrated: bool_flag("desecrated"),
+        is_forgemarked: mods.is_forgemarked,
+        n_forgemarked: mods.n_forgemarked,
         has_granted_skill,
-        armour,
-        evasion,
-        prop_es,
-        block,
-        prop_spirit,
-        phys_avg,
-        ele_avg,
-        chaos_avg,
-        aps,
-        crit_base,
-        pure_exp_mods: &pure_exp_mods,
-        frac_mods: &frac_mods,
-        desec_mods: &desec_mods,
-        imp_mods: &imp_mods,
-        ench_mods: &ench_mods,
-        rune_mods: &rune_mods,
+        armour: props.armour,
+        evasion: props.evasion,
+        prop_es: props.prop_es,
+        block: props.block,
+        prop_spirit: props.prop_spirit,
+        phys_avg: props.phys_avg,
+        ele_avg: props.ele_avg,
+        chaos_avg: props.chaos_avg,
+        aps: props.aps,
+        crit_base: props.crit_base,
+        pure_exp_mods: &mods.pure_exp_mods,
+        frac_mods: &mods.frac_mods,
+        desec_mods: &mods.desec_mods,
+        imp_mods: &mods.imp_mods,
+        ench_mods: &mods.ench_mods,
+        rune_mods: &mods.rune_mods,
         granted_skills: &granted_skills,
     };
     evaluate_v3_input_mode(&input, mode)
 }
 
-/// Evaluates `model_v3` directly from a typed [`TradeFetchItemDto`] (using ONLY clipboard-visible
-/// fields, never `extended`!), avoiding both `serde_json::Value` DOM and mod `String` clones.
-pub(crate) fn evaluate_v3_from_trade_item_dto(
-    item: &TradeFetchItemDto,
-    category: &str,
-    mode: V3EvalMode,
-) -> Option<V3Prediction> {
-    let rarity_str = match item.frame_type {
-        Some(0) => "Normal",
-        Some(1) => "Magic",
-        Some(2) => "Rare",
-        Some(3 | 9) => "Unique",
-        _ => item.rarity.as_deref().unwrap_or("Rare"),
-    };
-    let is_unique = matches!(item.frame_type, Some(3 | 9))
-        || rarity_str.eq_ignore_ascii_case("unique")
-        || rarity_str.eq_ignore_ascii_case("relic");
-    if is_unique || canonical_cat_id(category).0 < 0 {
-        return None;
-    }
-    if item.identified == Some(false) {
-        return None;
-    }
-
-    let base_type = item
-        .base_type
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or(item.type_line.as_deref())
-        .unwrap_or("");
-
-    let mut is_forgemarked = item.is_forgemarked || item.forgemarked;
-    let mut n_forgemarked = 0usize;
+fn parse_dto_sockets(item: &TradeFetchItemDto) -> (i64, i64) {
     let mut sockets = 0i64;
     let mut jewel_sockets = 0i64;
-
     for sk in &item.sockets {
         let is_j = sk
             .sock_type
@@ -498,131 +500,37 @@ pub(crate) fn evaluate_v3_from_trade_item_dto(
             sockets += 1;
         }
     }
+    (sockets, jewel_sockets)
+}
 
-    let mut req_level = 0i64;
-    let mut req_str = 0i64;
-    let mut req_dex = 0i64;
-    let mut req_int = 0i64;
+fn parse_dto_requirements(item: &TradeFetchItemDto) -> ParsedTradeReqs {
+    let mut reqs = ParsedTradeReqs::default();
     for rq in &item.requirements {
-        let rn = strip_poe2_brackets(&rq.name);
-        let rnl = rn.trim();
         let fv = rq.values.first().map(|v| v.0.as_str()).unwrap_or("");
-        let Some(v) = first_signed_num(fv) else {
-            continue;
-        };
-        let iv = v.abs().round() as i64;
-        if rnl.eq_ignore_ascii_case("level") {
-            req_level = iv;
-        } else if rnl.eq_ignore_ascii_case("str") || rnl.eq_ignore_ascii_case("strength") {
-            req_str = iv;
-        } else if rnl.eq_ignore_ascii_case("dex") || rnl.eq_ignore_ascii_case("dexterity") {
-            req_dex = iv;
-        } else if rnl.eq_ignore_ascii_case("int") || rnl.eq_ignore_ascii_case("intelligence") {
-            req_int = iv;
-        }
+        apply_trade_req(&mut reqs, &rq.name, fv);
     }
+    reqs
+}
 
-    let mut quality = 0.0f64;
-    let mut catalyst_qual = 0.0f64;
-    let mut catalyst_type = String::new();
-    let mut jewel_radius = 0.0f64;
-    let mut runic_ward = 0.0f64;
-    let mut reload_time = 0.0f64;
-    let mut armour = 0.0f64;
-    let mut evasion = 0.0f64;
-    let mut prop_es = 0.0f64;
-    let mut block = 0.0f64;
-    let mut prop_spirit = 0.0f64;
-    let mut phys_avg = 0.0f64;
-    let mut ele_avg = 0.0f64;
-    let mut chaos_avg = 0.0f64;
-    let mut aps = 0.0f64;
-    let mut crit_base = 0.0f64;
-
+fn parse_dto_properties(item: &TradeFetchItemDto) -> ParsedTradeProps {
+    let mut props = ParsedTradeProps::default();
     for prop in &item.properties {
         let pn = strip_poe2_brackets(&prop.name);
         let pnl = pn.trim().to_ascii_lowercase();
         let first_v = prop.values.first().map(|v| v.0.as_str()).unwrap_or("");
-        if pnl == "quality" {
-            if let Some(v) = first_signed_num(first_v) {
-                quality = quality.max(v.abs());
-            }
-        } else if let Some(cat_k) = parse_catalyst_key(&pn) {
-            if let Some(v) = first_signed_num(first_v) {
-                catalyst_qual = catalyst_qual.max(v.abs());
-                quality = quality.max(v.abs());
-                catalyst_type = cat_k;
-            }
-        } else if pnl == "radius" {
-            let rl = first_v.trim().to_ascii_lowercase();
-            if rl.contains("large") {
-                jewel_radius = 3.0;
-            } else if rl.contains("medium") {
-                jewel_radius = 2.0;
-            } else if rl.contains("small") {
-                jewel_radius = 1.0;
-            }
-        } else if pnl.contains("ward") {
-            if let Some(v) = first_signed_num(first_v) {
-                runic_ward = runic_ward.max(v.abs());
-            }
-        } else if pnl == "reload time" {
-            if let Some(v) = first_signed_num(first_v) {
-                reload_time = reload_time.max(v.abs());
-            }
-        } else if pnl == "armour" {
-            if let Some(v) = first_signed_num(first_v) {
-                armour = v.abs();
-            }
-        } else if pnl == "evasion rating" || pnl == "evasion" {
-            if let Some(v) = first_signed_num(first_v) {
-                evasion = v.abs();
-            }
-        } else if pnl == "energy shield" {
-            if let Some(v) = first_signed_num(first_v) {
-                prop_es = v.abs();
-            }
-        } else if pnl == "block chance" || pnl == "chance to block" {
-            if let Some(v) = first_signed_num(first_v) {
-                block = v.abs();
-            }
-        } else if pnl == "spirit" {
-            if let Some(v) = first_signed_num(first_v) {
-                prop_spirit = v.abs();
-            }
-        } else if pnl == "physical damage" {
-            for pv in &prop.values {
-                if !pv.0.is_empty() {
-                    phys_avg += parse_range_avg(&pv.0);
-                }
-            }
-        } else if pnl == "elemental damage"
-            || pnl == "fire damage"
-            || pnl == "cold damage"
-            || pnl == "lightning damage"
-        {
-            for pv in &prop.values {
-                if !pv.0.is_empty() {
-                    ele_avg += parse_range_avg(&pv.0);
-                }
-            }
-        } else if pnl == "chaos damage" {
-            for pv in &prop.values {
-                if !pv.0.is_empty() {
-                    chaos_avg += parse_range_avg(&pv.0);
-                }
-            }
-        } else if pnl == "attacks per second" {
-            if let Some(v) = first_signed_num(first_v) {
-                aps = v.abs();
-            }
-        } else if (pnl == "critical hit chance" || pnl == "critical strike chance")
-            && let Some(v) = first_signed_num(first_v)
-        {
-            crit_base = v.abs();
+        if !apply_trade_scalar_prop(&mut props, &pn, &pnl, first_v) {
+            let strs = prop
+                .values
+                .iter()
+                .map(|pv| pv.0.as_str())
+                .filter(|s| !s.is_empty());
+            apply_trade_damage_prop(&mut props, &pnl, strs);
         }
     }
+    props
+}
 
+fn parse_dto_granted_skills(item: &TradeFetchItemDto) -> (bool, Vec<&str>) {
     let mut has_granted_skill = false;
     let mut granted_skills: Vec<&str> = Vec::new();
     for g in &item.granted_skills {
@@ -631,7 +539,18 @@ pub(crate) fn evaluate_v3_from_trade_item_dto(
             granted_skills.push(s.as_str());
         }
     }
+    (has_granted_skill, granted_skills)
+}
 
+fn push_dto_simple_mods<'a>(src: &'a [TradeFetchModDto], dst: &mut Vec<&'a str>) {
+    for m in src {
+        if !m.text.trim().is_empty() {
+            dst.push(m.text.as_str());
+        }
+    }
+}
+
+fn parse_dto_mods(item: &TradeFetchItemDto, is_forgemarked_init: bool) -> ParsedTradeMods<'_> {
     let mut pure_exp_mods: Vec<&str> =
         Vec::with_capacity(item.explicit_mods.len() + item.crafted_mods.len());
     let mut frac_mods: Vec<&str> = Vec::with_capacity(item.fractured_mods.len());
@@ -639,19 +558,14 @@ pub(crate) fn evaluate_v3_from_trade_item_dto(
     let mut imp_mods: Vec<&str> = Vec::with_capacity(item.implicit_mods.len());
     let mut ench_mods: Vec<&str> = Vec::with_capacity(item.enchant_mods.len());
     let mut rune_mods: Vec<&str> = Vec::with_capacity(item.rune_mods.len());
+    let mut is_forgemarked = is_forgemarked_init;
+    let mut n_forgemarked = 0usize;
 
-    fn push_simple_mods<'a>(src: &'a [TradeFetchModDto], dst: &mut Vec<&'a str>) {
-        for m in src {
-            if !m.text.trim().is_empty() {
-                dst.push(m.text.as_str());
-            }
-        }
-    }
-    push_simple_mods(&item.fractured_mods, &mut frac_mods);
-    push_simple_mods(&item.desecrated_mods, &mut desec_mods);
-    push_simple_mods(&item.implicit_mods, &mut imp_mods);
-    push_simple_mods(&item.enchant_mods, &mut ench_mods);
-    push_simple_mods(&item.rune_mods, &mut rune_mods);
+    push_dto_simple_mods(&item.fractured_mods, &mut frac_mods);
+    push_dto_simple_mods(&item.desecrated_mods, &mut desec_mods);
+    push_dto_simple_mods(&item.implicit_mods, &mut imp_mods);
+    push_dto_simple_mods(&item.enchant_mods, &mut ench_mods);
+    push_dto_simple_mods(&item.rune_mods, &mut rune_mods);
 
     let has_special_mods = !frac_mods.is_empty()
         || !desec_mods.is_empty()
@@ -706,7 +620,47 @@ pub(crate) fn evaluate_v3_from_trade_item_dto(
             }
         }
     }
-    push_simple_mods(&item.crafted_mods, &mut pure_exp_mods);
+    push_dto_simple_mods(&item.crafted_mods, &mut pure_exp_mods);
+
+    ParsedTradeMods {
+        pure_exp_mods,
+        frac_mods,
+        desec_mods,
+        imp_mods,
+        ench_mods,
+        rune_mods,
+        is_forgemarked,
+        n_forgemarked,
+    }
+}
+
+/// Evaluates `model_v3` directly from a typed [`TradeFetchItemDto`] (using ONLY clipboard-visible
+/// fields, never `extended`!), avoiding both `serde_json::Value` DOM and mod `String` clones.
+pub(crate) fn evaluate_v3_from_trade_item_dto(
+    item: &TradeFetchItemDto,
+    category: &str,
+    mode: V3EvalMode,
+) -> Option<V3Prediction> {
+    let (rarity_str, is_unique) = resolve_trade_rarity(item.frame_type, item.rarity.as_deref());
+    if is_unique || canonical_cat_id(category).0 < 0 {
+        return None;
+    }
+    if item.identified == Some(false) {
+        return None;
+    }
+
+    let base_type = item
+        .base_type
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(item.type_line.as_deref())
+        .unwrap_or("");
+
+    let (sockets, jewel_sockets) = parse_dto_sockets(item);
+    let reqs = parse_dto_requirements(item);
+    let props = parse_dto_properties(item);
+    let (has_granted_skill, granted_skills) = parse_dto_granted_skills(item);
+    let mods = parse_dto_mods(item, item.is_forgemarked || item.forgemarked);
 
     let input = V3Input {
         category,
@@ -714,16 +668,16 @@ pub(crate) fn evaluate_v3_from_trade_item_dto(
         rarity: rarity_str,
         is_unique,
         ilvl: item.ilvl.unwrap_or(0),
-        req_level,
-        req_str,
-        req_dex,
-        req_int,
-        quality,
-        catalyst_qual,
-        catalyst_type: &catalyst_type,
-        jewel_radius,
-        runic_ward,
-        reload_time,
+        req_level: reqs.req_level,
+        req_str: reqs.req_str,
+        req_dex: reqs.req_dex,
+        req_int: reqs.req_int,
+        quality: props.quality,
+        catalyst_qual: props.catalyst_qual,
+        catalyst_type: &props.catalyst_type,
+        jewel_radius: props.jewel_radius,
+        runic_ward: props.runic_ward,
+        reload_time: props.reload_time,
         sockets,
         jewel_sockets,
         corrupted: item.corrupted,
@@ -732,25 +686,25 @@ pub(crate) fn evaluate_v3_from_trade_item_dto(
         mirrored: item.duplicated || item.mirrored,
         fractured: item.fractured,
         desecrated: item.desecrated,
-        is_forgemarked,
-        n_forgemarked,
+        is_forgemarked: mods.is_forgemarked,
+        n_forgemarked: mods.n_forgemarked,
         has_granted_skill,
-        armour,
-        evasion,
-        prop_es,
-        block,
-        prop_spirit,
-        phys_avg,
-        ele_avg,
-        chaos_avg,
-        aps,
-        crit_base,
-        pure_exp_mods: &pure_exp_mods,
-        frac_mods: &frac_mods,
-        desec_mods: &desec_mods,
-        imp_mods: &imp_mods,
-        ench_mods: &ench_mods,
-        rune_mods: &rune_mods,
+        armour: props.armour,
+        evasion: props.evasion,
+        prop_es: props.prop_es,
+        block: props.block,
+        prop_spirit: props.prop_spirit,
+        phys_avg: props.phys_avg,
+        ele_avg: props.ele_avg,
+        chaos_avg: props.chaos_avg,
+        aps: props.aps,
+        crit_base: props.crit_base,
+        pure_exp_mods: &mods.pure_exp_mods,
+        frac_mods: &mods.frac_mods,
+        desec_mods: &mods.desec_mods,
+        imp_mods: &mods.imp_mods,
+        ench_mods: &mods.ench_mods,
+        rune_mods: &mods.rune_mods,
         granted_skills: &granted_skills,
     };
     evaluate_v3_input_mode(&input, mode)

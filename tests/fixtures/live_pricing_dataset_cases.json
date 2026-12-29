@@ -4,9 +4,9 @@
   "dataset_league": "Conquerors of Wraeclast",
   "dataset_divine_ex": 301.3,
   "watched_paths": [
-    "src/price/",
-    "src/craft/profit.rs",
-    "src/types.rs",
+    "crates/poe2-price/",
+    "crates/poe2-craft/src/profit/",
+    "crates/poe2-core/src/types.rs",
     "assets/pricing/",
     "tests/fixtures/live_pricing_dataset_cases.json",
     "tests/test_live_pricing_e2e.py"
@@ -30,6 +30,60 @@
         "expect_req_lvl_max": true,
         "min_total_matches": 50,
         "min_comps": 5,
+        "price_min_ex": 0.1,
+        "price_max_ex": 15.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "campaign_gloves_phoenix_grasp_tiny_fire",
+      "tier": "quick",
+      "category": "armour.gloves",
+      "source": "regression_screenshot",
+      "dataset_ref_ex": 1.0,
+      "why": "User's exact Lv 8 / iLv 11 Phoenix Grasp Rope Cuffs (+1 Melee Skills, Adds 2-3 Fire, +23 Life, +12 Dex). Guards against sub-threshold +23 Life filter bypass and dual-tier Instant dump-tab overpricing (~94 Ex bug): +23 Life MUST stay unchecked, req.lvl_max MUST be active, and fair price MUST stay <= 10 Ex.",
+      "item_text": "Item Class: Gloves\nRarity: Rare\nPhoenix Grasp\nRope Cuffs\n--------\nArmour: 14 (augmented)\nEnergy Shield: 7 (augmented)\n--------\nRequirements:\nLevel: 8\n--------\nItem Level: 11\n--------\n10% increased Armour and Energy Shield\nAdds 2 to 3 Fire damage to Attacks\n+23 to maximum Life\n+1 to Level of all Melee Skills\n+12 to Dexterity\n",
+      "assertions": {
+        "expect_ok": true,
+        "expect_source_in": [
+          "trade2-comps",
+          "cache"
+        ],
+        "max_enabled_stat_filters": 3,
+        "must_enable_any_filter_substr": [
+          "melee skills"
+        ],
+        "must_not_enable_filter_substr": [
+          "fire damage",
+          "maximum life"
+        ],
+        "expect_req_lvl_max": true,
+        "price_min_ex": 0.1,
+        "price_max_ex": 10.0,
+        "expect_valid_trade_url": true,
+        "expect_valid_listing_urls": true
+      }
+    },
+    {
+      "id": "campaign_onemace_morbid_blow_plus1_melee",
+      "tier": "quick",
+      "category": "weapon.onemace",
+      "source": "regression_screenshot",
+      "dataset_ref_ex": 2.0,
+      "why": "User's exact Lv 22 / iLv 29 Morbid Blow Warpick (46 DPS, +1 Melee Skills, 48% inc Phys, +58 Acc, +16 Str, 3 Life/hit). Guards against the 1 Div (367 Ex) dual-tier dump-tab pricing bug: +1 Melee Skills and req.lvl_max MUST be active and fair price MUST stay <= 15 Ex.",
+      "item_text": "Item Class: One Hand Maces\nRarity: Rare\nMorbid Blow\nWarpick\n--------\nPhysical Damage: 25-44 (augmented)\nCritical Hit Chance: 6.50%\nAttacks per Second: 1.35\n--------\nRequirements:\nLevel: 22\nStr: 42\n--------\nItem Level: 29\n--------\n48% increased Physical Damage\n+58 to Accuracy Rating\n+1 to Level of all Melee Skills\n+16 to Strength\nGrants 3 Life per Enemy Hit\n",
+      "assertions": {
+        "expect_ok": true,
+        "expect_source_in": [
+          "trade2-comps",
+          "cache"
+        ],
+        "max_enabled_stat_filters": 3,
+        "must_enable_any_filter_substr": [
+          "melee skills"
+        ],
+        "expect_req_lvl_max": true,
         "price_min_ex": 0.1,
         "price_max_ex": 15.0,
         "expect_valid_trade_url": true,

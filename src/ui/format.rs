@@ -302,134 +302,83 @@ pub(crate) struct PriceCertaintyReport {
     pub badge_label: &'static str,
 }
 
-/// Classifies pricing certainty (Green / Yellow / Red), market depth (Barren / Thin / Active /
-/// Deep / League Index / Offline), IQR spread tightness, comp match quality, listing freshness,
-/// and whether `~` is needed on the pill.
-pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyReport {
-    let iqr_ratio = if p.quick_sell_ex.is_finite()
-        && p.quick_sell_ex > 0.0
-        && p.patient_ex.is_finite()
-        && p.patient_ex >= p.quick_sell_ex
-    {
-        Some(p.patient_ex / p.quick_sell_ex)
-    } else {
-        None
-    };
-
-    if is_rate_limited_price(p) {
-        return PriceCertaintyReport {
-            level: PriceCertainty::Weak,
-            liquidity: MarketLiquidity::OfflineOnly,
-            iqr_ratio,
-            instant_share: None,
-            avg_similarity_pct: None,
-            median_age_hours: None,
-            afk_share: None,
-            needs_tilde: true,
-            badge_label: "Rate Limited",
-        };
-    }
-
-    if !p.ok {
-        return PriceCertaintyReport {
-            level: PriceCertainty::Dead,
-            liquidity: MarketLiquidity::Barren,
-            iqr_ratio: None,
-            instant_share: None,
-            avg_similarity_pct: None,
-            median_age_hours: None,
-            afk_share: None,
-            needs_tilde: false,
-            badge_label: "No Live Match",
-        };
-    }
-
-    let offline = is_offline_estimate(p);
-    let trend_abs = p
-        .trend_7d_pct
-        .filter(|v| v.is_finite())
-        .map(f64::abs)
-        .unwrap_or(0.0);
-
-    if offline {
-        let huge_spread = iqr_ratio.is_some_and(|r| r >= 3.0);
-        let low_conf =
-            p.confidence == PriceConfidence::Low || (p.confidence_pct > 0 && p.confidence_pct < 45);
-        let (level, badge_label) = if huge_spread || low_conf {
-            (PriceCertainty::Weak, "Uncertain · Offline")
-        } else {
-            (PriceCertainty::Moderate, "Offline Estimate")
-        };
-        return PriceCertaintyReport {
+impl PriceCertaintyReport {
+    fn simple(
+        level: PriceCertainty,
+        liquidity: MarketLiquidity,
+        iqr_ratio: Option<f64>,
+        needs_tilde: bool,
+        badge_label: &'static str,
+    ) -> Self {
+        Self {
             level,
-            liquidity: MarketLiquidity::OfflineOnly,
+            liquidity,
             iqr_ratio,
             instant_share: None,
             avg_similarity_pct: None,
             median_age_hours: None,
             afk_share: None,
-            needs_tilde: true,
+            needs_tilde,
             badge_label,
-        };
+        }
     }
+}
 
-    // Direct standardized league economy quote (currency, fragments, gems, uniques)
-    if p.comp_count == 0 {
-        if trend_abs >= 25.0 {
-            return PriceCertaintyReport {
-                level: PriceCertainty::Moderate,
-                liquidity: MarketLiquidity::LeagueIndex,
-                iqr_ratio,
-                instant_share: None,
-                avg_similarity_pct: None,
-                median_age_hours: None,
-                afk_share: None,
-                needs_tilde: true,
-                badge_label: "Volatile Market",
-            };
-        }
-        if p.confidence == PriceConfidence::Low || (p.confidence_pct > 0 && p.confidence_pct < 50) {
-            return PriceCertaintyReport {
-                level: PriceCertainty::Weak,
-                liquidity: MarketLiquidity::LeagueIndex,
-                iqr_ratio,
-                instant_share: None,
-                avg_similarity_pct: None,
-                median_age_hours: None,
-                afk_share: None,
-                needs_tilde: true,
-                badge_label: "Low Index Certainty",
-            };
-        }
-        if p.confidence == PriceConfidence::Medium
-            || (p.confidence_pct > 0 && p.confidence_pct < 70)
-        {
-            return PriceCertaintyReport {
-                level: PriceCertainty::Moderate,
-                liquidity: MarketLiquidity::LeagueIndex,
-                iqr_ratio,
-                instant_share: None,
-                avg_similarity_pct: None,
-                median_age_hours: None,
-                afk_share: None,
-                needs_tilde: true,
-                badge_label: "Thin Index",
-            };
-        }
-        return PriceCertaintyReport {
-            level: PriceCertainty::High,
-            liquidity: MarketLiquidity::LeagueIndex,
-            iqr_ratio,
-            instant_share: None,
-            avg_similarity_pct: None,
-            median_age_hours: None,
-            afk_share: None,
-            needs_tilde: false,
-            badge_label: "League Index",
-        };
-    }
+struct CompMarketMetrics {
+    liquidity: MarketLiquidity,
+    instant_share: Option<f64>,
+    avg_similarity_pct: Option<u8>,
+    median_age_hours: Option<f64>,
+    afk_share: Option<f64>,
+    outlier_share: f64,
+}
 
-    // Live Trade2 comparable market signals
+fn classify_offline_certainty(p: &PriceEstimate, iqr_ratio: Option<f64>) -> PriceCertaintyReport {
+    let huge_spread = iqr_ratio.is_some_and(|r| r >= 3.0);
+    let low_conf =
+        p.confidence == PriceConfidence::Low || (p.confidence_pct > 0 && p.confidence_pct < 45);
+    let (level, badge_label) = if huge_spread || low_conf {
+        (PriceCertainty::Weak, "Uncertain · Offline")
+    } else {
+        (PriceCertainty::Moderate, "Offline Estimate")
+    };
+    PriceCertaintyReport::simple(
+        level,
+        MarketLiquidity::OfflineOnly,
+        iqr_ratio,
+        true,
+        badge_label,
+    )
+}
+
+fn classify_league_index_certainty(
+    p: &PriceEstimate,
+    iqr_ratio: Option<f64>,
+    trend_abs: f64,
+) -> PriceCertaintyReport {
+    let (level, needs_tilde, badge_label) = if trend_abs >= 25.0 {
+        (PriceCertainty::Moderate, true, "Volatile Market")
+    } else if p.confidence == PriceConfidence::Low
+        || (p.confidence_pct > 0 && p.confidence_pct < 50)
+    {
+        (PriceCertainty::Weak, true, "Low Index Certainty")
+    } else if p.confidence == PriceConfidence::Medium
+        || (p.confidence_pct > 0 && p.confidence_pct < 70)
+    {
+        (PriceCertainty::Moderate, true, "Thin Index")
+    } else {
+        (PriceCertainty::High, false, "League Index")
+    };
+    PriceCertaintyReport::simple(
+        level,
+        MarketLiquidity::LeagueIndex,
+        iqr_ratio,
+        needs_tilde,
+        badge_label,
+    )
+}
+
+fn collect_comp_market_metrics(p: &PriceEstimate) -> CompMarketMetrics {
     let instant_share = Some((p.instant_count as f64 / p.comp_count as f64).clamp(0.0, 1.0));
     let total_seen = p.comp_count + p.filtered_outliers;
     let outlier_share = if total_seen > 0 {
@@ -447,7 +396,6 @@ pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyRepor
         MarketLiquidity::Active
     };
 
-    // Inspect accepted comparables for match quality, staleness, and AFK ghost listings
     let accepted: Vec<&crate::types::ComparableListing> = p
         .comps
         .iter()
@@ -488,12 +436,28 @@ pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyRepor
         Some((afk_cnt as f64 / accepted.len() as f64).clamp(0.0, 1.0))
     };
 
+    CompMarketMetrics {
+        liquidity,
+        instant_share,
+        avg_similarity_pct,
+        median_age_hours,
+        afk_share,
+        outlier_share,
+    }
+}
+
+fn decide_live_market_tier(
+    p: &PriceEstimate,
+    m: &CompMarketMetrics,
+    iqr_ratio: Option<f64>,
+    trend_abs: f64,
+) -> (PriceCertainty, &'static str) {
     let has_relaxation = p.relaxation_note.as_deref().is_some_and(|s| {
         let t = s.trim();
         !t.is_empty() && !t.starts_with("Auto-tightened")
     });
     let is_meta_sleeper = p.ange_safety.as_ref().is_some_and(|a| a.is_meta_sleeper);
-    let heavy_fixers = p.filtered_outliers >= 3 && outlier_share >= 0.35;
+    let heavy_fixers = p.filtered_outliers >= 3 && m.outlier_share >= 0.35;
     let sell = p.sellability.as_ref();
 
     // 4-tier cascade:
@@ -503,9 +467,9 @@ pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyRepor
     //   Moderate (Yel)  -> normal bought/tradeable gear with moderate spread, thin supply,
     //                      widened search, slower niche turnover, volatility, or Meta Sleeper
     //   High (Green)    -> solid, liquid consensus
-    let (level, badge_label) = if sell.is_some_and(|s| s.below_trade_friction) {
+    if sell.is_some_and(|s| s.below_trade_friction) {
         (PriceCertainty::Dead, "Almost Unsellable")
-    } else if liquidity == MarketLiquidity::Barren {
+    } else if m.liquidity == MarketLiquidity::Barren {
         (PriceCertainty::Dead, "Barren Market")
     } else if sell.is_some_and(|s| s.sell_prob_24h < 0.08 && s.dominating_share >= 0.45) {
         (PriceCertainty::Weak, "Stalled · Dominated")
@@ -515,13 +479,13 @@ pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyRepor
         (PriceCertainty::Weak, "Heavy Fixer Bait")
     } else if iqr_ratio.is_some_and(|r| r >= 3.0) {
         (PriceCertainty::Weak, "Very Wide Spread")
-    } else if afk_share.is_some_and(|s| s >= 0.50) {
+    } else if m.afk_share.is_some_and(|s| s >= 0.50) {
         (PriceCertainty::Weak, "Mostly AFK")
     } else if p.confidence == PriceConfidence::Low
         || (p.confidence_pct > 0 && p.confidence_pct < 45)
     {
         (PriceCertainty::Weak, "Low Certainty")
-    } else if liquidity == MarketLiquidity::Thin {
+    } else if m.liquidity == MarketLiquidity::Thin {
         (PriceCertainty::Moderate, "Thin Market")
     } else if is_meta_sleeper {
         (PriceCertainty::Moderate, "Meta Sleeper")
@@ -529,13 +493,13 @@ pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyRepor
         (PriceCertainty::Moderate, "Widened Search")
     } else if iqr_ratio.is_some_and(|r| r >= 1.85) {
         (PriceCertainty::Moderate, "Wide Spread")
-    } else if avg_similarity_pct.is_some_and(|s| s < 60) {
+    } else if m.avg_similarity_pct.is_some_and(|s| s < 60) {
         (PriceCertainty::Moderate, "Loose Comps")
     } else if sell.is_some_and(|s| s.sell_prob_24h < 0.45)
-        || (sell.is_none() && median_age_hours.is_some_and(|h| h >= 72.0))
+        || (sell.is_none() && m.median_age_hours.is_some_and(|h| h >= 72.0))
     {
         (PriceCertainty::Moderate, "Slow Market")
-    } else if instant_share.is_some_and(|s| s < 0.25) && p.comp_count >= 3 {
+    } else if m.instant_share.is_some_and(|s| s < 0.25) && p.comp_count >= 3 {
         (PriceCertainty::Moderate, "Few Instant Buyouts")
     } else if p.filtered_outliers >= 3 {
         (PriceCertainty::Moderate, "Fixer Bait Filtered")
@@ -547,19 +511,67 @@ pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyRepor
         (PriceCertainty::Moderate, "Moderate Certainty")
     } else {
         (PriceCertainty::High, "Solid Market")
+    }
+}
+
+/// Classifies pricing certainty (Green / Yellow / Red), market depth (Barren / Thin / Active /
+/// Deep / League Index / Offline), IQR spread tightness, comp match quality, listing freshness,
+/// and whether `~` is needed on the pill.
+pub(crate) fn classify_price_certainty(p: &PriceEstimate) -> PriceCertaintyReport {
+    let iqr_ratio = if p.quick_sell_ex.is_finite()
+        && p.quick_sell_ex > 0.0
+        && p.patient_ex.is_finite()
+        && p.patient_ex >= p.quick_sell_ex
+    {
+        Some(p.patient_ex / p.quick_sell_ex)
+    } else {
+        None
     };
 
+    if is_rate_limited_price(p) {
+        return PriceCertaintyReport::simple(
+            PriceCertainty::Weak,
+            MarketLiquidity::OfflineOnly,
+            iqr_ratio,
+            true,
+            "Rate Limited",
+        );
+    }
+    if !p.ok {
+        return PriceCertaintyReport::simple(
+            PriceCertainty::Dead,
+            MarketLiquidity::Barren,
+            None,
+            false,
+            "No Live Match",
+        );
+    }
+    if is_offline_estimate(p) {
+        return classify_offline_certainty(p, iqr_ratio);
+    }
+
+    let trend_abs = p
+        .trend_7d_pct
+        .filter(|v| v.is_finite())
+        .map(f64::abs)
+        .unwrap_or(0.0);
+    if p.comp_count == 0 {
+        return classify_league_index_certainty(p, iqr_ratio, trend_abs);
+    }
+
+    let metrics = collect_comp_market_metrics(p);
+    let (level, badge_label) = decide_live_market_tier(p, &metrics, iqr_ratio, trend_abs);
     // Prefix `~` only when uncertain or when the IQR range is noticeably wide (>= 1.35x).
     let needs_tilde = level != PriceCertainty::High || iqr_ratio.is_some_and(|r| r >= 1.35);
 
     PriceCertaintyReport {
         level,
-        liquidity,
+        liquidity: metrics.liquidity,
         iqr_ratio,
-        instant_share,
-        avg_similarity_pct,
-        median_age_hours,
-        afk_share,
+        instant_share: metrics.instant_share,
+        avg_similarity_pct: metrics.avg_similarity_pct,
+        median_age_hours: metrics.median_age_hours,
+        afk_share: metrics.afk_share,
         needs_tilde,
         badge_label,
     }
@@ -667,12 +679,11 @@ pub(crate) fn sell_decision_of(raw_eval: &SlotEvaluation) -> Option<SlotDecision
     Some(decision_of(raw_eval))
 }
 
-/// The few stat changes (beyond the 4 KPIs) that matter for a loot decision,
-/// ordered by how much a PoE 2 player cares: blockers > move speed > life > resists > ...
-pub(crate) fn key_changes(d: &StatDeltas) -> Vec<(String, String, &'static str)> {
-    let tone = |dv: f64| if dv > 0.0 { "pos" } else { "neg" };
-    let mut v: Vec<(i32, String, String, &'static str)> = Vec::new();
+fn delta_tone(dv: f64) -> &'static str {
+    if dv > 0.0 { "pos" } else { "neg" }
+}
 
+fn push_resistance_changes(d: &StatDeltas, out: &mut Vec<(i32, String, String, &'static str)>) {
     for (lbl, ov, nv, dv, ele, old_max, new_max) in [
         (
             "Fire Res",
@@ -722,45 +733,60 @@ pub(crate) fn key_changes(d: &StatDeltas) -> Vec<(String, String, &'static str)>
             } else {
                 60
             };
-            v.push((
+            out.push((
                 prio,
                 lbl.into(),
                 format!("{}% → {}%", fmt_int_clean(ov), fmt_int_clean(nv)),
-                if drops { "warn" } else { tone(dv) },
+                if drops { "warn" } else { delta_tone(dv) },
             ));
         }
     }
+}
+
+fn push_combat_and_defense_changes(
+    d: &StatDeltas,
+    out: &mut Vec<(i32, String, String, &'static str)>,
+) {
     let spirit_break = d.old_spirit_unreserved >= 0.0 && d.new_spirit_unreserved < 0.0;
     if d.spirit.is_finite() && (d.spirit.abs() >= 1.0 || spirit_break) {
-        v.push((
+        out.push((
             if spirit_break { 99 } else { 82 },
             "Spirit".into(),
             fmt_diff(d.spirit, "", None),
-            if spirit_break { "warn" } else { tone(d.spirit) },
+            if spirit_break {
+                "warn"
+            } else {
+                delta_tone(d.spirit)
+            },
         ));
     }
     if d.move_speed_pct.is_finite() && d.move_speed_pct.abs() >= 0.5 {
-        v.push((
+        out.push((
             90,
             "Move Speed".into(),
             fmt_diff(d.move_speed_pct, "%", None),
-            tone(d.move_speed_pct),
+            delta_tone(d.move_speed_pct),
         ));
     }
     if d.life.is_finite() && d.life.abs() >= 1.0 {
-        v.push((85, "Life".into(), fmt_diff(d.life, "", None), tone(d.life)));
+        out.push((
+            85,
+            "Life".into(),
+            fmt_diff(d.life, "", None),
+            delta_tone(d.life),
+        ));
     }
     if d.es.is_finite() && d.es.abs() >= 1.0 {
-        v.push((
+        out.push((
             84,
             "Energy Shield".into(),
             fmt_diff(d.es, "", None),
-            tone(d.es),
+            delta_tone(d.es),
         ));
     }
     let hit_d = clean_zero(d.new_hit_chance - d.old_hit_chance, 0.5);
     if hit_d != 0.0 {
-        v.push((
+        out.push((
             72,
             "Hit Chance".into(),
             format!(
@@ -773,59 +799,65 @@ pub(crate) fn key_changes(d: &StatDeltas) -> Vec<(String, String, &'static str)>
             } else if d.new_hit_chance < 80.0 && hit_d <= 0.0 {
                 "warn"
             } else {
-                tone(hit_d)
+                delta_tone(hit_d)
             },
         ));
     }
     let spd_d = d.new_speed - d.old_speed;
     if spd_d.is_finite() && spd_d.abs() >= 0.02 {
-        v.push((
+        out.push((
             70,
             "Atk/Cast Rate".into(),
             fmt_signed(spd_d, 2, 0.005, "/s"),
-            tone(spd_d),
+            delta_tone(spd_d),
         ));
     }
     if d.block.is_finite() && d.block.abs() >= 0.5 {
-        v.push((
+        out.push((
             66,
             "Block".into(),
             fmt_diff(d.block, "%", None),
-            tone(d.block),
+            delta_tone(d.block),
         ));
     }
     if d.armour.is_finite() && d.armour.abs() >= 1.0 {
-        v.push((
+        out.push((
             62,
             "Armour".into(),
             fmt_diff(d.armour, "", None),
-            tone(d.armour),
+            delta_tone(d.armour),
         ));
     }
     if d.evasion.is_finite() && d.evasion.abs() >= 1.0 {
-        v.push((
+        out.push((
             61,
             "Evasion".into(),
             fmt_diff(d.evasion, "", None),
-            tone(d.evasion),
+            delta_tone(d.evasion),
         ));
     }
+}
+
+fn push_attribute_and_utility_changes(
+    d: &StatDeltas,
+    out: &mut Vec<(i32, String, String, &'static str)>,
+) {
     let crit_d = d.new_crit - d.old_crit;
     if crit_d.is_finite() && crit_d.abs() >= 0.2 {
-        v.push((
+        out.push((
             52,
             "Crit Chance".into(),
             fmt_signed(crit_d, 1, 0.05, "%"),
-            tone(crit_d),
+            delta_tone(crit_d),
         ));
     }
     let cm_d = d.new_crit_multi - d.old_crit_multi;
     if cm_d.is_finite() && cm_d.abs() >= 1.0 {
-        v.push((
+        out.push((
             48,
             "Crit Damage".into(),
             fmt_signed(cm_d, 0, 0.5, "%"),
-            tone(cm_d),
+            delta_tone(cm_d),
         ));
     }
     for (lbl, nv, dv, breq) in [
@@ -835,64 +867,65 @@ pub(crate) fn key_changes(d: &StatDeltas) -> Vec<(String, String, &'static str)>
     ] {
         let breaks = breq.is_finite() && nv.is_finite() && breq > 0.0 && nv < breq;
         if breaks {
-            v.push((
+            out.push((
                 98,
                 lbl.into(),
                 format!("{} / {}", fmt_int_clean(nv), fmt_int_clean(breq)),
                 "warn",
             ));
         } else if dv.is_finite() && dv.abs() >= 1.0 {
-            v.push((30, lbl.into(), fmt_diff(dv, "", None), tone(dv)));
+            out.push((30, lbl.into(), fmt_diff(dv, "", None), delta_tone(dv)));
         }
     }
     let lr_d = d.new_life_regen - d.old_life_regen;
     if lr_d.is_finite() && lr_d.abs() >= 1.0 {
-        v.push((
+        out.push((
             36,
             "Life Regen".into(),
             fmt_signed(lr_d, 1, 0.05, "/s"),
-            tone(lr_d),
+            delta_tone(lr_d),
         ));
     }
     if d.light_radius_pct.is_finite() && d.light_radius_pct.abs() >= 0.5 {
-        v.push((
+        out.push((
             26,
             "Light Radius".into(),
             fmt_diff(d.light_radius_pct, "%", None),
-            tone(d.light_radius_pct),
+            delta_tone(d.light_radius_pct),
         ));
     }
     let rar_d = d.new_rarity_pct - d.old_rarity_pct;
     if rar_d.is_finite() && rar_d.abs() >= 1.0 {
-        v.push((
+        out.push((
             26,
             "Item Rarity".into(),
             fmt_diff(rar_d, "%", None),
-            tone(rar_d),
+            delta_tone(rar_d),
         ));
     }
     if d.mana.is_finite() && d.mana.abs() >= 5.0 {
-        v.push((20, "Mana".into(), fmt_diff(d.mana, "", None), tone(d.mana)));
+        out.push((
+            20,
+            "Mana".into(),
+            fmt_diff(d.mana, "", None),
+            delta_tone(d.mana),
+        ));
     }
+}
 
+/// The few stat changes (beyond the 4 KPIs) that matter for a loot decision,
+/// ordered by how much a PoE 2 player cares: blockers > move speed > life > resists > ...
+pub(crate) fn key_changes(d: &StatDeltas) -> Vec<(String, String, &'static str)> {
+    let mut v: Vec<(i32, String, String, &'static str)> = Vec::new();
+    push_resistance_changes(d, &mut v);
+    push_combat_and_defense_changes(d, &mut v);
+    push_attribute_and_utility_changes(d, &mut v);
     v.sort_by_key(|a| std::cmp::Reverse(a.0));
     v.into_iter().map(|(_, n, val, t)| (n, val, t)).collect()
 }
 
-/// Pure-Rust synthetic diff comparing Item B directly against pinned Baseline A (`B − A`),
-/// with zero extra Lua calls. `old_*` comes from `eval_a.deltas.new_*` and `new_*` from `eval_b.deltas.new_*`.
-pub(crate) fn diff_eval_vs_baseline(
-    eval_b: &SlotEvaluation,
-    eval_a: &SlotEvaluation,
-    a_name: &str,
-) -> SlotEvaluation {
-    let a = &eval_a.deltas;
-    let b = &eval_b.deltas;
-
-    let dps_delta = b.new_dps - a.new_dps;
-    let dps_pct = pct_delta(a.new_dps, b.new_dps);
-
-    let skills: Vec<SkillDelta> = eval_b
+fn diff_skills_vs_baseline(eval_b: &SlotEvaluation, eval_a: &SlotEvaluation) -> Vec<SkillDelta> {
+    eval_b
         .skills
         .iter()
         .map(|sb| {
@@ -940,14 +973,21 @@ pub(crate) fn diff_eval_vs_baseline(
                 sb.clone()
             }
         })
-        .collect();
+        .collect()
+}
 
+fn fill_offense_and_ehp_deltas(
+    out: &mut StatDeltas,
+    a: &StatDeltas,
+    b: &StatDeltas,
+    skills: &[SkillDelta],
+) {
     // Sum A and B over the EXACT same `sb.in_rotation` skill subset so toggling rotation
     // skills while VS is active always produces an apples-to-apples Σ Combo Total diff!
     let (rotation_old_dps, rotation_new_dps) = if !skills.is_empty() {
         let mut r_old = 0.0;
         let mut r_new = 0.0;
-        for sk in &skills {
+        for sk in skills {
             if sk.in_rotation {
                 r_old += sk.base_dps;
                 r_new += sk.new_dps;
@@ -957,8 +997,6 @@ pub(crate) fn diff_eval_vs_baseline(
     } else {
         (a.rotation_new_dps, b.rotation_new_dps)
     };
-    let rotation_dps_delta = rotation_new_dps - rotation_old_dps;
-    let rotation_dps_pct = pct_delta(rotation_old_dps, rotation_new_dps);
     let (ehp, ehp_pct) = match (a.new_ehp_inf, b.new_ehp_inf) {
         (true, true) => (0.0, 0.0),
         (true, false) => (-1.0, -100.0),
@@ -966,183 +1004,181 @@ pub(crate) fn diff_eval_vs_baseline(
         (false, false) => (b.new_ehp - a.new_ehp, pct_delta(a.new_ehp, b.new_ehp)),
     };
 
-    let deltas = StatDeltas {
-        // Primary & Combo Offense
-        dps_key: b.dps_key.clone(),
-        old_dps: a.new_dps,
-        new_dps: b.new_dps,
-        dps_delta,
-        dps_pct,
-        rotation_old_dps,
-        rotation_new_dps,
-        rotation_dps_delta,
-        rotation_dps_pct,
-        old_avg_hit: a.new_avg_hit,
-        new_avg_hit: b.new_avg_hit,
-        old_dot_dps: a.new_dot_dps,
-        new_dot_dps: b.new_dot_dps,
-        old_hit_chance: a.new_hit_chance,
-        new_hit_chance: b.new_hit_chance,
-        old_speed: a.new_speed,
-        new_speed: b.new_speed,
-        old_action_speed: a.new_action_speed,
-        new_action_speed: b.new_action_speed,
-        old_crit: a.new_crit,
-        new_crit: b.new_crit,
-        old_crit_multi: a.new_crit_multi,
-        new_crit_multi: b.new_crit_multi,
-        old_aoe_mod: a.new_aoe_mod,
-        new_aoe_mod: b.new_aoe_mod,
-        old_armour_break: a.new_armour_break,
-        new_armour_break: b.new_armour_break,
-        old_stun_buildup: a.new_stun_buildup,
-        new_stun_buildup: b.new_stun_buildup,
-        old_mana_cost: a.new_mana_cost,
-        new_mana_cost: b.new_mana_cost,
+    out.dps_key = b.dps_key.clone();
+    out.old_dps = a.new_dps;
+    out.new_dps = b.new_dps;
+    out.dps_delta = b.new_dps - a.new_dps;
+    out.dps_pct = pct_delta(a.new_dps, b.new_dps);
+    out.rotation_old_dps = rotation_old_dps;
+    out.rotation_new_dps = rotation_new_dps;
+    out.rotation_dps_delta = rotation_new_dps - rotation_old_dps;
+    out.rotation_dps_pct = pct_delta(rotation_old_dps, rotation_new_dps);
+    out.old_avg_hit = a.new_avg_hit;
+    out.new_avg_hit = b.new_avg_hit;
+    out.old_dot_dps = a.new_dot_dps;
+    out.new_dot_dps = b.new_dot_dps;
+    out.old_hit_chance = a.new_hit_chance;
+    out.new_hit_chance = b.new_hit_chance;
+    out.old_speed = a.new_speed;
+    out.new_speed = b.new_speed;
+    out.old_action_speed = a.new_action_speed;
+    out.new_action_speed = b.new_action_speed;
+    out.old_crit = a.new_crit;
+    out.new_crit = b.new_crit;
+    out.old_crit_multi = a.new_crit_multi;
+    out.new_crit_multi = b.new_crit_multi;
+    out.old_aoe_mod = a.new_aoe_mod;
+    out.new_aoe_mod = b.new_aoe_mod;
+    out.old_armour_break = a.new_armour_break;
+    out.new_armour_break = b.new_armour_break;
+    out.old_stun_buildup = a.new_stun_buildup;
+    out.new_stun_buildup = b.new_stun_buildup;
+    out.old_mana_cost = a.new_mana_cost;
+    out.new_mana_cost = b.new_mana_cost;
 
-        // EHP & All 5 Max Hits
-        old_ehp: a.new_ehp,
-        new_ehp: b.new_ehp,
-        ehp,
-        ehp_pct,
-        old_phys_max: a.new_phys_max,
-        new_phys_max: b.new_phys_max,
-        old_fire_max: a.new_fire_max,
-        new_fire_max: b.new_fire_max,
-        old_cold_max: a.new_cold_max,
-        new_cold_max: b.new_cold_max,
-        old_light_max: a.new_light_max,
-        new_light_max: b.new_light_max,
-        old_ele_max: a.new_ele_max,
-        new_ele_max: b.new_ele_max,
-        old_chaos_max: a.new_chaos_max,
-        new_chaos_max: b.new_chaos_max,
-        old_worst_max_hit: a.new_worst_max_hit,
-        new_worst_max_hit: b.new_worst_max_hit,
+    out.old_ehp = a.new_ehp;
+    out.new_ehp = b.new_ehp;
+    out.ehp = ehp;
+    out.ehp_pct = ehp_pct;
+    out.old_phys_max = a.new_phys_max;
+    out.new_phys_max = b.new_phys_max;
+    out.old_fire_max = a.new_fire_max;
+    out.new_fire_max = b.new_fire_max;
+    out.old_cold_max = a.new_cold_max;
+    out.new_cold_max = b.new_cold_max;
+    out.old_light_max = a.new_light_max;
+    out.new_light_max = b.new_light_max;
+    out.old_ele_max = a.new_ele_max;
+    out.new_ele_max = b.new_ele_max;
+    out.old_chaos_max = a.new_chaos_max;
+    out.new_chaos_max = b.new_chaos_max;
+    out.old_worst_max_hit = a.new_worst_max_hit;
+    out.new_worst_max_hit = b.new_worst_max_hit;
+    out.old_ehp_inf = a.new_ehp_inf;
+    out.new_ehp_inf = b.new_ehp_inf;
+    out.old_chaos_max_hit_inf = a.new_chaos_max_hit_inf;
+    out.new_chaos_max_hit_inf = b.new_chaos_max_hit_inf;
+}
 
-        // Pools & Resources
-        old_life: a.new_life,
-        new_life: b.new_life,
-        life: b.new_life - a.new_life,
-        old_es: a.new_es,
-        new_es: b.new_es,
-        es: b.new_es - a.new_es,
-        old_mana: a.new_mana,
-        new_mana: b.new_mana,
-        mana: b.new_mana - a.new_mana,
-        old_spirit: a.new_spirit,
-        new_spirit: b.new_spirit,
-        spirit: b.new_spirit - a.new_spirit,
-        old_spirit_unreserved: a.new_spirit_unreserved,
-        new_spirit_unreserved: b.new_spirit_unreserved,
+fn fill_pools_and_mitigation_deltas(out: &mut StatDeltas, a: &StatDeltas, b: &StatDeltas) {
+    out.old_life = a.new_life;
+    out.new_life = b.new_life;
+    out.life = b.new_life - a.new_life;
+    out.old_es = a.new_es;
+    out.new_es = b.new_es;
+    out.es = b.new_es - a.new_es;
+    out.old_mana = a.new_mana;
+    out.new_mana = b.new_mana;
+    out.mana = b.new_mana - a.new_mana;
+    out.old_spirit = a.new_spirit;
+    out.new_spirit = b.new_spirit;
+    out.spirit = b.new_spirit - a.new_spirit;
+    out.old_spirit_unreserved = a.new_spirit_unreserved;
+    out.new_spirit_unreserved = b.new_spirit_unreserved;
 
-        // Mitigation
-        old_armour: a.new_armour,
-        new_armour: b.new_armour,
-        armour: b.new_armour - a.new_armour,
-        old_pdr: a.new_pdr,
-        new_pdr: b.new_pdr,
-        old_ele_armour: a.new_ele_armour,
-        new_ele_armour: b.new_ele_armour,
-        old_evasion: a.new_evasion,
-        new_evasion: b.new_evasion,
-        evasion: b.new_evasion - a.new_evasion,
-        old_evade_chance: a.new_evade_chance,
-        new_evade_chance: b.new_evade_chance,
-        old_deflect_chance: a.new_deflect_chance,
-        new_deflect_chance: b.new_deflect_chance,
-        old_block: a.new_block,
-        new_block: b.new_block,
-        block: b.new_block - a.new_block,
-        old_spell_block: a.new_spell_block,
-        new_spell_block: b.new_spell_block,
+    out.old_armour = a.new_armour;
+    out.new_armour = b.new_armour;
+    out.armour = b.new_armour - a.new_armour;
+    out.old_pdr = a.new_pdr;
+    out.new_pdr = b.new_pdr;
+    out.old_ele_armour = a.new_ele_armour;
+    out.new_ele_armour = b.new_ele_armour;
+    out.old_evasion = a.new_evasion;
+    out.new_evasion = b.new_evasion;
+    out.evasion = b.new_evasion - a.new_evasion;
+    out.old_evade_chance = a.new_evade_chance;
+    out.new_evade_chance = b.new_evade_chance;
+    out.old_deflect_chance = a.new_deflect_chance;
+    out.new_deflect_chance = b.new_deflect_chance;
+    out.old_block = a.new_block;
+    out.new_block = b.new_block;
+    out.block = b.new_block - a.new_block;
+    out.old_spell_block = a.new_spell_block;
+    out.new_spell_block = b.new_spell_block;
 
-        // Sustain & Recovery
-        old_life_regen: a.new_life_regen,
-        new_life_regen: b.new_life_regen,
-        old_life_leech: a.new_life_leech,
-        new_life_leech: b.new_life_leech,
-        old_life_on_hit: a.new_life_on_hit,
-        new_life_on_hit: b.new_life_on_hit,
-        old_life_on_block: a.new_life_on_block,
-        new_life_on_block: b.new_life_on_block,
-        old_life_recoup: a.new_life_recoup,
-        new_life_recoup: b.new_life_recoup,
-        old_es_regen: a.new_es_regen,
-        new_es_regen: b.new_es_regen,
-        old_es_recharge: a.new_es_recharge,
-        new_es_recharge: b.new_es_recharge,
-        old_mana_regen: a.new_mana_regen,
-        new_mana_regen: b.new_mana_regen,
-        old_mana_leech: a.new_mana_leech,
-        new_mana_leech: b.new_mana_leech,
+    out.old_life_regen = a.new_life_regen;
+    out.new_life_regen = b.new_life_regen;
+    out.old_life_leech = a.new_life_leech;
+    out.new_life_leech = b.new_life_leech;
+    out.old_life_on_hit = a.new_life_on_hit;
+    out.new_life_on_hit = b.new_life_on_hit;
+    out.old_life_on_block = a.new_life_on_block;
+    out.new_life_on_block = b.new_life_on_block;
+    out.old_life_recoup = a.new_life_recoup;
+    out.new_life_recoup = b.new_life_recoup;
+    out.old_es_regen = a.new_es_regen;
+    out.new_es_regen = b.new_es_regen;
+    out.old_es_recharge = a.new_es_recharge;
+    out.new_es_recharge = b.new_es_recharge;
+    out.old_mana_regen = a.new_mana_regen;
+    out.new_mana_regen = b.new_mana_regen;
+    out.old_mana_leech = a.new_mana_leech;
+    out.new_mana_leech = b.new_mana_leech;
+}
 
-        // Resistances + Overcaps
-        old_fire_res: a.new_fire_res,
-        new_fire_res: b.new_fire_res,
-        fire_res: b.new_fire_res - a.new_fire_res,
-        new_fire_overcap: b.new_fire_overcap,
-        old_cold_res: a.new_cold_res,
-        new_cold_res: b.new_cold_res,
-        cold_res: b.new_cold_res - a.new_cold_res,
-        new_cold_overcap: b.new_cold_overcap,
-        old_light_res: a.new_light_res,
-        new_light_res: b.new_light_res,
-        light_res: b.new_light_res - a.new_light_res,
-        new_light_overcap: b.new_light_overcap,
-        old_chaos_res: a.new_chaos_res,
-        new_chaos_res: b.new_chaos_res,
-        chaos_res: b.new_chaos_res - a.new_chaos_res,
-        new_chaos_overcap: b.new_chaos_overcap,
+fn fill_resist_and_utility_deltas(out: &mut StatDeltas, a: &StatDeltas, b: &StatDeltas) {
+    out.old_fire_res = a.new_fire_res;
+    out.new_fire_res = b.new_fire_res;
+    out.fire_res = b.new_fire_res - a.new_fire_res;
+    out.new_fire_overcap = b.new_fire_overcap;
+    out.old_cold_res = a.new_cold_res;
+    out.new_cold_res = b.new_cold_res;
+    out.cold_res = b.new_cold_res - a.new_cold_res;
+    out.new_cold_overcap = b.new_cold_overcap;
+    out.old_light_res = a.new_light_res;
+    out.new_light_res = b.new_light_res;
+    out.light_res = b.new_light_res - a.new_light_res;
+    out.new_light_overcap = b.new_light_overcap;
+    out.old_chaos_res = a.new_chaos_res;
+    out.new_chaos_res = b.new_chaos_res;
+    out.chaos_res = b.new_chaos_res - a.new_chaos_res;
+    out.new_chaos_overcap = b.new_chaos_overcap;
 
-        // Thresholds & Avoidance
-        old_stun_thresh: a.new_stun_thresh,
-        new_stun_thresh: b.new_stun_thresh,
-        old_ailment_thresh: a.new_ailment_thresh,
-        new_ailment_thresh: b.new_ailment_thresh,
-        old_crit_dr: a.new_crit_dr,
-        new_crit_dr: b.new_crit_dr,
+    out.old_stun_thresh = a.new_stun_thresh;
+    out.new_stun_thresh = b.new_stun_thresh;
+    out.old_ailment_thresh = a.new_ailment_thresh;
+    out.new_ailment_thresh = b.new_ailment_thresh;
+    out.old_crit_dr = a.new_crit_dr;
+    out.new_crit_dr = b.new_crit_dr;
 
-        // Utility & Attributes + Global Build Reqs
-        old_ms_pct: a.new_ms_pct,
-        new_ms_pct: b.new_ms_pct,
-        move_speed_pct: b.new_ms_pct - a.new_ms_pct,
-        old_light_radius_pct: a.new_light_radius_pct,
-        new_light_radius_pct: b.new_light_radius_pct,
-        light_radius_pct: b.new_light_radius_pct - a.new_light_radius_pct,
-        old_rarity_pct: a.new_rarity_pct,
-        new_rarity_pct: b.new_rarity_pct,
-        old_presence_m: a.new_presence_m,
-        new_presence_m: b.new_presence_m,
-        old_str: a.new_str,
-        new_str: b.new_str,
-        str_delta: b.new_str - a.new_str,
-        old_dex: a.new_dex,
-        new_dex: b.new_dex,
-        dex_delta: b.new_dex - a.new_dex,
-        old_int: a.new_int,
-        new_int: b.new_int,
-        int_delta: b.new_int - a.new_int,
-        build_req_str: b.build_req_str,
-        build_req_dex: b.build_req_dex,
-        build_req_int: b.build_req_int,
+    out.old_ms_pct = a.new_ms_pct;
+    out.new_ms_pct = b.new_ms_pct;
+    out.move_speed_pct = b.new_ms_pct - a.new_ms_pct;
+    out.old_light_radius_pct = a.new_light_radius_pct;
+    out.new_light_radius_pct = b.new_light_radius_pct;
+    out.light_radius_pct = b.new_light_radius_pct - a.new_light_radius_pct;
+    out.old_rarity_pct = a.new_rarity_pct;
+    out.new_rarity_pct = b.new_rarity_pct;
+    out.old_presence_m = a.new_presence_m;
+    out.new_presence_m = b.new_presence_m;
+    out.old_str = a.new_str;
+    out.new_str = b.new_str;
+    out.str_delta = b.new_str - a.new_str;
+    out.old_dex = a.new_dex;
+    out.new_dex = b.new_dex;
+    out.dex_delta = b.new_dex - a.new_dex;
+    out.old_int = a.new_int;
+    out.new_int = b.new_int;
+    out.int_delta = b.new_int - a.new_int;
+    out.build_req_str = b.build_req_str;
+    out.build_req_dex = b.build_req_dex;
+    out.build_req_int = b.build_req_int;
 
-        // Dynamic resistance caps & infinite-stat flags
-        fire_res_max_old: a.fire_res_max_new,
-        cold_res_max_old: a.cold_res_max_new,
-        light_res_max_old: a.light_res_max_new,
-        chaos_res_max_old: a.chaos_res_max_new,
-        fire_res_max_new: b.fire_res_max_new,
-        cold_res_max_new: b.cold_res_max_new,
-        light_res_max_new: b.light_res_max_new,
-        chaos_res_max_new: b.chaos_res_max_new,
-        old_ehp_inf: a.new_ehp_inf,
-        new_ehp_inf: b.new_ehp_inf,
-        old_chaos_max_hit_inf: a.new_chaos_max_hit_inf,
-        new_chaos_max_hit_inf: b.new_chaos_max_hit_inf,
-    };
+    out.fire_res_max_old = a.fire_res_max_new;
+    out.cold_res_max_old = a.cold_res_max_new;
+    out.light_res_max_old = a.light_res_max_new;
+    out.chaos_res_max_old = a.chaos_res_max_new;
+    out.fire_res_max_new = b.fire_res_max_new;
+    out.cold_res_max_new = b.cold_res_max_new;
+    out.light_res_max_new = b.light_res_max_new;
+    out.chaos_res_max_new = b.chaos_res_max_new;
+}
 
-    let score_diff = eval_b.score - eval_a.score;
+fn decide_vs_baseline_verdict(
+    eval_b: &SlotEvaluation,
+    eval_a: &SlotEvaluation,
+    score_diff: f64,
+) -> (SlotDecision, SlotVerdict, String, bool) {
     let a_unusable = decision_of(eval_a) == SlotDecision::Unusable
         || canonical_decision(eval_a) == VisualDecision::Unusable;
     let b_unusable = decision_of(eval_b) == SlotDecision::Unusable
@@ -1168,7 +1204,16 @@ pub(crate) fn diff_eval_vs_baseline(
             "◆ EVEN / TRADE".to_string(),
         )
     };
+    (decision, verdict, badge, a_unusable)
+}
 
+fn format_vs_baseline_takeaway(
+    decision: SlotDecision,
+    a_unusable: bool,
+    a_name: &str,
+    deltas: &StatDeltas,
+    skills: &[SkillDelta],
+) -> String {
     let a_label = if a_name.trim().is_empty() {
         "Baseline A"
     } else {
@@ -1203,7 +1248,7 @@ pub(crate) fn diff_eval_vs_baseline(
             parts.push(format!("Res {}", fmt_diff(res_sum, "%", None)));
         }
     }
-    let takeaway = match decision {
+    match decision {
         SlotDecision::Unusable if a_unusable => {
             format!("Neither B nor A ({a_label}) can be equipped")
         }
@@ -1236,7 +1281,26 @@ pub(crate) fn diff_eval_vs_baseline(
                 format!("Close vs {a_label}: {}", parts.join(", "))
             }
         }
-    };
+    }
+}
+
+/// Pure-Rust synthetic diff comparing Item B directly against pinned Baseline A (`B − A`),
+/// with zero extra Lua calls. `old_*` comes from `eval_a.deltas.new_*` and `new_*` from `eval_b.deltas.new_*`.
+pub(crate) fn diff_eval_vs_baseline(
+    eval_b: &SlotEvaluation,
+    eval_a: &SlotEvaluation,
+    a_name: &str,
+) -> SlotEvaluation {
+    let skills = diff_skills_vs_baseline(eval_b, eval_a);
+    let mut deltas = StatDeltas::default();
+    fill_offense_and_ehp_deltas(&mut deltas, &eval_a.deltas, &eval_b.deltas, &skills);
+    fill_pools_and_mitigation_deltas(&mut deltas, &eval_a.deltas, &eval_b.deltas);
+    fill_resist_and_utility_deltas(&mut deltas, &eval_a.deltas, &eval_b.deltas);
+
+    let score_diff = eval_b.score - eval_a.score;
+    let (decision, verdict, badge, a_unusable) =
+        decide_vs_baseline_verdict(eval_b, eval_a, score_diff);
+    let takeaway = format_vs_baseline_takeaway(decision, a_unusable, a_name, &deltas, &skills);
 
     let mut out = eval_b.clone();
     out.score = score_diff;

@@ -1,0 +1,27 @@
+/* ── PoE 2 ornate header plate: [endcap  Item Name  endcap] ── */
+.header-plate {
+    border-radius: 2px;
+    padding: 1px 0;
+    background-repeat: no-repeat;
+    background-size: 100% 1px, 100% 1px, 100% 100%;
+    background-position: top, bottom, center;
+}
+.header-plate .item-title {
+    margin: 0 2px;
+}
+.header-plate .item-base {
+    font-size: 0.86em;
+    opacity: 0.92;
+}
+.plate-title-col {
+    padding: 1px 0;
+}
+.icon-only {
+    padding: 0 3px;
+}
+.price-pill {
+    padding: 1px 7px 1px 5px;
+}
+.kpi-icon-row {
+    margin-bottom: 0;
+}

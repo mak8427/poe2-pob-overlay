@@ -7,6 +7,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -352,6 +353,208 @@ def has_niri_ipc():
     return res.returncode == 0
 
 
+def run_offline_pricing_regressions():
+    """Fast, 100% deterministic offline pricing regression checks via `validate-pricing` CLI.
+
+    Verifies both dual-tier market microstructure regressions (`Phoenix Grasp` and `Morbid Blow`)
+    directly against the compiled Rust binary with zero GGG Trade2 network/rate-limit tokens.
+    """
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    candidates = [
+        os.environ.get("POE2_OVERLAY_BIN") or "",
+        os.path.join(repo_root, "target", "release", "poe2-pob-overlay"),
+        os.path.join(repo_root, "target", "debug", "poe2-pob-overlay"),
+    ]
+    bin_path = next((p for p in candidates if p and os.path.isfile(p)), None)
+    assert bin_path is not None, (
+        f"Compiled poe2-pob-overlay binary not found in {candidates[1:]}; build it before running E2E"
+    )
+
+    phoenix_feat = {
+        "category": "armour.gloves",
+        "base_type": "Rope Cuffs",
+        "is_unique": False,
+        "ilvl": 11,
+        "req_lvl": 8,
+        "armour": 14.0,
+        "es": 7.0,
+        "life": 23.0,
+        "plus_skills": 1.0,
+        "total_attrs": 12.0,
+        "open_affixes": 1.0,
+    }
+    phoenix_listings = [
+        {
+            "price_ex": p,
+            "seller_hash": f"pg_ip_{i}",
+            "is_instant": False,
+            "is_online": True,
+            "is_afk": False,
+            "age_hours": age_h,
+            "features": phoenix_feat,
+        }
+        for i, (p, age_h) in enumerate(
+            [
+                (1.0, 24.0),
+                (1.0, 36.0),
+                (1.0, 48.0),
+                (2.0, 18.0),
+                (2.0, 30.0),
+                (3.0, 12.0),
+                (5.0, 16.0),
+                (10.0, 8.0),
+                (18.0, 6.0),
+            ]
+        )
+    ]
+    phoenix_listings.append(
+        {
+            "price_ex": 18.28,
+            "seller_hash": "pg_mature_inst_52m",
+            "is_instant": True,
+            "is_online": True,
+            "is_afk": False,
+            "age_hours": 52.0 / 60.0,
+            "features": phoenix_feat,
+        }
+    )
+    phoenix_listings.extend(
+        {
+            "price_ex": p,
+            "seller_hash": f"pg_inst_dump_{i}",
+            "is_instant": True,
+            "is_online": True,
+            "is_afk": False,
+            "age_hours": 4.0 + i,
+            "features": phoenix_feat,
+        }
+        for i, p in enumerate(
+            [73.12, 73.12, 91.4, 91.4, 109.68, 127.96, 146.24, 164.52, 182.8, 182.8]
+        )
+    )
+
+    morbid_feat = {
+        "category": "weapon.onemace",
+        "base_type": "Warpick",
+        "is_unique": False,
+        "ilvl": 29,
+        "req_lvl": 22,
+        "pdps": 46.5,
+        "plus_skills": 1.0,
+        "total_attrs": 16.0,
+        "open_affixes": 1.0,
+    }
+    morbid_listings = [
+        {
+            "price_ex": p,
+            "seller_hash": f"mb_ip_{i}",
+            "is_instant": False,
+            "is_online": True,
+            "is_afk": False,
+            "age_hours": age_h,
+            "features": morbid_feat,
+        }
+        for i, (p, age_h) in enumerate(
+            [
+                (1.0, 48.0),
+                (1.0, 36.0),
+                (1.0, 24.0),
+                (1.0, 18.0),
+                (2.0, 30.0),
+                (2.0, 20.0),
+                (2.0, 12.0),
+                (3.0, 10.0),
+                (3.0, 8.0),
+                (4.0, 6.0),
+            ]
+        )
+    ]
+    morbid_listings.extend(
+        {
+            "price_ex": p,
+            "seller_hash": f"mb_inst_dump_{i}",
+            "is_instant": True,
+            "is_online": True,
+            "is_afk": False,
+            "age_hours": 3.0 + i,
+            "features": morbid_feat,
+        }
+        for i, p in enumerate(
+            [274.0, 290.0, 310.0, 330.0, 350.0, 367.0, 367.0, 367.0, 385.0, 400.0]
+        )
+    )
+
+    snapshot = {
+        "params": {"query_total": 163},
+        "cases": [
+            {
+                "target": phoenix_feat,
+                "divine_ex": 367.0,
+                "chaos_ex": 18.28,
+                "listings": phoenix_listings,
+            },
+            {
+                "target": morbid_feat,
+                "divine_ex": 367.0,
+                "chaos_ex": 18.28,
+                "listings": morbid_listings,
+            },
+        ],
+    }
+
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+        json.dump(snapshot, tf)
+        snap_path = tf.name
+    try:
+        proc = subprocess.run(
+            [bin_path, "validate-pricing", snap_path],
+            capture_output=True,
+            text=True,
+            timeout=20.0,
+            check=False,
+        )
+        assert proc.returncode == 0, f"validate-pricing failed (rc={proc.returncode}): {proc.stderr}"
+        rows = json.loads(proc.stdout)
+    finally:
+        try:
+            os.unlink(snap_path)
+        except OSError:
+            pass
+
+    assert isinstance(rows, list) and len(rows) == 2, f"Expected 2 pricing results, got {rows}"
+    pg, mb = rows[0], rows[1]
+
+    pg_fixers = [
+        c for c in pg.get("comps", []) if "price-fixer" in str(c.get("rejected_reason") or "").lower()
+    ]
+    pg_mature = next(
+        (c for c in pg.get("comps", []) if c.get("seller_hash") == "pg_mature_inst_52m"),
+        None,
+    )
+    assert pg.get("ok") is True, f"Phoenix Grasp pricing failed: {pg}"
+    assert len(pg_fixers) == 0, f"Phoenix Grasp stripped real floor sellers as fixers: {pg_fixers}"
+    assert pg_mature is not None and pg_mature.get("rejected_reason") is None, (
+        f"Phoenix Grasp mature 52m Instant Buyout was rejected: {pg_mature}"
+    )
+    assert float(pg["fair_ex"]) <= 6.0, f"Phoenix Grasp inflated above 6.0 Ex: {pg['fair_ex']:.2f}"
+
+    mb_fixers = [
+        c for c in mb.get("comps", []) if "price-fixer" in str(c.get("rejected_reason") or "").lower()
+    ]
+    assert mb.get("ok") is True, f"Morbid Blow pricing failed: {mb}"
+    assert len(mb_fixers) == 0, f"Morbid Blow stripped real floor sellers as fixers: {mb_fixers}"
+    assert float(mb["fair_ex"]) <= 5.0, f"Morbid Blow inflated above 5.0 Ex: {mb['fair_ex']:.2f}"
+
+    print(
+        f"  Phoenix Grasp dual-tier floor OK: fair={pg['fair_ex']:.2f} Ex "
+        f"(fixers=0, mature_52m_inst=kept, comps={pg['comp_count']})"
+    )
+    print(
+        f"  Morbid Blow dual-tier floor OK:   fair={mb['fair_ex']:.2f} Ex "
+        f"(fixers=0, comps={mb['comp_count']})"
+    )
+
+
 def main():
     print("=== 1. Ping & Profile/Guide Status ===")
     ping = rpc({"action": "ping"})
@@ -549,6 +752,9 @@ def main():
         )
     else:
         print(f"  [SKIP] Economy cache offline/cold for currency smoke check: {price_res.get('error')}")
+
+    print("\n=== 3c. Deterministic Offline Dual-Tier Pricing Regressions (Phoenix Grasp & Morbid Blow) ===")
+    run_offline_pricing_regressions()
 
     print("\n=== 4. Waystone Risk Scanner (Build-Adapted Defense Profile) ===")
     ws_res = rpc({"action": "compare", "item_text": WAYSTONE_T15_RISKY, "show_ui": False})

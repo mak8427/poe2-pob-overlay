@@ -3,11 +3,11 @@ use super::{
 };
 use crate::craft::WalletState;
 use crate::focus_watch;
-use crate::maps::{BuildRegexContext, TabletRelicKind, TabletTier};
-use crate::runtime::{Generation, PriceTag};
+use crate::maps::{BuildRegexContext, TabletRelicKind, TabletRelicReport, TabletTier};
+use crate::runtime::{DoctorTag, Generation, PriceTag};
 use crate::types::{
     ComparisonResult, GuideItemMatch, GuideProgress, ItemRarity, PriceEstimate, SlotDecision,
-    SlotEvaluation,
+    SlotEvaluation, WaystoneReport,
 };
 use crate::ui::assets::{
     ICON_CERT_GREEN, ICON_CERT_ORANGE, ICON_CERT_RED, ICON_CERT_YELLOW, ICON_PRICE, header_endcaps,
@@ -31,12 +31,15 @@ use crate::ui::tabs::{
 };
 use crate::ui::tooltip_content::{RichTooltip, explain_prop_chip};
 use gtk4::prelude::*;
-use gtk4::{Align, Box as GtkBox, Button, FlowBox, Label, Orientation, PolicyType};
+use gtk4::{
+    Align, ApplicationWindow, Box as GtkBox, Button, FlowBox, Label, Orientation, PolicyType,
+};
 use gtk4_layer_shell::LayerShell;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use std::sync::mpsc;
 
 const PLATE_VARIANTS: [&str; 5] = ["rare", "unique", "magic", "currency", "waystone"];
 const DECISIONS: [&str; 5] = ["d-massive", "d-good", "d-analyze", "d-bad", "d-unusable"];
@@ -149,6 +152,367 @@ pub(super) fn summary_price_signature(
     (is_sell, sell_vals, breakage_div)
 }
 
+#[derive(Clone, Copy)]
+struct TabScrollHeights {
+    base: i32,
+    craft: i32,
+    guide: i32,
+    price: i32,
+}
+
+impl TabScrollHeights {
+    fn from_state(st: &UiState) -> Self {
+        let base = scaled_scroll_max_height(DEEP_TAB_MAX_H, st.eff_scale, st.mon_metrics);
+        let expanded = compute_expanded_scroll_max_height(base, st.eff_scale, st.mon_metrics);
+        Self {
+            base,
+            craft: if st.craft_state.borrow().expanded {
+                expanded
+            } else {
+                base
+            },
+            guide: if st.build_doctor_state.borrow().expanded {
+                expanded
+            } else {
+                base
+            },
+            price: if st.price_queue_state.borrow().expanded {
+                expanded
+            } else {
+                base
+            },
+        }
+    }
+}
+
+struct ActiveTabSelection {
+    collapsed: bool,
+    on_craft: bool,
+    doctor_req: Option<(mpsc::Sender<UiAction>, Generation<DoctorTag>)>,
+    keep_maps_open: bool,
+}
+
+enum VsMode<'a> {
+    None,
+    Active {
+        a_name: String,
+        a_res: &'a ComparisonResult,
+        eval_a: &'a SlotEvaluation,
+    },
+    Incompatible {
+        a_slot: String,
+        a_family: String,
+    },
+}
+
+fn resolve_vs_eval<'a>(
+    res: &'a ComparisonResult,
+    raw_eval: &'a SlotEvaluation,
+    baseline_a: Option<&'a (Rc<ComparisonResult>, usize)>,
+) -> (Cow<'a, SlotEvaluation>, VsMode<'a>) {
+    if let Some((a_res, a_slot_idx)) = baseline_a
+        && !res.candidate_raw.is_empty()
+        && res.candidate_raw != a_res.candidate_raw
+        && !a_res.slots.is_empty()
+    {
+        let pinned_a = &a_res.slots[(*a_slot_idx).min(a_res.slots.len() - 1)];
+        let matched_a = a_res
+            .slots
+            .iter()
+            .find(|sa| sa.slot.eq_ignore_ascii_case(&raw_eval.slot))
+            .or_else(|| slots_compatible(&pinned_a.slot, &raw_eval.slot).then_some(pinned_a));
+        if let Some(eval_a) = matched_a {
+            let a_name = item_display_name(a_res);
+            return (
+                Cow::Owned(diff_eval_vs_baseline(raw_eval, eval_a, &a_name)),
+                VsMode::Active {
+                    a_name,
+                    a_res: a_res.as_ref(),
+                    eval_a,
+                },
+            );
+        }
+        return (
+            Cow::Borrowed(raw_eval),
+            VsMode::Incompatible {
+                a_slot: pinned_a.slot.clone(),
+                a_family: slot_family(&pinned_a.slot).to_string(),
+            },
+        );
+    }
+    (Cow::Borrowed(raw_eval), VsMode::None)
+}
+
+fn reset_state_for_incoming_result(
+    st: &mut UiState,
+    rc: &Rc<ComparisonResult>,
+    price_gen: Option<Generation<PriceTag>>,
+) -> bool {
+    if let Some(p) = &rc.price
+        && p.divine_ex_rate.is_finite()
+        && p.divine_ex_rate > 1.0
+    {
+        st.last_divine_ex_rate = p.divine_ex_rate;
+    }
+    st.price_queue_state.borrow_mut().upsert_from_result(rc);
+    let item_changed = st
+        .current_result
+        .as_ref()
+        .is_some_and(|prev| prev.candidate_raw != rc.candidate_raw);
+    if item_changed {
+        st.craft_state.borrow_mut().reset_pool_search();
+        if let Some(id) = st.summary_profit_timer.take() {
+            id.remove();
+        }
+        st.summary_profit_screen = None;
+        st.summary_profit_screened_key = None;
+        st.summary_profit_gen = st.gens.summary_profit.invalidate();
+    }
+    let build_changed = rc.reloaded_build
+        || st.current_result.as_ref().is_some_and(|prev| {
+            !rc.price_only
+                && !rc.build_file.is_empty()
+                && !prev.build_file.is_empty()
+                && rc.build_file != prev.build_file
+        });
+    if build_changed {
+        st.craft_state.borrow_mut().invalidate_report();
+        OverlayUi::invalidate_tab_panel(st, 5);
+        st.build_doctor_state.borrow_mut().invalidate();
+        OverlayUi::invalidate_tab_panel(st, 3);
+    }
+    // Clear stale Baseline A whenever the build reloaded or switched to another build file.
+    let clear_vs = st.baseline_a.as_ref().is_some_and(|(a_res, _)| {
+        rc.reloaded_build
+            || (!rc.price_only
+                && !rc.build_file.is_empty()
+                && !a_res.build_file.is_empty()
+                && rc.build_file != a_res.build_file)
+    });
+    if clear_vs {
+        OverlayUi::clear_baseline_a(st);
+    }
+    // Clear PriceDraft when showing a different item or a fresh non-loading price.
+    {
+        let mut draft = st.price_draft.borrow_mut();
+        let clear_draft = draft.as_ref().is_some_and(|(stored_raw, _)| {
+            *stored_raw != rc.candidate_raw || rc.price.as_ref().is_some_and(|p| !p.loading)
+        });
+        if clear_draft {
+            *draft = None;
+        }
+    }
+    if !rc.candidate_raw.is_empty() {
+        if let Some(req_gen) = price_gen {
+            record_price_generation(&mut st.price_generations, &rc.candidate_raw, req_gen);
+        } else if rc.price.as_ref().is_some_and(|p| p.ok && !p.loading) {
+            let next_gen = st.gens.price.next();
+            record_price_generation(&mut st.price_generations, &rc.candidate_raw, next_gen);
+        }
+    }
+    // Only keep loading spinners for `rc.candidate_raw` when this Show actually carries
+    // an active `loading == true` request; otherwise clear all stale duplicate spinners.
+    let keep_loading_raw = rc
+        .price
+        .as_ref()
+        .is_some_and(|p| p.loading)
+        .then_some(rc.candidate_raw.as_str());
+    let finalized_other = clear_other_history_loading(&mut st.history, keep_loading_raw);
+    if !finalized_other.is_empty() {
+        let mut qs = st.price_queue_state.borrow_mut();
+        for (raw, est) in finalized_other {
+            qs.update_price(&raw, &est);
+        }
+    }
+    build_changed
+}
+
+fn push_result_to_history(st: &mut UiState, rc: &Rc<ComparisonResult>) {
+    let same_as_latest = st
+        .history
+        .back()
+        .is_some_and(|prev| !rc.candidate_raw.is_empty() && prev.candidate_raw == rc.candidate_raw);
+    if same_as_latest {
+        if let Some(last) = st.history.back_mut() {
+            *last = Rc::clone(rc);
+        }
+    } else {
+        if st.history.len() >= HISTORY_CAP {
+            st.history.pop_front();
+        }
+        st.history.push_back(Rc::clone(rc));
+    }
+    st.history_index = st.history.len().saturating_sub(1);
+    st.selected_slot = rc.best_slot_index;
+    st.equipped_slot = None;
+    st.status_override = None;
+    if let Some(ref gp) = rc.guide_progress {
+        let mut g = st.guide_state.borrow_mut();
+        if g.active_source.as_deref() == Some(gp.source_url.as_str()) {
+            g.loading = false;
+            g.status = None;
+            g.error = None;
+        }
+        if g.active_source.is_none() {
+            g.active_source = Some(gp.source_url.clone());
+        }
+    }
+}
+
+fn select_active_tab_and_drawers(
+    st: &mut UiState,
+    rc: &Rc<ComparisonResult>,
+    build_changed: bool,
+) -> ActiveTabSelection {
+    let tr_opt = st.tablet_relic_for(rc);
+    let has_tr = tr_opt.is_some();
+    let is_err_item =
+        !rc.price_only && rc.waystone.is_none() && !has_tr && (!rc.ok || rc.slots.is_empty());
+    if let Some(tr) = tr_opt {
+        st.maps_state.borrow_mut().last_tablet_relic = Some(tr);
+    }
+    if !rc.base_stats.is_empty() {
+        let mut ms = st.maps_state.borrow_mut();
+        if build_changed || !ms.build_ctx.defense.has_stats {
+            let extra = ms.build_ctx.extra_danger_mods.clone();
+            let ctx = BuildRegexContext::from_build_state(
+                &rc.base_stats,
+                rc.character.level.max(0) as u32,
+                rc.archetype_report.as_ref(),
+                &extra,
+            );
+            ms.apply_build_context(ctx);
+        }
+    }
+    // If Maps drawer is open and user just scanned a Tablet/Relic, keep Maps open and
+    // refresh its conditional Scanner Card in place! For all other items, close Maps.
+    let keep_maps_open = st.maps_state.borrow().open && has_tr;
+    // Preserve active tab while pinned so users inspecting Breakdown/Full PoB/Guide/Price/Craft
+    // can Ctrl+C multiple items without getting bounced back to Summary.
+    // Price-only cards always switch to ActiveTab::Price so Dump Queue & Price controls work.
+    if rc.price_only {
+        st.active_tab = ActiveTab::Price;
+    } else if !st.pinned
+        || (st.active_tab == ActiveTab::Price
+            && rc.price.is_none()
+            && (rc.waystone.is_some() || has_tr || is_err_item))
+        || (st.active_tab == ActiveTab::Guide && (rc.waystone.is_some() || has_tr || is_err_item))
+        || (st.active_tab == ActiveTab::Craft
+            && (rc.waystone.is_some() || has_tr || (is_err_item && !error_has_craft_tab(rc))))
+    {
+        st.active_tab = ActiveTab::Summary;
+    }
+    let collapsed = if keep_maps_open {
+        false
+    } else if is_err_item {
+        OverlayUi::collapse_all_drawers_in_state(st)
+    } else {
+        OverlayUi::collapse_non_active_drawers_in_state(st)
+    };
+    let doctor_req = if build_changed
+        && !keep_maps_open
+        && st.active_tab == ActiveTab::Guide
+        && st.build_doctor_state.borrow().expanded
+    {
+        st.build_doctor_state
+            .borrow_mut()
+            .begin_request_if_needed()
+            .map(|g| (st.action_tx.clone(), g))
+    } else {
+        None
+    };
+    let on_craft = !keep_maps_open && st.active_tab == ActiveTab::Craft;
+    ActiveTabSelection {
+        collapsed,
+        on_craft,
+        doctor_req,
+        keep_maps_open,
+    }
+}
+
+fn build_price_only_prop_chips(res: &ComparisonResult, rarity_str: &str) -> Vec<String> {
+    let mut prop_parts: Vec<String> = Vec::new();
+    if !rarity_str.is_empty() {
+        prop_parts.push(rarity_str.to_string());
+    }
+    if !res.item_header.item_class.is_empty()
+        && !res.item_header.item_class.eq_ignore_ascii_case(rarity_str)
+    {
+        prop_parts.push(res.item_header.item_class.clone());
+    }
+    if let Some(p) = &res.price {
+        if let Some(stack) = p.stack_size
+            && stack > 1
+        {
+            prop_parts.push(format!("Stack: {stack}×"));
+        }
+        if !p.league.is_empty() {
+            prop_parts.push(p.league.clone());
+        }
+    }
+    if res.item_meta.props.item_level > 0 {
+        prop_parts.push(format!("iLv {}", res.item_meta.props.item_level));
+    }
+    if res.item_meta.props.corrupted {
+        prop_parts.push("Corrupted".to_string());
+    }
+    prop_parts
+}
+
+fn build_equipment_prop_chips(res: &ComparisonResult, already_equipped: bool) -> Vec<String> {
+    let mut prop_parts = Vec::new();
+    let p = &res.item_meta.props;
+    if p.total_dps >= 1.0 {
+        prop_parts.push(format!("{:.0} DPS", p.total_dps));
+    }
+    if p.armour >= 1.0 {
+        prop_parts.push(format!("{:.0} AR", p.armour));
+    }
+    if p.evasion >= 1.0 {
+        prop_parts.push(format!("{:.0} EV", p.evasion));
+    }
+    if p.energy_shield >= 1.0 {
+        prop_parts.push(format!("{:.0} ES", p.energy_shield));
+    }
+    if p.block_chance >= 1.0 {
+        prop_parts.push(format!("{:.0}% Blk", p.block_chance));
+    }
+    if res.item_meta.req_level > 0 {
+        prop_parts.push(format!("Lv {}", res.item_meta.req_level));
+    }
+    if !p.corrupted {
+        if let (Some(op), Some(os)) = (p.open_prefixes, p.open_suffixes)
+            && (op > 0 || os > 0)
+        {
+            prop_parts.push(format!("{op}P/{os}S open"));
+        }
+        if p.empty_sockets > 0 {
+            prop_parts.push(if p.empty_sockets == 1 {
+                "1 empty socket".to_string()
+            } else {
+                format!("{} empty sockets", p.empty_sockets)
+            });
+        }
+    }
+    if p.quality > 0 {
+        prop_parts.push(format!("Q{}", p.quality));
+    } else if !p.corrupted
+        && (p.total_dps >= 1.0 || p.armour >= 1.0 || p.evasion >= 1.0 || p.energy_shield >= 1.0)
+    {
+        prop_parts.push("Q0".to_string());
+    }
+    if p.item_level > 0 {
+        prop_parts.push(format!("iLv {}", p.item_level));
+    }
+    if p.corrupted {
+        prop_parts.push("Corrupted".to_string());
+    }
+    if already_equipped {
+        prop_parts.push("Equipped".to_string());
+    }
+    prop_parts
+}
+
 impl OverlayUi {
     /// Captures the active owner window for focus-loss auto-hide and clears stale focus-hide
     /// timers whenever presenting the overlay (item compare, Maps drawer, or RPC `set_drawer`).
@@ -177,7 +541,7 @@ impl OverlayUi {
         res: ComparisonResult,
         price_gen: Option<Generation<PriceTag>>,
     ) {
-        let (win, collapsed, had_pin, on_craft, doctor_req, keep_maps_open) = {
+        let (win, had_pin, sel) = {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
             let active_ctx = st.focus.current_focus();
@@ -188,198 +552,27 @@ impl OverlayUi {
             }
             Self::prepare_for_present(st, active_ctx);
             let rc = Rc::new(res);
-            if let Some(p) = &rc.price
-                && p.divine_ex_rate.is_finite()
-                && p.divine_ex_rate > 1.0
-            {
-                st.last_divine_ex_rate = p.divine_ex_rate;
-            }
-            st.price_queue_state.borrow_mut().upsert_from_result(&rc);
-            let item_changed = st
-                .current_result
-                .as_ref()
-                .is_some_and(|prev| prev.candidate_raw != rc.candidate_raw);
-            if item_changed {
-                st.craft_state.borrow_mut().reset_pool_search();
-                if let Some(id) = st.summary_profit_timer.take() {
-                    id.remove();
-                }
-                st.summary_profit_screen = None;
-                st.summary_profit_screened_key = None;
-                st.summary_profit_gen = st.gens.summary_profit.invalidate();
-            }
-            let build_changed = rc.reloaded_build
-                || st.current_result.as_ref().is_some_and(|prev| {
-                    !rc.price_only
-                        && !rc.build_file.is_empty()
-                        && !prev.build_file.is_empty()
-                        && rc.build_file != prev.build_file
-                });
-            if build_changed {
-                st.craft_state.borrow_mut().invalidate_report();
-                Self::invalidate_tab_panel(st, 5);
-                st.build_doctor_state.borrow_mut().invalidate();
-                Self::invalidate_tab_panel(st, 3);
-            }
-            // Clear stale Baseline A whenever the build reloaded or switched to another build file.
-            let clear_vs = st.baseline_a.as_ref().is_some_and(|(a_res, _)| {
-                rc.reloaded_build
-                    || (!rc.price_only
-                        && !rc.build_file.is_empty()
-                        && !a_res.build_file.is_empty()
-                        && rc.build_file != a_res.build_file)
-            });
-            if clear_vs {
-                Self::clear_baseline_a(st);
-            }
-            // Clear PriceDraft when showing a different item or a fresh non-loading price.
-            {
-                let mut draft = st.price_draft.borrow_mut();
-                let clear_draft = draft.as_ref().is_some_and(|(stored_raw, _)| {
-                    *stored_raw != rc.candidate_raw || rc.price.as_ref().is_some_and(|p| !p.loading)
-                });
-                if clear_draft {
-                    *draft = None;
-                }
-            }
-            if !rc.candidate_raw.is_empty() {
-                if let Some(req_gen) = price_gen {
-                    record_price_generation(&mut st.price_generations, &rc.candidate_raw, req_gen);
-                } else if rc.price.as_ref().is_some_and(|p| p.ok && !p.loading) {
-                    let next_gen = st.gens.price.next();
-                    record_price_generation(&mut st.price_generations, &rc.candidate_raw, next_gen);
-                }
-            }
-            // Only keep loading spinners for `rc.candidate_raw` when this Show actually carries
-            // an active `loading == true` request; otherwise clear all stale duplicate spinners.
-            let keep_loading_raw = rc
-                .price
-                .as_ref()
-                .is_some_and(|p| p.loading)
-                .then_some(rc.candidate_raw.as_str());
-            let finalized_other = clear_other_history_loading(&mut st.history, keep_loading_raw);
-            if !finalized_other.is_empty() {
-                let mut qs = st.price_queue_state.borrow_mut();
-                for (raw, est) in finalized_other {
-                    qs.update_price(&raw, &est);
-                }
-            }
-            let same_as_latest = st.history.back().is_some_and(|prev| {
-                !rc.candidate_raw.is_empty() && prev.candidate_raw == rc.candidate_raw
-            });
-            if same_as_latest {
-                if let Some(last) = st.history.back_mut() {
-                    *last = Rc::clone(&rc);
-                }
-            } else {
-                if st.history.len() >= HISTORY_CAP {
-                    st.history.pop_front();
-                }
-                st.history.push_back(Rc::clone(&rc));
-            }
-            st.history_index = st.history.len().saturating_sub(1);
-            st.selected_slot = rc.best_slot_index;
-            st.equipped_slot = None;
-            st.status_override = None;
-            if let Some(ref gp) = rc.guide_progress {
-                let mut g = st.guide_state.borrow_mut();
-                if g.active_source.as_deref() == Some(gp.source_url.as_str()) {
-                    g.loading = false;
-                    g.status = None;
-                    g.error = None;
-                }
-                if g.active_source.is_none() {
-                    g.active_source = Some(gp.source_url.clone());
-                }
-            }
-            let tr_opt = st.tablet_relic_for(&rc);
-            let has_tr = tr_opt.is_some();
-            let is_err_item = !rc.price_only
-                && rc.waystone.is_none()
-                && !has_tr
-                && (!rc.ok || rc.slots.is_empty());
-            if let Some(tr) = tr_opt {
-                st.maps_state.borrow_mut().last_tablet_relic = Some(tr);
-            }
-            if !rc.base_stats.is_empty() {
-                let mut ms = st.maps_state.borrow_mut();
-                if build_changed || !ms.build_ctx.defense.has_stats {
-                    let extra = ms.build_ctx.extra_danger_mods.clone();
-                    let ctx = BuildRegexContext::from_build_state(
-                        &rc.base_stats,
-                        rc.character.level.max(0) as u32,
-                        rc.archetype_report.as_ref(),
-                        &extra,
-                    );
-                    ms.apply_build_context(ctx);
-                }
-            }
-            // If Maps drawer is open and user just scanned a Tablet/Relic, keep Maps open and
-            // refresh its conditional Scanner Card in place! For all other items, close Maps.
-            let keep_maps_open = st.maps_state.borrow().open && has_tr;
-            // Preserve active tab while pinned so users inspecting Breakdown/Full PoB/Guide/Price/Craft
-            // can Ctrl+C multiple items without getting bounced back to Summary.
-            // Price-only cards always switch to ActiveTab::Price so Dump Queue & Price controls work.
-            if rc.price_only {
-                st.active_tab = ActiveTab::Price;
-            } else if !st.pinned
-                || (st.active_tab == ActiveTab::Price
-                    && rc.price.is_none()
-                    && (rc.waystone.is_some() || has_tr || is_err_item))
-                || (st.active_tab == ActiveTab::Guide
-                    && (rc.waystone.is_some() || has_tr || is_err_item))
-                || (st.active_tab == ActiveTab::Craft
-                    && (rc.waystone.is_some()
-                        || has_tr
-                        || (is_err_item && !error_has_craft_tab(&rc))))
-            {
-                st.active_tab = ActiveTab::Summary;
-            }
-            let collapsed = if keep_maps_open {
-                false
-            } else if is_err_item {
-                Self::collapse_all_drawers_in_state(st)
-            } else {
-                Self::collapse_non_active_drawers_in_state(st)
-            };
-            let doctor_req = if build_changed
-                && !keep_maps_open
-                && st.active_tab == ActiveTab::Guide
-                && st.build_doctor_state.borrow().expanded
-            {
-                st.build_doctor_state
-                    .borrow_mut()
-                    .begin_request_if_needed()
-                    .map(|g| (st.action_tx.clone(), g))
-            } else {
-                None
-            };
-            let on_craft = !keep_maps_open && st.active_tab == ActiveTab::Craft;
+            let build_changed = reset_state_for_incoming_result(st, &rc, price_gen);
+            push_result_to_history(st, &rc);
+            let sel = select_active_tab_and_drawers(st, &rc, build_changed);
             st.current_result = Some(rc);
             prune_price_generations(&mut st.price_generations, &st.history, &st.current_result);
-            (
-                st.win.clone(),
-                collapsed,
-                had_pin,
-                on_craft,
-                doctor_req,
-                keep_maps_open,
-            )
+            (st.win.clone(), had_pin, sel)
         };
-        if let Some((tx, generation)) = doctor_req {
+        if let Some((tx, generation)) = sel.doctor_req {
             let _ = tx.send(UiAction::RequestBuildDoctor { generation });
         }
         // NEVER request craft report on regular Ctrl+C unless ActiveTab::Craft is already open!
-        if on_craft {
+        if sel.on_craft {
             self.ensure_craft_report_requested();
         }
-        if keep_maps_open {
+        if sel.keep_maps_open {
             self.render_maps_drawer_view();
         } else {
             // `render_selected()` calls `tips.hide_all()` once before rebuilding chrome/body.
             self.render_selected();
         }
-        if collapsed || had_pin {
+        if sel.collapsed || had_pin {
             self.refresh_window_width_only();
         }
         if win.is_layer_window() {
@@ -387,7 +580,7 @@ impl OverlayUi {
         } else {
             win.set_visible(true);
         }
-        if !on_craft && !keep_maps_open {
+        if !sel.on_craft && !sel.keep_maps_open {
             self.maybe_schedule_summary_profit_screen(350);
         }
         self.reset_hide_timer();
@@ -753,6 +946,305 @@ impl OverlayUi {
         st.has_editable_entries = has_entries;
     }
 
+    fn reveal_cached_tab_panel(st: &mut UiState, panel_idx: usize) {
+        for i in 0..st.tab_panels.len() {
+            if i == panel_idx {
+                if let Some(p) = st.tab_panels[i].as_ref() {
+                    p.set_visible(true);
+                }
+            } else if i == 0 {
+                if let Some(p) = st.tab_panels[i].as_ref() {
+                    p.set_visible(false);
+                }
+            } else if let Some(stale) = st.tab_panels[i].take() {
+                st.body_box.remove(&stale);
+                st.tab_has_entries[i] = false;
+            }
+        }
+        st.has_editable_entries = st.tab_has_entries[panel_idx];
+    }
+
+    fn resolve_body_panel_index(
+        st: &UiState,
+        res: &ComparisonResult,
+        has_tr: bool,
+        active_tab: ActiveTab,
+    ) -> usize {
+        if res.price_only {
+            4
+        } else if res.waystone.is_some() || (has_tr && res.slots.is_empty()) {
+            if res.price.is_some() {
+                Self::set_nav_active_classes(st, active_tab, true);
+            }
+            if res.price.is_some() && active_tab == ActiveTab::Price {
+                4
+            } else {
+                0
+            }
+        } else if !res.ok || res.slots.is_empty() {
+            let has_craft = error_has_craft_tab(res);
+            let p_idx = if res.price.is_some() && active_tab == ActiveTab::Price {
+                4
+            } else if has_craft && active_tab == ActiveTab::Craft {
+                5
+            } else {
+                0
+            };
+            if res.price.is_some() || has_craft {
+                Self::set_nav_active_idx(st, p_idx);
+            }
+            p_idx
+        } else {
+            Self::set_nav_active_classes(st, active_tab, false);
+            tab_index(active_tab)
+        }
+    }
+
+    fn build_error_fallback_panel(
+        &self,
+        st: &UiState,
+        res: &ComparisonResult,
+        panel_idx: usize,
+        heights: TabScrollHeights,
+    ) -> (GtkBox, bool) {
+        let panel = GtkBox::new(Orientation::Vertical, 3);
+        let div_rate = st.effective_divine_rate(res);
+        let has_entries = if panel_idx == 4 {
+            build_price_body(
+                &panel,
+                res,
+                self.clone(),
+                Rc::clone(&st.price_draft),
+                Rc::clone(&st.price_queue_state),
+                true,
+                false,
+                &st.tips,
+                st.eff_scale,
+                heights.price,
+                &st.cdn_warm,
+            )
+        } else if panel_idx == 5 {
+            build_craft_body(
+                &panel,
+                res,
+                "",
+                self.clone(),
+                Rc::clone(&st.craft_state),
+                Rc::clone(&st.wallet_state),
+                div_rate,
+                &st.tips,
+                heights.craft,
+            )
+        } else {
+            if let Some(hint) = res
+                .base_craft_hint
+                .as_ref()
+                .filter(|h| should_show_base_craft_hint(h))
+            {
+                build_base_hint_strip(&panel, hint, &st.tips);
+            }
+            if let Some(demand) = res
+                .item_demand
+                .as_ref()
+                .filter(|d| should_show_meta_demand(d))
+            {
+                build_meta_demand_strip(&panel, demand, "unusable", &st.tips);
+            }
+            false
+        };
+        (panel, has_entries)
+    }
+
+    fn build_equipment_tab_panel(
+        &self,
+        st: &UiState,
+        res: &ComparisonResult,
+        raw_eval: &SlotEvaluation,
+        eval: &SlotEvaluation,
+        tr_opt: Option<&TabletRelicReport>,
+        heights: TabScrollHeights,
+    ) -> (GtkBox, bool) {
+        let panel = GtkBox::new(Orientation::Vertical, 3);
+        let raw_decision = canonical_decision(raw_eval);
+        let raw_sell_decision = sell_decision_of(raw_eval);
+        let summary_profit = st
+            .summary_profit_screen
+            .as_ref()
+            .filter(|(raw, _)| raw == &res.candidate_raw)
+            .and_then(|(_, sig)| sig.clone());
+        let cached_craft_worth = st
+            .craft_state
+            .borrow()
+            .report_for(&res.candidate_raw, &raw_eval.slot)
+            .map(|rep| {
+                crate::craft::assess_build_craft_worth(
+                    &rep.item,
+                    &rep.base_hint,
+                    !rep.next_moves.is_empty(),
+                    Some(raw_decision.as_str()),
+                    Some(raw_eval.deltas.dps_pct),
+                    Some(raw_eval.deltas.ehp_pct),
+                )
+                .worth
+            });
+        let div_rate = st.effective_divine_rate(res);
+
+        let has_entries = match st.active_tab {
+            ActiveTab::Summary => {
+                build_summary_body(
+                    &panel,
+                    eval,
+                    res.character.level,
+                    raw_decision.as_str(),
+                    res.item_demand.as_ref(),
+                    res.base_craft_hint.as_ref(),
+                    summary_profit.as_ref(),
+                    cached_craft_worth,
+                    tr_opt,
+                    raw_sell_decision,
+                    res.price.as_ref(),
+                    res.sell_threshold_ex.unwrap_or(30.0),
+                    res.sell_hint.as_deref(),
+                    st.compact,
+                    self.clone(),
+                    &st.tips,
+                    st.eff_scale,
+                    &st.cdn_warm,
+                );
+                false
+            }
+            ActiveTab::Breakdown => {
+                build_breakdown_body(&panel, res, eval, self.clone(), &st.tips, heights.base);
+                false
+            }
+            ActiveTab::FullPob => {
+                build_full_pob_body(&panel, eval, &st.tips, heights.base);
+                false
+            }
+            ActiveTab::Guide => build_guide_body(
+                &panel,
+                res,
+                eval,
+                self.clone(),
+                Rc::clone(&st.guide_state),
+                Rc::clone(&st.build_doctor_state),
+                &st.tips,
+                heights.guide,
+            ),
+            ActiveTab::Price => build_price_body(
+                &panel,
+                res,
+                self.clone(),
+                Rc::clone(&st.price_draft),
+                Rc::clone(&st.price_queue_state),
+                true,
+                false,
+                &st.tips,
+                st.eff_scale,
+                heights.price,
+                &st.cdn_warm,
+            ),
+            ActiveTab::Craft => build_craft_body(
+                &panel,
+                res,
+                &raw_eval.slot,
+                self.clone(),
+                Rc::clone(&st.craft_state),
+                Rc::clone(&st.wallet_state),
+                div_rate,
+                &st.tips,
+                heights.craft,
+            ),
+        };
+        (panel, has_entries)
+    }
+
+    fn build_body_panel_for_result(
+        &self,
+        st: &UiState,
+        res: &ComparisonResult,
+        panel_idx: usize,
+        tr_opt: Option<&TabletRelicReport>,
+        heights: TabScrollHeights,
+    ) -> (GtkBox, bool) {
+        if let Some(ws) = &res.waystone {
+            let panel = GtkBox::new(Orientation::Vertical, 3);
+            let has_entries = if panel_idx == 4 {
+                build_price_body(
+                    &panel,
+                    res,
+                    self.clone(),
+                    Rc::clone(&st.price_draft),
+                    Rc::clone(&st.price_queue_state),
+                    true,
+                    false,
+                    &st.tips,
+                    st.eff_scale,
+                    heights.price,
+                    &st.cdn_warm,
+                )
+            } else {
+                build_waystone_body(&panel, ws, st.compact, &st.tips, heights.base);
+                false
+            };
+            (panel, has_entries)
+        } else if let Some(tr) = tr_opt
+            && res.slots.is_empty()
+        {
+            let panel = GtkBox::new(Orientation::Vertical, 3);
+            let div_rate = st.effective_divine_rate(res);
+            let has_entries = if panel_idx == 4 {
+                build_price_body(
+                    &panel,
+                    res,
+                    self.clone(),
+                    Rc::clone(&st.price_draft),
+                    Rc::clone(&st.price_queue_state),
+                    true,
+                    false,
+                    &st.tips,
+                    st.eff_scale,
+                    heights.price,
+                    &st.cdn_warm,
+                )
+            } else {
+                build_tablet_relic_body(&panel, tr, div_rate, st.compact, &st.tips);
+                false
+            };
+            (panel, has_entries)
+        } else if res.price_only {
+            let panel = GtkBox::new(Orientation::Vertical, 3);
+            let has_entries = build_price_body(
+                &panel,
+                res,
+                self.clone(),
+                Rc::clone(&st.price_draft),
+                Rc::clone(&st.price_queue_state),
+                false,
+                st.compact,
+                &st.tips,
+                st.eff_scale,
+                heights.price,
+                &st.cdn_warm,
+            );
+            (panel, has_entries)
+        } else if !res.ok || res.slots.is_empty() {
+            self.build_error_fallback_panel(st, res, panel_idx, heights)
+        } else {
+            let clamped_idx = st.selected_slot.min(res.slots.len() - 1);
+            let raw_eval = &res.slots[clamped_idx];
+            let (effective_eval, _) = resolve_vs_eval(res, raw_eval, st.baseline_a.as_ref());
+            self.build_equipment_tab_panel(
+                st,
+                res,
+                raw_eval,
+                effective_eval.as_ref(),
+                tr_opt,
+                heights,
+            )
+        }
+    }
+
     /// Fast-path refresh when ONLY `active_tab` or a non-`price_only` price estimate updated:
     /// updates the persistent tab button `.active` classes and switches to the cached tab panel
     /// in O(1) when already built for the current item, building lazily only on first visit or
@@ -776,330 +1268,23 @@ impl OverlayUi {
         }
         tips_pre_hide.hide_all();
 
-        let (
-            res,
-            idx,
-            active_tab,
-            compact,
-            baseline_a,
-            price_draft,
-            guide_state,
-            craft_state,
-            build_doctor_state,
-            price_queue_state,
-            wallet_state,
-            div_rate,
-        ) = {
-            let st = self.state.borrow();
-            let Some(r) = st.current_result.clone() else {
-                return;
-            };
-            let dr = st.effective_divine_rate(&r);
-            (
-                r,
-                st.selected_slot,
-                st.active_tab,
-                st.compact,
-                st.baseline_a.clone(),
-                Rc::clone(&st.price_draft),
-                Rc::clone(&st.guide_state),
-                Rc::clone(&st.craft_state),
-                Rc::clone(&st.build_doctor_state),
-                Rc::clone(&st.price_queue_state),
-                Rc::clone(&st.wallet_state),
-                dr,
-            )
+        let Some(res) = self.state.borrow().current_result.clone() else {
+            return;
         };
-
         let mut st = self.state.borrow_mut();
-        let eff_scale = st.eff_scale;
-        let scroll_max_h = scaled_scroll_max_height(DEEP_TAB_MAX_H, eff_scale, st.mon_metrics);
-        let expanded_scroll_h =
-            compute_expanded_scroll_max_height(scroll_max_h, eff_scale, st.mon_metrics);
-        let craft_scroll_h = if craft_state.borrow().expanded {
-            expanded_scroll_h
-        } else {
-            scroll_max_h
-        };
-        let guide_scroll_h = if build_doctor_state.borrow().expanded {
-            expanded_scroll_h
-        } else {
-            scroll_max_h
-        };
-        let price_scroll_h = if price_queue_state.borrow().expanded {
-            expanded_scroll_h
-        } else {
-            scroll_max_h
-        };
-        let tips = st.tips.clone();
+        let heights = TabScrollHeights::from_state(&st);
         let tr_opt = st.tablet_relic_for(&res);
-
-        let panel_idx = if res.price_only {
-            4
-        } else if res.waystone.is_some() || (tr_opt.is_some() && res.slots.is_empty()) {
-            if res.price.is_some() {
-                Self::set_nav_active_classes(&st, active_tab, true);
-            }
-            if res.price.is_some() && active_tab == ActiveTab::Price {
-                4
-            } else {
-                0
-            }
-        } else if !res.ok || res.slots.is_empty() {
-            let has_craft = error_has_craft_tab(&res);
-            let p_idx = if res.price.is_some() && active_tab == ActiveTab::Price {
-                4
-            } else if has_craft && active_tab == ActiveTab::Craft {
-                5
-            } else {
-                0
-            };
-            if res.price.is_some() || has_craft {
-                Self::set_nav_active_idx(&st, p_idx);
-            }
-            p_idx
-        } else {
-            Self::set_nav_active_classes(&st, active_tab, false);
-            tab_index(active_tab)
-        };
+        let panel_idx = Self::resolve_body_panel_index(&st, &res, tr_opt.is_some(), st.active_tab);
 
         if st.tab_panels[panel_idx].is_some() {
-            for i in 0..st.tab_panels.len() {
-                if i == panel_idx {
-                    if let Some(p) = st.tab_panels[i].as_ref() {
-                        p.set_visible(true);
-                    }
-                } else if i == 0 {
-                    if let Some(p) = st.tab_panels[i].as_ref() {
-                        p.set_visible(false);
-                    }
-                } else if let Some(stale) = st.tab_panels[i].take() {
-                    st.body_box.remove(&stale);
-                    st.tab_has_entries[i] = false;
-                }
-            }
-            st.has_editable_entries = st.tab_has_entries[panel_idx];
+            Self::reveal_cached_tab_panel(&mut st, panel_idx);
         } else {
-            let panel = GtkBox::new(Orientation::Vertical, 3);
-            let has_entries = if let Some(ws) = &res.waystone {
-                if panel_idx == 4 {
-                    build_price_body(
-                        &panel,
-                        &res,
-                        self.clone(),
-                        Rc::clone(&price_draft),
-                        Rc::clone(&price_queue_state),
-                        true,
-                        false,
-                        &tips,
-                        eff_scale,
-                        price_scroll_h,
-                        &st.cdn_warm,
-                    )
-                } else {
-                    build_waystone_body(&panel, ws, compact, &tips, scroll_max_h);
-                    false
-                }
-            } else if let Some(ref tr) = tr_opt
-                && res.slots.is_empty()
-            {
-                if panel_idx == 4 {
-                    build_price_body(
-                        &panel,
-                        &res,
-                        self.clone(),
-                        Rc::clone(&price_draft),
-                        Rc::clone(&price_queue_state),
-                        true,
-                        false,
-                        &tips,
-                        eff_scale,
-                        price_scroll_h,
-                        &st.cdn_warm,
-                    )
-                } else {
-                    build_tablet_relic_body(&panel, tr, div_rate, compact, &tips);
-                    false
-                }
-            } else if res.price_only {
-                build_price_body(
-                    &panel,
-                    &res,
-                    self.clone(),
-                    Rc::clone(&price_draft),
-                    Rc::clone(&price_queue_state),
-                    false,
-                    compact,
-                    &tips,
-                    eff_scale,
-                    price_scroll_h,
-                    &st.cdn_warm,
-                )
-            } else if !res.ok || res.slots.is_empty() {
-                if panel_idx == 4 {
-                    build_price_body(
-                        &panel,
-                        &res,
-                        self.clone(),
-                        Rc::clone(&price_draft),
-                        Rc::clone(&price_queue_state),
-                        true,
-                        false,
-                        &tips,
-                        eff_scale,
-                        price_scroll_h,
-                        &st.cdn_warm,
-                    )
-                } else if panel_idx == 5 {
-                    build_craft_body(
-                        &panel,
-                        &res,
-                        "",
-                        self.clone(),
-                        Rc::clone(&craft_state),
-                        Rc::clone(&wallet_state),
-                        div_rate,
-                        &tips,
-                        craft_scroll_h,
-                    )
-                } else {
-                    if let Some(hint) = res
-                        .base_craft_hint
-                        .as_ref()
-                        .filter(|h| should_show_base_craft_hint(h))
-                    {
-                        build_base_hint_strip(&panel, hint, &tips);
-                    }
-                    if let Some(demand) = res
-                        .item_demand
-                        .as_ref()
-                        .filter(|d| should_show_meta_demand(d))
-                    {
-                        build_meta_demand_strip(&panel, demand, "unusable", &tips);
-                    }
-                    false
-                }
-            } else {
-                let clamped_idx = idx.min(res.slots.len() - 1);
-                let raw_eval = &res.slots[clamped_idx];
-                let effective_eval: Cow<'_, SlotEvaluation> = if let Some((ref a_res, a_slot_idx)) =
-                    baseline_a
-                    && !res.candidate_raw.is_empty()
-                    && res.candidate_raw != a_res.candidate_raw
-                    && !a_res.slots.is_empty()
-                {
-                    let pinned_a = &a_res.slots[a_slot_idx.min(a_res.slots.len() - 1)];
-                    let matched_a = a_res
-                        .slots
-                        .iter()
-                        .find(|sa| sa.slot.eq_ignore_ascii_case(&raw_eval.slot))
-                        .or_else(|| {
-                            slots_compatible(&pinned_a.slot, &raw_eval.slot).then_some(pinned_a)
-                        });
-                    if let Some(eval_a) = matched_a {
-                        let a_name = item_display_name(a_res);
-                        Cow::Owned(diff_eval_vs_baseline(raw_eval, eval_a, &a_name))
-                    } else {
-                        Cow::Borrowed(raw_eval)
-                    }
-                } else {
-                    Cow::Borrowed(raw_eval)
-                };
-                let eval = effective_eval.as_ref();
-                let raw_decision = canonical_decision(raw_eval);
-                let raw_sell_decision = sell_decision_of(raw_eval);
-                let summary_profit = st
-                    .summary_profit_screen
-                    .as_ref()
-                    .filter(|(raw, _)| raw == &res.candidate_raw)
-                    .and_then(|(_, sig)| sig.clone());
-                let cached_craft_worth = craft_state
-                    .borrow()
-                    .report_for(&res.candidate_raw, &raw_eval.slot)
-                    .map(|rep| {
-                        crate::craft::assess_build_craft_worth(
-                            &rep.item,
-                            &rep.base_hint,
-                            !rep.next_moves.is_empty(),
-                            Some(raw_decision.as_str()),
-                            Some(raw_eval.deltas.dps_pct),
-                            Some(raw_eval.deltas.ehp_pct),
-                        )
-                        .worth
-                    });
-
-                match active_tab {
-                    ActiveTab::Summary => {
-                        build_summary_body(
-                            &panel,
-                            eval,
-                            res.character.level,
-                            raw_decision.as_str(),
-                            res.item_demand.as_ref(),
-                            res.base_craft_hint.as_ref(),
-                            summary_profit.as_ref(),
-                            cached_craft_worth,
-                            tr_opt.as_ref(),
-                            raw_sell_decision,
-                            res.price.as_ref(),
-                            res.sell_threshold_ex.unwrap_or(30.0),
-                            res.sell_hint.as_deref(),
-                            compact,
-                            self.clone(),
-                            &tips,
-                            eff_scale,
-                            &st.cdn_warm,
-                        );
-                        false
-                    }
-                    ActiveTab::Breakdown => {
-                        build_breakdown_body(&panel, &res, eval, self.clone(), &tips, scroll_max_h);
-                        false
-                    }
-                    ActiveTab::FullPob => {
-                        build_full_pob_body(&panel, eval, &tips, scroll_max_h);
-                        false
-                    }
-                    ActiveTab::Guide => build_guide_body(
-                        &panel,
-                        &res,
-                        eval,
-                        self.clone(),
-                        Rc::clone(&guide_state),
-                        Rc::clone(&build_doctor_state),
-                        &tips,
-                        guide_scroll_h,
-                    ),
-                    ActiveTab::Price => build_price_body(
-                        &panel,
-                        &res,
-                        self.clone(),
-                        Rc::clone(&price_draft),
-                        Rc::clone(&price_queue_state),
-                        true,
-                        false,
-                        &tips,
-                        eff_scale,
-                        price_scroll_h,
-                        &st.cdn_warm,
-                    ),
-                    ActiveTab::Craft => build_craft_body(
-                        &panel,
-                        &res,
-                        &raw_eval.slot,
-                        self.clone(),
-                        Rc::clone(&craft_state),
-                        Rc::clone(&wallet_state),
-                        div_rate,
-                        &tips,
-                        craft_scroll_h,
-                    ),
-                }
-            };
+            let (panel, has_entries) =
+                self.build_body_panel_for_result(&st, &res, panel_idx, tr_opt.as_ref(), heights);
             Self::mount_tab_panel(&mut st, panel_idx, panel, has_entries);
         }
 
-        if active_tab == ActiveTab::Guide && build_doctor_state.borrow().expanded {
+        if st.active_tab == ActiveTab::Guide && st.build_doctor_state.borrow().expanded {
             Self::sync_drawer_item_chrome(&mut st, true);
         }
 
@@ -1305,78 +1490,7 @@ impl OverlayUi {
         }
     }
 
-    pub(super) fn render_selected(&self) {
-        // Hide any open tooltip stack BEFORE acquiring `self.state.borrow_mut()` so unmapping
-        // child widgets / hover callbacks can never re-entrantly panic on RefCell::borrow_mut().
-        let (tips_pre_hide, maps_open) = {
-            let Ok(st) = self.state.try_borrow() else {
-                return;
-            };
-            if st.maps_state.borrow().open {
-                (None, true)
-            } else if st.current_result.is_none() {
-                return;
-            } else {
-                (Some(st.tips.clone()), false)
-            }
-        };
-        if maps_open {
-            self.render_maps_drawer_view();
-            return;
-        }
-        if let Some(tips) = tips_pre_hide {
-            tips.hide_all();
-        }
-
-        let (
-            res,
-            idx,
-            active_tab,
-            compact,
-            syncing,
-            equipping,
-            equipped_slot,
-            status_override,
-            hist_idx,
-            hist_len,
-            baseline_a,
-            price_draft,
-            guide_state,
-            craft_state,
-            build_doctor_state,
-            price_queue_state,
-            wallet_state,
-            div_rate,
-        ) = {
-            let st = self.state.borrow();
-            let Some(r) = st.current_result.clone() else {
-                return;
-            };
-            let dr = st.effective_divine_rate(&r);
-            (
-                r,
-                st.selected_slot,
-                st.active_tab,
-                st.compact,
-                st.syncing,
-                st.in_flight_equips > 0,
-                st.equipped_slot.clone(),
-                st.status_override.clone(),
-                st.history_index,
-                st.history.len(),
-                st.baseline_a.clone(),
-                Rc::clone(&st.price_draft),
-                Rc::clone(&st.guide_state),
-                Rc::clone(&st.craft_state),
-                Rc::clone(&st.build_doctor_state),
-                Rc::clone(&st.price_queue_state),
-                Rc::clone(&st.wallet_state),
-                dr,
-            )
-        };
-
-        let mut st = self.state.borrow_mut();
-
+    fn sync_common_header_controls(st: &mut UiState) {
         // Restore item chrome whenever leaving Maps / Build Doctor drawer view
         st.item_chrome_hidden = false;
         st.title_row.set_visible(true);
@@ -1384,20 +1498,26 @@ impl OverlayUi {
             .set_visible(!crate::ui::theme::is_t3_theme(&st.ui_cfg));
         st.kpi_box.set_visible(true);
         st.hero_kpi_box.set_visible(false);
-        Self::clear_maps_panel(&mut st);
+        Self::clear_maps_panel(st);
 
         // Sync button reflects live syncing state (icon-only; never clobber in-flight indicator)
-        set_css_class(&st.sync_btn, "active", syncing);
-        st.sync_btn.set_sensitive(!syncing);
+        set_css_class(&st.sync_btn, "active", st.syncing);
+        st.sync_btn.set_sensitive(!st.syncing);
 
         // VS baseline button state
-        set_css_class(&st.vs_btn, "vs-active", baseline_a.is_some());
-        let vs_txt = if baseline_a.is_some() { "VS ★" } else { "VS" };
+        set_css_class(&st.vs_btn, "vs-active", st.baseline_a.is_some());
+        let vs_txt = if st.baseline_a.is_some() {
+            "VS ★"
+        } else {
+            "VS"
+        };
         if st.vs_lbl.text().as_str() != vs_txt {
             st.vs_lbl.set_text(vs_txt);
         }
 
         // History steppers
+        let hist_len = st.history.len();
+        let hist_idx = st.history_index;
         let show_hist = hist_len > 1;
         st.hist_prev_btn.set_visible(show_hist);
         st.hist_lbl.set_visible(show_hist);
@@ -1408,522 +1528,375 @@ impl OverlayUi {
             st.hist_prev_btn.set_sensitive(hist_idx > 0);
             st.hist_next_btn.set_sensitive(hist_idx + 1 < hist_len);
         }
+    }
 
-        let eff_scale = st.eff_scale;
-        let scroll_max_h = scaled_scroll_max_height(DEEP_TAB_MAX_H, eff_scale, st.mon_metrics);
-        let expanded_scroll_h =
-            compute_expanded_scroll_max_height(scroll_max_h, eff_scale, st.mon_metrics);
-        let craft_scroll_h = if craft_state.borrow().expanded {
-            expanded_scroll_h
-        } else {
-            scroll_max_h
+    fn finalize_rendered_view(
+        st: &mut UiState,
+        res: &ComparisonResult,
+    ) -> (ApplicationWindow, bool, bool) {
+        let status_override = st.status_override.clone();
+        Self::render_footer(st, res, status_override);
+        st.chrome_rendered = true;
+        (st.win.clone(), st.hovered, st.has_editable_entries)
+    }
+
+    fn render_waystone_card(
+        &self,
+        st: &mut UiState,
+        res: &ComparisonResult,
+        ws: &WaystoneReport,
+        heights: TabScrollHeights,
+    ) {
+        let ws_dec = match ws.decision {
+            SlotDecision::Good => VisualDecision::Good,
+            SlotDecision::Analyze => VisualDecision::Analyze,
+            SlotDecision::Bad => VisualDecision::Bad,
+            SlotDecision::Unusable | SlotDecision::Unspecified => VisualDecision::Unusable,
         };
-        let guide_scroll_h = if build_doctor_state.borrow().expanded {
-            expanded_scroll_h
-        } else {
-            scroll_max_h
+        Self::set_decision_class(st, Some(ws_dec));
+        let ws_badge = match (ws_dec, ws.verdict.as_str()) {
+            (VisualDecision::Good, v) => format!("▲ {v}"),
+            (VisualDecision::Analyze, v) => format!("◆ {v}"),
+            (_, v) => format!("✕ {v}"),
         };
-        let price_scroll_h = if price_queue_state.borrow().expanded {
-            expanded_scroll_h
-        } else {
-            scroll_max_h
+        st.badge_lbl.set_text(&ws_badge);
+        let ws_hint = match ws_dec {
+            VisualDecision::Good => "safe map",
+            VisualDecision::Analyze => "check mods",
+            _ => "reroll",
         };
-        let tips = st.tips.clone();
+        st.hint_lbl.set_text(ws_hint);
+        st.hint_lbl.set_visible(true);
+        st.slot_lbl.set_visible(true);
+        st.slot_lbl.set_text(&format!("T{} WAYSTONE", ws.tier));
+        st.vs_btn.set_visible(st.baseline_a.is_some());
 
-        // ── Instant Waystone Risk Card ──
-        if let Some(ws) = &res.waystone {
-            let ws_dec = match ws.decision {
-                SlotDecision::Good => VisualDecision::Good,
-                SlotDecision::Analyze => VisualDecision::Analyze,
-                SlotDecision::Bad => VisualDecision::Bad,
-                SlotDecision::Unusable | SlotDecision::Unspecified => VisualDecision::Unusable,
-            };
-            Self::set_decision_class(&mut st, Some(ws_dec));
-            let ws_badge = match (ws_dec, ws.verdict.as_str()) {
-                (VisualDecision::Good, v) => format!("▲ {v}"),
-                (VisualDecision::Analyze, v) => format!("◆ {v}"),
-                (_, v) => format!("✕ {v}"),
-            };
-            st.badge_lbl.set_text(&ws_badge);
-            let ws_hint = match ws_dec {
-                VisualDecision::Good => "safe map",
-                VisualDecision::Analyze => "check mods",
-                _ => "reroll",
-            };
-            st.hint_lbl.set_text(ws_hint);
-            st.hint_lbl.set_visible(true);
-            st.slot_lbl.set_visible(true);
-            st.slot_lbl.set_text(&format!("T{} WAYSTONE", ws.tier));
-            st.vs_btn.set_visible(baseline_a.is_some());
+        let ws_title = if !ws.name.is_empty() {
+            ws.name.clone()
+        } else {
+            item_display_name(res)
+        };
+        Self::set_title_lines(st, &ws_title, None);
+        Self::set_rarity_class(st, res.item_header.rarity, Some("waystone"));
+        Self::update_price_pill(st, res, None);
 
-            let ws_title = if !ws.name.is_empty() {
-                ws.name.clone()
-            } else {
-                item_display_name(&res)
-            };
-            Self::set_title_lines(&mut st, &ws_title, None);
-            Self::set_rarity_class(&mut st, res.item_header.rarity, Some("waystone"));
-            Self::update_price_pill(&mut st, &res, None);
+        let ws_props = vec![
+            format!("Area Lv {}", ws.area_level),
+            format!("Rarity +{}%", ws.item_rarity_pct),
+            format!("Pack +{}%", ws.pack_size_pct),
+            format!("Drop +{}%", ws.waystone_drop_pct),
+        ];
+        Self::set_prop_chips(st, &ws_props);
 
-            let ws_props = vec![
-                format!("Area Lv {}", ws.area_level),
-                format!("Rarity +{}%", ws.item_rarity_pct),
-                format!("Pack +{}%", ws.pack_size_pct),
-                format!("Drop +{}%", ws.waystone_drop_pct),
-            ];
-            Self::set_prop_chips(&st, &ws_props);
+        st.sub_lbl.remove_css_class("vs-diff");
+        st.sub_lbl.set_visible(false);
 
-            st.sub_lbl.remove_css_class("vs-diff");
-            st.sub_lbl.set_visible(false);
-
-            clear_flow_box(&st.slot_tabs_box);
-            st.slot_tabs_wrap.set_visible(false);
-            clear_box(&st.blockers_box);
-            st.blockers_box.set_visible(false);
-            if res.price.is_some() {
-                Self::configure_nav_two_tab(&st, "Waystone", active_tab);
-            } else {
-                st.nav_row.set_visible(false);
-            }
-
-            clear_box(&st.kpi_box);
-            build_waystone_kpis(&st.kpi_box, ws, &tips);
-
-            Self::clear_tab_panels(&mut st);
-            let panel = GtkBox::new(Orientation::Vertical, 3);
-            let (pidx, has_entries) = if res.price.is_some() && active_tab == ActiveTab::Price {
-                (
-                    4,
-                    build_price_body(
-                        &panel,
-                        &res,
-                        self.clone(),
-                        Rc::clone(&price_draft),
-                        Rc::clone(&price_queue_state),
-                        true,
-                        false,
-                        &tips,
-                        eff_scale,
-                        price_scroll_h,
-                        &st.cdn_warm,
-                    ),
-                )
-            } else {
-                build_waystone_body(&panel, ws, compact, &tips, scroll_max_h);
-                (0, false)
-            };
-            Self::mount_tab_panel(&mut st, pidx, panel, has_entries);
-
-            Self::render_footer(&mut st, &res, status_override);
-            st.chrome_rendered = true;
-            let (win, hovered, has_entries) = (st.win.clone(), st.hovered, st.has_editable_entries);
-            drop(st);
-            Self::apply_layer_keyboard_mode(&win, hovered, has_entries);
-            return;
+        clear_flow_box(&st.slot_tabs_box);
+        st.slot_tabs_wrap.set_visible(false);
+        clear_box(&st.blockers_box);
+        st.blockers_box.set_visible(false);
+        if res.price.is_some() {
+            Self::configure_nav_two_tab(st, "Waystone", st.active_tab);
+        } else {
+            st.nav_row.set_visible(false);
         }
 
-        // ── Instant Precursor Tablet / Sekhema Relic Scanner Card ──
-        let tr_opt = st.tablet_relic_for(&res);
-        if let Some(ref tr) = tr_opt
-            && res.slots.is_empty()
+        clear_box(&st.kpi_box);
+        build_waystone_kpis(&st.kpi_box, ws, &st.tips);
+
+        Self::clear_tab_panels(st);
+        let panel = GtkBox::new(Orientation::Vertical, 3);
+        let (pidx, has_entries) = if res.price.is_some() && st.active_tab == ActiveTab::Price {
+            (
+                4,
+                build_price_body(
+                    &panel,
+                    res,
+                    self.clone(),
+                    Rc::clone(&st.price_draft),
+                    Rc::clone(&st.price_queue_state),
+                    true,
+                    false,
+                    &st.tips,
+                    st.eff_scale,
+                    heights.price,
+                    &st.cdn_warm,
+                ),
+            )
+        } else {
+            build_waystone_body(&panel, ws, st.compact, &st.tips, heights.base);
+            (0, false)
+        };
+        Self::mount_tab_panel(st, pidx, panel, has_entries);
+    }
+
+    fn render_tablet_relic_card(
+        &self,
+        st: &mut UiState,
+        res: &ComparisonResult,
+        tr: &TabletRelicReport,
+        heights: TabScrollHeights,
+    ) {
+        let tr_dec = match tr.tier {
+            TabletTier::S => VisualDecision::Massive,
+            TabletTier::A => VisualDecision::Good,
+            TabletTier::B => VisualDecision::Analyze,
+            TabletTier::C => VisualDecision::Bad,
+        };
+        Self::set_decision_class(st, Some(tr_dec));
+        st.badge_lbl
+            .set_text(&format!("{}-TIER · {}", tr.tier, tr.verdict));
+        st.hint_lbl
+            .set_text(&format!("score {}/100", tr.juice_score));
+        st.hint_lbl.set_visible(true);
+        st.slot_lbl.set_visible(true);
+        st.slot_lbl.set_text(match tr.kind {
+            TabletRelicKind::PrecursorTablet => "PRECURSOR TABLET",
+            TabletRelicKind::SekhemaRelic => "SEKHEMA RELIC",
+        });
+        st.vs_btn.set_visible(st.baseline_a.is_some());
+
+        let (disp_name, disp_base) = item_title_lines(res);
+        let title = if !disp_name.trim().is_empty() {
+            disp_name
+        } else {
+            tr.name.clone()
+        };
+        Self::set_title_lines(st, &title, disp_base.as_deref());
+        Self::set_rarity_class(st, tr.rarity, Some("waystone"));
+        Self::update_price_pill(st, res, None);
+
+        let mut tr_props = Vec::new();
+        match tr.kind {
+            TabletRelicKind::PrecursorTablet => {
+                tr_props.push(tr.mechanic.label().to_string());
+                if let Some(m) = tr.maps_in_range {
+                    tr_props.push(format!("{m} maps in range"));
+                }
+            }
+            TabletRelicKind::SekhemaRelic => {
+                if let Some(shape) = tr.relic_shape {
+                    tr_props.push(format!("Footprint {}", shape.footprint()));
+                }
+            }
+        }
+        if let Some(ilv) = tr.item_level {
+            tr_props.push(format!("iLv {ilv}"));
+        }
+        if tr.corrupted {
+            tr_props.push("Corrupted".to_string());
+        }
+        Self::set_prop_chips(st, &tr_props);
+
+        st.sub_lbl.remove_css_class("vs-diff");
+        st.sub_lbl.set_visible(false);
+
+        clear_flow_box(&st.slot_tabs_box);
+        st.slot_tabs_wrap.set_visible(false);
+        clear_box(&st.blockers_box);
+        st.blockers_box.set_visible(false);
+        if res.price.is_some() {
+            Self::configure_nav_two_tab(st, "Scanner", st.active_tab);
+        } else {
+            st.nav_row.set_visible(false);
+        }
+
+        let div_rate = st.effective_divine_rate(res);
+        clear_box(&st.kpi_box);
+        build_tablet_relic_kpis(&st.kpi_box, tr, div_rate, &st.tips);
+
+        Self::clear_tab_panels(st);
+        let panel = GtkBox::new(Orientation::Vertical, 3);
+        let (pidx, has_entries) = if res.price.is_some() && st.active_tab == ActiveTab::Price {
+            (
+                4,
+                build_price_body(
+                    &panel,
+                    res,
+                    self.clone(),
+                    Rc::clone(&st.price_draft),
+                    Rc::clone(&st.price_queue_state),
+                    true,
+                    false,
+                    &st.tips,
+                    st.eff_scale,
+                    heights.price,
+                    &st.cdn_warm,
+                ),
+            )
+        } else {
+            build_tablet_relic_body(&panel, tr, div_rate, st.compact, &st.tips);
+            (0, false)
+        };
+        Self::mount_tab_panel(st, pidx, panel, has_entries);
+    }
+
+    fn render_price_only_card(
+        &self,
+        st: &mut UiState,
+        res: &ComparisonResult,
+        heights: TabScrollHeights,
+    ) {
+        let valuable = res.price.as_ref().is_some_and(|p| {
+            p.ok && !p.loading
+                && (p.fair_ex >= 20.0
+                    || p.stack_size
+                        .is_some_and(|s| s > 1 && p.fair_ex * s as f64 >= 20.0))
+        });
+        Self::set_decision_class(
+            st,
+            Some(if valuable {
+                VisualDecision::Good
+            } else {
+                VisualDecision::Analyze
+            }),
+        );
+        st.badge_lbl.set_text("MARKET");
+        let hint_txt = match &res.price {
+            Some(p) if p.loading => "pricing…",
+            Some(p) if p.ok && valuable => "valuable",
+            Some(p) if p.ok => "market price",
+            Some(_) => "check trade",
+            None => "market",
+        };
+        st.hint_lbl.set_text(hint_txt);
+        st.hint_lbl.set_visible(!hint_txt.is_empty());
+
+        let cat = if !res.item_header.item_class.trim().is_empty() {
+            res.item_header.item_class.trim().to_uppercase()
+        } else if res.item_header.rarity != ItemRarity::Unknown {
+            res.item_header.rarity.as_str().to_uppercase()
+        } else if let Some(p) = &res.price
+            && p.rarity != ItemRarity::Unknown
         {
-            let tr_dec = match tr.tier {
-                TabletTier::S => VisualDecision::Massive,
-                TabletTier::A => VisualDecision::Good,
-                TabletTier::B => VisualDecision::Analyze,
-                TabletTier::C => VisualDecision::Bad,
-            };
-            Self::set_decision_class(&mut st, Some(tr_dec));
-            st.badge_lbl
-                .set_text(&format!("{}-TIER · {}", tr.tier, tr.verdict));
-            st.hint_lbl
-                .set_text(&format!("score {}/100", tr.juice_score));
-            st.hint_lbl.set_visible(true);
-            st.slot_lbl.set_visible(true);
-            st.slot_lbl.set_text(match tr.kind {
-                TabletRelicKind::PrecursorTablet => "PRECURSOR TABLET",
-                TabletRelicKind::SekhemaRelic => "SEKHEMA RELIC",
-            });
-            st.vs_btn.set_visible(baseline_a.is_some());
+            p.rarity.as_str().to_uppercase()
+        } else {
+            "MARKET".to_string()
+        };
+        st.slot_lbl.set_visible(true);
+        st.slot_lbl.set_text(&cat);
+        st.vs_btn.set_visible(st.baseline_a.is_some());
 
-            let (disp_name, disp_base) = item_title_lines(&res);
-            let title = if !disp_name.trim().is_empty() {
-                disp_name
-            } else {
-                tr.name.clone()
-            };
-            Self::set_title_lines(&mut st, &title, disp_base.as_deref());
-            Self::set_rarity_class(&mut st, tr.rarity, Some("waystone"));
-            Self::update_price_pill(&mut st, &res, None);
+        let (disp_name, disp_base) = item_title_lines(res);
+        let (title, base) = if !disp_name.trim().is_empty() {
+            (disp_name, disp_base)
+        } else if let Some(p) = &res.price
+            && !p.item_name.trim().is_empty()
+        {
+            (p.item_name.clone(), None)
+        } else {
+            ("Market Item".to_string(), None)
+        };
+        Self::set_title_lines(st, &title, base.as_deref());
 
-            let mut tr_props = Vec::new();
-            match tr.kind {
-                TabletRelicKind::PrecursorTablet => {
-                    tr_props.push(tr.mechanic.label().to_string());
-                    if let Some(m) = tr.maps_in_range {
-                        tr_props.push(format!("{m} maps in range"));
-                    }
-                }
-                TabletRelicKind::SekhemaRelic => {
-                    if let Some(shape) = tr.relic_shape {
-                        tr_props.push(format!("Footprint {}", shape.footprint()));
-                    }
-                }
-            }
-            if let Some(ilv) = tr.item_level {
-                tr_props.push(format!("iLv {ilv}"));
-            }
-            if tr.corrupted {
-                tr_props.push("Corrupted".to_string());
-            }
-            Self::set_prop_chips(&st, &tr_props);
+        let rarity = if res.item_header.rarity != ItemRarity::Unknown {
+            res.item_header.rarity
+        } else {
+            res.price.as_ref().map_or(ItemRarity::Unknown, |p| p.rarity)
+        };
+        Self::set_rarity_class(st, rarity, None);
+        Self::update_price_pill(st, res, None);
+        Self::set_prop_chips(st, &build_price_only_prop_chips(res, rarity.as_str()));
 
-            st.sub_lbl.remove_css_class("vs-diff");
-            st.sub_lbl.set_visible(false);
+        st.sub_lbl.remove_css_class("vs-diff");
+        let sub_txt = match &res.price {
+            Some(p) if p.loading => "Checking live PoE 2 market rates…".to_string(),
+            Some(p) if p.ok => String::new(),
+            Some(p) => p
+                .error
+                .clone()
+                .unwrap_or_else(|| "No market listings found".to_string()),
+            None => String::new(),
+        };
+        st.sub_lbl.set_visible(!sub_txt.is_empty());
+        st.sub_lbl.set_text(&sub_txt);
 
-            clear_flow_box(&st.slot_tabs_box);
-            st.slot_tabs_wrap.set_visible(false);
-            clear_box(&st.blockers_box);
-            st.blockers_box.set_visible(false);
-            if res.price.is_some() {
-                Self::configure_nav_two_tab(&st, "Scanner", active_tab);
-            } else {
-                st.nav_row.set_visible(false);
-            }
+        clear_flow_box(&st.slot_tabs_box);
+        st.slot_tabs_wrap.set_visible(false);
+        clear_box(&st.blockers_box);
+        st.blockers_box.set_visible(false);
 
-            clear_box(&st.kpi_box);
-            build_tablet_relic_kpis(&st.kpi_box, tr, div_rate, &tips);
-
-            Self::clear_tab_panels(&mut st);
-            let panel = GtkBox::new(Orientation::Vertical, 3);
-            let (pidx, has_entries) = if res.price.is_some() && active_tab == ActiveTab::Price {
-                (
-                    4,
-                    build_price_body(
-                        &panel,
-                        &res,
-                        self.clone(),
-                        Rc::clone(&price_draft),
-                        Rc::clone(&price_queue_state),
-                        true,
-                        false,
-                        &tips,
-                        eff_scale,
-                        price_scroll_h,
-                        &st.cdn_warm,
-                    ),
-                )
-            } else {
-                build_tablet_relic_body(&panel, tr, div_rate, compact, &tips);
-                (0, false)
-            };
-            Self::mount_tab_panel(&mut st, pidx, panel, has_entries);
-
-            Self::render_footer(&mut st, &res, status_override);
-            st.chrome_rendered = true;
-            let (win, hovered, has_entries) = (st.win.clone(), st.hovered, st.has_editable_entries);
-            drop(st);
-            Self::apply_layer_keyboard_mode(&win, hovered, has_entries);
-            return;
+        clear_box(&st.kpi_box);
+        if let Some(p) = &res.price {
+            build_price_kpis(&st.kpi_box, p, &st.tips, st.eff_scale, &st.cdn_warm);
         }
 
-        // ── Price-Only Market Card (Currency / Runes / Essences / Gems / Uniques) ──
-        if res.price_only {
-            let valuable = res.price.as_ref().is_some_and(|p| {
-                p.ok && !p.loading
-                    && (p.fair_ex >= 20.0
-                        || p.stack_size
-                            .is_some_and(|s| s > 1 && p.fair_ex * s as f64 >= 20.0))
-            });
-            Self::set_decision_class(
-                &mut st,
-                Some(if valuable {
-                    VisualDecision::Good
-                } else {
-                    VisualDecision::Analyze
-                }),
-            );
-            st.badge_lbl.set_text("MARKET");
-            let hint_txt = match &res.price {
-                Some(p) if p.loading => "pricing…",
-                Some(p) if p.ok && valuable => "valuable",
-                Some(p) if p.ok => "market price",
-                Some(_) => "check trade",
-                None => "market",
-            };
-            st.hint_lbl.set_text(hint_txt);
-            st.hint_lbl.set_visible(!hint_txt.is_empty());
+        // Hide PoB-only tabs (Breakdown, Full PoB, Guide) & Equip button cleanly
+        let show_nav = res.price.as_ref().is_some_and(|p| {
+            !p.histogram.is_empty() || !p.comps.is_empty() || !p.active_filters.is_empty()
+        });
+        Self::configure_nav_price_only(st, show_nav);
 
-            let cat = if !res.item_header.item_class.trim().is_empty() {
-                res.item_header.item_class.trim().to_uppercase()
-            } else if res.item_header.rarity != ItemRarity::Unknown {
-                res.item_header.rarity.as_str().to_uppercase()
-            } else if let Some(p) = &res.price
-                && p.rarity != ItemRarity::Unknown
-            {
-                p.rarity.as_str().to_uppercase()
-            } else {
-                "MARKET".to_string()
-            };
-            st.slot_lbl.set_visible(true);
-            st.slot_lbl.set_text(&cat);
-            st.vs_btn.set_visible(baseline_a.is_some());
+        Self::clear_tab_panels(st);
+        let panel = GtkBox::new(Orientation::Vertical, 3);
+        let has_entries = build_price_body(
+            &panel,
+            res,
+            self.clone(),
+            Rc::clone(&st.price_draft),
+            Rc::clone(&st.price_queue_state),
+            false,
+            st.compact,
+            &st.tips,
+            st.eff_scale,
+            heights.price,
+            &st.cdn_warm,
+        );
+        Self::mount_tab_panel(st, 4, panel, has_entries);
+    }
 
-            let (disp_name, disp_base) = item_title_lines(&res);
-            let (title, base) = if !disp_name.trim().is_empty() {
-                (disp_name, disp_base)
-            } else if let Some(p) = &res.price
-                && !p.item_name.trim().is_empty()
-            {
-                (p.item_name.clone(), None)
-            } else {
-                ("Market Item".to_string(), None)
-            };
-            Self::set_title_lines(&mut st, &title, base.as_deref());
-
-            let rarity = if res.item_header.rarity != ItemRarity::Unknown {
-                res.item_header.rarity
-            } else {
-                res.price.as_ref().map_or(ItemRarity::Unknown, |p| p.rarity)
-            };
-            let rarity_str = rarity.as_str();
-            Self::set_rarity_class(&mut st, rarity, None);
-            Self::update_price_pill(&mut st, &res, None);
-
-            let mut prop_parts: Vec<String> = Vec::new();
-            if !rarity_str.is_empty() {
-                prop_parts.push(rarity_str.to_string());
-            }
-            if !res.item_header.item_class.is_empty()
-                && !res.item_header.item_class.eq_ignore_ascii_case(rarity_str)
-            {
-                prop_parts.push(res.item_header.item_class.clone());
-            }
-            if let Some(p) = &res.price {
-                if let Some(stack) = p.stack_size
-                    && stack > 1
-                {
-                    prop_parts.push(format!("Stack: {stack}×"));
-                }
-                if !p.league.is_empty() {
-                    prop_parts.push(p.league.clone());
-                }
-            }
-            if res.item_meta.props.item_level > 0 {
-                prop_parts.push(format!("iLv {}", res.item_meta.props.item_level));
-            }
-            if res.item_meta.props.corrupted {
-                prop_parts.push("Corrupted".to_string());
-            }
-            Self::set_prop_chips(&st, &prop_parts);
-
-            st.sub_lbl.remove_css_class("vs-diff");
-            let sub_txt = match &res.price {
-                Some(p) if p.loading => "Checking live PoE 2 market rates…".to_string(),
-                Some(p) if p.ok => String::new(),
-                Some(p) => p
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "No market listings found".to_string()),
-                None => String::new(),
-            };
-            st.sub_lbl.set_visible(!sub_txt.is_empty());
-            st.sub_lbl.set_text(&sub_txt);
-
-            clear_flow_box(&st.slot_tabs_box);
-            st.slot_tabs_wrap.set_visible(false);
-            clear_box(&st.blockers_box);
-            st.blockers_box.set_visible(false);
-
-            clear_box(&st.kpi_box);
-            if let Some(p) = &res.price {
-                build_price_kpis(&st.kpi_box, p, &tips, eff_scale, &st.cdn_warm);
-            }
-
-            // Hide PoB-only tabs (Breakdown, Full PoB, Guide) & Equip button cleanly
-            let show_nav = res.price.as_ref().is_some_and(|p| {
-                !p.histogram.is_empty() || !p.comps.is_empty() || !p.active_filters.is_empty()
-            });
-            Self::configure_nav_price_only(&st, show_nav);
-
-            Self::clear_tab_panels(&mut st);
-            let panel = GtkBox::new(Orientation::Vertical, 3);
-            let has_entries = build_price_body(
-                &panel,
-                &res,
-                self.clone(),
-                Rc::clone(&price_draft),
-                Rc::clone(&price_queue_state),
-                false,
-                compact,
-                &tips,
-                eff_scale,
-                price_scroll_h,
-                &st.cdn_warm,
-            );
-            Self::mount_tab_panel(&mut st, 4, panel, has_entries);
-
-            Self::render_footer(&mut st, &res, status_override);
-            st.chrome_rendered = true;
-            let (win, hovered, has_entries) = (st.win.clone(), st.hovered, st.has_editable_entries);
-            drop(st);
-            Self::apply_layer_keyboard_mode(&win, hovered, has_entries);
-            return;
-        }
-
-        // ── Error fallback ──
-        if !res.ok || res.slots.is_empty() {
-            Self::set_decision_class(&mut st, Some(VisualDecision::Unusable));
-            Self::set_rarity_class(&mut st, ItemRarity::Unknown, None);
-            Self::update_price_pill(&mut st, &res, None);
-            st.badge_lbl.set_text("PoB 2 ERROR");
-            st.hint_lbl.set_text("");
-            st.hint_lbl.set_visible(false);
-            st.slot_lbl.set_visible(false);
-            st.vs_btn.set_visible(baseline_a.is_some());
-            Self::set_title_lines(&mut st, "Could not compare item", None);
-            Self::set_prop_chips(&st, &[]);
-            st.sub_lbl.remove_css_class("vs-diff");
-            st.sub_lbl.set_visible(true);
-            st.sub_lbl.set_text(
-                res.error
-                    .as_deref()
-                    .unwrap_or("Unable to evaluate this item"),
-            );
-            clear_box(&st.kpi_box);
-            let has_craft = error_has_craft_tab(&res);
-            Self::configure_nav_error(&st, res.price.is_some(), has_craft, active_tab);
-            clear_box(&st.blockers_box);
-            st.blockers_box.set_visible(false);
-            clear_flow_box(&st.slot_tabs_box);
-            st.slot_tabs_wrap.set_visible(false);
-            Self::clear_tab_panels(&mut st);
-            let panel = GtkBox::new(Orientation::Vertical, 3);
-            let (pidx, has_entries) = if res.price.is_some() && active_tab == ActiveTab::Price {
-                (
-                    4,
-                    build_price_body(
-                        &panel,
-                        &res,
-                        self.clone(),
-                        Rc::clone(&price_draft),
-                        Rc::clone(&price_queue_state),
-                        true,
-                        false,
-                        &tips,
-                        eff_scale,
-                        price_scroll_h,
-                        &st.cdn_warm,
-                    ),
-                )
-            } else if has_craft && active_tab == ActiveTab::Craft {
-                (
-                    5,
-                    build_craft_body(
-                        &panel,
-                        &res,
-                        "",
-                        self.clone(),
-                        Rc::clone(&craft_state),
-                        Rc::clone(&wallet_state),
-                        div_rate,
-                        &tips,
-                        craft_scroll_h,
-                    ),
-                )
-            } else {
-                if let Some(hint) = res
-                    .base_craft_hint
-                    .as_ref()
-                    .filter(|h| should_show_base_craft_hint(h))
-                {
-                    build_base_hint_strip(&panel, hint, &tips);
-                }
-                if let Some(demand) = res
-                    .item_demand
-                    .as_ref()
-                    .filter(|d| should_show_meta_demand(d))
-                {
-                    build_meta_demand_strip(&panel, demand, "unusable", &tips);
-                }
-                (0, false)
-            };
-            Self::mount_tab_panel(&mut st, pidx, panel, has_entries);
-            Self::render_footer(&mut st, &res, status_override);
-            st.chrome_rendered = true;
-            let (win, hovered, has_entries) = (st.win.clone(), st.hovered, st.has_editable_entries);
-            drop(st);
-            Self::apply_layer_keyboard_mode(&win, hovered, has_entries);
-            return;
-        }
-
-        // ── Equipment comparison (with optional Pin A vs Compare B diff) ──
-        st.vs_btn.set_visible(true);
-        st.nav_row.set_visible(true);
+    fn render_error_card(
+        &self,
+        st: &mut UiState,
+        res: &ComparisonResult,
+        heights: TabScrollHeights,
+    ) {
+        Self::set_decision_class(st, Some(VisualDecision::Unusable));
+        Self::set_rarity_class(st, ItemRarity::Unknown, None);
+        Self::update_price_pill(st, res, None);
+        st.badge_lbl.set_text("PoB 2 ERROR");
+        st.hint_lbl.set_text("");
+        st.hint_lbl.set_visible(false);
+        st.slot_lbl.set_visible(false);
+        st.vs_btn.set_visible(st.baseline_a.is_some());
+        Self::set_title_lines(st, "Could not compare item", None);
+        Self::set_prop_chips(st, &[]);
+        st.sub_lbl.remove_css_class("vs-diff");
         st.sub_lbl.set_visible(true);
+        st.sub_lbl.set_text(
+            res.error
+                .as_deref()
+                .unwrap_or("Unable to evaluate this item"),
+        );
+        clear_box(&st.kpi_box);
+        let has_craft = error_has_craft_tab(res);
+        Self::configure_nav_error(st, res.price.is_some(), has_craft, st.active_tab);
+        clear_box(&st.blockers_box);
+        st.blockers_box.set_visible(false);
+        clear_flow_box(&st.slot_tabs_box);
+        st.slot_tabs_wrap.set_visible(false);
+        Self::clear_tab_panels(st);
 
-        enum VsMode<'a> {
-            None,
-            Active {
-                a_name: String,
-                a_res: &'a ComparisonResult,
-                eval_a: &'a SlotEvaluation,
-            },
-            Incompatible {
-                a_slot: String,
-                a_family: String,
-            },
-        }
+        let pidx = if res.price.is_some() && st.active_tab == ActiveTab::Price {
+            4
+        } else if has_craft && st.active_tab == ActiveTab::Craft {
+            5
+        } else {
+            0
+        };
+        let (panel, has_entries) = self.build_error_fallback_panel(st, res, pidx, heights);
+        Self::mount_tab_panel(st, pidx, panel, has_entries);
+    }
 
-        let clamped_idx = idx.min(res.slots.len() - 1);
-        let raw_eval = &res.slots[clamped_idx];
-        let (effective_eval, vs_mode): (Cow<'_, SlotEvaluation>, VsMode<'_>) =
-            if let Some((ref a_res, a_slot_idx)) = baseline_a
-                && !res.candidate_raw.is_empty()
-                && res.candidate_raw != a_res.candidate_raw
-                && !a_res.slots.is_empty()
-            {
-                let pinned_a = &a_res.slots[a_slot_idx.min(a_res.slots.len() - 1)];
-                let matched_a = a_res
-                    .slots
-                    .iter()
-                    .find(|sa| sa.slot.eq_ignore_ascii_case(&raw_eval.slot))
-                    .or_else(|| {
-                        slots_compatible(&pinned_a.slot, &raw_eval.slot).then_some(pinned_a)
-                    });
-                if let Some(eval_a) = matched_a {
-                    let a_name = item_display_name(a_res);
-                    (
-                        Cow::Owned(diff_eval_vs_baseline(raw_eval, eval_a, &a_name)),
-                        VsMode::Active {
-                            a_name,
-                            a_res: a_res.as_ref(),
-                            eval_a,
-                        },
-                    )
-                } else {
-                    (
-                        Cow::Borrowed(raw_eval),
-                        VsMode::Incompatible {
-                            a_slot: pinned_a.slot.clone(),
-                            a_family: slot_family(&pinned_a.slot).to_string(),
-                        },
-                    )
-                }
-            } else {
-                (Cow::Borrowed(raw_eval), VsMode::None)
-            };
-        let eval: &SlotEvaluation = effective_eval.as_ref();
-        let raw_decision = canonical_decision(raw_eval);
-        let raw_sell_decision = sell_decision_of(raw_eval);
-
-        let already_equipped =
-            matches!(vs_mode, VsMode::None) && Self::is_already_equipped_item(&res, eval);
-
-        // ── 1. Verdict band (PoB-Mechanics Multi-Axis Tiering when available) ──
+    fn render_equipment_verdict_band(
+        st: &mut UiState,
+        eval: &SlotEvaluation,
+        vs_mode: &VsMode<'_>,
+        already_equipped: bool,
+    ) {
         if matches!(vs_mode, VsMode::Active { .. }) {
             let vs_dec = decision_of(eval);
-            Self::set_decision_class(&mut st, Some(VisualDecision::from_slot(vs_dec)));
+            Self::set_decision_class(st, Some(VisualDecision::from_slot(vs_dec)));
             st.badge_lbl.set_text(&eval.badge);
             let vs_hint = match vs_dec {
                 SlotDecision::Good => "B beats A",
@@ -1934,13 +1907,13 @@ impl OverlayUi {
             st.hint_lbl.set_text(vs_hint);
             st.hint_lbl.set_visible(!vs_hint.is_empty());
         } else if already_equipped {
-            Self::set_decision_class(&mut st, None);
+            Self::set_decision_class(st, None);
             st.badge_lbl.set_text("✓ EQUIPPED");
             st.hint_lbl.set_text("");
             st.hint_lbl.set_visible(false);
         } else if let Some(tr) = &eval.tier_report {
             let vis_dec = visual_decision(eval);
-            Self::set_decision_class(&mut st, Some(vis_dec));
+            Self::set_decision_class(st, Some(vis_dec));
             st.badge_lbl.set_text(&tr.label);
             let note_txt = if tr.label.starts_with('🔒') {
                 "stash for later"
@@ -1951,74 +1924,29 @@ impl OverlayUi {
             st.hint_lbl.set_visible(!note_txt.is_empty());
         } else {
             let dec = decision_of(eval);
-            Self::set_decision_class(&mut st, Some(VisualDecision::from_slot(dec)));
+            Self::set_decision_class(st, Some(VisualDecision::from_slot(dec)));
             st.badge_lbl.set_text(&eval.badge);
             st.hint_lbl.set_text("");
             st.hint_lbl.set_visible(false);
         }
         // Drop duplicate slot badge from verdict-band on equipment cards (Equip <Slot> right below states the slot)
-        let hide_doctor_chrome =
-            active_tab == ActiveTab::Guide && build_doctor_state.borrow().expanded;
         st.slot_lbl.set_visible(false);
         st.slot_lbl.set_text(&eval.slot.to_uppercase());
+    }
 
-        // ── 2. Item identity (rarity colored, PoE 2 Trade tooltip header) ──
-        let (title_name, title_base) = item_title_lines(&res);
-        Self::set_title_lines(&mut st, &title_name, title_base.as_deref());
-        Self::set_rarity_class(&mut st, res.item_header.rarity, None);
-        Self::update_price_pill(&mut st, &res, raw_sell_decision);
-
-        let mut prop_parts = Vec::new();
-        let p = &res.item_meta.props;
-        if p.total_dps >= 1.0 {
-            prop_parts.push(format!("{:.0} DPS", p.total_dps));
-        }
-        if p.armour >= 1.0 {
-            prop_parts.push(format!("{:.0} AR", p.armour));
-        }
-        if p.evasion >= 1.0 {
-            prop_parts.push(format!("{:.0} EV", p.evasion));
-        }
-        if p.energy_shield >= 1.0 {
-            prop_parts.push(format!("{:.0} ES", p.energy_shield));
-        }
-        if p.block_chance >= 1.0 {
-            prop_parts.push(format!("{:.0}% Blk", p.block_chance));
-        }
-        if res.item_meta.req_level > 0 {
-            prop_parts.push(format!("Lv {}", res.item_meta.req_level));
-        }
-        if !p.corrupted {
-            if let (Some(op), Some(os)) = (p.open_prefixes, p.open_suffixes)
-                && (op > 0 || os > 0)
-            {
-                prop_parts.push(format!("{op}P/{os}S open"));
-            }
-            if p.empty_sockets > 0 {
-                prop_parts.push(if p.empty_sockets == 1 {
-                    "1 empty socket".to_string()
-                } else {
-                    format!("{} empty sockets", p.empty_sockets)
-                });
-            }
-        }
-        if p.quality > 0 {
-            prop_parts.push(format!("Q{}", p.quality));
-        } else if !p.corrupted
-            && (p.total_dps >= 1.0 || p.armour >= 1.0 || p.evasion >= 1.0 || p.energy_shield >= 1.0)
-        {
-            prop_parts.push("Q0".to_string());
-        }
-        if p.item_level > 0 {
-            prop_parts.push(format!("iLv {}", p.item_level));
-        }
-        if p.corrupted {
-            prop_parts.push("Corrupted".to_string());
-        }
-        if already_equipped {
-            prop_parts.push("Equipped".to_string());
-        }
-        Self::set_prop_chips(&st, &prop_parts);
+    fn render_equipment_identity(
+        st: &mut UiState,
+        res: &ComparisonResult,
+        eval: &SlotEvaluation,
+        vs_mode: &VsMode<'_>,
+        raw_sell_decision: Option<SlotDecision>,
+        already_equipped: bool,
+    ) {
+        let (title_name, title_base) = item_title_lines(res);
+        Self::set_title_lines(st, &title_name, title_base.as_deref());
+        Self::set_rarity_class(st, res.item_header.rarity, None);
+        Self::update_price_pill(st, res, raw_sell_decision);
+        Self::set_prop_chips(st, &build_equipment_prop_chips(res, already_equipped));
 
         let extra_sub: Option<String> = if eval.simulated_socket {
             Some("Simulated Jewel socket (none allocated yet)".to_string())
@@ -2029,7 +1957,7 @@ impl OverlayUi {
         } else {
             None
         };
-        match &vs_mode {
+        match vs_mode {
             VsMode::Active { a_name, .. } => {
                 st.sub_lbl.add_css_class("vs-diff");
                 st.sub_lbl.set_text(&format!("vs {a_name} (B − A)"));
@@ -2053,136 +1981,146 @@ impl OverlayUi {
                 }
             }
         }
+    }
 
-        // ── 3. Multi-slot switcher ──
+    fn render_slot_switcher(
+        &self,
+        st: &UiState,
+        res: &ComparisonResult,
+        clamped_idx: usize,
+        vs_mode: &VsMode<'_>,
+    ) {
         clear_flow_box(&st.slot_tabs_box);
-        if res.slots.len() > 1 {
-            if res.slots.len() <= 4 {
-                st.slot_tabs_wrap
-                    .set_policy(PolicyType::Never, PolicyType::Never);
-                st.slot_tabs_box.set_halign(Align::Start);
-            } else {
-                st.slot_tabs_wrap
-                    .set_policy(PolicyType::Never, PolicyType::Automatic);
-                st.slot_tabs_wrap
-                    .set_max_content_height(scale_px(84, eff_scale, 64));
-                st.slot_tabs_box.set_halign(Align::Fill);
-            }
-            st.slot_tabs_wrap.set_min_content_height(0);
-            st.slot_tabs_wrap.set_visible(true);
-            for (i, s) in res.slots.iter().enumerate() {
-                let star = if i == res.best_slot_index { "★ " } else { "" };
-                let slot_dps_pct = if let VsMode::Active { a_res, eval_a, .. } = &vs_mode {
-                    let slot_a = a_res
-                        .slots
-                        .iter()
-                        .find(|sa| sa.slot.eq_ignore_ascii_case(&s.slot))
-                        .unwrap_or(eval_a);
-                    pct_delta(slot_a.deltas.new_dps, s.deltas.new_dps)
-                } else {
-                    s.deltas.dps_pct
-                };
-                let dps_tag = if slot_dps_pct.abs() >= 0.5 {
-                    format!("  {}", fmt_pct(slot_dps_pct))
-                } else {
-                    String::new()
-                };
-                let btn = Button::with_label(&format!("{star}{}{dps_tag}", s.slot));
-                btn.add_css_class("slot-tab");
-                btn.set_valign(Align::Center);
-                if i == clamped_idx {
-                    btn.add_css_class("active");
-                }
-                tips.attach(
-                    &btn,
-                    RichTooltip::new(
-                        format!("Compare In {}", s.slot),
-                        "control",
-                        format!(
-                            "Equip preview for **{}**. ★ marks the strongest slot for your build.",
-                            s.slot
-                        ),
-                    ),
-                );
-                let ui_c = self.clone();
-                btn.connect_clicked(move |_| {
-                    let on_craft = {
-                        let mut st = ui_c.state.borrow_mut();
-                        st.selected_slot = i;
-                        st.active_tab == ActiveTab::Craft
-                    };
-                    if on_craft {
-                        ui_c.ensure_craft_report_requested();
-                    }
-                    ui_c.render_selected();
-                    ui_c.reset_hide_timer();
-                });
-                st.slot_tabs_box.insert(&btn, -1);
-                if let Some(fc) = btn.parent() {
-                    fc.set_focusable(false);
-                    fc.set_valign(Align::Start);
-                }
-            }
-        } else {
+        if res.slots.len() <= 1 {
             st.slot_tabs_wrap.set_visible(false);
+            return;
         }
+        if res.slots.len() <= 4 {
+            st.slot_tabs_wrap
+                .set_policy(PolicyType::Never, PolicyType::Never);
+            st.slot_tabs_box.set_halign(Align::Start);
+        } else {
+            st.slot_tabs_wrap
+                .set_policy(PolicyType::Never, PolicyType::Automatic);
+            st.slot_tabs_wrap
+                .set_max_content_height(scale_px(84, st.eff_scale, 64));
+            st.slot_tabs_box.set_halign(Align::Fill);
+        }
+        st.slot_tabs_wrap.set_min_content_height(0);
+        st.slot_tabs_wrap.set_visible(true);
+        for (i, s) in res.slots.iter().enumerate() {
+            let star = if i == res.best_slot_index { "★ " } else { "" };
+            let slot_dps_pct = if let VsMode::Active { a_res, eval_a, .. } = vs_mode {
+                let slot_a = a_res
+                    .slots
+                    .iter()
+                    .find(|sa| sa.slot.eq_ignore_ascii_case(&s.slot))
+                    .unwrap_or(eval_a);
+                pct_delta(slot_a.deltas.new_dps, s.deltas.new_dps)
+            } else {
+                s.deltas.dps_pct
+            };
+            let dps_tag = if slot_dps_pct.abs() >= 0.5 {
+                format!("  {}", fmt_pct(slot_dps_pct))
+            } else {
+                String::new()
+            };
+            let btn = Button::with_label(&format!("{star}{}{dps_tag}", s.slot));
+            btn.add_css_class("slot-tab");
+            btn.set_valign(Align::Center);
+            if i == clamped_idx {
+                btn.add_css_class("active");
+            }
+            st.tips.attach(
+                &btn,
+                RichTooltip::new(
+                    format!("Compare In {}", s.slot),
+                    "control",
+                    format!(
+                        "Equip preview for **{}**. ★ marks the strongest slot for your build.",
+                        s.slot
+                    ),
+                ),
+            );
+            let ui_c = self.clone();
+            btn.connect_clicked(move |_| {
+                let on_craft = {
+                    let mut st = ui_c.state.borrow_mut();
+                    st.selected_slot = i;
+                    st.active_tab == ActiveTab::Craft
+                };
+                if on_craft {
+                    ui_c.ensure_craft_report_requested();
+                }
+                ui_c.render_selected();
+                ui_c.reset_hide_timer();
+            });
+            st.slot_tabs_box.insert(&btn, -1);
+            if let Some(fc) = btn.parent() {
+                fc.set_focusable(false);
+                fc.set_valign(Align::Start);
+            }
+        }
+    }
 
-        // ── 4. Blockers ──
+    fn render_equipment_blockers(st: &UiState, eval: &SlotEvaluation) {
         clear_box(&st.blockers_box);
         if eval.blockers.is_empty() {
             st.blockers_box.set_visible(false);
-        } else {
-            st.blockers_box.set_visible(true);
-            for b in eval.blockers.iter().take(3) {
-                let (txt, hard) = match b.strip_prefix('!') {
-                    Some(rest) => (format!("✕  {rest}"), true),
-                    None => (format!("⚠  {b}"), false),
-                };
-                let l = Label::new(Some(&txt));
-                l.set_xalign(0.0);
-                l.set_wrap(true);
-                l.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-                l.set_max_width_chars(54);
-                l.add_css_class("blocker");
-                if hard {
-                    l.add_css_class("hard");
-                }
-                tips.attach(
-                    &l,
-                    RichTooltip::new(
-                        if hard { "Equip Blocker" } else { "Build Warning" },
-                        "defense",
-                        if hard {
-                            "Cannot equip or use this item yet due to a missing level, [[attributes]], weapon, or [[spirit]] requirement."
-                        } else {
-                            "Equipping this item triggers a defense or resource warning, such as dropping below [[resistance_cap|Resistance Cap]] or overflowing [[spirit]]."
-                        },
-                    )
-                    .section(if hard { "Blocked By" } else { "Warning" }, &txt)
-                    .note(if hard {
-                        "Fix the requirement via passive travel nodes, runes, or gear before equipping."
-                    } else {
-                        "Check [[build_breakage|Breakage Fixes]] or runes to cover the gap safely."
-                    })
-                    .keywords(&["attributes", "resistance_cap", "spirit", "build_breakage"]),
-                );
-                st.blockers_box.append(&l);
-            }
+            return;
         }
+        st.blockers_box.set_visible(true);
+        for b in eval.blockers.iter().take(3) {
+            let (txt, hard) = match b.strip_prefix('!') {
+                Some(rest) => (format!("✕  {rest}"), true),
+                None => (format!("⚠  {b}"), false),
+            };
+            let l = Label::new(Some(&txt));
+            l.set_xalign(0.0);
+            l.set_wrap(true);
+            l.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+            l.set_max_width_chars(54);
+            l.add_css_class("blocker");
+            if hard {
+                l.add_css_class("hard");
+            }
+            st.tips.attach(
+                &l,
+                RichTooltip::new(
+                    if hard { "Equip Blocker" } else { "Build Warning" },
+                    "defense",
+                    if hard {
+                        "Cannot equip or use this item yet due to a missing level, [[attributes]], weapon, or [[spirit]] requirement."
+                    } else {
+                        "Equipping this item triggers a defense or resource warning, such as dropping below [[resistance_cap|Resistance Cap]] or overflowing [[spirit]]."
+                    },
+                )
+                .section(if hard { "Blocked By" } else { "Warning" }, &txt)
+                .note(if hard {
+                    "Fix the requirement via passive travel nodes, runes, or gear before equipping."
+                } else {
+                    "Check [[build_breakage|Breakage Fixes]] or runes to cover the gap safely."
+                })
+                .keywords(&["attributes", "resistance_cap", "spirit", "build_breakage"]),
+            );
+            st.blockers_box.append(&l);
+        }
+    }
 
-        // ── 5. KPI strip (persistent in-place HeroKpiSlots — zero widget teardown / SlotEvaluation clone) ──
-        clear_box(&st.kpi_box);
-        st.kpi_box.set_visible(false);
-        st.hero_kpi_box.set_visible(true);
-        update_hero_kpi_slots(&st.hero_kpi_slots, eval);
-
-        // ── 6. Tabs + Equip (in-place update on persistent buttons) ──
+    fn render_equipment_nav(
+        st: &UiState,
+        res: &ComparisonResult,
+        eval: &SlotEvaluation,
+        raw_decision: VisualDecision,
+        raw_sell_decision: Option<SlotDecision>,
+        already_equipped: bool,
+    ) {
         let sell_thresh = res.sell_threshold_ex.unwrap_or(30.0);
         let is_sell = res
             .price
             .as_ref()
             .is_some_and(|p| is_sell_callout_threshold(false, raw_sell_decision, p, sell_thresh));
-        let guide_has_error = guide_state.borrow().error.is_some();
+        let guide_has_error = st.guide_state.borrow().error.is_some();
         let guide_tab_label = if guide_has_error {
             "Guide !"
         } else if res.guide_progress.is_some() {
@@ -2196,8 +2134,9 @@ impl OverlayUi {
         } else {
             "Guide"
         };
+        let equipping = st.in_flight_equips > 0;
         let is_equipped_here = already_equipped
-            || (!eval.simulated_socket && equipped_slot.as_deref() == Some(eval.slot.as_str()));
+            || (!eval.simulated_socket && st.equipped_slot.as_deref() == Some(eval.slot.as_str()));
         let eq_label = if eval.simulated_socket {
             "No Socket Yet".to_string()
         } else if equipping {
@@ -2218,115 +2157,126 @@ impl OverlayUi {
             None
         };
         Self::configure_nav_equipment(
-            &st,
-            active_tab,
+            st,
+            st.active_tab,
             guide_tab_label,
             is_sell,
             &eq_label,
             eq_sensitive,
             eq_class,
         );
-        Self::update_craft_tab_worthy_class(&st, &res);
+        Self::update_craft_tab_worthy_class(st, res);
+    }
 
-        let summary_profit = st
-            .summary_profit_screen
-            .as_ref()
-            .filter(|(raw, _)| raw == &res.candidate_raw)
-            .and_then(|(_, sig)| sig.clone());
-        let cached_craft_worth = craft_state
-            .borrow()
-            .report_for(&res.candidate_raw, &raw_eval.slot)
-            .map(|rep| {
-                crate::craft::assess_build_craft_worth(
-                    &rep.item,
-                    &rep.base_hint,
-                    !rep.next_moves.is_empty(),
-                    Some(raw_decision.as_str()),
-                    Some(raw_eval.deltas.dps_pct),
-                    Some(raw_eval.deltas.ehp_pct),
-                )
-                .worth
-            });
+    fn render_equipment_card(
+        &self,
+        st: &mut UiState,
+        res: &ComparisonResult,
+        tr_opt: Option<&TabletRelicReport>,
+        heights: TabScrollHeights,
+    ) {
+        st.vs_btn.set_visible(true);
+        st.nav_row.set_visible(true);
+        st.sub_lbl.set_visible(true);
 
-        // ── 7. Body ──
-        Self::clear_tab_panels(&mut st);
-        let panel = GtkBox::new(Orientation::Vertical, 3);
-        let has_entries = match active_tab {
-            ActiveTab::Summary => {
-                build_summary_body(
-                    &panel,
-                    eval,
-                    res.character.level,
-                    raw_decision.as_str(),
-                    res.item_demand.as_ref(),
-                    res.base_craft_hint.as_ref(),
-                    summary_profit.as_ref(),
-                    cached_craft_worth,
-                    tr_opt.as_ref(),
-                    raw_sell_decision,
-                    res.price.as_ref(),
-                    res.sell_threshold_ex.unwrap_or(30.0),
-                    res.sell_hint.as_deref(),
-                    compact,
-                    self.clone(),
-                    &tips,
-                    eff_scale,
-                    &st.cdn_warm,
-                );
-                false
-            }
-            ActiveTab::Breakdown => {
-                build_breakdown_body(&panel, &res, eval, self.clone(), &tips, scroll_max_h);
-                false
-            }
-            ActiveTab::FullPob => {
-                build_full_pob_body(&panel, eval, &tips, scroll_max_h);
-                false
-            }
-            ActiveTab::Guide => build_guide_body(
-                &panel,
-                &res,
-                eval,
-                self.clone(),
-                Rc::clone(&guide_state),
-                Rc::clone(&build_doctor_state),
-                &tips,
-                guide_scroll_h,
-            ),
-            ActiveTab::Price => build_price_body(
-                &panel,
-                &res,
-                self.clone(),
-                Rc::clone(&price_draft),
-                Rc::clone(&price_queue_state),
-                true,
-                false,
-                &tips,
-                eff_scale,
-                price_scroll_h,
-                &st.cdn_warm,
-            ),
-            ActiveTab::Craft => build_craft_body(
-                &panel,
-                &res,
-                &raw_eval.slot,
-                self.clone(),
-                Rc::clone(&craft_state),
-                Rc::clone(&wallet_state),
-                div_rate,
-                &tips,
-                craft_scroll_h,
-            ),
-        };
-        Self::mount_tab_panel(&mut st, tab_index(active_tab), panel, has_entries);
+        let clamped_idx = st.selected_slot.min(res.slots.len() - 1);
+        let raw_eval = &res.slots[clamped_idx];
+        let baseline_a = st.baseline_a.clone();
+        let (effective_eval, vs_mode) = resolve_vs_eval(res, raw_eval, baseline_a.as_ref());
+        let eval: &SlotEvaluation = effective_eval.as_ref();
+        let raw_decision = canonical_decision(raw_eval);
+        let raw_sell_decision = sell_decision_of(raw_eval);
+        let already_equipped =
+            matches!(vs_mode, VsMode::None) && Self::is_already_equipped_item(res, eval);
+        let hide_doctor_chrome =
+            st.active_tab == ActiveTab::Guide && st.build_doctor_state.borrow().expanded;
+
+        // 1. Verdict band
+        Self::render_equipment_verdict_band(st, eval, &vs_mode, already_equipped);
+        // 2. Item identity (rarity colored, PoE 2 Trade tooltip header)
+        Self::render_equipment_identity(
+            st,
+            res,
+            eval,
+            &vs_mode,
+            raw_sell_decision,
+            already_equipped,
+        );
+        // 3. Multi-slot switcher
+        self.render_slot_switcher(st, res, clamped_idx, &vs_mode);
+        // 4. Blockers
+        Self::render_equipment_blockers(st, eval);
+        // 5. KPI strip (persistent in-place HeroKpiSlots — zero widget teardown / SlotEvaluation clone)
+        clear_box(&st.kpi_box);
+        st.kpi_box.set_visible(false);
+        st.hero_kpi_box.set_visible(true);
+        update_hero_kpi_slots(&st.hero_kpi_slots, eval);
+        // 6. Tabs + Equip (in-place update on persistent buttons)
+        Self::render_equipment_nav(
+            st,
+            res,
+            eval,
+            raw_decision,
+            raw_sell_decision,
+            already_equipped,
+        );
+        // 7. Body
+        Self::clear_tab_panels(st);
+        let active_tab = st.active_tab;
+        let (panel, has_entries) =
+            self.build_equipment_tab_panel(st, res, raw_eval, eval, tr_opt, heights);
+        Self::mount_tab_panel(st, tab_index(active_tab), panel, has_entries);
         if hide_doctor_chrome {
-            Self::sync_drawer_item_chrome(&mut st, true);
+            Self::sync_drawer_item_chrome(st, true);
+        }
+    }
+
+    pub(super) fn render_selected(&self) {
+        // Hide any open tooltip stack BEFORE acquiring `self.state.borrow_mut()` so unmapping
+        // child widgets / hover callbacks can never re-entrantly panic on RefCell::borrow_mut().
+        let (tips_pre_hide, maps_open) = {
+            let Ok(st) = self.state.try_borrow() else {
+                return;
+            };
+            if st.maps_state.borrow().open {
+                (None, true)
+            } else if st.current_result.is_none() {
+                return;
+            } else {
+                (Some(st.tips.clone()), false)
+            }
+        };
+        if maps_open {
+            self.render_maps_drawer_view();
+            return;
+        }
+        if let Some(tips) = tips_pre_hide {
+            tips.hide_all();
         }
 
-        // ── 8. Footer: preserve live action status or show build context + timing ──
-        Self::render_footer(&mut st, &res, status_override);
-        st.chrome_rendered = true;
-        let (win, hovered, has_entries) = (st.win.clone(), st.hovered, st.has_editable_entries);
+        let Some(res) = self.state.borrow().current_result.clone() else {
+            return;
+        };
+        let mut st = self.state.borrow_mut();
+        Self::sync_common_header_controls(&mut st);
+        let heights = TabScrollHeights::from_state(&st);
+        let tr_opt = st.tablet_relic_for(&res);
+
+        if let Some(ws) = &res.waystone {
+            self.render_waystone_card(&mut st, &res, ws, heights);
+        } else if let Some(ref tr) = tr_opt
+            && res.slots.is_empty()
+        {
+            self.render_tablet_relic_card(&mut st, &res, tr, heights);
+        } else if res.price_only {
+            self.render_price_only_card(&mut st, &res, heights);
+        } else if !res.ok || res.slots.is_empty() {
+            self.render_error_card(&mut st, &res, heights);
+        } else {
+            self.render_equipment_card(&mut st, &res, tr_opt.as_ref(), heights);
+        }
+
+        let (win, hovered, has_entries) = Self::finalize_rendered_view(&mut st, &res);
         drop(st);
         Self::apply_layer_keyboard_mode(&win, hovered, has_entries);
     }

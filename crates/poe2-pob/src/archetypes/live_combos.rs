@@ -115,139 +115,107 @@ fn main_build_damage_shares(live: &[LiveSkill]) -> DamageShares {
     DamageShares::default()
 }
 
-pub(super) fn discover_live_combos(
-    live: &[LiveSkill],
-    input: &BuildDetectionInput,
-    keystones: &HashSet<String>,
-    combos: &mut Vec<ComboStatus>,
-    aoe_clear_tips: &mut Vec<OptimizationTip>,
-    single_target_tips: &mut Vec<OptimizationTip>,
-    defense_sustain_tips: &mut Vec<OptimizationTip>,
-) {
-    if live.is_empty() {
-        return;
-    }
-
-    let real_skills: Vec<&LiveSkill> = live
-        .iter()
-        .filter(|s| !s.name.trim().is_empty() && !s.name.eq_ignore_ascii_case("thorns"))
-        .collect();
-    if real_skills.is_empty() {
-        return;
-    }
-
-    let primary_skill = pick_live_primary_skill(live);
-    let main_shares = main_build_damage_shares(live);
-    let mut sink = LiveComboSink {
-        combos,
-        aoe_clear_tips,
-        single_target_tips,
-        defense_sustain_tips,
-    };
-
-    // -------------------------------------------------------------------------
-    // Rule 1: Wall / Fissure / Ice Crystal / Hazard / Gas Cloud -> Detonator / Slam / Warcry
-    // -------------------------------------------------------------------------
+fn check_rule_walls_and_crystals(real_skills: &[&LiveSkill], sink: &mut LiveComboSink<'_>) {
     let wall_or_crystal: Vec<&LiveSkill> = real_skills
         .iter()
         .copied()
         .filter(|s| s.has_any_type(&["Wall", "IceCrystal", "IceFragment"]))
         .collect();
-    if !wall_or_crystal.is_empty() {
-        let setup_names = dedup_names(wall_or_crystal.iter().map(|s| s.name.clone()));
-        let wall_set: HashSet<String> =
-            setup_names.iter().map(|s| s.to_ascii_lowercase()).collect();
-
-        let warcry_shatterers = dedup_names(
-            real_skills
-                .iter()
-                .filter(|s| {
-                    s.has_type("Warcry") && !wall_set.contains(&s.name.to_ascii_lowercase())
-                })
-                .map(|s| s.name.clone()),
-        );
-        let slam_or_det_shatterers = dedup_names(
-            real_skills
-                .iter()
-                .filter(|s| {
-                    !wall_set.contains(&s.name.to_ascii_lowercase())
-                        && (s.has_any_type(&["Detonator", "Slam"])
-                            || (s.has_type("ShieldSkill")
-                                && s.has_any_type(&["Travel", "Movement"]))
-                            || (wall_or_crystal.iter().any(|w| w.has_type("IceCrystal"))
-                                && s.has_type("Spell")
-                                && s.has_type("Area")))
-                })
-                .map(|s| s.name.clone()),
-        );
-
-        if !warcry_shatterers.is_empty() {
-            sink.combos.push(ComboStatus {
-                name: format!(
-                    "{} · {}",
-                    join_short(&setup_names, 2),
-                    join_short(&warcry_shatterers, 2)
-                ),
-                role: "boss".to_string(),
-                state: ComboState::Active,
-                matched_setup: setup_names.clone(),
-                missing_setup: Vec::new(),
-                matched_payoff: warcry_shatterers.clone(),
-                missing_payoff: Vec::new(),
-                mechanics: format!(
-                    "{} shatters {} segments for overlapping AoE boss bursts.",
-                    join_short(&warcry_shatterers, 2),
-                    join_short(&setup_names, 2)
-                ),
-                scaling_keys: vec!["all_lvls".into(), "aoe".into(), "armour".into()],
-            });
-        }
-        if !slam_or_det_shatterers.is_empty() {
-            sink.combos.push(ComboStatus {
-                name: format!(
-                    "{} · {}",
-                    join_short(&setup_names, 2),
-                    join_short(&slam_or_det_shatterers, 2)
-                ),
-                role: "clear".to_string(),
-                state: ComboState::Active,
-                matched_setup: setup_names.clone(),
-                missing_setup: Vec::new(),
-                matched_payoff: slam_or_det_shatterers.clone(),
-                missing_payoff: Vec::new(),
-                mechanics: format!(
-                    "{} detonates {} segments on contact for instant AoE clear.",
-                    join_short(&slam_or_det_shatterers, 2),
-                    join_short(&setup_names, 2)
-                ),
-                scaling_keys: vec!["aoe".into(), "atk_spd".into(), "ms".into()],
-            });
-        }
-        if warcry_shatterers.is_empty() && slam_or_det_shatterers.is_empty() {
-            let mech = format!(
-                "{} creates destructible segments. Pair with a Warcry, Slam, or Detonator skill to shatter them on demand.",
-                join_short(&setup_names, 2)
-            );
-            sink.combos.push(ComboStatus {
-                name: format!("{} · Shatter Payoff", join_short(&setup_names, 2)),
-                role: "boss".to_string(),
-                state: ComboState::Partial,
-                matched_setup: setup_names,
-                missing_setup: Vec::new(),
-                matched_payoff: Vec::new(),
-                missing_payoff: vec!["Warcry / Slam / Detonator".to_string()],
-                mechanics: mech.clone(),
-                scaling_keys: vec!["aoe".into(), "all_lvls".into()],
-            });
-            sink.push_gap(
-                "boss",
-                "high",
-                "Wall / Ice Crystal has no shatter skill".to_string(),
-                mech,
-            );
-        }
+    if wall_or_crystal.is_empty() {
+        return;
     }
 
+    let setup_names = dedup_names(wall_or_crystal.iter().map(|s| s.name.clone()));
+    let wall_set: HashSet<String> = setup_names.iter().map(|s| s.to_ascii_lowercase()).collect();
+
+    let warcry_shatterers = dedup_names(
+        real_skills
+            .iter()
+            .filter(|s| s.has_type("Warcry") && !wall_set.contains(&s.name.to_ascii_lowercase()))
+            .map(|s| s.name.clone()),
+    );
+    let slam_or_det_shatterers = dedup_names(
+        real_skills
+            .iter()
+            .filter(|s| {
+                !wall_set.contains(&s.name.to_ascii_lowercase())
+                    && (s.has_any_type(&["Detonator", "Slam"])
+                        || (s.has_type("ShieldSkill") && s.has_any_type(&["Travel", "Movement"]))
+                        || (wall_or_crystal.iter().any(|w| w.has_type("IceCrystal"))
+                            && s.has_type("Spell")
+                            && s.has_type("Area")))
+            })
+            .map(|s| s.name.clone()),
+    );
+
+    if !warcry_shatterers.is_empty() {
+        sink.combos.push(ComboStatus {
+            name: format!(
+                "{} · {}",
+                join_short(&setup_names, 2),
+                join_short(&warcry_shatterers, 2)
+            ),
+            role: "boss".to_string(),
+            state: ComboState::Active,
+            matched_setup: setup_names.clone(),
+            missing_setup: Vec::new(),
+            matched_payoff: warcry_shatterers.clone(),
+            missing_payoff: Vec::new(),
+            mechanics: format!(
+                "{} shatters {} segments for overlapping AoE boss bursts.",
+                join_short(&warcry_shatterers, 2),
+                join_short(&setup_names, 2)
+            ),
+            scaling_keys: vec!["all_lvls".into(), "aoe".into(), "armour".into()],
+        });
+    }
+    if !slam_or_det_shatterers.is_empty() {
+        sink.combos.push(ComboStatus {
+            name: format!(
+                "{} · {}",
+                join_short(&setup_names, 2),
+                join_short(&slam_or_det_shatterers, 2)
+            ),
+            role: "clear".to_string(),
+            state: ComboState::Active,
+            matched_setup: setup_names.clone(),
+            missing_setup: Vec::new(),
+            matched_payoff: slam_or_det_shatterers.clone(),
+            missing_payoff: Vec::new(),
+            mechanics: format!(
+                "{} detonates {} segments on contact for instant AoE clear.",
+                join_short(&slam_or_det_shatterers, 2),
+                join_short(&setup_names, 2)
+            ),
+            scaling_keys: vec!["aoe".into(), "atk_spd".into(), "ms".into()],
+        });
+    }
+    if warcry_shatterers.is_empty() && slam_or_det_shatterers.is_empty() {
+        let mech = format!(
+            "{} creates destructible segments. Pair with a Warcry, Slam, or Detonator skill to shatter them on demand.",
+            join_short(&setup_names, 2)
+        );
+        sink.combos.push(ComboStatus {
+            name: format!("{} · Shatter Payoff", join_short(&setup_names, 2)),
+            role: "boss".to_string(),
+            state: ComboState::Partial,
+            matched_setup: setup_names,
+            missing_setup: Vec::new(),
+            matched_payoff: Vec::new(),
+            missing_payoff: vec!["Warcry / Slam / Detonator".to_string()],
+            mechanics: mech.clone(),
+            scaling_keys: vec!["aoe".into(), "all_lvls".into()],
+        });
+        sink.push_gap(
+            "boss",
+            "high",
+            "Wall / Ice Crystal has no shatter skill".to_string(),
+            mech,
+        );
+    }
+}
+
+fn check_rule_fissures_and_hazards(real_skills: &[&LiveSkill], sink: &mut LiveComboSink<'_>) {
     let fissures_or_hazards: Vec<&LiveSkill> = real_skills
         .iter()
         .copied()
@@ -260,44 +228,45 @@ pub(super) fn discover_live_combos(
             ])
         })
         .collect();
-    if !fissures_or_hazards.is_empty() {
-        let setup_names = dedup_names(fissures_or_hazards.iter().map(|s| s.name.clone()));
-        let haz_set: HashSet<String> = setup_names.iter().map(|s| s.to_ascii_lowercase()).collect();
-        let has_gas = fissures_or_hazards
-            .iter()
-            .any(|s| s.has_type("CreatesGasCloud"));
-        let detonators = dedup_names(
-            real_skills
-                .iter()
-                .filter(|s| {
-                    !haz_set.contains(&s.name.to_ascii_lowercase())
-                        && (s.has_any_type(&["Detonator", "Slam", "Warcry"])
-                            || (has_gas && (s.has_type("Fire") || s.ignite_chance > 0.0)))
-                })
-                .map(|s| s.name.clone()),
-        );
-        if !detonators.is_empty() {
-            sink.combos.push(ComboStatus {
-                name: format!("Hazard / Fissure · {}", join_short(&detonators, 2)),
-                role: "clear".to_string(),
-                state: ComboState::Active,
-                matched_setup: setup_names.clone(),
-                missing_setup: Vec::new(),
-                matched_payoff: detonators.clone(),
-                missing_payoff: Vec::new(),
-                mechanics: format!(
-                    "{} triggers or detonates {} for chained area bursts.",
-                    join_short(&detonators, 2),
-                    join_short(&setup_names, 2)
-                ),
-                scaling_keys: vec!["aoe".into(), "all_lvls".into()],
-            });
-        }
+    if fissures_or_hazards.is_empty() {
+        return;
     }
 
-    // -------------------------------------------------------------------------
-    // Rule 2: Warcry / Empower / ModifiesNextSkill -> Slam / Attack / Spell
-    // -------------------------------------------------------------------------
+    let setup_names = dedup_names(fissures_or_hazards.iter().map(|s| s.name.clone()));
+    let haz_set: HashSet<String> = setup_names.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let has_gas = fissures_or_hazards
+        .iter()
+        .any(|s| s.has_type("CreatesGasCloud"));
+    let detonators = dedup_names(
+        real_skills
+            .iter()
+            .filter(|s| {
+                !haz_set.contains(&s.name.to_ascii_lowercase())
+                    && (s.has_any_type(&["Detonator", "Slam", "Warcry"])
+                        || (has_gas && (s.has_type("Fire") || s.ignite_chance > 0.0)))
+            })
+            .map(|s| s.name.clone()),
+    );
+    if !detonators.is_empty() {
+        sink.combos.push(ComboStatus {
+            name: format!("Hazard / Fissure · {}", join_short(&detonators, 2)),
+            role: "clear".to_string(),
+            state: ComboState::Active,
+            matched_setup: setup_names.clone(),
+            missing_setup: Vec::new(),
+            matched_payoff: detonators.clone(),
+            missing_payoff: Vec::new(),
+            mechanics: format!(
+                "{} triggers or detonates {} for chained area bursts.",
+                join_short(&detonators, 2),
+                join_short(&setup_names, 2)
+            ),
+            scaling_keys: vec!["aoe".into(), "all_lvls".into()],
+        });
+    }
+}
+
+fn check_rule_warcries_and_empowers(real_skills: &[&LiveSkill], sink: &mut LiveComboSink<'_>) {
     let warcries: Vec<&LiveSkill> = real_skills
         .iter()
         .copied()
@@ -380,10 +349,13 @@ pub(super) fn discover_live_combos(
             });
         }
     }
+}
 
-    // -------------------------------------------------------------------------
-    // Rule 3: Armour Break Producer -> Armour Break Consumer
-    // -------------------------------------------------------------------------
+fn check_rule_armour_break(
+    real_skills: &[&LiveSkill],
+    keystones: &HashSet<String>,
+    sink: &mut LiveComboSink<'_>,
+) {
     let has_anvils_weight = keystones
         .iter()
         .any(|k| k.contains("anvil's weight") || k.contains("anvils weight"));
@@ -413,53 +385,58 @@ pub(super) fn discover_live_combos(
         })
         .collect();
 
-    if !ab_consumers.is_empty() {
-        let cons_names = dedup_names(ab_consumers.iter().map(|s| s.name.clone()));
-        let prod_names = dedup_names(ab_producers.iter().map(|s| s.name.clone()));
-        if !prod_names.is_empty() {
-            sink.combos.push(ComboStatus {
-                name: format!("Armour Break · {}", join_short(&cons_names, 2)),
-                role: "boss".to_string(),
-                state: ComboState::Active,
-                matched_setup: prod_names.clone(),
-                missing_setup: Vec::new(),
-                matched_payoff: cons_names.clone(),
-                missing_payoff: Vec::new(),
-                mechanics: format!(
-                    "{} breaks enemy armour for {} to consume for heavy burst damage.",
-                    join_short(&prod_names, 2),
-                    join_short(&cons_names, 2)
-                ),
-                scaling_keys: vec!["stun_brk".into(), "phys_dmg".into(), "all_lvls".into()],
-            });
-        } else {
-            let mech = format!(
-                "{} consumes Fully Broken Armour, but nothing breaks Armour yet. Add Armour Breaker, Splinter or Corrosion support, or Anvil's Weight.",
-                join_short(&cons_names, 2)
-            );
-            sink.combos.push(ComboStatus {
-                name: format!("Armour Break · {}", join_short(&cons_names, 2)),
-                role: "boss".to_string(),
-                state: ComboState::Partial,
-                matched_setup: Vec::new(),
-                missing_setup: vec!["Armour Break skill or support".to_string()],
-                matched_payoff: cons_names,
-                missing_payoff: Vec::new(),
-                mechanics: mech.clone(),
-                scaling_keys: vec!["stun_brk".into(), "phys_dmg".into()],
-            });
-            sink.push_gap(
-                "boss",
-                "high",
-                "Armour Break consumer missing a break source".to_string(),
-                mech,
-            );
-        }
+    if ab_consumers.is_empty() {
+        return;
     }
 
-    // -------------------------------------------------------------------------
-    // Rule 4: Charge Generator -> Charge Spender (flags RequiresCharges gap!)
-    // -------------------------------------------------------------------------
+    let cons_names = dedup_names(ab_consumers.iter().map(|s| s.name.clone()));
+    let prod_names = dedup_names(ab_producers.iter().map(|s| s.name.clone()));
+    if !prod_names.is_empty() {
+        sink.combos.push(ComboStatus {
+            name: format!("Armour Break · {}", join_short(&cons_names, 2)),
+            role: "boss".to_string(),
+            state: ComboState::Active,
+            matched_setup: prod_names.clone(),
+            missing_setup: Vec::new(),
+            matched_payoff: cons_names.clone(),
+            missing_payoff: Vec::new(),
+            mechanics: format!(
+                "{} breaks enemy armour for {} to consume for heavy burst damage.",
+                join_short(&prod_names, 2),
+                join_short(&cons_names, 2)
+            ),
+            scaling_keys: vec!["stun_brk".into(), "phys_dmg".into(), "all_lvls".into()],
+        });
+    } else {
+        let mech = format!(
+            "{} consumes Fully Broken Armour, but nothing breaks Armour yet. Add Armour Breaker, Splinter or Corrosion support, or Anvil's Weight.",
+            join_short(&cons_names, 2)
+        );
+        sink.combos.push(ComboStatus {
+            name: format!("Armour Break · {}", join_short(&cons_names, 2)),
+            role: "boss".to_string(),
+            state: ComboState::Partial,
+            matched_setup: Vec::new(),
+            missing_setup: vec!["Armour Break skill or support".to_string()],
+            matched_payoff: cons_names,
+            missing_payoff: Vec::new(),
+            mechanics: mech.clone(),
+            scaling_keys: vec!["stun_brk".into(), "phys_dmg".into()],
+        });
+        sink.push_gap(
+            "boss",
+            "high",
+            "Armour Break consumer missing a break source".to_string(),
+            mech,
+        );
+    }
+}
+
+fn check_rule_charges(
+    real_skills: &[&LiveSkill],
+    keystones: &HashSet<String>,
+    sink: &mut LiveComboSink<'_>,
+) {
     let charge_gens: Vec<&LiveSkill> = real_skills
         .iter()
         .copied()
@@ -486,118 +463,159 @@ pub(super) fn discover_live_combos(
                 || s.has_support_ci("charge infusion")
         })
         .collect();
+    if charge_spenders.is_empty() {
+        return;
+    }
+
     let has_charge_keystone = keystones
         .iter()
         .any(|k| k.contains("resonance") || k.contains("redblade"));
+    let gen_names = dedup_names(charge_gens.iter().map(|s| s.name.clone()));
+    let spend_names = dedup_names(charge_spenders.iter().map(|s| s.name.clone()));
+    let requires_hard = charge_spenders
+        .iter()
+        .any(|s| s.has_type("RequiresCharges"));
 
-    if !charge_spenders.is_empty() {
-        let gen_names = dedup_names(charge_gens.iter().map(|s| s.name.clone()));
-        let spend_names = dedup_names(charge_spenders.iter().map(|s| s.name.clone()));
-        let requires_hard = charge_spenders
-            .iter()
-            .any(|s| s.has_type("RequiresCharges"));
-
-        if !gen_names.is_empty() || has_charge_keystone {
-            let setup_list = if !gen_names.is_empty() {
-                gen_names.clone()
-            } else {
-                vec!["Passive/Keystone Charge Gen".to_string()]
-            };
-            sink.combos.push(ComboStatus {
-                name: format!(
-                    "Charge Loop: {} · {}",
-                    join_short(&setup_list, 2),
-                    join_short(&spend_names, 2)
-                ),
-                role: "boss".to_string(),
-                state: ComboState::Active,
-                matched_setup: setup_list.clone(),
-                missing_setup: Vec::new(),
-                matched_payoff: spend_names.clone(),
-                missing_payoff: Vec::new(),
-                mechanics: format!(
-                    "{} generates Charges spent by {} for amplified scaling.",
-                    join_short(&setup_list, 2),
-                    join_short(&spend_names, 2)
-                ),
-                scaling_keys: vec!["all_lvls".into(), "atk_spd".into()],
-            });
-        } else if requires_hard {
-            let req_names = dedup_names(
-                charge_spenders
-                    .iter()
-                    .filter(|s| s.has_type("RequiresCharges"))
-                    .map(|s| s.name.clone()),
-            );
-            let mech = format!(
-                "{} requires Charges, but no charge generator is equipped. Add Combat Frenzy, Siphoning Strike, Profane Ritual, or a charge-generating support.",
+    if !gen_names.is_empty() || has_charge_keystone {
+        let setup_list = if !gen_names.is_empty() {
+            gen_names
+        } else {
+            vec!["Passive/Keystone Charge Gen".to_string()]
+        };
+        sink.combos.push(ComboStatus {
+            name: format!(
+                "Charge Loop: {} · {}",
+                join_short(&setup_list, 2),
+                join_short(&spend_names, 2)
+            ),
+            role: "boss".to_string(),
+            state: ComboState::Active,
+            matched_setup: setup_list.clone(),
+            missing_setup: Vec::new(),
+            matched_payoff: spend_names.clone(),
+            missing_payoff: Vec::new(),
+            mechanics: format!(
+                "{} generates Charges spent by {} for amplified scaling.",
+                join_short(&setup_list, 2),
+                join_short(&spend_names, 2)
+            ),
+            scaling_keys: vec!["all_lvls".into(), "atk_spd".into()],
+        });
+    } else if requires_hard {
+        let req_names = dedup_names(
+            charge_spenders
+                .iter()
+                .filter(|s| s.has_type("RequiresCharges"))
+                .map(|s| s.name.clone()),
+        );
+        let mech = format!(
+            "{} requires Charges, but no charge generator is equipped. Add Combat Frenzy, Siphoning Strike, Profane Ritual, or a charge-generating support.",
+            join_short(&req_names, 2)
+        );
+        sink.combos.push(ComboStatus {
+            name: format!("Charge Loop · {}", join_short(&req_names, 2)),
+            role: "boss".to_string(),
+            state: ComboState::Partial,
+            matched_setup: Vec::new(),
+            missing_setup: vec!["Charge-generating skill or support".to_string()],
+            matched_payoff: req_names.clone(),
+            missing_payoff: Vec::new(),
+            mechanics: mech.clone(),
+            scaling_keys: vec!["all_lvls".into()],
+        });
+        sink.push_gap(
+            "boss",
+            "high",
+            format!(
+                "{} requires charges (no generator equipped)",
                 join_short(&req_names, 2)
-            );
-            sink.combos.push(ComboStatus {
-                name: format!("Charge Loop · {}", join_short(&req_names, 2)),
-                role: "boss".to_string(),
-                state: ComboState::Partial,
-                matched_setup: Vec::new(),
-                missing_setup: vec!["Charge-generating skill or support".to_string()],
-                matched_payoff: req_names.clone(),
-                missing_payoff: Vec::new(),
-                mechanics: mech.clone(),
-                scaling_keys: vec!["all_lvls".into()],
-            });
-            sink.push_gap(
-                "boss",
-                "high",
-                format!(
-                    "{} requires charges (no generator equipped)",
-                    join_short(&req_names, 2)
-                ),
-                mech,
-            );
-        }
+            ),
+            mech,
+        );
     }
+}
 
-    // -------------------------------------------------------------------------
-    // Rule 5: Ailment Inflictor -> Ailment Consumer / Matching Herald
-    // -------------------------------------------------------------------------
-    struct AilmentSpec {
-        label: &'static str,
-        consume_tag: &'static str,
-        herald_elem_tag: &'static str,
-        herald_name_hint: &'static str,
+fn skill_inflicts_ailment(skill: &LiveSkill, label: &str, has_herald_consumer: bool) -> bool {
+    match label {
+        "Freeze" => {
+            skill.freeze_buildup > 0.0
+                || (skill.damage_shares.cold >= 0.25
+                    && (skill.dps > 0.0 || skill.average_damage > 0.0))
+                || skill.has_any_type(&["ChillingArea", "NonHitChill"])
+        }
+        "Shock" => {
+            skill.shock_chance > 0.0
+                || (skill.damage_shares.lightning >= 0.25
+                    && (skill.dps > 0.0 || skill.average_damage > 0.0))
+        }
+        "Ignite" => {
+            skill.ignite_chance > 0.0
+                || skill.has_type("CausesBurning")
+                || (skill.damage_shares.fire >= 0.25
+                    && (skill.dps > 0.0 || skill.average_damage > 0.0))
+                || (skill.damage_shares.phys >= 0.25 && skill.dps > 0.0 && has_herald_consumer)
+        }
+        "Bleed" => {
+            skill.bleed_chance > 0.0
+                || skill.has_support_ci("lacerate")
+                || skill.has_support_ci("deep cuts")
+                || (skill.damage_shares.phys >= 0.40
+                    && (skill.dps > 0.0 || skill.average_damage > 0.0)
+                    && has_herald_consumer)
+        }
+        "Poison" => {
+            skill.poison_chance > 0.0
+                || skill.has_support_ci("envenom")
+                || skill.has_support_ci("bursting plague")
+                || (skill.damage_shares.chaos >= 0.25
+                    && (skill.dps > 0.0 || skill.average_damage > 0.0))
+        }
+        _ => false,
     }
-    const AILMENTS: [AilmentSpec; 5] = [
-        AilmentSpec {
-            label: "Freeze",
-            consume_tag: "SkillConsumesFreeze",
-            herald_elem_tag: "Cold",
-            herald_name_hint: "ice",
-        },
-        AilmentSpec {
-            label: "Shock",
-            consume_tag: "SkillConsumesShock",
-            herald_elem_tag: "Lightning",
-            herald_name_hint: "thunder",
-        },
-        AilmentSpec {
-            label: "Ignite",
-            consume_tag: "SkillConsumesIgnite",
-            herald_elem_tag: "Fire",
-            herald_name_hint: "ash",
-        },
-        AilmentSpec {
-            label: "Bleed",
-            consume_tag: "SkillConsumesBleeding",
-            herald_elem_tag: "Physical",
-            herald_name_hint: "blood",
-        },
-        AilmentSpec {
-            label: "Poison",
-            consume_tag: "SkillConsumesPoison",
-            herald_elem_tag: "Chaos",
-            herald_name_hint: "plague",
-        },
-    ];
-    for ail in &AILMENTS {
+}
+
+struct AilmentSpec {
+    label: &'static str,
+    consume_tag: &'static str,
+    herald_elem_tag: &'static str,
+    herald_name_hint: &'static str,
+}
+
+const AILMENT_SPECS: [AilmentSpec; 5] = [
+    AilmentSpec {
+        label: "Freeze",
+        consume_tag: "SkillConsumesFreeze",
+        herald_elem_tag: "Cold",
+        herald_name_hint: "ice",
+    },
+    AilmentSpec {
+        label: "Shock",
+        consume_tag: "SkillConsumesShock",
+        herald_elem_tag: "Lightning",
+        herald_name_hint: "thunder",
+    },
+    AilmentSpec {
+        label: "Ignite",
+        consume_tag: "SkillConsumesIgnite",
+        herald_elem_tag: "Fire",
+        herald_name_hint: "ash",
+    },
+    AilmentSpec {
+        label: "Bleed",
+        consume_tag: "SkillConsumesBleeding",
+        herald_elem_tag: "Physical",
+        herald_name_hint: "blood",
+    },
+    AilmentSpec {
+        label: "Poison",
+        consume_tag: "SkillConsumesPoison",
+        herald_elem_tag: "Chaos",
+        herald_name_hint: "plague",
+    },
+];
+
+fn check_rule_ailments(real_skills: &[&LiveSkill], sink: &mut LiveComboSink<'_>) {
+    for ail in &AILMENT_SPECS {
         let is_self_enabling_support = |s: &LiveSkill| match ail.label {
             "Freeze" => s.has_support_ci("ice bite"),
             "Shock" => s.has_support_ci("innervate"),
@@ -625,55 +643,18 @@ pub(super) fn discover_live_combos(
             .filter(|s| is_external_consumer(s))
             .map(|s| s.name.to_ascii_lowercase())
             .collect();
+        let has_herald_consumer = consumers.iter().any(|c| c.has_type("Herald"));
         let inflictors: Vec<&LiveSkill> = real_skills
             .iter()
             .copied()
             .filter(|s| {
                 !ext_cons_set.contains(&s.name.to_ascii_lowercase())
                     && !s.has_type("Herald")
-                    && match ail.label {
-                        "Freeze" => {
-                            s.freeze_buildup > 0.0
-                                || (s.damage_shares.cold >= 0.25
-                                    && (s.dps > 0.0 || s.average_damage > 0.0))
-                                || s.has_any_type(&["ChillingArea", "NonHitChill"])
-                        }
-                        "Shock" => {
-                            s.shock_chance > 0.0
-                                || (s.damage_shares.lightning >= 0.25
-                                    && (s.dps > 0.0 || s.average_damage > 0.0))
-                        }
-                        "Ignite" => {
-                            s.ignite_chance > 0.0
-                                || s.has_type("CausesBurning")
-                                || (s.damage_shares.fire >= 0.25
-                                    && (s.dps > 0.0 || s.average_damage > 0.0))
-                                || (s.damage_shares.phys >= 0.25
-                                    && s.dps > 0.0
-                                    && consumers.iter().any(|c| c.has_type("Herald")))
-                        }
-                        "Bleed" => {
-                            s.bleed_chance > 0.0
-                                || s.has_support_ci("lacerate")
-                                || s.has_support_ci("deep cuts")
-                                || (s.damage_shares.phys >= 0.40
-                                    && (s.dps > 0.0 || s.average_damage > 0.0)
-                                    && consumers.iter().any(|c| c.has_type("Herald")))
-                        }
-                        "Poison" => {
-                            s.poison_chance > 0.0
-                                || s.has_support_ci("envenom")
-                                || s.has_support_ci("bursting plague")
-                                || (s.damage_shares.chaos >= 0.25
-                                    && (s.dps > 0.0 || s.average_damage > 0.0))
-                        }
-                        _ => false,
-                    }
+                    && skill_inflicts_ailment(s, ail.label, has_herald_consumer)
             })
             .collect();
 
-        let is_herald_clear = consumers.iter().any(|s| s.has_type("Herald"));
-        let role = if is_herald_clear { "clear" } else { "boss" };
+        let role = if has_herald_consumer { "clear" } else { "boss" };
         if !inflictors.is_empty() {
             let inf_names = dedup_names(inflictors.iter().map(|s| s.name.clone()));
             sink.combos.push(ComboStatus {
@@ -727,10 +708,9 @@ pub(super) fn discover_live_combos(
             );
         }
     }
+}
 
-    // -------------------------------------------------------------------------
-    // Rule 6: Verified Trigger / Meta Loop (same socketGroupIndex or triggeredBy!)
-    // -------------------------------------------------------------------------
+fn check_rule_meta_triggers(real_skills: &[&LiveSkill], sink: &mut LiveComboSink<'_>) {
     let meta_skills: Vec<&LiveSkill> = real_skills
         .iter()
         .copied()
@@ -833,10 +813,48 @@ pub(super) fn discover_live_combos(
             );
         }
     }
+}
 
-    // -------------------------------------------------------------------------
+pub(super) fn discover_live_combos(
+    live: &[LiveSkill],
+    input: &BuildDetectionInput,
+    keystones: &HashSet<String>,
+    combos: &mut Vec<ComboStatus>,
+    aoe_clear_tips: &mut Vec<OptimizationTip>,
+    single_target_tips: &mut Vec<OptimizationTip>,
+    defense_sustain_tips: &mut Vec<OptimizationTip>,
+) {
+    if live.is_empty() {
+        return;
+    }
+
+    let real_skills: Vec<&LiveSkill> = live
+        .iter()
+        .filter(|s| !s.name.trim().is_empty() && !s.name.eq_ignore_ascii_case("thorns"))
+        .collect();
+    if real_skills.is_empty() {
+        return;
+    }
+
+    let primary_skill = pick_live_primary_skill(live);
+    let main_shares = main_build_damage_shares(live);
+    let mut sink = LiveComboSink {
+        combos,
+        aoe_clear_tips,
+        single_target_tips,
+        defense_sustain_tips,
+    };
+
+    // Rules 1–6 (core combo rules)
+    check_rule_walls_and_crystals(&real_skills, &mut sink);
+    check_rule_fissures_and_hazards(&real_skills, &mut sink);
+    check_rule_warcries_and_empowers(&real_skills, &mut sink);
+    check_rule_armour_break(&real_skills, keystones, &mut sink);
+    check_rule_charges(&real_skills, keystones, &mut sink);
+    check_rule_ailments(&real_skills, &mut sink);
+    check_rule_meta_triggers(&real_skills, &mut sink);
+
     // Rules 7–15 (extended combo rules in `live_combos_ext`)
-    // -------------------------------------------------------------------------
     check_rule_readied_stance(&real_skills, &mut sink);
     check_rule_curses_and_marks(
         &real_skills,
