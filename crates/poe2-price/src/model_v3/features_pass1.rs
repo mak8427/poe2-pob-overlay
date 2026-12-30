@@ -6,9 +6,11 @@ use poe2_core::item_text::{
     strip_bracket_markup as strip_poe2_brackets,
 };
 
+pub(super) use super::canonical_cat_id;
 use super::format::BaseInfo;
+use super::v5_blocks::V5ExtraRaw;
 use super::{
-    BENEFICIAL_REDUCED_SUBSTRS, CANONICAL_CATS, DEAD_MOD_SUBSTRS, JEWEL_CLUSTER_KWDS, N_DENSE_V2,
+    BENEFICIAL_REDUCED_SUBSTRS, DEAD_MOD_SUBSTRS, JEWEL_CLUSTER_KWDS, N_DENSE_V2,
     NON_PLAYER_PHRASES, Poe2M3Model, V2_DOWNSIDE_PHRASES, V3RawExtract,
 };
 
@@ -53,6 +55,7 @@ pub(super) struct V3Input<'a, S: AsRef<str>> {
     pub(super) chaos_avg: f64,
     pub(super) aps: f64,
     pub(super) crit_base: f64,
+    pub(super) v5_extra: V5ExtraRaw,
     pub(super) pure_exp_mods: &'a [S],
     pub(super) frac_mods: &'a [S],
     pub(super) desec_mods: &'a [S],
@@ -101,6 +104,7 @@ impl<'a> V3Input<'a, String> {
             chaos_avg: raw.chaos_avg,
             aps: raw.aps,
             crit_base: raw.crit_base,
+            v5_extra: V5ExtraRaw::from_raw(raw),
             pure_exp_mods: &raw.pure_exp_mods,
             frac_mods: &raw.frac_mods,
             desec_mods: &raw.desec_mods,
@@ -110,48 +114,6 @@ impl<'a> V3Input<'a, String> {
             granted_skills: &raw.granted_skills,
         }
     }
-}
-
-pub(super) fn canonical_cat_id(cat: &str) -> (i32, &'static str) {
-    let c = cat.trim();
-    // Exact lowercase fast path (covers >99% of calls without scanning).
-    match c {
-        "accessory.amulet" => return (0, "accessory.amulet"),
-        "accessory.belt" => return (1, "accessory.belt"),
-        "accessory.ring" => return (2, "accessory.ring"),
-        "armour.boots" => return (3, "armour.boots"),
-        "armour.buckler" => return (4, "armour.buckler"),
-        "armour.chest" => return (5, "armour.chest"),
-        "armour.focus" => return (6, "armour.focus"),
-        "armour.gloves" => return (7, "armour.gloves"),
-        "armour.helmet" => return (8, "armour.helmet"),
-        "armour.quiver" => return (9, "armour.quiver"),
-        "armour.shield" => return (10, "armour.shield"),
-        "jewel" => return (11, "jewel"),
-        "weapon.bow" => return (12, "weapon.bow"),
-        "weapon.crossbow" => return (13, "weapon.crossbow"),
-        "weapon.dagger" => return (14, "weapon.dagger"),
-        "weapon.onemace" => return (15, "weapon.onemace"),
-        "weapon.onesword" => return (16, "weapon.onesword"),
-        "weapon.sceptre" => return (17, "weapon.sceptre"),
-        "weapon.spear" => return (18, "weapon.spear"),
-        "weapon.staff" => return (19, "weapon.staff"),
-        "weapon.talisman" => return (20, "weapon.talisman"),
-        "weapon.twomace" => return (21, "weapon.twomace"),
-        "weapon.twosword" => return (22, "weapon.twosword"),
-        "weapon.wand" => return (23, "weapon.wand"),
-        "weapon.warstaff" | "weapon.quarterstaff" => return (24, "weapon.warstaff"),
-        _ => {}
-    }
-    if c.eq_ignore_ascii_case("weapon.quarterstaff") {
-        return (24, "weapon.warstaff");
-    }
-    for (i, &name) in CANONICAL_CATS.iter().enumerate() {
-        if c.eq_ignore_ascii_case(name) {
-            return (i as i32, name);
-        }
-    }
-    (-1, "")
 }
 
 pub(super) fn cat_to_slot_group(cat: &str) -> &'static str {
@@ -209,6 +171,9 @@ pub(super) fn ilvl_bin(ilvl: i64) -> u8 {
 fn max_affix_cap(rarity_code: u8, cat: &str, base_low: &str) -> usize {
     if rarity_code == 0 {
         return 0;
+    }
+    if cat == "flask" || cat == "charm" {
+        return 2;
     }
     if cat == "jewel" {
         return if rarity_code == 1 { 2 } else { 4 };

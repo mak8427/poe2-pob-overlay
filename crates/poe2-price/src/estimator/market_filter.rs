@@ -345,9 +345,8 @@ fn precompute_hedonic(
         } else {
             v3_t.ref_divine_ex
         };
-        let shift_v3 = (live_div / v3_t.ref_divine_ex).ln();
-        let h_prior = v3_t.q50_ln + shift_v3;
-        let h_res = v3_t.nat_q50_ln + shift_v3;
+        let h_prior = v3_t.fx_to_live(v3_t.q50_ln, live_div);
+        let h_res = v3_t.fx_to_live(v3_t.nat_q50_ln, live_div);
         scratch.entry_hs.reserve(n_entries);
         scratch.entry_d2_mahal.reserve(n_entries);
         let mut x_t_cache: Option<[f64; N_NONLINEAR_FEATS]> = None;
@@ -360,7 +359,7 @@ fn precompute_hedonic(
             let struct_d = target.feature_distance(&l.features);
             let struct_d2 = 0.12 * struct_d.min(2.5).powi(2);
             if let Some(v3_c) = l.features.v3_pred {
-                let hc = v3_c.nat_q50_ln + shift_v3;
+                let hc = v3_c.fx_to_live(v3_c.nat_q50_ln, live_div);
                 scratch.entry_hs.push(hc);
                 scratch
                     .entry_d2_mahal

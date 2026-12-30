@@ -7,11 +7,13 @@ use poe2_core::item_text::{
     clean_mod_multiline, first_signed_num, parse_range_avg,
     strip_bracket_markup as strip_poe2_brackets,
 };
+use poe2_core::text::contains_ascii_ci;
 use serde_json::Value;
 
 use super::features_pass1::{V3Input, canonical_cat_id, parse_catalyst_key};
 use super::features_pass2::evaluate_v3_input_mode;
 use super::trade_dto::{TradeFetchItemDto, TradeFetchModDto};
+use super::v5_blocks::{V5ExtraRaw, apply_flask_charm_prop_nums};
 use super::{V3EvalMode, V3Prediction};
 
 /// Parses a GGG Trade2 JSON `item` object into a borrowed `V3Input` (using ONLY clipboard-visible
@@ -47,6 +49,7 @@ struct ParsedTradeProps {
     chaos_avg: f64,
     aps: f64,
     crit_base: f64,
+    v5_extra: V5ExtraRaw,
 }
 
 struct ParsedTradeMods<'a> {
@@ -247,12 +250,33 @@ fn parse_json_properties(item: &Value) -> ParsedTradeProps {
             if !apply_trade_scalar_prop(&mut props, &pn, &pnl, first_v)
                 && let Some(val_arr) = vals
             {
-                let strs = val_arr.iter().filter_map(|pair| {
-                    pair.as_array()
+                let mut n0 = None;
+                let mut n1 = None;
+                for pair in val_arr {
+                    let s = pair
+                        .as_array()
                         .and_then(|p| p.first())
+                        .or(Some(pair))
                         .and_then(Value::as_str)
-                });
-                apply_trade_damage_prop(&mut props, &pnl, strs);
+                        .unwrap_or("");
+                    if let Some(num) = first_signed_num(s) {
+                        if n0.is_none() {
+                            n0 = Some(num);
+                        } else if n1.is_none() {
+                            n1 = Some(num);
+                        }
+                    }
+                }
+                if n0.is_none_or(|v0| {
+                    !apply_flask_charm_prop_nums(&pnl, v0, n1, &mut props.v5_extra)
+                }) {
+                    let strs = val_arr.iter().filter_map(|pair| {
+                        pair.as_array()
+                            .and_then(|p| p.first())
+                            .and_then(Value::as_str)
+                    });
+                    apply_trade_damage_prop(&mut props, &pnl, strs);
+                }
             }
         }
     }
@@ -423,7 +447,14 @@ pub(crate) fn evaluate_v3_from_trade_json_mode(
 
     let (sockets, jewel_sockets) = parse_json_sockets(item);
     let reqs = parse_json_requirements(item);
-    let props = parse_json_properties(item);
+    let mut props = parse_json_properties(item);
+    let name_str = item.get("name").and_then(Value::as_str).unwrap_or("");
+    let type_line = item.get("typeLine").and_then(Value::as_str).unwrap_or("");
+    props.v5_extra.is_exceptional = bool_flag("is_exceptional")
+        || bool_flag("isExceptional")
+        || contains_ascii_ci(base_type, "exceptional ")
+        || contains_ascii_ci(name_str, "exceptional ")
+        || contains_ascii_ci(type_line, "exceptional ");
     let (has_granted_skill, granted_skills) = parse_json_granted_skills(item);
     let mods = parse_json_mods(
         item,
@@ -467,6 +498,7 @@ pub(crate) fn evaluate_v3_from_trade_json_mode(
         chaos_avg: props.chaos_avg,
         aps: props.aps,
         crit_base: props.crit_base,
+        v5_extra: props.v5_extra,
         pure_exp_mods: &mods.pure_exp_mods,
         frac_mods: &mods.frac_mods,
         desec_mods: &mods.desec_mods,
@@ -519,12 +551,25 @@ fn parse_dto_properties(item: &TradeFetchItemDto) -> ParsedTradeProps {
         let pnl = pn.trim().to_ascii_lowercase();
         let first_v = prop.values.first().map(|v| v.0.as_str()).unwrap_or("");
         if !apply_trade_scalar_prop(&mut props, &pn, &pnl, first_v) {
-            let strs = prop
-                .values
-                .iter()
-                .map(|pv| pv.0.as_str())
-                .filter(|s| !s.is_empty());
-            apply_trade_damage_prop(&mut props, &pnl, strs);
+            let mut n0 = None;
+            let mut n1 = None;
+            for pv in &prop.values {
+                if let Some(num) = first_signed_num(pv.0.as_str()) {
+                    if n0.is_none() {
+                        n0 = Some(num);
+                    } else if n1.is_none() {
+                        n1 = Some(num);
+                    }
+                }
+            }
+            if n0.is_none_or(|v0| !apply_flask_charm_prop_nums(&pnl, v0, n1, &mut props.v5_extra)) {
+                let strs = prop
+                    .values
+                    .iter()
+                    .map(|pv| pv.0.as_str())
+                    .filter(|s| !s.is_empty());
+                apply_trade_damage_prop(&mut props, &pnl, strs);
+            }
         }
     }
     props
@@ -658,7 +703,18 @@ pub(crate) fn evaluate_v3_from_trade_item_dto(
 
     let (sockets, jewel_sockets) = parse_dto_sockets(item);
     let reqs = parse_dto_requirements(item);
-    let props = parse_dto_properties(item);
+    let mut props = parse_dto_properties(item);
+    props.v5_extra.is_exceptional = item.is_exceptional
+        || item.is_exceptional_camel
+        || contains_ascii_ci(base_type, "exceptional ")
+        || item
+            .name
+            .as_deref()
+            .is_some_and(|n| contains_ascii_ci(n, "exceptional "))
+        || item
+            .type_line
+            .as_deref()
+            .is_some_and(|t| contains_ascii_ci(t, "exceptional "));
     let (has_granted_skill, granted_skills) = parse_dto_granted_skills(item);
     let mods = parse_dto_mods(item, item.is_forgemarked || item.forgemarked);
 
@@ -699,6 +755,7 @@ pub(crate) fn evaluate_v3_from_trade_item_dto(
         chaos_avg: props.chaos_avg,
         aps: props.aps,
         crit_base: props.crit_base,
+        v5_extra: props.v5_extra,
         pure_exp_mods: &mods.pure_exp_mods,
         frac_mods: &mods.frac_mods,
         desec_mods: &mods.desec_mods,

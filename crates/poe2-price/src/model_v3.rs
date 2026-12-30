@@ -1,18 +1,20 @@
-//! Zero-copy, zero-ML-dependency pure-Rust runtime for the Wave-7/8 PoE 2 v4 pricing model
-//! (`assets/pricing/price_model_v4.bin`, magic `POE2M4\0\0`, with backward support for `POE2M3`).
+//! Zero-copy, zero-ML-dependency pure-Rust runtime for the Wave 1–10 PoE 2 v6 pricing model
+//! (`assets/pricing/price_model_v6.bin`, magic `POE2M6\0\0`, with backward support for `POE2M3`–`POE2M5`).
 //!
 //! Architecture:
-//! - Reads packed little-endian `f32`/`f16` tables, baked PoB 2 base/mod/roll metadata,
-//!   `TabM-8` (`HL-Gauss-64 + CORAL-36` and `Auto-MoE-12`), `Ord-CatBoost-24` oblivious trees,
-//!   and `Ord-LGBM-24` / `Ord-XGBoost-24` binary trees directly from `&'static [u8]` embedded in
+//! - Reads packed little-endian `f32`/`f16` tables, baked 6-file PoB 2 base/mod/roll metadata
+//!   (`1,745` mods across 27 categories incl. Flask & Charm), 2× 3-layer Pre-LN 4-Head
+//!   `ModSetTransformer`, `TabM-V5` (`PLE-24 + DeepSets` Auto-MoE-12 & HL-64+CORAL-36),
+//!   `Ord-CatBoost`, and 6 Stage-2 Direct + Residual L1/Huber GBDTs (`LGBM`, `LGBM-ET`,
+//!   `CatBoost-MAE`, `XGB-PH`, `Res-LGB`, `Res-CB`) directly from `&'static [u8]` embedded in
 //!   `.rodata` via `include_bytes!` -> **0 KB Private_Dirty heap RAM**, 0 ms parse, with full
 //!   structural bounds/acyclicity/float validation on lazy `OnceLock` init (plus IEEE CRC32 in
 //!   debug/test builds).
-//! - Extracts 306 clipboard-exact features (`210` static + `32` roll-percentile + `26` salted
-//!   FNV-1a sparse pairwise-synergy linear + `14` Empirical-Bayes target encodings + `24`
-//!   deterministic v4.1 interaction features).
-//! - Fuses 0..1 calibrated model CDFs via Temperature-Calibrated MetaCDF + Pool-Adjacent-Violators
-//!   (PAVA) isotonic monotonicity + Split-CQR `[Q25, Q75]` / `[Q10, Q90]` bounds in `~2 ms` on CPU.
+//! - Extracts 320 clipboard-exact features (`220` static + `32` roll-percentile + `26` salted
+//!   FNV-1a sparse pairwise-synergy linear + `14` Empirical-Bayes target encodings + `28`
+//!   deterministic interactions) plus 16 Stage-1 rotation-invariant semantic features (`336` total).
+//! - Combines Stage-1 + Stage-2 medians via a 6-Regime Probability-Gated Combiner and calibrates
+//!   `[Q10, Q25, Q75, Q90]` bounds via locally-scaled finite-sample Split-CQR in `~1.5–2 ms` on CPU.
 
 mod extract_clipboard;
 mod extract_trade;
@@ -20,10 +22,17 @@ mod features_pass1;
 mod features_pass2;
 mod format;
 mod kernel;
+mod kernel_v6;
 mod parity_bench;
 mod trade_dto;
 mod v3_gbdt;
 mod v4_cdf;
+mod v5_blocks;
+mod v5_cdf;
+mod v5_format;
+mod v6_format;
+mod v6_predict;
+mod v6_transformer;
 
 #[cfg(test)]
 mod tests;
@@ -37,7 +46,6 @@ pub use extract_clipboard::{evaluate_v3_from_clipboard, extract_v3_from_clipboar
 #[cfg(test)]
 use extract_trade::evaluate_v3_from_trade_json;
 pub(crate) use extract_trade::{evaluate_v3_from_trade_item_dto, evaluate_v3_from_trade_json_mode};
-pub use features_pass2::evaluate_v3_raw_mode;
 pub use format::fnv1a_32_salted;
 pub use parity_bench::run_v4_parity_500_bench;
 pub(crate) use trade_dto::{
@@ -47,23 +55,32 @@ pub(crate) use trade_dto::{
 
 static PRICE_MODEL_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../assets/pricing/price_model_v4.bin"
+    "/../../assets/pricing/price_model_v6.bin"
 ));
 
-pub const N_CATS: usize = 25;
+pub const N_CATS: usize = 27;
 pub const N_DENSE_V2: usize = 119;
 pub const N_STATIC_V3: usize = 210;
+pub const N_STATIC_V5: usize = 220;
 pub const N_ROLL_V3: usize = 32;
 pub const N_LIN_V3: usize = 26;
 pub const N_TE_V3: usize = 14;
 pub const N_GBDT_V3: usize = N_STATIC_V3 + N_ROLL_V3 + N_LIN_V3 + N_TE_V3; // 282
 pub const N_V4_INTER: usize = 24;
 pub const N_GBDT_V4: usize = N_GBDT_V3 + N_V4_INTER; // 306
+pub const N_GBDT_V5_BASE: usize = N_STATIC_V5 + N_ROLL_V3 + N_LIN_V3 + N_TE_V3; // 292
+pub const N_V5_INTER: usize = 28;
+pub const N_GBDT_V5: usize = N_GBDT_V5_BASE + N_V5_INTER; // 320
+pub const N_SEM_V6: usize = 16;
+pub const N_GBDT_V6: usize = N_GBDT_V5 + N_SEM_V6; // 336
 
 const KIND_TABM_HL_CORAL: u8 = 10;
 const KIND_TABM_AUTOMOE: u8 = 11;
 const KIND_ORD_CATBOOST: u8 = 12;
 const KIND_ORD_LGBM: u8 = 13;
+const KIND_TABM_V5_HL_CORAL: u8 = 20;
+const KIND_TABM_V5_AUTOMOE: u8 = 21;
+const KIND_MOD_TRANSFORMER_V6: u8 = 30;
 
 const MAX_V4_GRID: usize = 513;
 const MAX_V4_H: usize = 512;
@@ -107,7 +124,60 @@ const CANONICAL_CATS: [&str; N_CATS] = [
     "weapon.twosword",
     "weapon.wand",
     "weapon.warstaff",
+    "flask",
+    "charm",
 ];
+
+pub(super) fn canonical_cat_id(cat: &str) -> (i32, &'static str) {
+    let c = cat.trim();
+    match c {
+        "accessory.amulet" => return (0, "accessory.amulet"),
+        "accessory.belt" => return (1, "accessory.belt"),
+        "accessory.ring" => return (2, "accessory.ring"),
+        "armour.boots" => return (3, "armour.boots"),
+        "armour.buckler" => return (4, "armour.buckler"),
+        "armour.chest" => return (5, "armour.chest"),
+        "armour.focus" => return (6, "armour.focus"),
+        "armour.gloves" => return (7, "armour.gloves"),
+        "armour.helmet" => return (8, "armour.helmet"),
+        "armour.quiver" => return (9, "armour.quiver"),
+        "armour.shield" => return (10, "armour.shield"),
+        "jewel" => return (11, "jewel"),
+        "weapon.bow" => return (12, "weapon.bow"),
+        "weapon.crossbow" => return (13, "weapon.crossbow"),
+        "weapon.dagger" => return (14, "weapon.dagger"),
+        "weapon.onemace" => return (15, "weapon.onemace"),
+        "weapon.onesword" => return (16, "weapon.onesword"),
+        "weapon.sceptre" => return (17, "weapon.sceptre"),
+        "weapon.spear" => return (18, "weapon.spear"),
+        "weapon.staff" => return (19, "weapon.staff"),
+        "weapon.talisman" => return (20, "weapon.talisman"),
+        "weapon.twomace" => return (21, "weapon.twomace"),
+        "weapon.twosword" => return (22, "weapon.twosword"),
+        "weapon.wand" => return (23, "weapon.wand"),
+        "weapon.warstaff" | "weapon.quarterstaff" => return (24, "weapon.warstaff"),
+        "flask" | "flask.life" | "flask.mana" | "flask.hybrid" | "flask.utility" => {
+            return (25, "flask");
+        }
+        "charm" | "flask.charm" => return (26, "charm"),
+        _ => {}
+    }
+    if c.eq_ignore_ascii_case("weapon.quarterstaff") {
+        return (24, "weapon.warstaff");
+    }
+    if c.eq_ignore_ascii_case("flask.charm") || c.eq_ignore_ascii_case("charm") {
+        return (26, "charm");
+    }
+    if c.eq_ignore_ascii_case("flask") || poe2_core::text::starts_with_ascii_ci(c, "flask.") {
+        return (25, "flask");
+    }
+    for (i, &name) in CANONICAL_CATS.iter().enumerate() {
+        if c.eq_ignore_ascii_case(name) {
+            return (i as i32, name);
+        }
+    }
+    (-1, "")
+}
 
 const V2_DOWNSIDE_PHRASES: [&str; 7] = [
     "reduced ",
@@ -274,12 +344,30 @@ pub struct V3Prediction {
     pub q90_ln: f64,
     pub nat_q50_ln: f64,
     pub cat_sigma: f64,
-    /// Cross-model epistemic standard deviation (log-Exalt) across the active `POE2M4`
-    /// ensemble families (`TabM-HL`, `TabM-AutoMoE`, `CatBoost`, `LightGBM`, `XGBoost`).
-    /// Spikes when an input (e.g. a synthetic post-craft splice) lands in an out-of-distribution
-    /// region where model families disagree.
+    /// Cross-model epistemic standard deviation (log-Exalt) across the active `POE2M5`/`POE2M4`
+    /// ensemble families. Spikes when an input (e.g. a synthetic post-craft splice) lands in an
+    /// out-of-distribution region where model families disagree.
     pub family_sigma: f64,
     pub lin_h_total: f64,
+    /// Smooth monotone FX elasticity midpoint (log-Exalt at `ref_divine_ex`); `0.0` for v3/v4.
+    pub fx_mu_ln: f64,
+    /// Smooth monotone FX elasticity width (`>0` sigmoid, `0` full uniform shift, `<0` none).
+    pub fx_scale: f64,
+}
+
+impl V3Prediction {
+    /// Maps a reference-regime log-Exalt value `z_ln` into live-regime log-Exalt at `live_div`
+    /// using `POE2M5`'s smooth monotone price-regime elasticity (or exact uniform shift for v3/v4).
+    #[inline]
+    pub fn fx_to_live(&self, z_ln: f64, live_div: f64) -> f64 {
+        v5_blocks::fx_shift_v5(
+            z_ln,
+            live_div,
+            self.ref_divine_ex,
+            self.fx_mu_ln,
+            self.fx_scale,
+        )
+    }
 }
 
 pub struct Poe2M3Model {
@@ -288,6 +376,8 @@ pub struct Poe2M3Model {
     hash_seed: u32,
     cqr_50: f32,
     cqr_80: f32,
+    fx_mu_ln: f32,
+    fx_scale: f32,
     // SEC_STATIC views
     base_off: usize,
     base_count: usize,
@@ -364,6 +454,12 @@ pub struct V3RawExtract {
     pub chaos_avg: f64,
     pub aps: f64,
     pub crit_base: f64,
+    pub is_exceptional: bool,
+    pub flask_rec_life: f64,
+    pub flask_rec_mana: f64,
+    pub flask_duration: f64,
+    pub flask_charges_used: f64,
+    pub flask_charges_max: f64,
     pub pure_exp_mods: Vec<String>,
     pub frac_mods: Vec<String>,
     pub desec_mods: Vec<String>,
@@ -373,14 +469,18 @@ pub struct V3RawExtract {
     pub granted_skills: Vec<String>,
 }
 
-/// Reads `ref_divine_ex` directly from the embedded `POE2M4`/`POE2M3` header without
-/// initializing `model_v3()` or paging in the 20 MiB model body.
+/// Reads `ref_divine_ex` directly from the embedded `POE2M5`/`POE2M4`/`POE2M3` header without
+/// initializing `model_v3()` or paging in the model body.
 pub fn model_ref_divine_ex() -> Option<f32> {
     let b = PRICE_MODEL_BYTES;
     if b.len() < 20 {
         return None;
     }
-    if &b[0..8] != b"POE2M4\0\0" && &b[0..8] != b"POE2M3\0\0" {
+    if &b[0..8] != b"POE2M6\0\0"
+        && &b[0..8] != b"POE2M5\0\0"
+        && &b[0..8] != b"POE2M4\0\0"
+        && &b[0..8] != b"POE2M3\0\0"
+    {
         return None;
     }
     let v = f32::from_le_bytes(b[16..20].try_into().ok()?);
@@ -392,6 +492,11 @@ pub fn model_v3() -> Option<&'static Poe2M3Model> {
     MODEL
         .get_or_init(|| Poe2M3Model::parse(PRICE_MODEL_BYTES))
         .as_ref()
+}
+
+pub fn evaluate_v3_raw_mode(raw: &V3RawExtract, mode: V3EvalMode) -> Option<V3Prediction> {
+    let input = features_pass1::V3Input::from_raw(raw);
+    features_pass2::evaluate_v3_input_mode(&input, mode)
 }
 
 pub fn evaluate_v3_raw(raw: &V3RawExtract) -> Option<V3Prediction> {

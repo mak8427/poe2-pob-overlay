@@ -5,15 +5,8 @@ use super::features_pass1::{
     Pass1State, V3Input, canonical_cat_id, extract_pass1, ilvl_bin, normal_socket_cap_for_cat,
 };
 use super::format::{fmt_i64_stack, fnv1a_32_continue, fnv1a_32_parts};
-use super::{
-    N_DENSE_V2, N_ROLL_V3, N_STATIC_V3, Poe2M3Model, V3EvalMode, V3Prediction, V3RawExtract,
-    model_v3,
-};
-
-pub fn evaluate_v3_raw_mode(raw: &V3RawExtract, mode: V3EvalMode) -> Option<V3Prediction> {
-    let input = V3Input::from_raw(raw);
-    evaluate_v3_input_mode(&input, mode)
-}
+use super::v5_blocks::compute_v5_extra10;
+use super::{N_DENSE_V2, N_ROLL_V3, N_STATIC_V3, Poe2M3Model, V3EvalMode, V3Prediction, model_v3};
 
 const TOK_STACK_CAP: usize = 224;
 const EXP_STACK_CAP: usize = 16;
@@ -1065,12 +1058,16 @@ pub(super) fn evaluate_v3_input_mode<S: AsRef<str>>(
     let mut roll_acc = emit_mod_and_pair_tokens(model, &p1, cat, seed, &mut toks);
     let roll_dense = build_roll_dense(&mut roll_acc, &p1, &dense_static, cat, seed, &mut toks);
     let te_hashes = build_te_hashes(cat, &p1, keys, roll_acc.n_t1, seed);
+    let extra10 = compute_v5_extra10(&raw.v5_extra, raw.base_type, &dense_static, cat);
 
     Some(model.predict(
         &dense_static,
+        &extra10,
         &roll_dense,
         toks.as_slice(),
         &te_hashes,
+        cat,
+        &p1.parsed_mods,
         mode,
     ))
 }

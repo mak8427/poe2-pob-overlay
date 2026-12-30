@@ -2,7 +2,7 @@
 //! `lookup_token`, `lookup_te`), legacy `POE2M3` GBDT/ResMLP booster evaluation, and top-level
 //! `Poe2M3Model::predict` orchestration.
 
-use super::features_pass1::{canonical_cat_id, cat_to_slot_group};
+use super::features_pass1::{ParsedMod, canonical_cat_id, cat_to_slot_group};
 use super::format::{
     BaseInfo, BoosterKind, ModelBackend, fnv1a_32_parts, fnv1a_32_salted, read_f32, read_i32,
     read_u16, read_u32,
@@ -318,12 +318,18 @@ impl Poe2M3Model {
             (pob_max > 0.0).then_some((v / (pob_max as f64)).min(2.0))
         });
 
-        let pct = roll_pct.unwrap_or(0.5);
+        let pct = if roll_pct_is_cat {
+            roll_pct.unwrap_or(0.5)
+        } else {
+            roll_pct
+                .unwrap_or(0.5)
+                .max(pob_ratio.unwrap_or(0.0).min(1.0))
+        };
         let tbin: usize = if pct >= 0.88 {
             3
         } else if pct >= 0.65 {
             2
-        } else if pct >= 0.35 {
+        } else if pct >= 0.35 || pob_ratio.is_some_and(|pr| pr >= 0.65) {
             1
         } else {
             0
@@ -374,7 +380,7 @@ impl Poe2M3Model {
         })
     }
 
-    fn eval_booster(&self, booster: BoosterKind, x: &[f32; N_GBDT_V3]) -> f64 {
+    pub(super) fn eval_booster(&self, booster: BoosterKind, x: &[f32]) -> f64 {
         let b = self.blob;
         match booster {
             BoosterKind::Standard {
@@ -566,17 +572,7 @@ impl Poe2M3Model {
         }
     }
 
-    pub(super) fn predict(
-        &self,
-        dense_static: &[f32; N_STATIC_V3],
-        roll_dense: &[f32; N_ROLL_V3],
-        tokens: &[(u32, f32)],
-        te_hashes: &[Option<u32>; 7],
-        mode: V3EvalMode,
-    ) -> V3Prediction {
-        // 1. Sparse FNV-1a Linear accumulation (exact mirror of SparseLinearV3Prod::transform).
-        // Zero-allocation stack sort + coalesce for normal items (<= 192 matched tokens),
-        // with Vec fallback for unusually large token lists.
+    fn accumulate_sparse_linear(&self, tokens: &[(u32, f32)]) -> (f64, [f32; N_LIN_V3]) {
         type TokAcc = (u32, u8, f64, f32, f32, f32, f32);
         const STACK_CAP: usize = 192;
         let mut stack_buf: [TokAcc; STACK_CAP] = [(0, 0, 0.0, 0.0, 0.0, 0.0, 0.0); STACK_CAP];
@@ -586,8 +582,7 @@ impl Poe2M3Model {
             let Some((kd, wh, wl, wn, wr)) = self.lookup_token(h) else {
                 continue;
             };
-            let vv = (raw_v as f64).min(3.0);
-            let entry = (h, kd, vv, wh, wl, wn, wr);
+            let entry = (h, kd, (raw_v as f64).min(3.0), wh, wl, wn, wr);
             if heap_buf.is_empty() && stack_len < STACK_CAP {
                 stack_buf[stack_len] = entry;
                 stack_len += 1;
@@ -614,32 +609,23 @@ impl Poe2M3Model {
                 unique_len += 1;
             }
         }
+        self.reduce_linear_tokens(&slice[..unique_len])
+    }
 
-        let mut s_base = 0.0f64;
-        let mut s_state = 0.0f64;
-        let mut s_pres = 0.0f64;
-        let mut s_tier = 0.0f64;
-        let mut s_mag = 0.0f64;
-        let mut s_spec = 0.0f64;
-        let mut s_cm = 0.0f64;
-        let mut s_pair = 0.0f64;
-        let mut l1_tot = 0.0f64;
-        let mut l1_mod = 0.0f64;
-        let mut l1_pair = 0.0f64;
-        let mut nat_tot = 0.0f64;
-        let mut ridge_tot = 0.0f64;
-        let mut top1 = -99.0f64;
-        let mut top2 = -99.0f64;
-        let mut top3 = -99.0f64;
-        let mut top1_pair = -99.0f64;
-        let mut min1 = 99.0f64;
-        let mut pos_sum = 0.0f64;
-        let mut neg_sum = 0.0f64;
-        let mut n_pos = 0.0f64;
-        let mut n_neg = 0.0f64;
-        let mut pair_pos = 0.0f64;
+    fn reduce_linear_tokens(
+        &self,
+        entries: &[(u32, u8, f64, f32, f32, f32, f32)],
+    ) -> (f64, [f32; N_LIN_V3]) {
+        let (mut s_base, mut s_state, mut s_pres, mut s_tier) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut s_mag, mut s_spec, mut s_cm, mut s_pair) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut l1_tot, mut l1_mod, mut l1_pair) = (0.0f64, 0.0f64, 0.0f64);
+        let (mut nat_tot, mut ridge_tot) = (0.0f64, 0.0f64);
+        let (mut top1, mut top2, mut top3, mut top1_pair, mut min1) =
+            (-99.0f64, -99.0f64, -99.0f64, -99.0f64, 99.0f64);
+        let (mut pos_sum, mut neg_sum, mut n_pos, mut n_neg, mut pair_pos) =
+            (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
 
-        for &(_h, kd, v, wh, wl, wn, wr) in &slice[..unique_len] {
+        for &(_h, kd, v, wh, wl, wn, wr) in entries {
             let ch = (wh as f64) * v;
             let cl = (wl as f64) * v;
             nat_tot += (wn as f64) * v;
@@ -703,7 +689,6 @@ impl Poe2M3Model {
                 }
             }
         }
-
         let h_tot = (self.b_huber as f64)
             + s_base
             + s_state
@@ -748,6 +733,22 @@ impl Poe2M3Model {
             (l1_full - h_tot) as f32,
             (nat_full - h_tot) as f32,
         ];
+        (h_tot, lin_vec)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn predict(
+        &self,
+        dense_static: &[f32; N_STATIC_V3],
+        extra10: &[f32; 10],
+        roll_dense: &[f32; N_ROLL_V3],
+        tokens: &[(u32, f32)],
+        te_hashes: &[Option<u32>; 7],
+        cat: &str,
+        parsed_mods: &[ParsedMod],
+        mode: V3EvalMode,
+    ) -> V3Prediction {
+        let (h_tot, lin_vec) = self.accumulate_sparse_linear(tokens);
 
         // 2. Empirical-Bayes TE lookup: [cat, base, cri, cstate, copen, ct1, bi]
         let (c_m, c_i, _) = te_hashes[0]
@@ -789,6 +790,8 @@ impl Poe2M3Model {
         };
 
         let (q50, q25, q75, q10, q90, nat_q50, family_sigma) = match &self.backend {
+            ModelBackend::V6(v6) => self.predict_v6(v6, &x, extra10, cat, parsed_mods, sigma, mode),
+            ModelBackend::V5(v5) => self.predict_v5(v5, &x, extra10, cat, parsed_mods, sigma, mode),
             ModelBackend::V4(v4) => {
                 let x306 = append_v4_interactions(&x);
                 self.predict_v4(v4, &x306, sigma, mode)
@@ -864,6 +867,8 @@ impl Poe2M3Model {
             cat_sigma: sigma,
             family_sigma,
             lin_h_total: h_tot,
+            fx_mu_ln: self.fx_mu_ln as f64,
+            fx_scale: self.fx_scale as f64,
         }
     }
 }

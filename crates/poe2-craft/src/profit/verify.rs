@@ -18,11 +18,10 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 pub(super) fn v3_pred_to_ex(pred: V3Prediction, live_div: f64) -> (f64, f64, f64) {
-    let shift = (live_div / pred.ref_divine_ex).ln();
-    let q50_ln = (pred.q50_ln + shift).clamp(-10.0, 20.0);
-    let q25_ln = (pred.q25_ln + shift).min(q50_ln).clamp(-10.0, 20.0);
-    let q75_ln = (pred.q75_ln + shift).max(q50_ln).clamp(-10.0, 20.0);
-    (q50_ln.exp(), q25_ln.exp(), q75_ln.exp())
+    let q50 = pred.fx_to_live(pred.q50_ln, live_div).clamp(-10.0, 20.0);
+    let q25 = pred.fx_to_live(pred.q25_ln, live_div).min(q50);
+    let q75 = pred.fx_to_live(pred.q75_ln, live_div).max(q50);
+    (q50.exp(), q25.max(-10.0).exp(), q75.min(20.0).exp())
 }
 
 /// Converts a simulated post-craft `V3Prediction` into an unanchored, Layer-1 epistemic LCB
@@ -38,7 +37,6 @@ pub(super) fn v3_pred_post_lcb(
     price_cap: f64,
     item_ilvl: u8,
 ) -> (f64, f64, f64, f64) {
-    let shift = (live_div / pred.ref_divine_ex).ln();
     let raw_jump_ln = (pred.q50_ln - base_pred.q50_ln).max(0.0);
     let fam_sig = if pred.family_sigma.is_finite() && pred.family_sigma >= 0.0 {
         pred.family_sigma
@@ -76,10 +74,10 @@ pub(super) fn v3_pred_post_lcb(
         0.0
     };
 
-    let q50_ln = (pred.q50_ln + shift - lcb_pen_ln).clamp(-10.0, 20.0);
-    // Relative lift from the base state is bounded independently of any absolute base offset so
-    // an identity/filler craft (`pred.q50_ln == base_pred.q50_ln`) ALWAYS equals `current_price_ex`!
-    let base_anchored_ln = (base_pred.q50_ln + shift).clamp(-10.0, 20.0);
+    let q50_ln = (pred.fx_to_live(pred.q50_ln, live_div) - lcb_pen_ln).clamp(-10.0, 20.0);
+    let base_anchored_ln = base_pred
+        .fx_to_live(base_pred.q50_ln, live_div)
+        .clamp(-10.0, 20.0);
     let max_rel_up = if item_ilvl > 0 && item_ilvl <= 35 {
         0.08
     } else if item_ilvl > 0 && item_ilvl < 60 {
@@ -92,7 +90,7 @@ pub(super) fn v3_pred_post_lcb(
     let q75_ln = if item_ilvl > 0 && item_ilvl < 60 {
         (eff_q50_ln + (pred.q75_ln - pred.q50_ln).clamp(0.0, 0.35)).clamp(-10.0, 20.0)
     } else {
-        (pred.q75_ln + shift - 0.5 * lcb_pen_ln)
+        (pred.fx_to_live(pred.q75_ln, live_div) - 0.5 * lcb_pen_ln)
             .max(eff_q50_ln)
             .clamp(-10.0, 20.0)
     };

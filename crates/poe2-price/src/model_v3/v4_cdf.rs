@@ -11,10 +11,10 @@ use super::{
     N_V4_INTER, Poe2M3Model, V3EvalMode,
 };
 
-struct TabmScratch8 {
-    h: [[f32; 8]; MAX_V4_H],
-    buf: [[f32; 8]; MAX_V4_H],
-    xr: [[f32; 8]; MAX_V4_H],
+pub(super) struct TabmScratch8 {
+    pub(super) h: [[f32; 8]; MAX_V4_H],
+    pub(super) buf: [[f32; 8]; MAX_V4_H],
+    pub(super) xr: [[f32; 8]; MAX_V4_H],
 }
 
 impl Poe2M3Model {
@@ -706,7 +706,7 @@ pub(super) fn interp_edges_cdf_to_grid(
     }
 }
 
-fn normalize_cdf_inplace(c: &mut [f32]) {
+pub(super) fn normalize_cdf_inplace(c: &mut [f32]) {
     if c.is_empty() {
         return;
     }
@@ -723,7 +723,7 @@ fn normalize_cdf_inplace(c: &mut [f32]) {
     c[last] = 1.0;
 }
 
-fn cdf_quantile(c: &[f32], grid: &[f32], q: f64) -> f64 {
+pub(super) fn cdf_quantile(c: &[f32], grid: &[f32], q: f64) -> f64 {
     let qf = q as f32;
     let n_g = grid.len() - 1;
     let n_lt = c.partition_point(|&cv| cv < qf);

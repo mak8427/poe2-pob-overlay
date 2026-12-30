@@ -419,10 +419,9 @@ fn pricing_offline_and_market_enforce_strict_rare_prior_gating() {
         ilvl: 80,
         ..Default::default()
     };
-    let charm = ItemFeatures {
-        category: "flask.charm".to_string(),
-        base_type: "Thawing Charm".to_string(),
-        ilvl: 75,
+    let currency = ItemFeatures {
+        category: "currency".to_string(),
+        base_type: "Divine Orb".to_string(),
         ..Default::default()
     };
 
@@ -430,7 +429,7 @@ fn pricing_offline_and_market_enforce_strict_rare_prior_gating() {
         ("Unique", &unique_feat),
         ("Unidentified Rare", &unid_rare),
         ("Waystone", &waystone),
-        ("Charm", &charm),
+        ("Currency", &currency),
     ] {
         assert!(
             estimate_offline_price(feat, &rates).is_none(),

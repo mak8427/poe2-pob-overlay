@@ -170,7 +170,7 @@ fn score_explicit_mod(
         .unwrap_or(0.5)
         .max(sig.pob_ratio.unwrap_or(0.0).min(1.0));
     let combined = sig.market_weight + 0.35 * qual;
-    if sig.market_weight < -0.05 || combined < 0.15 {
+    if (sig.market_weight < -0.05 && sig.pob_ratio.unwrap_or(0.0) < 0.65) || combined < 0.15 {
         return (35, false);
     }
     let score = (50.0 + combined * 40.0).round().clamp(50.0, 140.0) as i32;

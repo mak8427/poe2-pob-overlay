@@ -3,10 +3,13 @@
 
 use std::sync::OnceLock;
 
+use super::v5_blocks::V5Backend;
+use super::v5_format::{parse_gbdt_booster_at, parse_ord_catboost_inner, parse_v5_backend};
+use super::v6_format::{V6Backend, parse_v6_backend};
 use super::{
     KIND_ORD_CATBOOST, KIND_ORD_LGBM, KIND_TABM_AUTOMOE, KIND_TABM_HL_CORAL, MAX_V4_BINS,
     MAX_V4_EXP, MAX_V4_GRID, MAX_V4_H, MAX_V4_K, MAX_V4_THRESH, N_CATS, N_GBDT_V3, N_GBDT_V4,
-    N_STATIC_V3, Poe2M3Model,
+    N_GBDT_V5, N_STATIC_V3, N_STATIC_V5, Poe2M3Model,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -173,10 +176,12 @@ pub(super) enum ModelBackend {
         boosters: Vec<BoosterKind>,
     },
     V4(V4Backend),
+    V5(V5Backend),
+    V6(V6Backend),
 }
 
 #[inline]
-fn align4_checked(off: usize) -> Option<usize> {
+pub(super) fn align4_checked(off: usize) -> Option<usize> {
     off.checked_add(3).map(|v| v & !3)
 }
 
@@ -280,7 +285,7 @@ pub(super) fn validate_and_classify_standard_trees(
     })
 }
 
-#[cfg(any(debug_assertions, test))]
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn validate_standard_trees(
     blob: &[u8],
@@ -334,7 +339,7 @@ pub(super) fn validate_ord_lgb_subs(blob: &[u8], subs: &[OrdLgbSub]) -> Option<L
     })
 }
 
-fn parse_be_layer_off(
+pub(super) fn parse_be_layer_off(
     off: &mut usize,
     end: usize,
     d_in: usize,
@@ -369,7 +374,7 @@ fn parse_be_layer_off(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn parse_tabm_trunk_off(
+pub(super) fn parse_tabm_trunk_off(
     off: &mut usize,
     end: usize,
     d_num: usize,
@@ -513,12 +518,14 @@ pub(super) fn fmt_i64_stack(v: i64, buf: &mut [u8; 24]) -> &[u8] {
 }
 
 struct ModelHeader {
-    is_v4: bool,
+    version: u16,
     n_models: usize,
     ref_divine_ex: f32,
     hash_seed: u32,
     cqr_50: f32,
     cqr_80: f32,
+    fx_mu_ln: f32,
+    fx_scale: f32,
     total_bytes: usize,
     sec_static_off: usize,
     sec_lin_off: usize,
@@ -561,11 +568,7 @@ fn parse_model_header(blob: &[u8]) -> Option<ModelHeader> {
     if blob.len() < 64 {
         return None;
     }
-    let is_v4 = &blob[0..8] == b"POE2M4\0\0";
-    let is_v3 = &blob[0..8] == b"POE2M3\0\0";
-    if !is_v4 && !is_v3 {
-        return None;
-    }
+    let magic = &blob[0..8];
     let version = read_u16(blob, 8);
     let n_static = read_u16(blob, 10) as usize;
     let n_gbdt = read_u16(blob, 12) as usize;
@@ -580,14 +583,27 @@ fn parse_model_header(blob: &[u8]) -> Option<ModelHeader> {
     let sec_lin_off = read_u32(blob, 44) as usize;
     let sec_te_off = read_u32(blob, 48) as usize;
     let sec_model_off = read_u32(blob, 52) as usize;
-
-    let hdr_ok = if is_v4 {
-        version == 4 && n_gbdt == N_GBDT_V4 && n_models >= 1
+    let (fx_mu_ln, fx_scale) = if version >= 5 {
+        (read_f32(blob, 56), read_f32(blob, 60))
     } else {
-        version == 3 && n_gbdt == N_GBDT_V3 && n_models >= 8
+        (0.0, 0.0)
+    };
+    let hdr_ok = match magic {
+        b"POE2M6\0\0" => {
+            version == 6 && n_static == N_STATIC_V5 && n_gbdt == N_GBDT_V5 && n_models >= 1
+        }
+        b"POE2M5\0\0" => {
+            version == 5 && n_static == N_STATIC_V5 && n_gbdt == N_GBDT_V5 && n_models >= 1
+        }
+        b"POE2M4\0\0" => {
+            version == 4 && n_static == N_STATIC_V3 && n_gbdt == N_GBDT_V4 && n_models >= 1
+        }
+        b"POE2M3\0\0" => {
+            version == 3 && n_static == N_STATIC_V3 && n_gbdt == N_GBDT_V3 && n_models >= 8
+        }
+        _ => false,
     };
     if !hdr_ok
-        || n_static != N_STATIC_V3
         || total_bytes != blob.len()
         || sec_static_off != 64
         || sec_lin_off > sec_te_off
@@ -597,6 +613,8 @@ fn parse_model_header(blob: &[u8]) -> Option<ModelHeader> {
         || ref_divine_ex <= 1.0
         || !cqr_50.is_finite()
         || !cqr_80.is_finite()
+        || !fx_mu_ln.is_finite()
+        || !fx_scale.is_finite()
     {
         return None;
     }
@@ -608,12 +626,14 @@ fn parse_model_header(blob: &[u8]) -> Option<ModelHeader> {
     let _ = expected_crc;
 
     Some(ModelHeader {
-        is_v4,
+        version,
         n_models,
         ref_divine_ex,
         hash_seed,
         cqr_50,
         cqr_80,
+        fx_mu_ln,
+        fx_scale,
         total_bytes,
         sec_static_off,
         sec_lin_off,
@@ -686,9 +706,19 @@ fn parse_static_section(
     })
 }
 
-fn parse_linear_section(blob: &[u8], start: usize, end: usize) -> Option<LinearSection> {
+fn parse_linear_section(
+    blob: &[u8],
+    start: usize,
+    end: usize,
+    version: u16,
+) -> Option<LinearSection> {
     let mut off = start;
-    if off + 16 + 28 + (N_CATS + 1) * 4 + 4 > end {
+    let (n_sig, blend_bytes) = if version >= 5 {
+        (N_CATS + 1, 0usize)
+    } else {
+        (26usize, 28usize)
+    };
+    if off + 16 + blend_bytes + n_sig * 4 + 4 > end {
         return None;
     }
     let b_huber = read_f32(blob, off);
@@ -699,20 +729,31 @@ fn parse_linear_section(blob: &[u8], start: usize, end: usize) -> Option<LinearS
     if !b_huber.is_finite() || !b_l1.is_finite() || !b_nat.is_finite() || !b_ridge.is_finite() {
         return None;
     }
-
     let mut blend_w = [0.0f32; 6];
-    for w in &mut blend_w {
-        *w = read_f32(blob, off);
+    let mut blend_bias = 0.0f32;
+    if version < 5 {
+        for w in &mut blend_w {
+            *w = read_f32(blob, off);
+            off += 4;
+        }
+        blend_bias = read_f32(blob, off);
         off += 4;
     }
-    let blend_bias = read_f32(blob, off);
-    off += 4;
-
     let mut cat_sigma = [1.0f32; N_CATS + 1];
-    for s in &mut cat_sigma {
-        let v = read_f32(blob, off);
-        *s = if v.is_finite() && v > 0.2 { v } else { 1.0 };
+    let sanitize = |v: f32| if v.is_finite() && v > 0.2 { v } else { 1.0 };
+    if version >= 5 {
+        for s in &mut cat_sigma {
+            *s = sanitize(read_f32(blob, off));
+            off += 4;
+        }
+    } else {
+        for s in &mut cat_sigma[..25] {
+            *s = sanitize(read_f32(blob, off));
+            off += 4;
+        }
+        let glob = sanitize(read_f32(blob, off));
         off += 4;
+        cat_sigma[25..].fill(glob);
     }
     let tok_count = read_u32(blob, off) as usize;
     off += 4;
@@ -899,63 +940,8 @@ fn parse_v4_tabm_automoe(blob: &[u8], start: usize, end_off: usize) -> Option<V4
 }
 
 fn parse_v4_ord_catboost(blob: &[u8], start: usize, end_off: usize) -> Option<V4ModelKind> {
-    let mut off = start;
-    if off + 4 > end_off {
-        return None;
-    }
-    let n_th = read_u16(blob, off) as usize;
-    let depth = read_u16(blob, off + 2) as usize;
-    off += 4;
-    if n_th == 0 || n_th > MAX_V4_THRESH || depth == 0 || depth > 12 {
-        return None;
-    }
-    let thresh_off = off;
-    off = off.checked_add(n_th.checked_mul(4)?)?;
-    if off > end_off {
-        return None;
-    }
-    for j in 0..n_th {
-        if !read_f32(blob, thresh_off + j * 4).is_finite() {
-            return None;
-        }
-    }
-    let mut subs = Vec::with_capacity(n_th);
-    let leaf_stride = 1usize << depth;
-    for _ in 0..n_th {
-        if off + 12 > end_off {
-            return None;
-        }
-        let bias = read_f32(blob, off);
-        let scale = read_f32(blob, off + 4);
-        let n_trees = read_u32(blob, off + 8) as usize;
-        off += 12;
-        if !bias.is_finite() || !scale.is_finite() {
-            return None;
-        }
-        let splits_off = off;
-        off = off.checked_add(n_trees.checked_mul(depth)?.checked_mul(8)?)?;
-        let leaves_off = off;
-        off = align4_checked(off.checked_add(n_trees.checked_mul(leaf_stride)?.checked_mul(2)?)?)?;
-        if off > end_off {
-            return None;
-        }
-        #[cfg(any(debug_assertions, test))]
-        validate_oblivious_splits(blob, n_trees, depth, splits_off, N_GBDT_V4)?;
-        subs.push(OrdCbSub {
-            bias,
-            scale,
-            n_trees,
-            splits_off,
-            leaves_off,
-        });
-    }
-    off = align4_checked(off)?;
-    if off != end_off {
-        return None;
-    }
-    let splits_ok = OnceLock::new();
-    #[cfg(any(debug_assertions, test))]
-    let _ = splits_ok.set(true);
+    let (depth, thresh_off, subs, splits_ok) =
+        parse_ord_catboost_inner(blob, start, end_off, N_GBDT_V4)?;
     Some(V4ModelKind::OrdCatBoost {
         depth,
         thresh_off,
@@ -1129,86 +1115,6 @@ fn parse_v4_backend(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn parse_v3_standard_booster(
-    blob: &[u8],
-    off: &mut usize,
-    total_bytes: usize,
-    init_score: f32,
-    n_trees: usize,
-    n_splits: usize,
-    n_leaves: usize,
-    n_bitmasks: usize,
-) -> Option<BoosterKind> {
-    if !init_score.is_finite() {
-        return None;
-    }
-    let meta_off = *off;
-    *off = off.checked_add(n_trees.checked_mul(12)?)?;
-    let splits_off = *off;
-    *off = off.checked_add(n_splits.checked_mul(16)?)?;
-    let leaves_off = *off;
-    *off = off.checked_add(n_leaves.checked_mul(4)?)?;
-    let bitmasks_off = *off;
-    *off = off.checked_add(n_bitmasks.checked_mul(4)?)?;
-    if *off > total_bytes {
-        return None;
-    }
-    #[cfg(any(debug_assertions, test))]
-    validate_standard_trees(
-        blob, n_trees, n_splits, n_leaves, n_bitmasks, meta_off, splits_off, N_GBDT_V3,
-    )?;
-    #[cfg(not(any(debug_assertions, test)))]
-    let _ = blob;
-    Some(BoosterKind::Standard {
-        init_score,
-        n_trees,
-        meta_off,
-        splits_off,
-        leaves_off,
-        bitmasks_off,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn parse_v3_oblivious_booster(
-    blob: &[u8],
-    off: &mut usize,
-    total_bytes: usize,
-    bias: f32,
-    scale: f32,
-    n_trees: usize,
-    depth: usize,
-    total_leaves: usize,
-) -> Option<BoosterKind> {
-    if !bias.is_finite()
-        || !scale.is_finite()
-        || depth > 16
-        || total_leaves != n_trees.checked_mul(1usize << depth)?
-    {
-        return None;
-    }
-    let splits_off = *off;
-    *off = off.checked_add(n_trees.checked_mul(depth)?.checked_mul(8)?)?;
-    let leaves_off = *off;
-    *off = off.checked_add(total_leaves.checked_mul(4)?)?;
-    if *off > total_bytes {
-        return None;
-    }
-    #[cfg(any(debug_assertions, test))]
-    validate_oblivious_splits(blob, n_trees, depth, splits_off, N_GBDT_V3)?;
-    #[cfg(not(any(debug_assertions, test)))]
-    let _ = blob;
-    Some(BoosterKind::Oblivious {
-        bias,
-        scale,
-        n_trees,
-        depth,
-        splits_off,
-        leaves_off,
-    })
-}
-
 fn parse_v3_resmlp_booster(
     off: &mut usize,
     total_bytes: usize,
@@ -1254,35 +1160,16 @@ fn parse_v3_boosters(
         if off + 24 > total_bytes {
             return None;
         }
-        let kind = blob[off];
-        let init_score = read_f32(blob, off + 4);
-        let a0 = read_u32(blob, off + 8) as usize;
-        let a1 = read_u32(blob, off + 12) as usize;
-        let a2 = read_u32(blob, off + 16);
-        let a3 = read_u32(blob, off + 20) as usize;
-        off += 24;
-        let booster = match kind {
-            0 => parse_v3_standard_booster(
-                blob,
-                &mut off,
-                total_bytes,
-                init_score,
-                a0,
-                a1,
-                a2 as usize,
-                a3,
-            )?,
-            1 => parse_v3_oblivious_booster(
-                blob,
-                &mut off,
-                total_bytes,
-                init_score,
-                f32::from_bits(a2),
-                a0,
-                a1,
-                a3,
-            )?,
-            2 => parse_v3_resmlp_booster(&mut off, total_bytes, a0, a1, a2 as usize, a3)?,
+        let booster = match blob[off] {
+            0 | 1 => parse_gbdt_booster_at(blob, &mut off, total_bytes, N_GBDT_V3, false)?,
+            2 => {
+                let a0 = read_u32(blob, off + 8) as usize;
+                let a1 = read_u32(blob, off + 12) as usize;
+                let a2 = read_u32(blob, off + 16) as usize;
+                let a3 = read_u32(blob, off + 20) as usize;
+                off += 24;
+                parse_v3_resmlp_booster(&mut off, total_bytes, a0, a1, a2, a3)?
+            }
             _ => return None,
         };
         boosters.push(booster);
@@ -1297,23 +1184,40 @@ impl Poe2M3Model {
     pub(super) fn parse(blob: &'static [u8]) -> Option<Self> {
         let hdr = parse_model_header(blob)?;
         let stat = parse_static_section(blob, hdr.sec_static_off, hdr.sec_lin_off)?;
-        let lin = parse_linear_section(blob, hdr.sec_lin_off, hdr.sec_te_off)?;
+        let lin = parse_linear_section(blob, hdr.sec_lin_off, hdr.sec_te_off, hdr.version)?;
         let te = parse_te_section(blob, hdr.sec_te_off, hdr.sec_model_off)?;
 
-        let backend = if hdr.is_v4 {
-            ModelBackend::V4(parse_v4_backend(
+        let backend = match hdr.version {
+            6 => ModelBackend::V6(parse_v6_backend(
                 blob,
                 hdr.sec_model_off,
                 hdr.total_bytes,
                 hdr.n_models,
-            )?)
-        } else {
-            let boosters =
-                parse_v3_boosters(blob, hdr.sec_model_off, hdr.total_bytes, hdr.n_models)?;
-            ModelBackend::V3 {
-                blend_w: lin.blend_w,
-                blend_bias: lin.blend_bias,
-                boosters,
+                hdr.cqr_50,
+                hdr.cqr_80,
+            )?),
+            5 => ModelBackend::V5(parse_v5_backend(
+                blob,
+                hdr.sec_model_off,
+                hdr.total_bytes,
+                hdr.n_models,
+                hdr.cqr_50,
+                hdr.cqr_80,
+            )?),
+            4 => ModelBackend::V4(parse_v4_backend(
+                blob,
+                hdr.sec_model_off,
+                hdr.total_bytes,
+                hdr.n_models,
+            )?),
+            _ => {
+                let boosters =
+                    parse_v3_boosters(blob, hdr.sec_model_off, hdr.total_bytes, hdr.n_models)?;
+                ModelBackend::V3 {
+                    blend_w: lin.blend_w,
+                    blend_bias: lin.blend_bias,
+                    boosters,
+                }
             }
         };
 
@@ -1323,6 +1227,8 @@ impl Poe2M3Model {
             hash_seed: hdr.hash_seed,
             cqr_50: hdr.cqr_50,
             cqr_80: hdr.cqr_80,
+            fx_mu_ln: hdr.fx_mu_ln,
+            fx_scale: hdr.fx_scale,
             base_off: stat.base_off,
             base_count: stat.base_count,
             base_names_blob: stat.base_names_blob,

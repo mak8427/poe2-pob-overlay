@@ -852,6 +852,14 @@ pub(crate) struct TradeFetchItemDto {
     pub(crate) is_forgemarked: bool,
     #[serde(default, deserialize_with = "de_bool_or_null")]
     pub(crate) forgemarked: bool,
+    #[serde(default, deserialize_with = "de_bool_or_null")]
+    pub(crate) is_exceptional: bool,
+    #[serde(
+        default,
+        rename = "isExceptional",
+        deserialize_with = "de_bool_or_null"
+    )]
+    pub(crate) is_exceptional_camel: bool,
     #[serde(default, deserialize_with = "de_trade_category")]
     pub(crate) category: Option<String>,
     #[serde(default, deserialize_with = "de_vec_or_null")]

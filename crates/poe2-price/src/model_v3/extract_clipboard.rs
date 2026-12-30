@@ -11,6 +11,7 @@ use poe2_core::item_text::{
 use poe2_core::text::{contains_ascii_ci, ends_with_ascii_ci};
 
 use super::features_pass1::{canonical_cat_id, parse_catalyst_key};
+use super::v5_blocks::{V5ExtraRaw, parse_clipboard_flask_charm_prop};
 use super::{V3Prediction, V3RawExtract, evaluate_v3_raw};
 
 #[inline]
@@ -360,6 +361,22 @@ fn process_clipboard_line(
     {
         return true;
     }
+    let mut fc_extra = V5ExtraRaw {
+        is_exceptional: ext.is_exceptional,
+        flask_rec_life: ext.flask_rec_life,
+        flask_rec_mana: ext.flask_rec_mana,
+        flask_duration: ext.flask_duration,
+        flask_charges_used: ext.flask_charges_used,
+        flask_charges_max: ext.flask_charges_max,
+    };
+    if parse_clipboard_flask_charm_prop(line, &mut fc_extra) {
+        ext.flask_rec_life = fc_extra.flask_rec_life;
+        ext.flask_rec_mana = fc_extra.flask_rec_mana;
+        ext.flask_duration = fc_extra.flask_duration;
+        ext.flask_charges_used = fc_extra.flask_charges_used;
+        ext.flask_charges_max = fc_extra.flask_charges_max;
+        return true;
+    }
     if line == name || line == base_type || poe2_core::affix::is_property_line(line) {
         return true;
     }
@@ -443,6 +460,8 @@ pub fn extract_v3_from_clipboard(
         base_type: effective_base.to_string(),
         rarity: rarity.to_string(),
         is_unique,
+        is_exceptional: contains_ascii_ci(effective_base, "exceptional ")
+            || contains_ascii_ci(name, "exceptional "),
         ..Default::default()
     };
 

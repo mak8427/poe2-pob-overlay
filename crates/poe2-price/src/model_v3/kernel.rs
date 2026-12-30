@@ -1672,20 +1672,22 @@ impl Poe2M3Model {
         depth: usize,
         subs: &[OrdCbSub],
         splits_ok: &OnceLock<bool>,
-        x306: &[f32; N_GBDT_V4],
+        x: &[f32],
         surv: &mut [f64; MAX_V4_THRESH],
     ) -> bool {
         let b = self.blob;
+        let n_feats = x.len();
         let ok = *splits_ok.get_or_init(|| {
             subs.iter().all(|s| {
-                validate_oblivious_splits(b, s.n_trees, depth, s.splits_off, N_GBDT_V4).is_some()
+                validate_oblivious_splits(b, s.n_trees, depth, s.splits_off, n_feats).is_some()
             })
         });
         if !ok {
             return false;
         }
         #[cfg(target_arch = "x86_64")]
-        if depth == 7 && has_avx2_fma_f16c() {
+        if depth == 7 && n_feats == N_GBDT_V4 && has_avx2_fma_f16c() {
+            let x306: &[f32; N_GBDT_V4] = x.try_into().unwrap();
             // SAFETY: CPUID verified AVX2 + F16C, `splits_ok` verified all `feat < N_GBDT_V4`,
             // and `eval_ord_catboost_d7_avx2` asserts all slice bounds upfront.
             unsafe {
@@ -1704,7 +1706,7 @@ impl Poe2M3Model {
                 for (d, chunk) in sp_tree.as_chunks::<8>().0.iter().enumerate() {
                     let feat = u16::from_le_bytes([chunk[0], chunk[1]]) as usize;
                     let border = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                    idx |= usize::from(x306[feat] > border) << d;
+                    idx |= usize::from(x[feat] > border) << d;
                 }
                 let lo = (t * stride + idx) * 2;
                 acc += f16_to_f32(u16::from_le_bytes([lv_slice[lo], lv_slice[lo + 1]])) as f64;
@@ -2043,8 +2045,43 @@ impl Poe2M3Model {
         }
     }
 
-    /// Runs the TabM residual trunk using 3 compact 16 KiB buffers (`48 KiB` total stack instead
-    /// of ~220 KiB) and leaves the final hidden state in `buf[..trunk.h2]`.
+    pub(super) fn eval_tabm_trunk8_from_buf(
+        &self,
+        k_ens: usize,
+        trunk: TabMTrunkOff,
+        h: &mut [[f32; 8]; MAX_V4_H],
+        buf: &mut [[f32; 8]; MAX_V4_H],
+        xr: &mut [[f32; 8]; MAX_V4_H],
+    ) {
+        let d_in0 = trunk.fc1.d_in;
+        self.eval_be_layer8(
+            trunk.fc1,
+            &buf[..d_in0],
+            &mut xr[..d_in0],
+            &mut h[..trunk.h1],
+        );
+        self.layernorm_silu8(h, trunk.h1, k_ens, trunk.ln1w_off, trunk.ln1b_off);
+        self.eval_be_layer8(
+            trunk.res_fc,
+            &h[..trunk.h1],
+            &mut xr[..trunk.h1],
+            &mut buf[..trunk.h1],
+        );
+        self.layernorm_silu8(buf, trunk.h1, k_ens, trunk.res_lnw_off, trunk.res_lnb_off);
+        for o in 0..trunk.h1 {
+            for k in 0..k_ens {
+                h[o][k] += 0.5 * buf[o][k];
+            }
+        }
+        self.eval_be_layer8(
+            trunk.fc2,
+            &h[..trunk.h1],
+            &mut xr[..trunk.h1],
+            &mut buf[..trunk.h2],
+        );
+        self.layernorm_silu8(buf, trunk.h2, k_ens, trunk.ln2w_off, trunk.ln2b_off);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn eval_tabm_trunk8(
         &self,
@@ -2064,62 +2101,25 @@ impl Poe2M3Model {
         } else {
             0
         };
-        let d_in0 = d_num + trunk.cat_dim;
-
         for i in 0..d_num {
-            let mu = read_f32(b, mu_off + i * 4);
-            let inv = read_f32(b, inv_sd_off + i * 4);
             let xi = if x306[i + 1].is_finite() {
                 x306[i + 1]
             } else {
                 0.0
             };
-            let z = (xi - mu) * inv;
-            let v = if z.is_finite() {
+            let z = (xi - read_f32(b, mu_off + i * 4)) * read_f32(b, inv_sd_off + i * 4);
+            buf[i][..k_ens].fill(if z.is_finite() {
                 z.clamp(-8.0, 8.0)
             } else {
                 0.0
-            };
-            buf[i][..k_ens].fill(v);
+            });
         }
         let emb_row = trunk.cat_emb_off + cid * trunk.cat_dim * 2;
         for c in 0..trunk.cat_dim {
             let v = read_f16(b, emb_row + c * 2);
-            let v = if v.is_finite() { v } else { 0.0 };
-            buf[d_num + c][..k_ens].fill(v);
+            buf[d_num + c][..k_ens].fill(if v.is_finite() { v } else { 0.0 });
         }
-
-        // fc1 -> ln1 -> SiLU (reads `buf[..d_in0]`, writes `h[..h1]`; `buf` is now free!)
-        self.eval_be_layer8(
-            trunk.fc1,
-            &buf[..d_in0],
-            &mut xr[..d_in0],
-            &mut h[..trunk.h1],
-        );
-        self.layernorm_silu8(h, trunk.h1, k_ens, trunk.ln1w_off, trunk.ln1b_off);
-
-        // residual: h += 0.5 * silu(res_ln(res_fc(h))) (reuses `buf[..h1]` as res_buf)
-        self.eval_be_layer8(
-            trunk.res_fc,
-            &h[..trunk.h1],
-            &mut xr[..trunk.h1],
-            &mut buf[..trunk.h1],
-        );
-        self.layernorm_silu8(buf, trunk.h1, k_ens, trunk.res_lnw_off, trunk.res_lnb_off);
-        for o in 0..trunk.h1 {
-            for k in 0..k_ens {
-                h[o][k] += 0.5 * buf[o][k];
-            }
-        }
-
-        // fc2 -> ln2 -> SiLU (reads `h[..h1]`, writes final hidden state into `buf[..h2]`)
-        self.eval_be_layer8(
-            trunk.fc2,
-            &h[..trunk.h1],
-            &mut xr[..trunk.h1],
-            &mut buf[..trunk.h2],
-        );
-        self.layernorm_silu8(buf, trunk.h2, k_ens, trunk.ln2w_off, trunk.ln2b_off);
+        self.eval_tabm_trunk8_from_buf(k_ens, trunk, h, buf, xr);
     }
 
     #[cold]

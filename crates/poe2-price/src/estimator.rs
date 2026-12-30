@@ -32,13 +32,17 @@ pub struct OfflinePriceEstimate {
     pub confidence_pct: u8,
 }
 
-/// Returns `true` for PoE 2 equipment categories modeled by the embedded offline pricing prior.
+/// Returns `true` for PoE 2 equipment, jewel, flask, and charm categories modeled by the
+/// embedded offline pricing prior.
 pub fn is_offline_model_category(category: &str) -> bool {
     let cat = category.trim();
     starts_with_ascii_ci(cat, "armour.")
         || starts_with_ascii_ci(cat, "weapon.")
         || starts_with_ascii_ci(cat, "accessory.")
         || cat.eq_ignore_ascii_case("jewel")
+        || cat.eq_ignore_ascii_case("flask")
+        || starts_with_ascii_ci(cat, "flask.")
+        || cat.eq_ignore_ascii_case("charm")
 }
 
 /// Produces an instant `<1 ms` pure-Rust offline market estimate (Q25 Quick-Sell, Q50 Fair Value,
@@ -54,18 +58,23 @@ pub fn estimate_offline_price(
         return None;
     }
 
-    // Fast path: full zero-copy Wave-7/8 `POE2M4` 0..1 CDF ensemble with exact finite-sample
-    // disjoint Split-CQR `[Q25, Q75]`.
+    // Fast path: full zero-copy `POE2M5`/`POE2M4` 0..1 CDF ensemble with exact finite-sample
+    // disjoint Split-CQR `[Q25, Q75]` and smooth monotone FX elasticity.
     if let Some(v3) = target.v3_pred {
         let live_div = if rates.divine_ex.is_finite() && rates.divine_ex > 1.0 {
             rates.divine_ex
         } else {
             v3.ref_divine_ex
         };
-        let shift = (live_div / v3.ref_divine_ex).ln();
-        let q50_ln = (v3.q50_ln + shift).clamp(-10.0, 20.0);
-        let q25_ln = (v3.q25_ln + shift).min(q50_ln).clamp(-10.0, 20.0);
-        let q75_ln = (v3.q75_ln + shift).max(q50_ln).clamp(-10.0, 20.0);
+        let q50_ln = v3.fx_to_live(v3.q50_ln, live_div).clamp(-10.0, 20.0);
+        let q25_ln = v3
+            .fx_to_live(v3.q25_ln, live_div)
+            .min(q50_ln)
+            .clamp(-10.0, 20.0);
+        let q75_ln = v3
+            .fx_to_live(v3.q75_ln, live_div)
+            .max(q50_ln)
+            .clamp(-10.0, 20.0);
         let quick_sell_ex = q25_ln.exp();
         let fair_ex = q50_ln.exp();
         let patient_ex = q75_ln.exp();

@@ -1619,22 +1619,45 @@ Item Level: 12
         est_weak.fair_ex
     );
 
-    // Exact Divine equivariance: scaling divine_ex by 2.5x scales all bands by 2.5x
+    // FX elasticity: exact 2.5x equivariance on legacy v4 (`fx_scale == 0`), exact invariance on
+    // v6 (`fx_scale < 0`: `fx_mode = "none"`), or smooth monotone regime-elastic scaling on v5
+    // (`fx_scale > 0`: higher-value items scale faster than floor).
     let est_250 = estimate_offline_price(&boots_good, &r250).unwrap();
-    assert!(((est_250.fair_ex / est_good.fair_ex) - 2.5).abs() < 1e-6);
-    assert!(((est_250.quick_sell_ex / est_good.quick_sell_ex) - 2.5).abs() < 1e-6);
-    assert!(((est_250.patient_ex / est_good.patient_ex) - 2.5).abs() < 1e-6);
+    let v3_good = boots_good.v3_pred.expect("v3_pred present on boots");
+    if v3_good.fx_scale == 0.0 {
+        assert!(((est_250.fair_ex / est_good.fair_ex) - 2.5).abs() < 1e-6);
+        assert!(((est_250.quick_sell_ex / est_good.quick_sell_ex) - 2.5).abs() < 1e-6);
+        assert!(((est_250.patient_ex / est_good.patient_ex) - 2.5).abs() < 1e-6);
+    } else if v3_good.fx_scale < 0.0 {
+        assert!(((est_250.fair_ex / est_good.fair_ex) - 1.0).abs() < 1e-6);
+        assert!(((est_250.quick_sell_ex / est_good.quick_sell_ex) - 1.0).abs() < 1e-6);
+        assert!(((est_250.patient_ex / est_good.patient_ex) - 1.0).abs() < 1e-6);
+        assert!(est_250.quick_sell_ex <= est_250.fair_ex && est_250.fair_ex <= est_250.patient_ex);
+    } else {
+        let ratio_good = est_250.fair_ex / est_good.fair_ex;
+        let est_weak_250 = estimate_offline_price(&boots_weak, &r250).unwrap();
+        let ratio_weak = est_weak_250.fair_ex / est_weak.fair_ex;
+        assert!(ratio_good > 1.0 && ratio_good <= 2.5 + 1e-6);
+        assert!(ratio_weak >= 1.0 && ratio_weak < ratio_good);
+        assert!(est_250.quick_sell_ex <= est_250.fair_ex && est_250.fair_ex <= est_250.patient_ex);
+    }
 
-    // Strict guards: never fabricate offline Rare prices for Uniques, Flasks, or non-gear
+    // Strict guards: never fabricate offline prices for Uniques, Currency, Waystones, or empty
     let mut uniq = boots_good.clone();
     uniq.is_unique = true;
     assert!(estimate_offline_price(&uniq, &r100).is_none());
 
-    let flask = ItemFeatures {
-        category: "flask".to_string(),
+    let currency = ItemFeatures {
+        category: "currency".to_string(),
         ..Default::default()
     };
-    assert!(estimate_offline_price(&flask, &r100).is_none());
+    assert!(estimate_offline_price(&currency, &r100).is_none());
+
+    let waystone = ItemFeatures {
+        category: "map.waystone".to_string(),
+        ..Default::default()
+    };
+    assert!(estimate_offline_price(&waystone, &r100).is_none());
 
     let empty = ItemFeatures::default();
     assert!(estimate_offline_price(&empty, &r100).is_none());
@@ -1835,12 +1858,26 @@ Item Level: 82
     let e1 = estimate_offline_price(&f, &r1).expect("offline v3 estimate at 200 Ex/Div");
     let e2 = estimate_offline_price(&f, &r2).expect("offline v3 estimate at 400 Ex/Div");
     assert!(e1.quick_sell_ex <= e1.fair_ex && e1.fair_ex <= e1.patient_ex);
-    // Exact Divine equivariance: doubling divine_ex must exactly double Exalt estimates
     let ratio = e2.fair_ex / e1.fair_ex;
-    assert!(
-        (ratio - 2.0).abs() < 1e-4,
-        "v3 offline estimate must be strictly Divine-equivariant, got ratio={ratio}"
-    );
+    let v3 = f.v3_pred.unwrap();
+    if v3.fx_scale == 0.0 {
+        assert!(
+            (ratio - 2.0).abs() < 1e-4,
+            "v4 offline estimate must be strictly Divine-equivariant, got ratio={ratio}"
+        );
+    } else if v3.fx_scale < 0.0 {
+        assert!(
+            (ratio - 1.0).abs() < 1e-6,
+            "v6 no-FX offline estimate must stay invariant to Divine FX rate, got ratio={ratio}"
+        );
+    } else {
+        let exp_ratio =
+            (v3.fx_to_live(v3.q50_ln, r2.divine_ex) - v3.fx_to_live(v3.q50_ln, r1.divine_ex)).exp();
+        assert!(
+            ratio > 1.0 && ratio <= 2.0 + 1e-4 && (ratio - exp_ratio).abs() < 1e-4,
+            "v5 offline estimate must match smooth monotone FX elasticity, got ratio={ratio}, expected={exp_ratio}"
+        );
+    }
 }
 
 #[test]
@@ -2650,6 +2687,8 @@ fn r5_1_stale_10d_dump_tab_decays_upward_while_cheap_ceiling_binds() {
         family_sigma: 0.0,
         ref_divine_ex: 100.0,
         lin_h_total: 0.0,
+        fx_mu_ln: 0.0,
+        fx_scale: 0.0,
     });
 
     // 1) 4 stale 10-day-old Instant Buyout asks at 500 Ex (10x above prior):
